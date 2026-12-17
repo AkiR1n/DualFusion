@@ -237,7 +237,7 @@ internal static class SetupHost {
             Log("Startup acknowledgement timed out");return 1460;
         }
     }
-    static bool AllowVersion(Version current,Version next,string dll)=>current<=next;
+    static bool AllowVersion(Version current,Version next,string dll){return current<=next;}
     [MTAThread] static int Main(string[] args){
         try{
             switch(args[0]){
