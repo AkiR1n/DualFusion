@@ -177,6 +177,7 @@ public partial class App
 public sealed partial class Dashboard
 {
     internal PageComboBox? HudPositionChoice, RadialPositionChoice;
+    internal ToggleSwitch? LaunchAnimToggle;
     internal double Dimming=>Surface.Shade.Opacity;
     internal void ApplyLook(Appearance a,bool dark,ImageSource? image,FontFamily family,Brush brush){
         FontFamily=family;
@@ -220,7 +221,6 @@ public sealed partial class Dashboard
             look.FollowSystem=mode.SelectedIndex==2;app.ApplyAppearance();
             await app.SwitchTheme(look.FollowSystem?app.SystemDark:mode.SelectedIndex==1);
         };
-        SettingsRow(Page,"\uE793","明暗模式",null,mode,minHeight:42);
 
         var glass=new PageComboBox{ItemsSource=new[]{"极透","高透（推荐）","实底"},SelectedIndex=(int)look.Glass,Width=156};
         glass.SelectionChanged+=(_,_)=>{
@@ -228,16 +228,18 @@ public sealed partial class Dashboard
             look.Glass=(GlassLevel)glass.SelectedIndex;
             app.ApplyAppearance();
         };
-        SettingsRow(Page,"\uE790","玻璃透度",null,glass,minHeight:42);
+        Page.Children.Add(SettingsGroupCard(
+            MakeInlineRow("\uE793","明暗模式",null,mode),
+            MakeInlineRow("\uE790","玻璃透度",null,glass)));
 
         PaletteSettingsRow();
 
         var names=Fonts.Value;
         var font=new PageComboBox{ItemsSource=names,SelectedIndex=Math.Max(0,Array.IndexOf(names,look.Font)),Width=168};
         font.SelectionChanged+=(_,_)=>{look.Font=font.SelectedIndex<=0?"":names[font.SelectedIndex];app.ApplyAppearance();};
-        SettingsRow(Page,"\uE8D2","界面字体",null,font,minHeight:42);
+        SettingsRow(Page,"\uE8D2","界面字体",null,font,minHeight:38);
 
-        SettingsSection(Page,"浮窗位置");
+        SettingsSection(Page,"浮窗与动效");
         HudPositionChoice=new PageComboBox{
             ItemsSource=OverlayPlacement.Labels,
             SelectedIndex=(int)app.General.HudPosition,
@@ -275,7 +277,10 @@ public sealed partial class Dashboard
         Grid.SetColumn(radialCell,1);
         overlayGrid.Children.Add(hudCell);
         overlayGrid.Children.Add(radialCell);
-        Page.Children.Add(SettingsCard(overlayGrid,new Thickness(12,7,12,7)));
+        LaunchAnimToggle=CreateBoundToggle("面板打开融合动画",app.General.LaunchAnimation,v=>app.SaveGeneral(app.General with {LaunchAnimation=v}));
+        Page.Children.Add(SettingsGroupCard(
+            overlayGrid,
+            MakeInlineRow("\uE768","面板打开融合动画",null,LaunchAnimToggle)));
 
         SettingsSection(Page,"自定义背景");
         var choose=new Button{Content="选择…",Height=28,Padding=new(10,0,10,0),CornerRadius=new(4),FontSize=12};
@@ -290,7 +295,7 @@ public sealed partial class Dashboard
             app.Look=new();await app.LoadPicture("");app.SetTheme(app.RequestedTheme==ApplicationTheme.Dark);
         };
         string picSub=app.PictureError!=""?app.PictureError:look.Picture!=""?Path.GetFileName(look.Picture):"未设置 · 使用系统亚克力";
-        SettingsRow(Page,"\uEB9F","背景图片",picSub,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={choose,remove,reset}},minHeight:46);
+        SettingsRow(Page,"\uEB9F","背景图片",picSub,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={choose,remove,reset}},minHeight:42);
 
         void CompactRangeRow(string title,int current,Action<int> change,bool enabled=true,Action<PageSlider>? bind=null){
             var slider=new PageSlider{Maximum=100,StepFrequency=1,Value=current,Width=148,IsEnabled=enabled,VerticalAlignment=VerticalAlignment.Center};

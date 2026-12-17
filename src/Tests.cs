@@ -326,9 +326,9 @@ static class Tests
             Check(GuideSwitch.Report(chord,GuideMethod.Auto)==chord && GuideSwitch.Report(chord,GuideMethod.Native)==chord &&
                 GuideSwitch.Report(chord,GuideMethod.GameBar)==nav,"Guide chord routed without duplicate system calls");
             var disabled=new GuideSwitch();
-            Check(new Profile().Guide==GuideMethod.Disabled && !disabled.Pressed(chord,GuideMethod.Disabled) &&
+            Check(new Profile().Guide==GuideMethod.Auto && !disabled.Pressed(chord,GuideMethod.Disabled) &&
                 !GuideSwitch.NeedsShortcut(GuideMethod.Disabled,false) && !GuideSwitch.NeedsShortcut(GuideMethod.Disabled,true) &&
-                GuideSwitch.Report(ps,GuideMethod.Disabled)==default,"default Guide never opens Game Bar");
+                GuideSwitch.Report(ps,GuideMethod.Disabled)==default,"default Guide enables Game Bar Auto and Disabled blocks Guide");
             Check(GuideSwitch.Report(chord,GuideMethod.Disabled)==nav && !disabled.Pressed(chord,GuideMethod.GameBar) &&
                 !disabled.Pressed(default,GuideMethod.GameBar) && disabled.Pressed(chord,GuideMethod.GameBar),"disabled preserves chords and requires a new press to open");
             var mappedPS=new Profile{Xbox=true};
@@ -337,7 +337,7 @@ static class Tests
                 "PS remapped to A remains usable");
             var bindDefault=new Settings();
             bindDefault.Profiles[0].Guide=GuideMethod.Native;
-            Check(bindDefault.Profiles[bindDefault.Bind(@"C:\Test\Guide.exe")].Guide==GuideMethod.Disabled,"new bindings default to no Guide");
+            Check(bindDefault.Profiles[bindDefault.Bind(@"C:\Test\Guide.exe")].Guide==GuideMethod.Auto,"new Xbox bindings default to Guide Auto");
             byte[] packet=new byte[8+2*64],copy=new byte[64];
             packet[0]=64;packet[4]=2;packet[8]=packet[72]=1;packet[80]=0x22;
             Check(GameBarInput.CopyReport(packet,copy)==64 && Frame.Parse(copy,out var barFrame) &&
@@ -371,7 +371,7 @@ static class Tests
             }
             var legacy=System.Text.Json.JsonSerializer.Deserialize<Profile>("{\"Xbox\":true}")!;
             Check(legacy.Mode==OutputMode.XInput && !new Profile().Virtual,"migrate 2.2 Xbox flag");
-            Check(legacy.Guide==GuideMethod.Disabled,"old profile without Guide uses disabled");
+            Check(legacy.Guide==GuideMethod.Auto,"old Xbox profile without Guide defaults to Auto Game Bar");
             foreach(var method in new[]{GuideMethod.Auto,GuideMethod.Native,GuideMethod.GameBar,GuideMethod.Disabled}){
                 var choice=System.Text.Json.JsonSerializer.Deserialize<Profile>("{\"Guide\":"+(int)method+"}")!;
                 choice.Validate();
@@ -394,7 +394,7 @@ static class Tests
             string temp=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".json");
             try{
                 var fresh=Settings.Load(temp).Profiles[0];
-                Check(fresh.Mode==OutputMode.Direct && fresh.Guide==GuideMethod.Disabled && !fresh.Managed && !fresh.Exclusive,"first run Direct without takeover or Guide");
+                Check(fresh.Mode==OutputMode.Direct && fresh.Guide==GuideMethod.Auto && !fresh.Managed && !fresh.Exclusive,"first run Direct without takeover and Xbox Guide Auto");
                 s.Save(temp);
                 var loaded=Settings.Load(temp);
                 Check(!loaded.Profiles[0].Virtual && loaded.Profiles[1].Xbox,"settings roundtrip preserves direct and Xbox");

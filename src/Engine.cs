@@ -197,7 +197,7 @@ sealed class Engine : IDisposable
     public volatile Profile Desired=new();
     public volatile Status Current=new();
     public volatile Action<Operation>? ObserveInput;
-    public volatile RadialTrigger RadialMode=RadialTrigger.PsOptions;
+    public volatile RadialTrigger RadialMode=RadialTrigger.MuteHold;
     public volatile Action<long>? RadialOpenRequested;
     public volatile Action<long>? RadialCloseRequested;
     public volatile Action? RadialWakeUi;

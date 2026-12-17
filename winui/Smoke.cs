@@ -152,21 +152,23 @@ public partial class App
         Check(ChangeShortcut(1, new(3, 123)) != "" && !Bound(1) && Bound(0), "reject duplicate shortcuts");
         Check(ChangeShortcut(1, new(4, 65)) != "" && ChangeShortcut(1, new(1, 115)) != "" && !Bound(1), "reject unsafe shortcuts");
         Check(ChangeShortcut(4, new(6, 82)) == "" && Bound(4), "custom radial shortcut slot 4");
+        Check(new GeneralOptions().RadialTrigger == RadialTrigger.MuteHold && new GeneralOptions().LaunchAnimation, "default radial trigger is MuteHold and launch animation is enabled");
         var roundTrip = GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(General with
         {
             Silent = true,
             HudEnabled = false,
             TrayScroll = false,
+            LaunchAnimation = false,
             RadialTrigger = RadialTrigger.TouchOptions,
             HudPosition = OverlayPosition.TopRight,
             RadialPosition = OverlayPosition.BottomRight
         }));
-        Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll &&
+        Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && !roundTrip.LaunchAnimation &&
               roundTrip.RadialTrigger == RadialTrigger.TouchOptions &&
               roundTrip.HudPosition == OverlayPosition.TopRight &&
               roundTrip.RadialPosition == OverlayPosition.BottomRight &&
               roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R",
-              "persist general options, overlay positions, tray scroll, and 5 shortcuts");
+              "persist general options, launch animation, overlay positions, tray scroll, and 5 shortcuts");
         // Verify OverlayPlacement geometry across all 7 screen anchors
         {
             var area = new Windows.Graphics.RectInt32(0, 0, 1920, 1040);
@@ -299,7 +301,7 @@ public partial class App
 
             OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
             await Task.Delay(60);
-            Check(companion.HudPositionChoice != null && companion.RadialPositionChoice != null, "overlay position pickers present in Appearance settings");
+            Check(companion.HudPositionChoice != null && companion.RadialPositionChoice != null && companion.LaunchAnimToggle != null, "overlay position pickers and launch animation toggle present in Appearance settings");
             Check(companion.SettingsScrollableHeight <= 1.0, $"Appearance settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
             if (isDark) await Capture(companion, "companion-settings-appearance-dark");
 

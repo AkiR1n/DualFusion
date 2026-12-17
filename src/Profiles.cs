@@ -13,7 +13,7 @@ enum RadialTrigger { Disabled = 0, PsOptions = 1, PsCreate = 2, TouchOptions = 3
 
 static class RadialTriggers
 {
-    public static readonly string[] Labels = ["关闭", "PS + 选项（推荐）", "PS + 创建", "触板按压 + 选项", "L1 + R1 + 选项", "长按静音键"];
+    public static readonly string[] Labels = ["关闭", "PS + 选项", "PS + 创建", "触板按压 + 选项", "L1 + R1 + 选项", "长按静音键（推荐）"];
 
     public static bool UsesPs(RadialTrigger trigger) =>
         trigger is RadialTrigger.PsOptions or RadialTrigger.PsCreate;
@@ -155,7 +155,7 @@ sealed record Profile
     public string ModeName => Mode switch {OutputMode.Direct=>"直连",OutputMode.Keyboard=>"键盘",_=>Mode.ToString()};
     public int[] KeyboardKeys { get; set; } = new int[Sources.Length];
     public bool? WhileRunning { get; set; }
-    public GuideMethod Guide { get; set; } = GuideMethod.Disabled;
+    public GuideMethod Guide { get; set; } = GuideMethod.Auto;
     public int[] Keys { get; set; } = [3,1,2,4, 5,6,7,8, 9,10,11,12, 13,14,15,16, 17,9,0,0,0,0,0,0,0];
     public int Left { get; set; } = 8;
     public int Right { get; set; } = 8;
@@ -266,7 +266,7 @@ sealed class Settings
     public int Bind(string path){
         int index=Profiles.FindIndex(p=>p.Exe.Equals(path,StringComparison.OrdinalIgnoreCase));
         if(index<0){
-            Profiles.Add(Profiles[0].Copy() with{Exe=path,Name="",Xbox=true,WhileRunning=true,Guide=GuideMethod.Disabled});
+            Profiles.Add(Profiles[0].Copy() with{Exe=path,Name="",Xbox=true,WhileRunning=true,Guide=GuideMethod.Auto});
             index=Profiles.Count-1;
         }
         Auto=true;

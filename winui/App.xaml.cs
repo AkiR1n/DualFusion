@@ -74,7 +74,7 @@ public partial class App : Application
     internal RadialOverlay? radial;
     Shell? shell;
     DispatcherQueueTimer? timer;
-    bool quitting, dirty, dark, pendingLaunchIntro;
+    bool quitting, dirty, dark;
     long nextFocus, nextInfo, saveAt, nextRunScan;
     int focusPolling;
     int bgFocusReady;
@@ -313,11 +313,12 @@ public partial class App : Application
                     if (visible)
                     {
                         quickView.OnPrimaryOpened();
-                        if (pendingLaunchIntro)
-                        {
-                            pendingLaunchIntro = false;
+                        if (General.LaunchAnimation)
                             quickView.Orb.PlayFusionIntro();
-                        }
+                    }
+                    else
+                    {
+                        quickView.Orb.CancelFusionIntro();
                     }
                 }
             };
@@ -367,9 +368,7 @@ public partial class App : Application
             timer.Start();
             try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged += BarChanged; } catch (Exception) { }
             Observe(Native.Foreground());
-                bool isLogin = mode == "--login";
                 bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
-                pendingLaunchIntro = !restart && !isLogin && (firstLaunch || !trayLaunch);
                 if (firstLaunch) trayLaunch = false;
                 if (restart && command.Contains("--permissions"))
                 {
@@ -564,7 +563,7 @@ public partial class App : Application
             }
             else
             {
-                var bound = snapshot with { Exe = gameExe, Name = "", WhileRunning = true, Guide = GuideMethod.Disabled };
+                var bound = snapshot with { Exe = gameExe, Name = "", WhileRunning = true, Guide = snapshot.Guide };
                 Config.Profiles.Add(bound);
                 targetIdx = Config.Profiles.Count - 1;
                 created = true;

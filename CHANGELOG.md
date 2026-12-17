@@ -1,5 +1,20 @@
 # 更新日志 · Changelog
 
+## 0.1.3
+
+调整开箱默认体验与面板动画选项。
+
+### 改动
+- **轮盘默认呼出改为「长按静音键」**：新安装默认使用长按 DualSense 静音键呼出快捷轮盘（短按仍为静音切换），并与 PS 键彻底分离。
+- **Xbox 模式默认开启 PS 键打开 Game Bar**：新建方案及默认配置的 `PS / Guide 键` 行为调整为「自动打开 Game Bar（`Auto`）」，切换到 Xbox 360 模式开箱即用。
+- **面板打开融合动画改为每次打开显示 + 开关控制**：每次展开托盘主面板均播放双环融合开启动画，并在「设置 → 外观」新增「面板打开动画」开关可按需关闭。
+
+### English
+Default experience & animation toggle update **DualFusion 0.1.3**:
+- **Default Radial Overlay trigger**: changed default from `PS + Options` to **Hold Mute button (`MuteHold`)** so PS stays clean.
+- **Xbox mode PS → Game Bar on by default**: `Profile.Guide` now defaults to `GuideMethod.Auto` for Xbox 360 profiles.
+- **Panel Fusion Intro every open + toggle**: plays the Dual-Ring Fusion intro whenever the primary tray flyout opens, controlled by a new toggle in `Settings → Appearance`.
+
 ## 0.1.2
 
 修复主界面拖动卡死/假死问题，新增双浮窗位置设置，并全面升级触控板鼠标交互体验。

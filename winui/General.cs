@@ -73,7 +73,8 @@ internal sealed record GeneralOptions
     public bool Silent {get;init;}
     public bool HudEnabled {get;init;}=true;
     public bool TrayScroll {get;init;}=true;
-    public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.PsOptions;
+    public bool LaunchAnimation {get;init;}=true;
+    public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.MuteHold;
     public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
     public Shortcut[] Bindings {get;init;}=[new(3,123),default,default,default,default];

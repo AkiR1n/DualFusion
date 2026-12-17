@@ -476,8 +476,8 @@ public sealed partial class Dashboard
     {
         if (p.Xbox)
         {
-            GuideMethod[] methods = [GuideMethod.Disabled, GuideMethod.Auto, GuideMethod.Native, GuideMethod.GameBar];
-            Choice(Page, "PS / Guide 键", ["不呼出任何功能（默认）", "自动 · 优先原生 Xbox Guide", "原生 Xbox Guide", "兼容方式呼出 Game Bar"],
+            GuideMethod[] methods = [GuideMethod.Auto, GuideMethod.Native, GuideMethod.GameBar, GuideMethod.Disabled];
+            Choice(Page, "PS / Guide 键", ["自动打开 Game Bar（默认）", "原生 Xbox Guide", "兼容方式呼出 Game Bar", "不呼出任何功能"],
                 Array.IndexOf(methods, p.Guide), v => p.Guide = methods[v]);
         }
 
