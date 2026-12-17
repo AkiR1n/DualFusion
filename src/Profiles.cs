@@ -169,6 +169,9 @@ sealed record Profile
     public int HoldMs { get; set; } = 400;
     public bool TouchMouse { get; set; }
     public int TouchInertia { get; set; } = 35;
+    public int TouchSensitivity { get; set; } = 100;
+    public bool TouchTapClick { get; set; } = true;
+    public bool TouchTwoFingerScroll { get; set; } = true;
     public int Gyro { get; set; }
     public int Gain { get; set; } = 100;
     public bool InvertGyro { get; set; }
@@ -191,6 +194,8 @@ sealed record Profile
         && Flip == other.Flip && Swap == other.Swap
         && Shift == other.Shift && HoldMs == other.HoldMs
         && TouchMouse == other.TouchMouse && TouchInertia == other.TouchInertia
+        && TouchSensitivity == other.TouchSensitivity && TouchTapClick == other.TouchTapClick
+        && TouchTwoFingerScroll == other.TouchTwoFingerScroll
         && Gyro == other.Gyro && Gain == other.Gain && InvertGyro == other.InvertGyro && Smooth == other.Smooth
         && Resistance == other.Resistance && Equals(TriggerEffects, other.TriggerEffects) && Equals(Adaptive, other.Adaptive)
         && Keys.SequenceEqual(other.Keys) && Alternate.SequenceEqual(other.Alternate)
@@ -245,7 +250,7 @@ sealed record Profile
             || Alternate==null || Hold==null || Alternate.Length!=Keys.Length || Hold.Length!=Keys.Length
             || Alternate.Concat(Hold).Any(x=>x< -1 || x>=Targets.Length) || Shift<0 || Shift>Sources.Length || HoldMs is <150 or >1200
             || Left is <0 or >50 || Right is <0 or >50 || Trigger is <0 or >90 || Curve is <50 or >250
-            || TouchInertia is <0 or >100 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
+            || TouchInertia is <0 or >100 || TouchSensitivity is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
             || TriggerEffects is {Valid:false} || Light is <0 or >5 || Resistance is <0 or >3 || Speaker is <-1 or >100)
             throw new InvalidDataException("配置内容无效或版本不匹配");
     }

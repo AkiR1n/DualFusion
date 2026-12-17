@@ -322,7 +322,9 @@ public partial class App : Application
                 }
             };
             hud = new OverlayHud(dark, Look.Glass);
+            hud.SetPosition(General.HudPosition);
             radial = CreateRadialOverlay();
+            radial.SetPosition(General.RadialPosition);
 
             if (engine != null)
             {

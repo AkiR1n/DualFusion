@@ -172,6 +172,7 @@ internal sealed class RadialOverlay : IDisposable
     // State
     bool dark;
     GlassLevel level;
+    OverlayPosition position = OverlayPosition.Center;
     Color accentColor;
     string model = "";
     string profileName = "全局默认";
@@ -191,6 +192,7 @@ internal sealed class RadialOverlay : IDisposable
     bool disposed;
 
     internal bool IsOpen { get; private set; }
+    internal OverlayPosition Position => position;
     internal bool OpenedByGamepad => gamepadMode;
     internal long ActiveEpoch => activeEpoch;
     internal OutputMode PreviewMode => previewMode;
@@ -531,7 +533,7 @@ internal sealed class RadialOverlay : IDisposable
         if (msg == WmMouseActivate && gamepadMode)
             return MaNoActivate;
         if (msg == WmDpiChanged && IsOpen)
-            window.DispatcherQueue.TryEnqueue(() => PositionCentered(anchorForegroundHwnd));
+            window.DispatcherQueue.TryEnqueue(() => PositionOverlay(anchorForegroundHwnd));
         return DefSubclassProc(h, msg, w, l);
     }
 
@@ -649,6 +651,13 @@ internal sealed class RadialOverlay : IDisposable
         return geo;
     }
 
+    internal void SetPosition(OverlayPosition next)
+    {
+        if (position == next) return;
+        position = next;
+        if (!disposed && IsOpen) PositionOverlay(anchorForegroundHwnd);
+    }
+
     internal void SetTheme(bool dark, GlassLevel level, Color? accent = null)
     {
         this.dark = dark;
@@ -746,7 +755,7 @@ internal sealed class RadialOverlay : IDisposable
         RefreshVisuals();
         ApplyExStyles(noActivate: fromGamepad);
         GlassBackdrop.ApplyChrome(hwnd, dark, GlassBackdrop.IsHighContrast(), round: true);
-        PositionCentered(anchorForegroundHwnd);
+        PositionOverlay(anchorForegroundHwnd);
 
         IsOpen = true;
         pendingEntrance = false;
@@ -1356,7 +1365,7 @@ internal sealed class RadialOverlay : IDisposable
         return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea;
     }
 
-    void PositionCentered(nint targetHwnd)
+    void PositionOverlay(nint targetHwnd)
     {
         var area = ResolveTargetWorkArea(targetHwnd);
 
@@ -1366,8 +1375,9 @@ internal sealed class RadialOverlay : IDisposable
         double scale = Math.Max(1.0, GetDpiForWindow(hwnd) / 96.0);
         int w = Math.Min(area.Width - 16, (int)Math.Ceiling(WindowWidthDip * scale));
         int h = Math.Min(area.Height - 16, (int)Math.Ceiling(WindowHeightDip * scale));
-        int x = area.X + (area.Width - w) / 2;
-        int y = area.Y + (area.Height - h) / 2;
+        int margin = (int)Math.Round(24 * scale);
+        int bottomLift = (int)Math.Round(28 * scale);
+        var (x, y) = OverlayPlacement.Compute(area, w, h, position, margin, bottomLift);
 
         window.AppWindow.MoveAndResize(new RectInt32(
             App.Testing ? -22000 : x,

@@ -412,6 +412,67 @@ static class Native
     [DllImport("xinput1_4.dll")] internal static extern uint XInputSetState(int index,ref uint motors);
     public static int Count()=>Enumerable.Range(0,4).Count(i=>XInputGetState(i,out _)==0);
 }
+
+// Batched SendInput mouse emitter for touchpad cursor motion, left/right clicks/drags, and two-finger wheel.
+// Tracks held button mask so virtual mouse buttons are ALWAYS released on radial open, pause, or disconnect.
+sealed class MouseOutput : IDisposable
+{
+    [StructLayout(LayoutKind.Explicit,Size=40)]
+    struct MouseInput
+    {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public int DX;
+        [FieldOffset(12)] public int DY;
+        [FieldOffset(16)] public int Data;
+        [FieldOffset(20)] public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    static extern uint SendInput(uint count,[In] MouseInput[] inputs,int size);
+
+    const uint FlagMove=0x0001u;
+    const uint FlagLeftDown=0x0002u;
+    const uint FlagLeftUp=0x0004u;
+    const uint FlagRightDown=0x0008u;
+    const uint FlagRightUp=0x0010u;
+    const uint FlagWheel=0x0800u;
+    const uint FlagHWheel=0x1000u;
+
+    readonly MouseInput[] batch=new MouseInput[4];
+    byte held;
+
+    public void Submit(int dx,int dy,int wheelY,int wheelX,byte buttons)
+    {
+        int count=0;
+        uint moveAndBtnFlags=0;
+        if(dx!=0 || dy!=0)moveAndBtnFlags|=FlagMove;
+
+        bool wantLeft=(buttons&1)!=0,hadLeft=(held&1)!=0;
+        if(wantLeft && !hadLeft)moveAndBtnFlags|=FlagLeftDown;
+        else if(!wantLeft && hadLeft)moveAndBtnFlags|=FlagLeftUp;
+
+        bool wantRight=(buttons&2)!=0,hadRight=(held&2)!=0;
+        if(wantRight && !hadRight)moveAndBtnFlags|=FlagRightDown;
+        else if(!wantRight && hadRight)moveAndBtnFlags|=FlagRightUp;
+
+        if(moveAndBtnFlags!=0)
+            batch[count++]=new MouseInput{Type=0,DX=dx,DY=dy,Flags=moveAndBtnFlags};
+        if(wheelY!=0)
+            batch[count++]=new MouseInput{Type=0,Data=wheelY,Flags=FlagWheel};
+        if(wheelX!=0)
+            batch[count++]=new MouseInput{Type=0,Data=wheelX,Flags=FlagHWheel};
+
+        if(count>0)SendInput((uint)count,batch,Marshal.SizeOf<MouseInput>());
+        held=(byte)(buttons&3);
+    }
+
+    public void Reset()
+    {
+        if(held!=0)Submit(0,0,0,0,0);
+    }
+
+    public void Dispose()=>Reset();
+}
 static class Log
 {
     static readonly object Gate=new();

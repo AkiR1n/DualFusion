@@ -5,8 +5,53 @@ using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Win32;
+using Windows.Graphics;
 
 namespace DualFusion;
+
+internal enum OverlayPosition
+{
+    Center = 0,
+    TopLeft = 1,
+    TopCenter = 2,
+    TopRight = 3,
+    BottomLeft = 4,
+    BottomCenter = 5,
+    BottomRight = 6
+}
+
+internal static class OverlayPlacement
+{
+    internal static readonly string[] Labels = ["屏幕中央", "左上", "顶部居中", "右上", "左下", "底部居中", "右下"];
+
+    internal static (int X, int Y) Compute(RectInt32 area, int width, int height, OverlayPosition position, int edgeMarginPx, int bottomLiftPx)
+    {
+        int minX = area.X + 8;
+        int maxX = Math.Max(minX, area.X + area.Width - width - 8);
+        int minY = area.Y + 8;
+        int maxY = Math.Max(minY, area.Y + area.Height - height - 8);
+
+        int centerX = area.X + (area.Width - width) / 2;
+        int centerY = area.Y + (area.Height - height) / 2;
+        int leftX = area.X + edgeMarginPx;
+        int rightX = area.X + area.Width - width - edgeMarginPx;
+        int topY = area.Y + edgeMarginPx;
+        int bottomEdgeY = area.Y + area.Height - height - edgeMarginPx;
+        int bottomLiftY = area.Y + area.Height - height - bottomLiftPx;
+
+        var (rawX, rawY) = position switch
+        {
+            OverlayPosition.TopLeft => (leftX, topY),
+            OverlayPosition.TopCenter => (centerX, topY),
+            OverlayPosition.TopRight => (rightX, topY),
+            OverlayPosition.BottomLeft => (leftX, bottomEdgeY),
+            OverlayPosition.BottomCenter => (centerX, bottomLiftY),
+            OverlayPosition.BottomRight => (rightX, bottomEdgeY),
+            _ => (centerX, centerY)
+        };
+        return (Math.Clamp(rawX, minX, maxX), Math.Clamp(rawY, minY, maxY));
+    }
+}
 
 internal readonly record struct Shortcut(uint Modifiers,uint Key)
 {
@@ -29,6 +74,8 @@ internal sealed record GeneralOptions
     public bool HudEnabled {get;init;}=true;
     public bool TrayScroll {get;init;}=true;
     public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.PsOptions;
+    public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
+    public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
     public Shortcut[] Bindings {get;init;}=[new(3,123),default,default,default,default];
     internal static GeneralOptions Parse(string json){
         var prefs=JsonSerializer.Deserialize<GeneralOptions>(json)??throw new InvalidDataException();
@@ -37,7 +84,8 @@ internal sealed record GeneralOptions
         if(bindings is not {Length:Shortcut.Count} || bindings.Any(k=>!k.Valid) ||
             bindings.Where(k=>k!=default).GroupBy(k=>k).Any(group=>group.Count()>1))
             throw new InvalidDataException();
-        if(!Enum.IsDefined(prefs.RadialTrigger))throw new InvalidDataException();
+        if(!Enum.IsDefined(prefs.RadialTrigger) || !Enum.IsDefined(prefs.HudPosition) || !Enum.IsDefined(prefs.RadialPosition))
+            throw new InvalidDataException();
         return prefs with{Bindings=bindings};
     }
 }
@@ -84,6 +132,8 @@ public partial class App
         General=next;
         if(engine!=null)engine.RadialMode=next.RadialTrigger;
         shell?.SetTrayScrollEnabled(next.TrayScroll);
+        hud?.SetPosition(next.HudPosition);
+        radial?.SetPosition(next.RadialPosition);
     }
     internal bool Bound(int slot)=>shell?.Bound(slot)==true;
     void RegisterShortcuts(){
@@ -136,7 +186,7 @@ public sealed partial class Dashboard
         LoginToggle.IsEnabled=app.LoginAvailable;
         SilentToggle=CreateBoundToggle("启动静默至托盘",app.General.Silent,v=>app.SaveGeneral(app.General with {Silent=v}));
         TrayScrollToggle=CreateBoundToggle("托盘滚轮切模式",app.General.TrayScroll,v=>app.SaveGeneral(app.General with {TrayScroll=v}));
-        HudToggle=CreateBoundToggle("底部切换提示",app.General.HudEnabled,v=>app.SaveGeneral(app.General with {HudEnabled=v}));
+        HudToggle=CreateBoundToggle("状态切换提示",app.General.HudEnabled,v=>app.SaveGeneral(app.General with {HudEnabled=v}));
 
         var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=6};
         toggleGrid.ColumnDefinitions.Add(new());
@@ -151,7 +201,7 @@ public sealed partial class Dashboard
         AddToggleCell(0,0,"开机自启动",LoginToggle);
         AddToggleCell(0,1,"静默收至托盘",SilentToggle);
         AddToggleCell(1,0,"托盘滚轮切模式",TrayScrollToggle);
-        AddToggleCell(1,1,"底部切换提示",HudToggle);
+        AddToggleCell(1,1,"状态切换提示",HudToggle);
         Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,7,12,7)));
 
         SettingsSection(Page,"轮盘与权限");

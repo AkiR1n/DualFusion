@@ -225,6 +225,72 @@ static class Tests
             Check(moving.Apply(released,touch,.1).DX==0 && moving.Apply(released,touch,.008).DX==0,"no stale report glide");
             moving=Flick(touch,4);
             Check(moving.Apply(released,touch with{TouchMouse=false},.008).DX==0 && moving.Apply(released,touch,.008).DX==0,"disabled stops glide");
+            // Upgraded touchpad mouse: sensitivity scaling, click-drag left/right zones, click stabilization, tap-to-click, and two-finger scroll
+            {
+                var sens200=touch with{TouchSensitivity=200};
+                var sens50=touch with{TouchSensitivity=50};
+                var sm=new Mapper();
+                sm.Apply(firstContact,sens200,.008);
+                Check(sm.Apply(firstContact with{TouchX=505},sens200,.008).DX==10,"touch sensitivity 200%");
+                sm=new Mapper();
+                sm.Apply(firstContact,sens50,.008);
+                int half1=sm.Apply(firstContact with{TouchX=501},sens50,.008).DX;
+                int half2=sm.Apply(firstContact with{TouchX=502},sens50,.008).DX;
+                Check(half1==0 && half2==1,"touch sensitivity 50% sub-pixel accumulation");
+
+                // Physical left-zone click & drag (stabilizes <=3 micro-wobble, allows drag >3, suppresses default Xbox Back leak)
+                var cm=new Mapper();
+                var leftTouch=firstContact with{TouchX=600,TouchY=500,Finger=2};
+                cm.Apply(leftTouch,touch,.008);
+                var pressFrame=leftTouch with{Bits=1<<17,TouchX=602,TouchY=501}; // +2,+1 micro-wobble right on click
+                var pressedOut=cm.Apply(pressFrame,touch,.008);
+                Check(pressedOut.MouseButtons==1 && pressedOut.DX==0 && pressedOut.DY==0 && pressedOut.Buttons==0,"physical left click holds LMB, stabilizes wobble, suppresses Back leak");
+                // Dragging across right zone while held keeps LMB latched!
+                var dragOut=cm.Apply(pressFrame with{TouchX=630,TouchY=510},touch,.008);
+                Check(dragOut.MouseButtons==1 && dragOut.DX==28 && dragOut.DY==9,"physical click-and-drag retains LMB");
+                var relOut=cm.Apply(leftTouch with{TouchX=630,TouchY=510,Bits=0},touch,.008);
+                Check(relOut.MouseButtons==0,"physical click release clears LMB");
+
+                // Physical right-zone click (x >= 1280) -> RMB
+                var rightClickOut=cm.Apply(firstContact with{TouchX=1500,TouchY=500,Finger=3,Bits=1<<17},touch,.008);
+                Check(rightClickOut.MouseButtons==2,"physical right-zone press latches RMB");
+
+                // 1-finger short tap -> LMB pulse then auto-release
+                var tapM=new Mapper();
+                tapM.Apply(firstContact with{Finger=7,TouchX=400,TouchY=400},touch,.01);
+                tapM.Apply(firstContact with{Finger=7,TouchX=405,TouchY=402},touch,.04);
+                var tapPulse=tapM.Apply(firstContact with{Finger=-1},touch,.01);
+                Check(tapPulse.MouseButtons==1,"1-finger tap emits LMB pulse");
+                var tapSettled=tapM.Apply(firstContact with{Finger=-1},touch,.04);
+                Check(tapSettled.MouseButtons==0,"tap pulse auto-releases");
+
+                // 2-finger short tap -> RMB pulse
+                var tap2M=new Mapper();
+                var twoDown=new Frame(128,128,128,128,0,0,0,0,0,100,false,true,false,400,400,10,900,400,11);
+                tap2M.Apply(twoDown,touch,.01);
+                tap2M.Apply(twoDown,touch,.04);
+                var tap2Pulse=tap2M.Apply(firstContact with{Finger=-1},touch,.01);
+                Check(tap2Pulse.MouseButtons==2,"2-finger tap emits RMB pulse");
+
+                // Two-finger smooth scroll (vertical + horizontal, suppresses cursor move, no tap on lift)
+                var scrM=new Mapper();
+                scrM.Apply(twoDown,touch,.01);
+                var scrDown=scrM.Apply(twoDown with{TouchY=430,TouchY2=430},touch,.01);
+                var scrUp=scrM.Apply(twoDown with{TouchY=380,TouchY2=380},touch,.01);
+                var scrLift=scrM.Apply(firstContact with{Finger=-1},touch,.01);
+                Check(scrDown.WheelY>0 && scrDown.DX==0 && scrDown.DY==0 && scrUp.WheelY<0 && scrUp.DX==0 && scrLift.MouseButtons==0,
+                    $"two-finger scroll wheelY={scrDown.WheelY}/{scrUp.WheelY} without cursor drift or false tap");
+
+                // Profile validation & round-trip for new TouchSensitivity/TapClick/TwoFingerScroll
+                foreach(int badSens in new[]{0,19,251,999}){
+                    try{(touch with{TouchSensitivity=badSens}).Validate();throw new Exception("invalid touch sensitivity accepted");}
+                    catch(InvalidDataException){Check(true,"reject invalid touch sensitivity "+badSens);}
+                }
+                var customTouch=touch with{TouchSensitivity=165,TouchTapClick=false,TouchTwoFingerScroll=false};
+                var rtTouch=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(customTouch,Settings.Format))!;
+                rtTouch.Validate();
+                Check(rtTouch.TouchSensitivity==165 && !rtTouch.TouchTapClick && !rtTouch.TouchTwoFingerScroll,"touchpad mouse profile fields round-trip");
+            }
             var appConfig=new Settings();
             var first=appConfig.Profiles[appConfig.Bind(@"C:\One\App.exe")];
             var second=appConfig.Profiles[appConfig.Bind(@"C:\Two\App.exe")];

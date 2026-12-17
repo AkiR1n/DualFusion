@@ -152,8 +152,35 @@ public partial class App
         Check(ChangeShortcut(1, new(3, 123)) != "" && !Bound(1) && Bound(0), "reject duplicate shortcuts");
         Check(ChangeShortcut(1, new(4, 65)) != "" && ChangeShortcut(1, new(1, 115)) != "" && !Bound(1), "reject unsafe shortcuts");
         Check(ChangeShortcut(4, new(6, 82)) == "" && Bound(4), "custom radial shortcut slot 4");
-        var roundTrip = GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(General with { Silent = true, HudEnabled = false, TrayScroll = false, RadialTrigger = RadialTrigger.TouchOptions }));
-        Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && roundTrip.RadialTrigger == RadialTrigger.TouchOptions && roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R", "persist general options, tray scroll, and 5 shortcuts");
+        var roundTrip = GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(General with
+        {
+            Silent = true,
+            HudEnabled = false,
+            TrayScroll = false,
+            RadialTrigger = RadialTrigger.TouchOptions,
+            HudPosition = OverlayPosition.TopRight,
+            RadialPosition = OverlayPosition.BottomRight
+        }));
+        Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll &&
+              roundTrip.RadialTrigger == RadialTrigger.TouchOptions &&
+              roundTrip.HudPosition == OverlayPosition.TopRight &&
+              roundTrip.RadialPosition == OverlayPosition.BottomRight &&
+              roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R",
+              "persist general options, overlay positions, tray scroll, and 5 shortcuts");
+        // Verify OverlayPlacement geometry across all 7 screen anchors
+        {
+            var area = new Windows.Graphics.RectInt32(0, 0, 1920, 1040);
+            var c = OverlayPlacement.Compute(area, 264, 52, OverlayPosition.Center, 20, 48);
+            var tl = OverlayPlacement.Compute(area, 264, 52, OverlayPosition.TopLeft, 20, 48);
+            var tr = OverlayPlacement.Compute(area, 264, 52, OverlayPosition.TopRight, 20, 48);
+            var bl = OverlayPlacement.Compute(area, 264, 52, OverlayPosition.BottomLeft, 20, 48);
+            var bc = OverlayPlacement.Compute(area, 264, 52, OverlayPosition.BottomCenter, 20, 48);
+            var br = OverlayPlacement.Compute(area, 264, 52, OverlayPosition.BottomRight, 20, 48);
+            Check(tl.X == 20 && tl.Y == 20 && tr.X == 1920 - 264 - 20 && tr.Y == 20 &&
+                  bl.X == 20 && br.X == tr.X && bc.X == c.X && bc.Y == 1040 - 52 - 48 &&
+                  c.X == (1920 - 264) / 2 && c.Y == (1040 - 52) / 2,
+                  "overlay placement computes all anchors accurately");
+        }
         var legacy4 = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
         Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll, "legacy 4-slot general.json migration");
         var appParsed = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":0}");
@@ -272,6 +299,7 @@ public partial class App
 
             OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
             await Task.Delay(60);
+            Check(companion.HudPositionChoice != null && companion.RadialPositionChoice != null, "overlay position pickers present in Appearance settings");
             Check(companion.SettingsScrollableHeight <= 1.0, $"Appearance settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
             if (isDark) await Capture(companion, "companion-settings-appearance-dark");
 

@@ -79,6 +79,7 @@ internal sealed class TrayCoordinator : IDisposable
     bool pinned;
     bool companionOwned;
     bool userDragged;
+    bool dragging;
     bool darkChrome = true;
     bool disposed;
     long lastDismissedTick = -1000;
@@ -164,6 +165,18 @@ internal sealed class TrayCoordinator : IDisposable
     internal void SetChromeDark(bool isDark) => darkChrome = isDark;
 
     internal void MarkUserDragged() => userDragged = true;
+
+    internal void BeginDrag()
+    {
+        dragging = true;
+        userDragged = true;
+        CancelDismissCheck();
+    }
+
+    internal void EndDrag()
+    {
+        dragging = false;
+    }
 
     internal void SetPrimaryHeight(int heightDip) => SetPrimarySize(primaryWidthDip, heightDip);
 
@@ -255,6 +268,7 @@ internal sealed class TrayCoordinator : IDisposable
     {
         using var _ = BeginTransfer();
         CancelDismissCheck();
+        dragging = false;
         userDragged = false;
         if (recordDismissTime) lastDismissedTick = Environment.TickCount64;
         GroupDismissing?.Invoke();
@@ -378,7 +392,7 @@ internal sealed class TrayCoordinator : IDisposable
 
     void ScheduleDismissCheck()
     {
-        if (App.Testing || disposed || transferDepth > 0 || !IsAnyVisible) return;
+        if (App.Testing || disposed || dragging || transferDepth > 0 || !IsAnyVisible) return;
         dismissGen++;
         if (recheckQueued) return;
         recheckQueued = true;
@@ -391,7 +405,7 @@ internal sealed class TrayCoordinator : IDisposable
 
     void EvaluateDismiss(int gen, bool allowRetry)
     {
-        if (App.Testing || disposed || gen != dismissGen || transferDepth > 0 || !IsAnyVisible)
+        if (App.Testing || disposed || dragging || gen != dismissGen || transferDepth > 0 || !IsAnyVisible)
             return;
         if (IsModalBusy?.Invoke() == true)
             return;

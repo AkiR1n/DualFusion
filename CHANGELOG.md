@@ -1,5 +1,24 @@
 # 更新日志 · Changelog
 
+## 0.1.2
+
+修复主界面拖动卡死/假死问题，新增双浮窗位置设置，并全面升级触控板鼠标交互体验。
+
+### 新特性与修复
+- **修复主界面拖动卡死 / 假死**：彻底移除在 WinUI 3 `PointerPressed` 事件内同步调用 `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)` 引发的嵌套模态消息循环重入死锁，改用纯非阻塞 `CapturePointer` + 物理屏幕坐标差值 `AppWindow.Move` 拖拽，拖拽过程中配套窗口平滑跟随、无跨屏 DPI 漂移且不会误触发自动收起。
+- **新增浮窗位置设置（状态浮窗 & 快捷轮盘）**：在「设置 → 外观」新增「浮窗位置」配置项，支持 7 个锚点（屏幕中央 / 左上 / 顶部居中 / 右上 / 左下 / 底部居中 / 右下），独立配置**状态切换提示浮窗**与**快捷轮盘**位置，修改即刻生效并触发实时位置预览；全部 5 个设置页继续保持严格零滚动。
+- **完善触控板鼠标操作逻辑**：
+  - **指针灵敏度与亚像素平滑**：新增 `20%–250%` 灵敏度调节与亚像素累积，适配 1080p–4K 显示器；物理按压瞬间自动过滤 45ms 微小电容抖动防偏针。
+  - **物理按压左/右键拖拽**：按压触控板左侧/中部锁存鼠标左键支持跨板拖拽与框选；按压右侧区域或双指按压为鼠标右键，并自动拦截默认 Xbox `Back` / 触板按键防双触发。
+  - **轻触点击与双指滚轮**：支持单指轻触左键、双指轻触右键，以及双指垂直/水平平滑滚轮（不移动光标、带主轴防偏）；新增 `MouseOutput` 批量 `SendInput` 发送器，确保打开轮盘/暂停/断连时可靠释放鼠标按键不粘连。
+  - **支持键盘模式**：触控板鼠标现同时在虚拟手柄模式（Xbox/DS4/DS5）与键盘模式下生效。
+
+### English
+UX & stability release **DualFusion 0.1.2**:
+- **Fixed main flyout drag freeze / hang**: eliminated the WinUI 3 XAML re-entrancy deadlock caused by synchronous `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)` inside `PointerPressed`, replacing it with a non-blocking pointer-capture + physical screen-coordinate `AppWindow.Move` loop with live companion follow and zero multi-DPI drift.
+- **Added Overlay Position Settings**: independently configure screen anchors (`Center`, `TopLeft`, `TopCenter`, `TopRight`, `BottomLeft`, `BottomCenter`, `BottomRight`) for both the Status HUD and the Radial Overlay in `Settings → Appearance` with instant live preview while keeping all 5 settings tabs zero-scroll.
+- **Upgraded DualSense Touchpad Mouse**: added sensitivity scaling (`20%–250%`) with sub-pixel accumulation, 45ms press micro-jitter stabilization, physical left/center click-and-drag and right-zone / two-finger right-click (suppressing accidental gamepad Back leaks), optional 1-finger/2-finger tap-to-click, smooth two-finger vertical/horizontal scrolling, stuck-button-safe batched `SendInput` (`MouseOutput`), and full Keyboard-mode support.
+
 ## 0.1.1
 
 重点修复全新机器/标准权限首次冷启动叠加层呼出失效、蓝牙直连与无线抖动问题，以及手柄麦克风开关延迟。

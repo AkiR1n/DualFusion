@@ -778,7 +778,11 @@ sealed class Engine : IDisposable
 
     void KeyboardSession(HidDevice d,InputStream stream,Profile initialProfile){
         using var keys=new KeyboardOutput();
+        using var mouse=new MouseOutput();
         using var audio=new AudioGuard();
+        var touchMapper=new Mapper();
+        var kbClock=Stopwatch.StartNew();
+        long kbPrevTicks=0;
         var p = initialProfile;
         long seenMicGen = Interlocked.Read(ref manualMicGen);
         long seenLedGen = -1;
@@ -832,7 +836,12 @@ sealed class Engine : IDisposable
             if (!ReferenceEquals(desired, p))
             {
                 bool keysChanged = !desired.SameMappingAs(p) || desired.Exe != p.Exe;
-                if (keysChanged) keys.Reset();
+                if (keysChanged)
+                {
+                    keys.Reset();
+                    mouse.Reset();
+                    touchMapper = new Mapper();
+                }
                 if (desired.MuteMic != p.MuteMic)
                 {
                     audio.ClearManualMicOverride();
@@ -851,6 +860,7 @@ sealed class Engine : IDisposable
             if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
             if(!Frame.Parse(raw.AsSpan(0,len),out var frame)){
                 if(!keys.Reset())throw new IOException("键盘松开失败");
+                mouse.Reset();
                 Report(null);continue;
             }
             long now=Environment.TickCount64;
@@ -861,8 +871,10 @@ sealed class Engine : IDisposable
                 if(!wasRadialSuppressed){
                     wasRadialSuppressed=true;
                     if(!keys.Reset())throw new IOException("键盘松开失败");
+                    mouse.Reset();
                     Report(null);
                 }
+                kbPrevTicks=kbClock.ElapsedTicks;
                 count++;
                 if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
                 if(now-ui>=32){
@@ -874,15 +886,26 @@ sealed class Engine : IDisposable
             if(wasRadialSuppressed){
                 wasRadialSuppressed=false;
                 if(!keys.Reset())throw new IOException("键盘松开失败");
+                mouse.Reset();
+                touchMapper=new Mapper();
+                kbPrevTicks=kbClock.ElapsedTicks;
             }
             int foreground=Native.ForegroundPid();
             if(pid!=foreground){
                 if(!keys.Reset())throw new IOException("键盘松开失败");
+                mouse.Reset();
                 pid=foreground;
                 matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
             }
             bool allowed=matched && !GameBarFocused;
             bool ok=keys.Submit(guarded,p,allowed);
+            long kbTicks=kbClock.ElapsedTicks;
+            double kbElapsed=kbPrevTicks==0?0.004:(kbTicks-kbPrevTicks)/(double)Stopwatch.Frequency;
+            kbPrevTicks=kbTicks;
+            if(p.TouchMouse && !GameBarFocused){
+                var ptr=touchMapper.ApplyPointerOnly(guarded,p,kbElapsed);
+                mouse.Submit(ptr.DX,ptr.DY,ptr.WheelY,ptr.WheelX,ptr.MouseButtons);
+            }else mouse.Reset();
             Report(guarded,!allowed,received);
             if(!ok)throw new IOException("Windows 未接受键盘输入，请检查目标程序");
             count++;
@@ -894,6 +917,7 @@ sealed class Engine : IDisposable
         }
         }finally{
             keys.Reset();
+            mouse.Reset();
             Report(null);
         }
     }
@@ -911,6 +935,7 @@ sealed class Engine : IDisposable
         string filterWarning=initialFilterWarning;
         ITarget? target=null;
         using var audio=new AudioGuard();
+        using var mouse=new MouseOutput();
         long seenMicGen = Interlocked.Read(ref manualMicGen);
         long seenLedGen = -1;
         bool pendingMicLed = Volatile.Read(ref desiredMicLed) >= 0;
@@ -1122,6 +1147,7 @@ sealed class Engine : IDisposable
                             try{audio.Apply(effective);}catch(Exception e){warning+=" 音频："+e.Message;Log.Write(e.Message);}
                         }
                         mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
+                        mouse.Reset();
                         last=desired;
                         ui=-100;
                     }
@@ -1144,6 +1170,7 @@ sealed class Engine : IDisposable
                     if(!wasRadialSuppressed){
                         wasRadialSuppressed=true;
                         target?.Submit(default);
+                        mouse.Reset();
                         Interlocked.Exchange(ref PulseUntil,0);
                         if(motors!=0){
                             bool led=pendingFeedback && (p.Light!=0 || lit),triggers=pendingFeedback && (p.HasResistance || resist || p.Adaptive!=null);
@@ -1182,6 +1209,7 @@ sealed class Engine : IDisposable
                 if(previousBar!=bar){
                     mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
                     barMapper=new Mapper();
+                    mouse.Reset();
                     previousBar=bar;
                 }
                 double elapsed=(ticks-prev)/(double)Stopwatch.Frequency;
@@ -1192,18 +1220,19 @@ sealed class Engine : IDisposable
                     bool pressed=guide.Pressed(p.Xbox?mapped:default,p.Guide);
                     if(pressed)Interlocked.Exchange(ref GuideUntil,Environment.TickCount64+1100);
                     bool open=pressed && GuideSwitch.NeedsShortcut(p.Guide,!UseGameBarShortcut);
-                    touch=!p.Xbox && !touchSuppressed && guarded.Held(17) && p.Keys[17]==9 && p.Hold[17]<0 &&
+                    touch=!p.Xbox && !touchSuppressed && !Mapper.UsesTouchClickAsMouse(p) && guarded.Held(17) && p.Keys[17]==9 && p.Hold[17]<0 &&
                         !(p.Shift>0 && guarded.Held(p.Shift-1) && p.Alternate[17]>=0);
                     var sent=p.Xbox?GuideSwitch.Report(mapped,p.Guide):mapped;
                     ReadOnlySpan<byte> submitRaw = raw.AsSpan(0, len);
-                    if ((psSuppressed || touchSuppressed) && !p.Xbox && len >= 12)
+                    bool suppressRawTouch = touchSuppressed || Mapper.UsesTouchClickAsMouse(p);
+                    if ((psSuppressed || suppressRawTouch) && !p.Xbox && len >= 12)
                     {
                         raw.AsSpan(0, len).CopyTo(sanitizedRaw);
                         int specialIdx = raw[0] == 0x31 ? 11 : 10;
                         if (specialIdx < len)
                         {
                             if (psSuppressed) sanitizedRaw[specialIdx] &= unchecked((byte)~1);
-                            if (touchSuppressed) sanitizedRaw[specialIdx] &= unchecked((byte)~2);
+                            if (suppressRawTouch) sanitizedRaw[specialIdx] &= unchecked((byte)~2);
                         }
                         submitRaw = sanitizedRaw.AsSpan(0, len);
                     }
@@ -1226,9 +1255,11 @@ sealed class Engine : IDisposable
                         }
                     }
                     if(open)GuideSwitch.Open();
-                    if(mapped.DX!=0 || mapped.DY!=0)Native.Move(mapped.DX,mapped.DY);
+                    bool hasMouseEvent=mapped.DX!=0 || mapped.DY!=0 || mapped.WheelY!=0 || mapped.WheelX!=0 || mapped.MouseButtons!=0;
+                    if(!bar)mouse.Submit(mapped.DX,mapped.DY,mapped.WheelY,mapped.WheelX,mapped.MouseButtons);
+                    else mouse.Reset();
                     ObserveInput?.Invoke(new(guarded,p.Mode,sent,touch,open,Received:received,
-                        Submitted:open || mapped.DX!=0 || mapped.DY!=0?DateTimeOffset.UtcNow:submitted,
+                        Submitted:open || hasMouseEvent?DateTimeOffset.UtcNow:submitted,
                         HoldStarted:bar?0:mapper.HoldStarted));
                     int next=wallNow<Interlocked.Read(ref PulseUntil)?Volatile.Read(ref pulseMotors):target.Motors;
                     if(p.Rumble==0)next=0;
@@ -1258,6 +1289,6 @@ sealed class Engine : IDisposable
                     ui=now;
                 }
             }
-        }finally{Interlocked.Exchange(ref PulseUntil,0);Reset();}
+        }finally{Interlocked.Exchange(ref PulseUntil,0);mouse.Reset();Reset();}
     }
 }

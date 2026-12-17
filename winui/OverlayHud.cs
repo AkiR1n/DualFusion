@@ -30,6 +30,7 @@ internal sealed class OverlayHud : IDisposable
     const uint MonitorDefaultToNearest = 2;
     const int HudWidthDip = 264;
     const int HudHeightDip = 52;
+    const int EdgeMarginDip = 20;
     const int BottomLiftDip = 48;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -83,11 +84,13 @@ internal sealed class OverlayHud : IDisposable
 
     bool dark;
     GlassLevel level;
+    OverlayPosition position = OverlayPosition.BottomCenter;
     Windows.UI.Color accentColor = ProtocolTheme.DS5;
     bool pendingEntrance;
     bool disposed;
 
     internal bool IsVisible { get; private set; }
+    internal OverlayPosition Position => position;
     internal FrameworkElement VisualRoot => shellBorder;
 
     internal OverlayHud(bool dark = true, GlassLevel level = GlassLevel.Ultra)
@@ -208,6 +211,13 @@ internal sealed class OverlayHud : IDisposable
         catch { }
     }
 
+    internal void SetPosition(OverlayPosition next)
+    {
+        if (position == next) return;
+        position = next;
+        if (!disposed && IsVisible) PositionOverlay();
+    }
+
     internal void SetTheme(bool dark, GlassLevel level, Windows.UI.Color? accent = null)
     {
         this.dark = dark;
@@ -259,7 +269,7 @@ internal sealed class OverlayHud : IDisposable
 
         bloomLayer.Background = GlassBackdrop.ThemeAmbientBloom(accentColor, dark, paused || waiting);
 
-        PositionBottomCenter();
+        PositionOverlay();
         ApplyOverlayExStyles();
         GlassBackdrop.ApplyChrome(hwnd, dark, GlassBackdrop.IsHighContrast(), round: true);
 
@@ -318,7 +328,7 @@ internal sealed class OverlayHud : IDisposable
         return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea;
     }
 
-    void PositionBottomCenter()
+    void PositionOverlay()
     {
         var area = ResolveTargetWorkArea();
 
@@ -328,9 +338,9 @@ internal sealed class OverlayHud : IDisposable
         double scale = Math.Max(1.0, GetDpiForWindow(hwnd) / 96.0);
         int w = Math.Min(area.Width - 16, (int)Math.Ceiling(HudWidthDip * scale));
         int h = Math.Min(area.Height - 16, (int)Math.Ceiling(HudHeightDip * scale));
+        int margin = (int)Math.Round(EdgeMarginDip * scale);
         int lift = (int)Math.Round(BottomLiftDip * scale);
-        int x = area.X + (area.Width - w) / 2;
-        int y = Math.Max(area.Y + 8, area.Y + area.Height - h - lift);
+        var (x, y) = OverlayPlacement.Compute(area, w, h, position, margin, lift);
 
         window.AppWindow.MoveAndResize(new RectInt32(
             App.Testing ? -22000 : x,
@@ -351,9 +361,12 @@ internal sealed class OverlayHud : IDisposable
         fade.Duration = TimeSpan.FromMilliseconds(150);
         visual.StartAnimation("Opacity", fade);
 
+        float startY = position is OverlayPosition.TopLeft or OverlayPosition.TopCenter or OverlayPosition.TopRight ? -8f
+            : position == OverlayPosition.Center ? 0f
+            : 10f;
         ElementCompositionPreview.SetIsTranslationEnabled(shellBorder, true);
         var slide = compositor.CreateVector3KeyFrameAnimation();
-        slide.InsertKeyFrame(0.0f, new Vector3(0f, 10f, 0f));
+        slide.InsertKeyFrame(0.0f, new Vector3(0f, startY, 0f));
         slide.InsertKeyFrame(1.0f, Vector3.Zero,
             compositor.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.9f), new Vector2(0.24f, 1f)));
         slide.Duration = TimeSpan.FromMilliseconds(180);

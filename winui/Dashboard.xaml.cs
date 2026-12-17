@@ -287,7 +287,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping
                 => $"{Edited.Title} · {ProtocolTheme.OutputFullName(Edited.Mode)}",
             CompanionRoute.SettingsGeneral => "启动、轮盘、权限与快捷键",
-            CompanionRoute.SettingsAppearance => "主题、玻璃透度与背景图",
+            CompanionRoute.SettingsAppearance => "主题、玻璃透度与浮窗位置",
             CompanionRoute.SettingsDrivers => "驱动状态、1000Hz 与隐藏手柄",
             CompanionRoute.SettingsDebug or CompanionRoute.Log => "操作日志、实时诊断与调试包",
             CompanionRoute.SettingsAbout => $"DualFusion · v{DebugReport.Version}",

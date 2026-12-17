@@ -218,6 +218,9 @@ internal sealed class ProfileDraftSession
             if (Working.Swap != Baseline.Swap) count++;
             if (Working.TouchMouse != Baseline.TouchMouse) count++;
             if (Working.TouchInertia != Baseline.TouchInertia) count++;
+            if (Working.TouchSensitivity != Baseline.TouchSensitivity) count++;
+            if (Working.TouchTapClick != Baseline.TouchTapClick) count++;
+            if (Working.TouchTwoFingerScroll != Baseline.TouchTwoFingerScroll) count++;
             if (Working.Gyro != Baseline.Gyro) count++;
             if (Working.Gain != Baseline.Gain) count++;
             if (Working.InvertGyro != Baseline.InvertGyro) count++;
@@ -256,6 +259,9 @@ internal sealed class ProfileDraftSession
 
         if (Working.TouchMouse != Baseline.TouchMouse) target.TouchMouse = Working.TouchMouse;
         if (Working.TouchInertia != Baseline.TouchInertia) target.TouchInertia = Working.TouchInertia;
+        if (Working.TouchSensitivity != Baseline.TouchSensitivity) target.TouchSensitivity = Working.TouchSensitivity;
+        if (Working.TouchTapClick != Baseline.TouchTapClick) target.TouchTapClick = Working.TouchTapClick;
+        if (Working.TouchTwoFingerScroll != Baseline.TouchTwoFingerScroll) target.TouchTwoFingerScroll = Working.TouchTwoFingerScroll;
         if (Working.Gyro != Baseline.Gyro) target.Gyro = Working.Gyro;
         if (Working.Gain != Baseline.Gain) target.Gain = Working.Gain;
         if (Working.InvertGyro != Baseline.InvertGyro) target.InvertGyro = Working.InvertGyro;

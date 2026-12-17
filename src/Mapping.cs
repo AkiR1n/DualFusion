@@ -43,7 +43,7 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
     }
 }
 
-readonly record struct Output(ushort Buttons,byte LT,byte RT,short LX,short LY,short RX,short RY,int DX=0,int DY=0);
+readonly record struct Output(ushort Buttons,byte LT,byte RT,short LX,short LY,short RX,short RY,int DX=0,int DY=0,int WheelY=0,int WheelX=0,byte MouseButtons=0);
 sealed class Mapper
 {
     static readonly int[] Masks=[0,4096,8192,16384,32768,1,2,4,8,32,16,256,512,64,128,0,0,1024];
@@ -52,45 +52,210 @@ sealed class Mapper
     readonly double[] tapFor=new double[Profile.Sources.Length];
     int lastId=-1,lastX,lastY;
     double vx,vy,carryX,carryY,still;
+    double moveCarryX,moveCarryY;
+    // Two-finger smooth scroll state
+    bool prevTwoValid;
+    int twoId1=-1,twoId2=-1,twoX1,twoY1,twoX2,twoY2;
+    double scrollCarryX,scrollCarryY;
+    // Physical click-and-drag + tap-to-click state
+    bool prevPhysClick;
+    byte physPressBtn;
+    double pressStabilize;
+    bool tapActive,tapHadPress;
+    int tapPeakContacts,tapTravel;
+    double tapElapsed;
+    byte tapPulseBtn;
+    double tapPulseRemaining;
+
     void StopGlide()=>vx=vy=carryX=carryY=still=0;
-    void Pointer(Frame f,Profile p,double dt,ref int dx,ref int dy){
-        if(!p.TouchMouse){lastId=-1;StopGlide();return;}
-        // A slot can change while the same contact is still on the surface.
+    void ResetPointer(){
+        lastId=-1;
+        StopGlide();
+        moveCarryX=moveCarryY=0;
+        prevTwoValid=false;
+        scrollCarryX=scrollCarryY=0;
+        prevPhysClick=false;
+        physPressBtn=0;
+        pressStabilize=0;
+        tapActive=false;
+        tapHadPress=false;
+        tapPeakContacts=0;
+        tapTravel=0;
+        tapElapsed=0;
+        tapPulseBtn=0;
+        tapPulseRemaining=0;
+    }
+
+    internal static bool UsesTouchClickAsMouse(Profile p) =>
+        p.TouchMouse && p.Keys[17] == 9 && p.Hold[17] < 0 && !p.IsTouchSplit;
+
+    void Pointer(Frame f,Profile p,double dt,ref int dx,ref int dy,out int wheelY,out int wheelX,out byte mouseButtons){
+        wheelY=0;wheelX=0;mouseButtons=0;
+        if(!p.TouchMouse){ResetPointer();return;}
+
+        bool continuous=dt>0 && dt<=.05;
+        double safeDt=continuous?dt:0.004;
+        bool physClick=f.Held(17);
+
+        // Slot continuity: a contact can move between slot 1 and slot 2 while still on the surface.
         bool second=f.Finger2>=0 && (f.Finger<0 || f.Finger2==lastId);
         int id=second?f.Finger2:f.Finger,x=second?f.TouchX2:f.TouchX,y=second?f.TouchY2:f.TouchY;
-        bool continuous=dt>0 && dt<=.05;
-        bool glide=continuous && p.TouchInertia>0 && !f.Held(17) && f.Contacts<2;
-        if(!glide || (id>=0 && id!=lastId))StopGlide();
-        if(id>=0 && id==lastId && continuous){
-            int sx=Math.Clamp(x-lastX,-100,100),sy=Math.Clamp(y-lastY,-100,100);
-            dx+=sx;dy+=sy;
-            if(glide){
-                // Filter release velocity in units/second, leaving direct motion untouched.
-                double gain=1-Math.Exp(-dt/.024);
-                vx+=(sx/dt-vx)*gain;vy+=(sy/dt-vy)*gain;
-                still=sx==0 && sy==0?still+dt:0;
-                if(still>=.045)StopGlide();
-            }
-        }else if(id<0 && glide && (vx!=0 || vy!=0)){
-            double speed=Math.Sqrt(vx*vx+vy*vy);
-            if(speed<(lastId>=0?115:9))StopGlide();
-            else{
-                double strength=p.TouchInertia*.01;
-                double tau=.035+.25*strength;
-                if(lastId>=0){
-                    double scale=Math.Min(1,2800/speed)*Math.Sqrt(strength);
-                    vx*=scale;vy*=scale;
+
+        // 1. Physical touchpad press -> mouse left/right hold (supports drag-select across full pad).
+        if(physClick && !prevPhysClick){
+            // Right click when pressing with 2 fingers or in the rightmost 1/3 zone (x >= 1280 of 1920).
+            bool rightZone=f.Contacts>=2 || (id>=0 && x>=1280);
+            physPressBtn=(byte)(rightZone?2:1);
+            pressStabilize=0.045;
+            StopGlide();
+        }else if(!physClick){
+            physPressBtn=0;
+            pressStabilize=0;
+        }
+        prevPhysClick=physClick;
+
+        // 2. Two-finger smooth scroll (only after BOTH fingers were already down on the prior frame,
+        //    preserving seamless single-finger slot handoff on the landing frame).
+        bool handledTwoFingerScroll=false;
+        if(p.TouchTwoFingerScroll && f.Contacts==2 && !physClick && continuous){
+            if(prevTwoValid){
+                bool directMatch=f.Finger==twoId1 && f.Finger2==twoId2;
+                bool swappedMatch=f.Finger==twoId2 && f.Finger2==twoId1;
+                if(directMatch || swappedMatch){
+                    int curX1=directMatch?f.TouchX:f.TouchX2;
+                    int curY1=directMatch?f.TouchY:f.TouchY2;
+                    int curX2=directMatch?f.TouchX2:f.TouchX;
+                    int curY2=directMatch?f.TouchY2:f.TouchY;
+                    int dx1=Math.Clamp(curX1-twoX1,-100,100),dy1=Math.Clamp(curY1-twoY1,-100,100);
+                    int dx2=Math.Clamp(curX2-twoX2,-100,100),dy2=Math.Clamp(curY2-twoY2,-100,100);
+                    double avgDx=(dx1+dx2)*0.5,avgDy=(dy1+dy2)*0.5;
+                    tapTravel+=(int)Math.Round(Math.Abs(avgDx)+Math.Abs(avgDy));
+
+                    // Natural precision-touchpad scroll direction with subtle primary-axis lock.
+                    double absX=Math.Abs(avgDx),absY=Math.Abs(avgDy);
+                    double effDy=absX>absY*2.4?0:avgDy;
+                    double effDx=absY>absX*2.4?0:avgDx;
+                    scrollCarryY+=effDy*(120.0/52.0);
+                    scrollCarryX-=effDx*(120.0/64.0);
+                    if(Math.Abs(scrollCarryY)>=15.0){
+                        wheelY=(int)scrollCarryY;
+                        scrollCarryY-=wheelY;
+                    }
+                    if(Math.Abs(scrollCarryX)>=15.0){
+                        wheelX=(int)scrollCarryX;
+                        scrollCarryX-=wheelX;
+                    }
+                    StopGlide();
+                    moveCarryX=moveCarryY=0;
+                    twoX1=curX1;twoY1=curY1;twoX2=curX2;twoY2=curY2;
+                    handledTwoFingerScroll=true;
                 }
-                // Integrate the exponential over this report, preserving subpixel travel.
-                double decay=Math.Exp(-dt/tau);
-                carryX+=vx*tau*(1-decay);carryY+=vy*tau*(1-decay);
-                vx*=decay;vy*=decay;
-                int px=(int)carryX,py=(int)carryY;
-                dx+=px;dy+=py;carryX-=px;carryY-=py;
+            }
+            if(!handledTwoFingerScroll){
+                prevTwoValid=true;
+                twoId1=f.Finger;twoX1=f.TouchX;twoY1=f.TouchY;
+                twoId2=f.Finger2;twoX2=f.TouchX2;twoY2=f.TouchY2;
+            }
+        }else{
+            prevTwoValid=false;
+            scrollCarryX=scrollCarryY=0;
+        }
+
+        // 3. Single-finger pointer motion, sensitivity scaling, click stabilization, and inertia glide.
+        bool glide=continuous && p.TouchInertia>0 && !physClick && f.Contacts<2;
+        if(!glide || (id>=0 && id!=lastId))StopGlide();
+        if(!handledTwoFingerScroll){
+            double sens=Math.Clamp(p.TouchSensitivity,20,250)*0.01;
+            if(id>=0 && id==lastId && continuous){
+                int sx=Math.Clamp(x-lastX,-100,100),sy=Math.Clamp(y-lastY,-100,100);
+                tapTravel+=Math.Abs(sx)+Math.Abs(sy);
+
+                // Suppress micro capacitive wobble for 45 ms right as the pad is physically pressed.
+                if(pressStabilize>0){
+                    pressStabilize-=safeDt;
+                    if(Math.Abs(sx)<=3 && Math.Abs(sy)<=3){sx=0;sy=0;}
+                    else pressStabilize=0;
+                }
+
+                if(p.TouchSensitivity==100){
+                    dx+=sx;dy+=sy;
+                }else{
+                    moveCarryX+=sx*sens;
+                    moveCarryY+=sy*sens;
+                    int mdx=(int)moveCarryX,mdy=(int)moveCarryY;
+                    dx+=mdx;dy+=mdy;
+                    moveCarryX-=mdx;moveCarryY-=mdy;
+                }
+                if(glide){
+                    // Filter release velocity in units/second, leaving direct motion untouched.
+                    double gain=1-Math.Exp(-dt/.024);
+                    vx+=(sx*sens/dt-vx)*gain;vy+=(sy*sens/dt-vy)*gain;
+                    still=sx==0 && sy==0?still+dt:0;
+                    if(still>=.045)StopGlide();
+                }
+            }else if(id<0 && glide && (vx!=0 || vy!=0)){
+                moveCarryX=moveCarryY=0;
+                double speed=Math.Sqrt(vx*vx+vy*vy);
+                if(speed<(lastId>=0?115:9))StopGlide();
+                else{
+                    double strength=p.TouchInertia*.01;
+                    double tau=.035+.25*strength;
+                    if(lastId>=0){
+                        double scale=Math.Min(1,2800/speed)*Math.Sqrt(strength);
+                        vx*=scale;vy*=scale;
+                    }
+                    // Integrate the exponential over this report, preserving subpixel travel.
+                    double decay=Math.Exp(-dt/tau);
+                    carryX+=vx*tau*(1-decay);carryY+=vy*tau*(1-decay);
+                    vx*=decay;vy*=decay;
+                    int px=(int)carryX,py=(int)carryY;
+                    dx+=px;dy+=py;carryX-=px;carryY-=py;
+                }
+            }else if(id>=0 && id!=lastId){
+                moveCarryX=moveCarryY=0;
             }
         }
         lastId=id;lastX=x;lastY=y;
+
+        // 4. Tap-to-click gesture (1-finger tap = Left click, 2-finger tap = Right click).
+        bool tapJustFired=false;
+        if(f.Contacts>0){
+            if(!tapActive){
+                tapActive=true;
+                tapElapsed=0;
+                tapPeakContacts=f.Contacts;
+                tapTravel=0;
+                tapHadPress=physClick;
+            }else{
+                tapElapsed+=safeDt;
+                if(f.Contacts>tapPeakContacts)tapPeakContacts=f.Contacts;
+                if(physClick)tapHadPress=true;
+            }
+        }else if(tapActive){
+            tapActive=false;
+            if(p.TouchTapClick && !tapHadPress && tapElapsed<=0.20 && tapTravel<=34){
+                tapPulseBtn=(byte)(tapPeakContacts>=2?2:1);
+                tapPulseRemaining=0.030;
+                tapJustFired=true;
+            }
+        }
+
+        byte tapBit=0;
+        if(tapPulseRemaining>0){
+            if(!tapJustFired)tapPulseRemaining-=safeDt;
+            if(tapPulseRemaining>0)tapBit=tapPulseBtn;
+            else{tapPulseRemaining=0;tapPulseBtn=0;}
+        }
+        mouseButtons=(byte)(physPressBtn | tapBit);
     }
+
+    public Output ApplyPointerOnly(Frame f,Profile p,double dt)
+    {
+        int dx=0,dy=0;
+        Pointer(f,p,dt,ref dx,ref dy,out int wheelY,out int wheelX,out byte mouseButtons);
+        return new(0,0,0,0,0,0,0,dx,dy,wheelY,wheelX,mouseButtons);
+    }
+
     public double PitchBias,YawBias;
     // Links a deferred hold action to its source on the threshold frame.
     public int HoldStarted {get;private set;}
@@ -115,9 +280,11 @@ sealed class Mapper
         var r=Stick(f.RX,f.RY,p.Right,p.Curve);
         if(p.Swap) (l,r)=(r,l);
         if(p.Flip) r.y=-r.y;
+        bool mouseClickOwnsPad=UsesTouchClickAsMouse(p);
         int btn=0,lt=0,rt=0,dx=0,dy=0;
         for(int i=0;i<p.Keys.Length;i++)
         {
+            if(mouseClickOwnsPad && i is 17 or 23 or 24)continue;
             bool down=f.Held(i);
             int target=p.Shift>0 && f.Held(p.Shift-1) && p.Alternate[i]>=0?p.Alternate[i]:p.Keys[i];
             // In Sony modes the default touch click is its own button, not Share.
@@ -154,7 +321,7 @@ sealed class Mapper
             else {mx+=gx*dt*12; my-=gy*dt*12; dx=(int)mx;dy=(int)my;mx-=dx;my-=dy;}
         }
         else gx=gy=mx=my=0;
-        Pointer(f,p,pointerDt,ref dx,ref dy);
-        return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy);
+        Pointer(f,p,pointerDt,ref dx,ref dy,out int wheelY,out int wheelX,out byte mouseButtons);
+        return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy,wheelY,wheelX,mouseButtons);
     }
 }

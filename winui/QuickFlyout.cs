@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
@@ -9,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
 using Windows.System;
 using Windows.UI;
 
@@ -20,6 +22,10 @@ namespace DualFusion;
 // indicator, compact icon-driven Direct/Virtual/Keyboard controls, and consolidated footer.
 internal sealed class QuickFlyout : UserControl
 {
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetCursorPos(out PointInt32 point);
+
     static readonly FontFamily IconFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
     static readonly Profile DefaultProfileRef = new();
 
@@ -158,6 +164,12 @@ internal sealed class QuickFlyout : UserControl
     bool audioTestBusy;
     bool micToggleBusy;
     bool ocToggleBusy;
+    bool windowDragging;
+    uint dragPointerId;
+    FrameworkElement? dragElement;
+    PointInt32 dragStartCursor;
+    PointInt32 dragStartWinPos;
+    long lastCompanionDragSync;
     AudioHealth lastAudio = new(false, false, false, 0, 0, false, 0, false, false, false, false, "");
     OverclockHealth? lastOc;
 
@@ -1022,18 +1034,85 @@ internal sealed class QuickFlyout : UserControl
         if (!App.Testing) savedFadeTimer.Start();
     }
 
+    void EndWindowDrag(Pointer? pointer = null)
+    {
+        if (!windowDragging) return;
+        windowDragging = false;
+        var el = dragElement;
+        dragElement = null;
+        if (el != null)
+        {
+            try
+            {
+                if (pointer != null) el.ReleasePointerCapture(pointer);
+                else el.ReleasePointerCaptures();
+            }
+            catch { }
+        }
+        app.Coordinator?.EndDrag();
+        app.Coordinator?.SyncCompanionPosition();
+    }
+
+    // Pure non-blocking WinUI 3 pointer-capture drag using physical screen coordinates.
+    // Avoids synchronous SendMessage(WM_NCLBUTTONDOWN, HTCAPTION) inside XAML PointerPressed,
+    // which re-enters a nested Win32 modal move loop inside DesktopWindowXamlSource and deadlocks/freezes UI input.
     void AttachWindowDrag(FrameworkElement el)
     {
         el.PointerPressed += (_, e) =>
         {
-            if (ReferenceEquals(e.OriginalSource, el) && e.GetCurrentPoint(el).Properties.IsLeftButtonPressed)
+            if (windowDragging) return;
+            if (!ReferenceEquals(e.OriginalSource, el) || !e.GetCurrentPoint(el).Properties.IsLeftButtonPressed)
+                return;
+            if (!GetCursorPos(out var cursor)) return;
+            windowDragging = true;
+            dragPointerId = e.Pointer.PointerId;
+            dragElement = el;
+            dragStartCursor = cursor;
+            dragStartWinPos = window.AppWindow.Position;
+            lastCompanionDragSync = 0;
+            app.Coordinator?.BeginDrag();
+            el.CapturePointer(e.Pointer);
+            e.Handled = true;
+        };
+        el.PointerMoved += (_, e) =>
+        {
+            if (!windowDragging || e.Pointer.PointerId != dragPointerId) return;
+            if (!e.GetCurrentPoint(el).Properties.IsLeftButtonPressed)
             {
-                app.Coordinator.MarkUserDragged();
-                Shell.ReleaseCapture();
-                Shell.SendMessage(App.Handle(window), 0xA1, 2, 0);
-                app.Coordinator.SyncCompanionPosition();
+                EndWindowDrag(e.Pointer);
+                return;
+            }
+            if (!GetCursorPos(out var cur)) return;
+            int nx = dragStartWinPos.X + (cur.X - dragStartCursor.X);
+            int ny = dragStartWinPos.Y + (cur.Y - dragStartCursor.Y);
+            window.AppWindow.Move(new PointInt32(nx, ny));
+            if (app.Coordinator?.IsCompanionVisible == true)
+            {
+                long now = Environment.TickCount64;
+                if (now - lastCompanionDragSync >= 16)
+                {
+                    lastCompanionDragSync = now;
+                    app.Coordinator.SyncCompanionPosition();
+                }
+            }
+            e.Handled = true;
+        };
+        el.PointerReleased += (_, e) =>
+        {
+            if (windowDragging && e.Pointer.PointerId == dragPointerId)
+            {
+                EndWindowDrag(e.Pointer);
                 e.Handled = true;
             }
+        };
+        el.PointerCanceled += (_, e) =>
+        {
+            if (windowDragging && e.Pointer.PointerId == dragPointerId)
+                EndWindowDrag(e.Pointer);
+        };
+        el.PointerCaptureLost += (_, _) =>
+        {
+            if (windowDragging) EndWindowDrag();
         };
     }
 
@@ -1158,6 +1237,7 @@ internal sealed class QuickFlyout : UserControl
 
     internal void OnPrimaryHidden()
     {
+        EndWindowDrag();
         fillTimer.Stop();
         Orb.ClearPendingFill();
         Orb.ResetPointerState();
@@ -1796,7 +1876,7 @@ internal sealed class QuickFlyout : UserControl
         }
         UpdateDirectFollowStyle();
 
-        touchStatusText.Text = p.TouchMouse ? $"触控板鼠标 · 开（惯性 {p.TouchInertia}%）" : "触控板鼠标 · 关";
+        touchStatusText.Text = p.TouchMouse ? $"触控板鼠标 · 开（{p.TouchSensitivity}% · 惯性 {p.TouchInertia}%）" : "触控板鼠标 · 关";
 
         int modKeys = CountVirtualModifiedKeys(p);
         mappingBtnText.Text = modKeys > 0 ? $"按键与摇杆 · {modKeys} 改" : "按键与摇杆配置";

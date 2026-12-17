@@ -176,6 +176,7 @@ public partial class App
 
 public sealed partial class Dashboard
 {
+    internal PageComboBox? HudPositionChoice, RadialPositionChoice;
     internal double Dimming=>Surface.Shade.Opacity;
     internal void ApplyLook(Appearance a,bool dark,ImageSource? image,FontFamily family,Brush brush){
         FontFamily=family;
@@ -235,6 +236,46 @@ public sealed partial class Dashboard
         var font=new PageComboBox{ItemsSource=names,SelectedIndex=Math.Max(0,Array.IndexOf(names,look.Font)),Width=168};
         font.SelectionChanged+=(_,_)=>{look.Font=font.SelectedIndex<=0?"":names[font.SelectedIndex];app.ApplyAppearance();};
         SettingsRow(Page,"\uE8D2","界面字体",null,font,minHeight:42);
+
+        SettingsSection(Page,"浮窗位置");
+        HudPositionChoice=new PageComboBox{
+            ItemsSource=OverlayPlacement.Labels,
+            SelectedIndex=(int)app.General.HudPosition,
+            MinWidth=104,
+            HorizontalAlignment=HorizontalAlignment.Right
+        };
+        Describe(HudPositionChoice,"状态浮窗位置");
+        HudPositionChoice.SelectionChanged+=(_,_)=>{
+            if(HudPositionChoice.SelectedIndex<0 || syncing)return;
+            var next=(OverlayPosition)HudPositionChoice.SelectedIndex;
+            if(next==app.General.HudPosition)return;
+            app.SaveGeneral(app.General with {HudPosition=next});
+            if(!App.Testing)app.NotifyHud("状态浮窗位置",OverlayPlacement.Labels[(int)next],1400);
+        };
+        RadialPositionChoice=new PageComboBox{
+            ItemsSource=OverlayPlacement.Labels,
+            SelectedIndex=(int)app.General.RadialPosition,
+            MinWidth=104,
+            HorizontalAlignment=HorizontalAlignment.Right
+        };
+        Describe(RadialPositionChoice,"快捷轮盘位置");
+        RadialPositionChoice.SelectionChanged+=(_,_)=>{
+            if(RadialPositionChoice.SelectedIndex<0 || syncing)return;
+            var next=(OverlayPosition)RadialPositionChoice.SelectedIndex;
+            if(next==app.General.RadialPosition)return;
+            app.SaveGeneral(app.General with {RadialPosition=next});
+            if(!App.Testing)app.NotifyHud("快捷轮盘位置",OverlayPlacement.Labels[(int)next],1400);
+        };
+        var overlayGrid=new Grid{ColumnSpacing=14};
+        overlayGrid.ColumnDefinitions.Add(new());
+        overlayGrid.ColumnDefinitions.Add(new());
+        var hudCell=MakeInlineRow(null,"状态浮窗",null,HudPositionChoice);
+        var radialCell=MakeInlineRow(null,"快捷轮盘",null,RadialPositionChoice);
+        Grid.SetColumn(hudCell,0);
+        Grid.SetColumn(radialCell,1);
+        overlayGrid.Children.Add(hudCell);
+        overlayGrid.Children.Add(radialCell);
+        Page.Children.Add(SettingsCard(overlayGrid,new Thickness(12,7,12,7)));
 
         SettingsSection(Page,"自定义背景");
         var choose=new Button{Content="选择…",Height=28,Padding=new(10,0,10,0),CornerRadius=new(4),FontSize=12};

@@ -965,16 +965,19 @@ public sealed partial class Dashboard
             Choice(feedbackCard, "灯条颜色", ["不接管", "蓝色", "青绿", "紫色", "橙色", "熄灭"], p.Light, v => p.Light = v, 96, live: true);
             Hint(feedbackCard, "震动、音量与灯条即时生效；下方触控板、陀螺仪与扳机点右下角「保存」生效。");
 
-            var touchCard = SupportGroup("触控板鼠标与惯性", "\uE962");
-            var inertiaSlider = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-            Toggle(touchCard, "单指滑动控制 Windows 鼠标", draft.TouchMouse, v =>
+            var touchCard = SupportGroup("触控板鼠标", "\uE962");
+            var touchDetails = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
+            Toggle(touchCard, "启用触控板控制 Windows 鼠标", draft.TouchMouse, v =>
             {
                 draft.TouchMouse = v;
-                inertiaSlider.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
+                touchDetails.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
             }, 220);
-            SliderRow(inertiaSlider, "滑动惯性", 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
-            Hint(inertiaSlider, "抬手后继续滑动，再触碰即停。设为 0% 可关闭。");
-            touchCard.Children.Add(inertiaSlider);
+            SliderRow(touchDetails, "指针灵敏度", 20, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
+            SliderRow(touchDetails, "滑动惯性", 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
+            Toggle(touchDetails, "轻触点击（单指左键 / 双指右键）", draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
+            Toggle(touchDetails, "双指滑动滚轮", draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
+            Hint(touchDetails, "按压触控板左/中为左键拖拽，按压右侧或双指按压为右键；惯性设 0% 关闭。");
+            touchCard.Children.Add(touchDetails);
 
             var gyroCard = SupportGroup("陀螺仪", "\uE809");
             Choice(gyroCard, "输出方式", ["关闭", "按住 L2 → 右摇杆", "始终 → 右摇杆", "按住 L2 → 鼠标", "始终 → 鼠标"], draft.Gyro, v => draft.Gyro = v, 96);
