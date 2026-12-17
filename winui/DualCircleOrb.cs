@@ -565,6 +565,7 @@ internal sealed class DualCircleOrb : Grid
     internal event Action? OutputClicked;
     internal event Action<int>? ModeScrolled;
     internal event Action<bool>? OutputHoverChanged;
+    internal bool ShowTooltips { get; set; }
     internal string? InputTooltip { get; set; }
     internal string? OutputTooltip { get; set; }
     internal bool IsOutputHovered => hoveredZone == HitZone.Output;
@@ -2291,9 +2292,9 @@ internal sealed class DualCircleOrb : Grid
         if (zone != HitZone.Output) wheelRemainder = 0;
         hitOverlay.SetHandCursor(zone != HitZone.None);
 
-        ToolTipService.SetToolTip(hitOverlay, zone switch
+        ToolTipService.SetToolTip(hitOverlay, !ShowTooltips ? null : zone switch
         {
-            HitZone.Output => OutputTooltip ?? "滚轮切换输出模式（停留 1 秒 / 移开 0.2 秒生效）",
+            HitZone.Output => OutputTooltip,
             HitZone.Input => BuildInputTooltip(),
             _ => null
         });
