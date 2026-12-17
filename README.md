@@ -26,6 +26,13 @@ Windows 11 x64　·　USB / 蓝牙　·　WinUI 3
 
 ---
 
+## 为什么会有 DualFusion？
+
+> 起因其实很简单：**因为想狠狠吐槽朋友写的 [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**，本来只是提提交互建议顺手画了套双圆图标，结果越吐槽越上头、干脆撸起袖子一路重做交互、轮盘、动效、1000Hz 超频与句柄管理，最后直接单开了这个独立项目 ✌️  
+> 欢迎顺路去围观朋友的原版项目：[ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+
+---
+
 ## 核心特性
 
 ### 双圆主控与极速切模式
@@ -77,9 +84,17 @@ dotnet publish winui -c Release -o release --no-restore
 
 ---
 
-## 致谢与许可
+## 友链与相关项目
 
-- DualFusion 最初基于 [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper) 独立演进并重构了完整交互界面、轮盘浮窗、MD3E 视觉系统、1000Hz 超频与底层句柄管理。
-- 第三方组件与驱动许可请见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
+| 项目 | 说明 |
+| --- | --- |
+| [**ControllerHelper**](https://github.com/ExusiaiSkraCovenant/ControllerHelper) | 朋友的原作 & 本项目起源（狠狠吐槽完直接魔改单开，依然欢迎去点 Star） |
+| [**ViGEmBus**](https://github.com/nefarius/ViGEmBus) | Windows 虚拟 Xbox 360 / DualShock 4 总线驱动 |
+| [**HidHide**](https://github.com/nefarius/HidHide) | 系统级 HID 设备隐藏驱动，避免虚拟输出时游戏收到双输入 |
+| [**HIDMaestro**](https://github.com/hifihedgehog/HIDMaestro) | 虚拟 DualSense / DualSense Edge 驱动 |
+| [**hidusbf**](https://github.com/LordOfMice/hidusbf) | USB 1000Hz 回报率超频滤镜驱动（微软签名 NoPatch，免关内存完整性） |
+| [**DS4Windows**](https://github.com/Ryochan7/DS4Windows) | 同生态经典 PlayStation PC 手柄映射工具 |
+
+第三方组件与驱动许可请见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
 
 [使用指南](docs/GUIDE.zh-CN.md) · [发布渠道约定](docs/RELEASING.md) · [第三方声明](THIRD-PARTY.txt)

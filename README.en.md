@@ -26,6 +26,13 @@ Windows 11 x64　·　USB / Bluetooth　·　WinUI 3
 
 ---
 
+## Why DualFusion?
+
+> Honestly, it started because **I wanted to relentlessly roast my friend's project [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**. What began as "just giving UI feedback and drawing a quick icon" spiraled into redesigning the entire tray flyout, radial overlay, motion language, HVCI-safe 1000Hz overclock, and HidHide handle management — until it grew into its own standalone project ✌️  
+> Go check out my friend's original repo too: [ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+
+---
+
 ## Highlights
 
 - **Tray-First Acrylic Dual-Orb Flyout**: Neutral Windows 11 acrylic harmonized with your system accent color, paired with flat MD3E tonal orbs, outer battery arc readout, launch fusion intro, pause separation motion, and snappy 170ms Fluent directional mode switching (`Xbox 360`, `Direct`, `Keyboard`, `DS4`, and `DS5` for DualSense Edge).
@@ -51,6 +58,15 @@ Run tests:
 .\release\DualFusion.exe --smoke
 ```
 
-## Acknowledgements
+## Related Projects & Friend Links
 
-Originally evolved independently from [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper). See [THIRD-PARTY.txt](THIRD-PARTY.txt) for bundled drivers and library licenses.
+| Project | Description |
+| --- | --- |
+| [**ControllerHelper**](https://github.com/ExusiaiSkraCovenant/ControllerHelper) | My friend's original project that sparked DualFusion (roasted with love — go give it a star too!) |
+| [**ViGEmBus**](https://github.com/nefarius/ViGEmBus) | Virtual Xbox 360 / DualShock 4 kernel bus driver for Windows |
+| [**HidHide**](https://github.com/nefarius/HidHide) | System-wide HID cloaking driver to prevent double input in games |
+| [**HIDMaestro**](https://github.com/hifihedgehog/HIDMaestro) | Virtual DualSense / DualSense Edge kernel driver |
+| [**hidusbf**](https://github.com/LordOfMice/hidusbf) | USB 1000Hz polling-rate filter driver (Microsoft-signed NoPatch, HVCI-safe) |
+| [**DS4Windows**](https://github.com/Ryochan7/DS4Windows) | Classic PlayStation controller mapper for Windows |
+
+See [THIRD-PARTY.txt](THIRD-PARTY.txt) for bundled driver and library licenses.
