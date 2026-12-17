@@ -7,7 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 using Windows.UI.ViewManagement;
-namespace ControllerHelper;
+namespace DualFusion;
 
 public partial class App
 {

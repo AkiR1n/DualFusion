@@ -5,7 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public sealed partial class InputPreview : UserControl
 {

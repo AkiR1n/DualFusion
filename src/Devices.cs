@@ -7,7 +7,7 @@ using HidSharp;
 using Nefarius.ViGEm.Client;
 using Nefarius.ViGEm.Client.Targets;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 static class Reports
 {

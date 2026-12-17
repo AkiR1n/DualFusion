@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1568" height="1568" viewBox="0 0 1568 1568" role="img" aria-labelledby="title">
-  <title id="title">ControllerHelper</title>
+  <title id="title">DualFusion</title>
   <defs>
     <ellipse id="blue" cx="600.79" cy="622.11" rx="307.19" ry="309.02"/>
     <ellipse id="green" cx="967.13" cy="945.85" rx="307.33" ry="309.21"/>
@@ -204,15 +204,5 @@
     </g>
     <use xlink:href="#cross"/>
     <use xlink:href="#letter"/>
-  </g>
-  <g id="arrows" stroke-width="50">
-    <g transform="translate(0 12)" opacity=".22">
-      <use xlink:href="#turn" stroke="#125da7" filter="url(#arrowShade)"/>
-      <use xlink:href="#turn" stroke="#157141" transform="rotate(180 784 784)" filter="url(#arrowShade)"/>
-    </g>
-    <use xlink:href="#turn" stroke="#217fd1" stroke-width="53"/>
-    <use xlink:href="#turn" stroke="url(#toA)"/>
-    <use xlink:href="#turn" transform="rotate(180 784 784)" stroke="#32a065" stroke-width="53"/>
-    <use xlink:href="#turn" transform="rotate(180 784 784)" stroke="url(#toX)"/>
   </g>
 </svg>

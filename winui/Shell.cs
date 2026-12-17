@@ -5,7 +5,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Windows.Graphics;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // The WinUI windows share a tray endpoint on the quick window's HWND.
 internal sealed class Shell : IDisposable

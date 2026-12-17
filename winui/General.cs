@@ -6,7 +6,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Win32;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal readonly record struct Shortcut(uint Modifiers,uint Key)
 {
@@ -48,7 +48,7 @@ public partial class App
     internal bool StartAtLogin {get;private set;}
     internal bool LoginAvailable=>Installed || Testing;
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string LoginName="ControllerHelper";
+    const string LoginName="DualFusion";
     internal static string LoginCommand(string path)=>"\""+path+"\" --login";
     static string GeneralFile=>Path.Combine(Settings.Folder,"general.json");
     internal static bool StartInTray(string mode,bool silent,bool forced)=>
@@ -65,7 +65,7 @@ public partial class App
     }
     internal void SetLogin(bool enable){
         if(!Testing){
-            if(!Installed)throw new InvalidOperationException("请先安装 ControllerHelper。");
+            if(!Installed)throw new InvalidOperationException("请先安装 DualFusion。");
             using var run=Registry.CurrentUser.CreateSubKey(RunKey);
             string command=LoginCommand(Environment.ProcessPath!);
             if(run.GetValue(LoginName) is object existing && !string.Equals(existing as string,command,StringComparison.OrdinalIgnoreCase))

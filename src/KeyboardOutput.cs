@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // One physical press produces one down/up pair, even with several sources per key.
 sealed class KeyboardOutput : IDisposable

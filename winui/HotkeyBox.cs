@@ -10,7 +10,7 @@ using Microsoft.UI.Xaml.Media;
 using Windows.System;
 using Windows.UI.Core;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal static class HotkeyBox
 {

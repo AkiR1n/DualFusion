@@ -11,7 +11,7 @@ using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.UI.ViewManagement;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal sealed class OverlayHud : IDisposable
 {

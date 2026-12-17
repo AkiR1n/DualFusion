@@ -10,7 +10,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Windows.Storage.Pickers;
 using Windows.ApplicationModel.DataTransfer;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public sealed partial class Dashboard
 {
@@ -29,7 +29,7 @@ public sealed partial class Dashboard
     }
     internal FolderPicker DebugFolder()=>new(window.AppWindow.Id);
     internal Button? DebugExport;
-    internal const string Slug="ExusiaiSkraCovenant/ControllerHelper";
+    internal const string Slug="AkiR1n/DualFusion";
     internal const string Repository="https://github.com/"+Slug;
     internal const string NewIssue=Repository+"/issues/new";
     static HyperlinkButton ProjectLink(string caption,string address){

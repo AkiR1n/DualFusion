@@ -1,7 +1,7 @@
 using System;
 using System.Linq;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal enum CandidateStepKind
 {
@@ -12,14 +12,14 @@ internal enum CandidateStepKind
 }
 
 // Pure, clock-injectable state machine for A-tier delayed mode switching:
-// - 1.0 s while pointer hovers over the Output Orb (or tray icon scroll)
-// - 0.2 s debounce once pointer leaves the Output Orb (smoothly accelerates fill without jumps)
+// - 520 ms while pointer hovers over the Output Orb (snappy while preventing accidental mid-scroll driver churn)
+// - 150 ms anti-jitter commit once pointer leaves the Output Orb
 // Guarantees rapid scrolling never churns ViGEmBus / HidHide / HID handles, and guarantees
 // one-shot confirmation with cancellation on outside dismiss, Esc, pause, disconnect, or scroll-back.
 internal sealed class ModeCandidateController
 {
-    public const int HoverDelayMs = 1000;
-    public const int LeaveDelayMs = 200;
+    public const int HoverDelayMs = 520;
+    public const int LeaveDelayMs = 150;
     public const int DefaultDelayMs = HoverDelayMs;
 
     double segStartProgress;
@@ -103,7 +103,7 @@ internal sealed class ModeCandidateController
         int hover = Math.Clamp(hoverDelayMs, 200, 10000);
         double cur = FillProgress(nowMs);
         PointerLeft = false;
-        int remain = Math.Max(260, (int)Math.Round((1.0 - cur) * hover));
+        int remain = Math.Max(180, (int)Math.Round((1.0 - cur) * hover));
         segStartProgress = cur;
         segStartMs = nowMs;
         DeadlineMs = nowMs + remain;

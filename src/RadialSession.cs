@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Holds PS presses for up to 90 ms when the active radial chord uses PS so PS+Options / PS+Create
 // never leak PS to Steam, Xbox Game Bar, or the game before the partner button arrives.

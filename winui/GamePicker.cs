@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Windows.System;
 
-namespace ControllerHelper;
+namespace DualFusion;
 internal sealed class GamePicker : ContentDialog
 {
     static readonly HashSet<string> Launchers=new(StringComparer.OrdinalIgnoreCase){
@@ -92,7 +92,7 @@ internal sealed class GamePicker : ContentDialog
             using(process){
                 try{
                     if(process.Id==Environment.ProcessId || process.SessionId!=session ||
-                       process.ProcessName.Equals("ControllerHelper",StringComparison.OrdinalIgnoreCase))continue;
+                       process.ProcessName.Equals("DualFusion",StringComparison.OrdinalIgnoreCase))continue;
                     string path=Native.ImagePath(process.Id);
                     if(string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) ||
                        !path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))continue;

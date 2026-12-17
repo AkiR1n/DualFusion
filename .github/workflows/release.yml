@@ -49,9 +49,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           .\installer\Build.ps1
-          $projectXml = [xml](Get-Content -LiteralPath winui\ControllerHelper.csproj -Raw)
+          $projectXml = [xml](Get-Content -LiteralPath winui\DualFusion.csproj -Raw)
           $version = $projectXml.Project.PropertyGroup.Version
-          $setup = "ControllerHelper-$version-Setup.exe"
+          $setup = "DualFusion-$version-Setup.exe"
           if (!(Test-Path -LiteralPath $setup)) { throw "Missing $setup" }
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
           Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -61,7 +61,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ControllerHelper-${{ steps.build.outputs.version }}-Setup
+          name: DualFusion-${{ steps.build.outputs.version }}-Setup
           path: ${{ steps.build.outputs.setup }}
 
       - name: Attach installer to GitHub Release
@@ -79,9 +79,9 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
             if ($prerelease) {
-              gh release create $tag $setup --title "ControllerHelper $version" --prerelease --generate-notes
+              gh release create $tag $setup --title "DualFusion $version" --prerelease --generate-notes
             } else {
-              gh release create $tag $setup --title "ControllerHelper $version" --latest --generate-notes
+              gh release create $tag $setup --title "DualFusion $version" --latest --generate-notes
             }
           } else {
             gh release upload $tag $setup --clobber

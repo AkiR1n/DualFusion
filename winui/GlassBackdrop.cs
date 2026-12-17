@@ -8,7 +8,7 @@ using Windows.Foundation;
 using Windows.UI;
 using WinRT;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal sealed class GlassBackdrop : IDisposable
 {

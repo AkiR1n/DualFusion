@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Single process-wide Raw Input gamepad receiver (Page 0x01 / Usage 0x05) on an engine-owned HWND_MESSAGE.
 // Windows grants one registered target per process per Raw Input usage class, so this receiver serves

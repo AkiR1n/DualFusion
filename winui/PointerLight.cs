@@ -1,7 +1,7 @@
 using Microsoft.UI.Xaml;
 using Windows.Foundation;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Windows 10 Fluent Reveal pointer-tracking highlight retired in favor of native Windows 11 Fluent 2
 // control elevation & hover templates. Kept as harmless no-op stubs for source compatibility.

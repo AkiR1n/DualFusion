@@ -14,7 +14,7 @@ using Windows.UI;
 using Windows.UI.ViewManagement;
 using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal enum OrbSize
 {
@@ -521,7 +521,16 @@ internal sealed class DualCircleOrb : Grid
     bool wipeActive;
     (OutputMode Mode, int Direction)? queuedWipe;
 
-    // Liquid directional color-melt state (1.0s hover / 0.2s leave pending mode transition)
+    // Fast 170ms Win11 Fluent directional sweep + micro-spring state
+    const double FastSweepDurationMs = 170.0;
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? sweepTimer;
+    bool sweepActive;
+    long sweepStartMs;
+    OutputMode sweepFromMode = OutputMode.Direct;
+    OutputMode sweepTargetMode = OutputMode.Direct;
+    int sweepDirection = 1;
+
+    // Directional color-melt rendering state (driven by 170ms Fluent sweep or --smoke midpoint capture)
     bool pendingFillActive;
     OutputMode pendingFromMode = OutputMode.Direct;
     OutputMode pendingTargetMode = OutputMode.Direct;
@@ -912,7 +921,7 @@ internal sealed class DualCircleOrb : Grid
             subscribedRoot = null;
         }
         CancelFusionIntro();
-        ClearPendingFillInternal(restoreVisual: false);
+        StopFastSweep(restoreVisual: false);
         CancelWipe(restoreFinal: true);
         StopAllMotion();
     }
@@ -1119,8 +1128,8 @@ internal sealed class DualCircleOrb : Grid
         bool structuralChange = this.dark != dark || this.paused != paused || this.waiting != waiting || this.model != nextModel;
         if (wipeActive && structuralChange)
             CancelWipe(restoreFinal: false);
-        if (pendingFillActive && structuralChange)
-            ClearPendingFillInternal(restoreVisual: false);
+        if ((pendingFillActive || sweepActive) && structuralChange)
+            StopFastSweep(restoreVisual: false);
 
         stateApplied = true;
         this.model = nextModel;
@@ -1632,8 +1641,94 @@ internal sealed class DualCircleOrb : Grid
         vOut.StartAnimation("Translation", animOut);
     }
 
-    // Zero-allocation, zero-final-frame-flash MD3E directional color-melt (+1 = top->bottom, -1 = bottom->top)
-    // synced to ModeCandidateController's 1.0s hover / 0.2s leave transition.
+    // Fast, crisp 170ms Win11 Fluent 2 directional sweep + tactile micro-spring on mode scroll/select.
+    internal void TriggerModeSweep(OutputMode fromMode, OutputMode targetMode, int direction)
+    {
+        if (size != OrbSize.Hero || fromMode == targetMode || paused || waiting)
+        {
+            StopFastSweep(restoreVisual: false);
+            return;
+        }
+        if (introActive) CancelFusionIntro();
+        if (wipeActive) CancelWipe(restoreFinal: false);
+
+        OutputMode startMode = sweepActive ? sweepTargetMode : fromMode;
+        if (startMode == targetMode) startMode = fromMode;
+
+        sweepFromMode = startMode;
+        sweepTargetMode = targetMode;
+        sweepDirection = direction >= 0 ? 1 : -1;
+        sweepStartMs = Environment.TickCount64;
+        sweepActive = true;
+
+        if (!MotionAllowed)
+        {
+            sweepActive = false;
+            this.mode = targetMode;
+            this.direct = targetMode == OutputMode.Direct;
+            ClearPendingFillInternal(restoreVisual: true);
+            return;
+        }
+
+        // Tactile Win11 Fluent micro-spring on the output orb (0.93 -> 1.015 -> 1.0 in 185ms)
+        try
+        {
+            var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
+            var comp = vOut.Compositor;
+            vOut.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+            var easeOut = comp.CreateCubicBezierEasingFunction(new Vector2(0.0f, 0.0f), new Vector2(0.0f, 1.0f));
+            var scale = comp.CreateVector3KeyFrameAnimation();
+            scale.InsertKeyFrame(0.0f, new Vector3(0.93f, 0.93f, 1f));
+            scale.InsertKeyFrame(0.62f, new Vector3(1.016f, 1.016f, 1f), easeOut);
+            scale.InsertKeyFrame(1.0f, Vector3.One, easeOut);
+            scale.Duration = TimeSpan.FromMilliseconds(185);
+            vOut.StartAnimation("Scale", scale);
+        }
+        catch { }
+
+        SetPendingFill(sweepFromMode, sweepTargetMode, sweepDirection, 0.06);
+
+        if (sweepTimer == null && DispatcherQueue != null)
+        {
+            sweepTimer = DispatcherQueue.CreateTimer();
+            sweepTimer.Interval = TimeSpan.FromMilliseconds(16);
+            sweepTimer.IsRepeating = true;
+            sweepTimer.Tick += (_, _) => OnFastSweepTick();
+        }
+        if (sweepTimer != null && !sweepTimer.IsRunning)
+            sweepTimer.Start();
+    }
+
+    void OnFastSweepTick()
+    {
+        if (!sweepActive)
+        {
+            sweepTimer?.Stop();
+            return;
+        }
+        double raw = Math.Clamp((Environment.TickCount64 - sweepStartMs) / FastSweepDurationMs, 0.0, 1.0);
+        if (raw >= 1.0)
+        {
+            sweepActive = false;
+            sweepTimer?.Stop();
+            this.mode = sweepTargetMode;
+            this.direct = sweepTargetMode == OutputMode.Direct;
+            ClearPendingFillInternal(restoreVisual: true);
+            return;
+        }
+        // Win11 Fluent 2 FastInvoke ease-out cubic (immediate launch, silky settle)
+        double eased = 1.0 - Math.Pow(1.0 - raw, 3.0);
+        SetPendingFill(sweepFromMode, sweepTargetMode, sweepDirection, eased);
+    }
+
+    void StopFastSweep(bool restoreVisual)
+    {
+        sweepActive = false;
+        sweepTimer?.Stop();
+        ClearPendingFillInternal(restoreVisual);
+    }
+
+    // Zero-allocation, zero-final-frame-flash MD3E directional color-melt (+1 = top->bottom, -1 = bottom->top).
     internal void SetPendingFill(OutputMode fromMode, OutputMode targetMode, int direction, double progress)
     {
         if (size != OrbSize.Hero || pendingFillLayer == null || pendingBodyPath == null ||
@@ -1813,7 +1908,7 @@ internal sealed class DualCircleOrb : Grid
             PlayGlintPulse(outGlintPulsePath, delayMs: 0, durationMs: 170);
     }
 
-    internal void ClearPendingFill() => ClearPendingFillInternal(restoreVisual: true);
+    internal void ClearPendingFill() => StopFastSweep(restoreVisual: true);
 
     void ClearPendingFillInternal(bool restoreVisual)
     {

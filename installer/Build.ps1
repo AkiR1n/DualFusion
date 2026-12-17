@@ -11,7 +11,7 @@ if (!(Test-Path -LiteralPath $MakeNsis)) {
 }
 $buildDir = Join-Path $work ('setup-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $buildDir 'payload'
-$project = Join-Path $root 'winui\ControllerHelper.csproj'
+$project = Join-Path $root 'winui\DualFusion.csproj'
 $projectXml = [xml](Get-Content -LiteralPath $project -Raw)
 $version = $projectXml.Project.PropertyGroup.Version
 if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-preview\.([1-9]\d{0,4}))?$' -or [int]$Matches[2] -gt 65534) {
@@ -31,7 +31,7 @@ try {
     $sdkHome = Split-Path ($sdk.Split('[')[1].TrimEnd(']')) -Parent
     & $Dotnet publish $project -c Release -o $payload --no-restore
     if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
-    foreach ($name in 'ControllerHelper.exe','HIDMaestro.Core.dll','ControllerHelper.pri','Dashboard.xbf','InputPreview.xbf','OperationLog.xbf','controller.png','controller.ico','App.xbf','Microsoft.WinUI.dll','coreclr.dll') {
+    foreach ($name in 'DualFusion.exe','HIDMaestro.Core.dll','DualFusion.pri','Dashboard.xbf','InputPreview.xbf','OperationLog.xbf','controller.png','controller.ico','App.xbf','Microsoft.WinUI.dll','coreclr.dll') {
         if (!(Test-Path (Join-Path $payload $name))) { throw "Missing $name" }
     }
     Copy-Item 'docs\GUIDE.zh-CN.md' -Destination "$payload\README.md"
@@ -71,8 +71,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'SetupHost compilation failed' }
     $validation = Start-Process "$hostDir\SetupHost.exe" -ArgumentList verify -Wait -PassThru
     if ($validation.ExitCode -notin 0,1,2,3) { throw 'Driver verification failed' }
-    $out = Join-Path $root "ControllerHelper-$version-Setup.exe"
-    & $MakeNsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DNUMERIC=$coreVersion.$revision" "/DHOSTDIR=$hostDir" "/DPAYLOAD=$payload" "/DMANIFEST=$manifest" "/DSIZEKB=$size" "/DOUTPUT=$out" "$PSScriptRoot\ControllerHelper.nsi"
+    $out = Join-Path $root "DualFusion-$version-Setup.exe"
+    & $MakeNsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DNUMERIC=$coreVersion.$revision" "/DHOSTDIR=$hostDir" "/DPAYLOAD=$payload" "/DMANIFEST=$manifest" "/DSIZEKB=$size" "/DOUTPUT=$out" "$PSScriptRoot\DualFusion.nsi"
     if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed' }
     Write-Output "Payload $payload"
     Write-Output "Setup $out"

@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal enum EndpointState
 {

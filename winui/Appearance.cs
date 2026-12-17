@@ -10,7 +10,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics.Imaging;
 using Windows.UI;
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal enum PanelLayout
 {

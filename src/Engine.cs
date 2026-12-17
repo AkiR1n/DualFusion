@@ -5,7 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using HidSharp;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 sealed record Status(string Model="",string Note="正在扫描 USB 与蓝牙…",Frame? Raw=null,Output Mapped=default,
                      int Rate=0,bool Xbox=false,string Name="",string Warning="",OutputMode Mode=OutputMode.Direct,bool Managed=false,bool TouchClick=false)

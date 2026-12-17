@@ -38,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $p = Start-Process -FilePath ".\ci-release\ControllerHelper.exe" -ArgumentList "--test" -WorkingDirectory ".\ci-release" -Wait -PassThru
+          $p = Start-Process -FilePath ".\ci-release\DualFusion.exe" -ArgumentList "--test" -WorkingDirectory ".\ci-release" -Wait -PassThru
           if (Test-Path ".\ci-release\test-results.txt") {
             Get-Content ".\ci-release\test-results.txt"
           }
@@ -49,7 +49,7 @@ jobs:
       - name: Run WinUI smoke & capture screenshots (--smoke)
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath ".\ci-release\ControllerHelper.exe" -ArgumentList "--smoke" -WorkingDirectory ".\ci-release" -PassThru
+          $p = Start-Process -FilePath ".\ci-release\DualFusion.exe" -ArgumentList "--smoke" -WorkingDirectory ".\ci-release" -PassThru
           if (-not $p.WaitForExit(150000)) {
             $p.Kill($true)
             throw "--smoke timed out after 150s"
@@ -75,7 +75,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ControllerHelper-smoke-screenshots
+          name: DualFusion-smoke-screenshots
           path: |
             ci-release/*.png
             ci-release/smoke-results.txt
@@ -86,6 +86,6 @@ jobs:
       - name: Upload CI release build
         uses: actions/upload-artifact@v4
         with:
-          name: ControllerHelper-ci-release
+          name: DualFusion-ci-release
           path: ci-release
           retention-days: 7

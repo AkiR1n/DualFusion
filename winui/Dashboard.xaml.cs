@@ -14,7 +14,7 @@ using Microsoft.Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Reusable 448x552 Companion Acrylic Popout Host owned by the Primary Tray Popover.
 // Serves Per-Game Auto-Profiles, Button & Stick Mapping, Advanced Feel, Keyboard Mapping,
@@ -605,7 +605,7 @@ public sealed partial class Dashboard : UserControl
 
     async Task ExportAllAsync()
     {
-        var picker = new FileSavePicker(window.AppWindow.Id) { SuggestedFileName = "ControllerHelper" };
+        var picker = new FileSavePicker(window.AppWindow.Id) { SuggestedFileName = "DualFusion" };
         picker.FileTypeChoices.Add("配置文件", new[] { ".json" });
         var file = await picker.PickSaveFileAsync();
         if (file != null) app.Config.Save(file.Path);

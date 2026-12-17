@@ -20,12 +20,12 @@ using Windows.UI;
 using Windows.UI.ViewManagement;
 using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal sealed class RadialOverlay : IDisposable
 {
     const int WindowWidthDip = 528;
-    const int WindowHeightDip = 396;
+    const int WindowHeightDip = 364;
     const double WheelSize = 328;
     const double WheelCenter = 164;
     const double OrbitRadius = 112;
@@ -162,7 +162,6 @@ internal sealed class RadialOverlay : IDisposable
     readonly Button remapBtn;
     readonly TextBlock remapTag, remapCaption;
     readonly FaceActionButton pauseAction, hidHideAction, exitAction, saveGameAction;
-    readonly TextBlock hintBar;
 
     // Local test reducer (used by --smoke synthetic feed)
     readonly RadialReducer testReducer = new();
@@ -478,27 +477,12 @@ internal sealed class RadialOverlay : IDisposable
         mainColumns.Children.Add(wheelCanvas);
         mainColumns.Children.Add(rightColumn);
 
-        hintBar = new TextBlock
-        {
-            Text = "左摇杆调音量/震动 · 右摇杆选模式松手确认 · △暂停 □隐藏 ×存方案 ○退出",
-            FontSize = 10.5,
-            Opacity = 0.64,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 4, 0, 0)
-        };
-
         rootGrid = new Grid
         {
-            Padding = new Thickness(12, 10, 12, 10),
-            IsTabStop = true
+            Padding = new Thickness(12, 14, 12, 14),
+            IsTabStop = true,
+            Children = { mainColumns }
         };
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetRow(mainColumns, 0);
-        Grid.SetRow(hintBar, 1);
-        rootGrid.Children.Add(mainColumns);
-        rootGrid.Children.Add(hintBar);
 
         rootGrid.PreviewKeyDown += OnKeyDown;
 
@@ -1317,12 +1301,6 @@ internal sealed class RadialOverlay : IDisposable
             remapBtn.BorderBrush = GlassBackdrop.CardStroke(dark);
             remapTag.Foreground = new SolidColorBrush(accentColor);
         }
-
-        hintBar.Text = currentMode == OutputMode.Direct
-            ? "左摇杆调音量 · 右摇杆选模式松手确认 · △暂停 ×存方案 ○退出"
-            : currentMode == OutputMode.Keyboard
-                ? "右摇杆选模式松手确认 · △暂停 ×存方案 · R1改键 · ○退出"
-                : "左摇杆调震动 · 右摇杆选模式松手确认 · △暂停 □隐藏 ×存方案 · R1改键 · ○退出";
     }
 
     void StyleFaceAction(FaceActionButton action, bool active, bool enabled, Color activeColor, Color restSymbolColor)

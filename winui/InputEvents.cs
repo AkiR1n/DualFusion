@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal sealed record InputEntry(DateTimeOffset At,DateTimeOffset? Received,DateTimeOffset? Submitted,string Raw,string Mapped,OutputMode Mode)
 {

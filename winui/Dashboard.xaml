@@ -1,5 +1,5 @@
-<UserControl x:Class="ControllerHelper.Dashboard"
- xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:local="using:ControllerHelper" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+<UserControl x:Class="DualFusion.Dashboard"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:local="using:DualFusion" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
  <UserControl.Resources>
   <SolidColorBrush x:Key="SliderTrackValueFill" Color="Transparent"/>
   <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="Transparent"/>

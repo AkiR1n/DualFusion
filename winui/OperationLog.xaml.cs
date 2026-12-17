@@ -2,7 +2,7 @@ using System;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public sealed partial class OperationLog : UserControl
 {

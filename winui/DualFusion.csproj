@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <RootNamespace>DualFusion</RootNamespace>
+    <AssemblyName>DualFusion</AssemblyName>
+    <Product>DualFusion</Product>
+    <Title>DualFusion</Title>
+    <Version>0.1.0</Version>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <DisableWindowsAppSDKMLAutoInitialize>true</DisableWindowsAppSDKMLAutoInitialize>
+    <ApplicationIcon>../src/controller.ico</ApplicationIcon>
+    <ApplicationManifest>../src/app.manifest</ApplicationManifest>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+    <Nullable>enable</Nullable>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="HIDMaestro.Core" HintPath="../vendor/HIDMaestro/HIDMaestro.Core.dll" Private="true"/>
+    <Compile Include="../src/AudioGuard.cs;../src/Overclock.cs;../src/KeyboardOutput.cs;../src/VirtualOutputs.cs;../src/Devices.cs;../src/GameBarInput.cs;../src/RadialSession.cs;../src/CommitModel.cs;../src/Engine.cs;../src/HidHide.cs;../src/Profiles.cs;../src/Mapping.cs;../src/Tests.cs" LinkBase="Core" />
+    <Content Include="../src/controller.png" Link="controller.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="../src/controller.ico" Link="controller.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="../vendor/hidusbf/hidusbf.sys" Link="drivers/hidusbf.sys" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="../vendor/hidusbf/NOTICE.txt" Link="drivers/NOTICE-hidusbf.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="../src/tray/circles/*.ico" Link="tray/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <PackageReference Include="HidSharp" Version="2.6.4" />
+    <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+  </ItemGroup>
+  <!-- No model inference or GPU compute in the controller application. -->
+  <Target Name="ExcludeUnusedInference" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'onnxruntime.dll' Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'DirectML.dll'" />
+    </ItemGroup>
+  </Target>
+  <!-- The unpackaged .NET publish pipeline omits the XAML compiler outputs. -->
+  <Target Name="PublishWinUIResources" AfterTargets="Publish">
+    <ItemGroup>
+      <WinUIResource Include="$(TargetDir)$(AssemblyName).pri;$(TargetDir)App.xbf;$(TargetDir)Dashboard.xbf;$(TargetDir)OperationLog.xbf;$(TargetDir)InputPreview.xbf;$(TargetDir)controller.png;$(TargetDir)controller.ico"/>
+    </ItemGroup>
+    <Copy SourceFiles="@(WinUIResource)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true"/>
+  </Target>
+</Project>

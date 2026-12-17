@@ -9,7 +9,7 @@ using System.Text.Json;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // HidHide's control handle serializes each list read / update with the configuration client.
 // https://docs.nefarius.at/projects/HidHide/API-Documentation/
@@ -87,7 +87,7 @@ sealed class Takeover : IDisposable
 {
     public static string Preference=>Path.Combine(Settings.Folder,"takeover.enabled");
     static string Journal=>Path.Combine(Settings.Folder,"hidhide-session.json");
-    static string Signal(int pid)=>@"Local\ControllerHelper.FilterReady."+pid;
+    static string Signal(int pid)=>@"Local\DualFusion.FilterReady."+pid;
     Process? watcher;
     HideChange? lease;
     public bool Active=>lease!=null;

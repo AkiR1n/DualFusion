@@ -5,7 +5,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Let unhandled wheel input bubble to the surrounding ScrollViewer. The open
 // popup owns its own ScrollViewer, so long lists can still scroll.

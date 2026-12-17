@@ -7,7 +7,7 @@ using System.Threading;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public partial class App
 {
@@ -32,7 +32,7 @@ public partial class App
 
     // A one-use rendezvous keeps the previous instance alive until the user
     // accepts UAC and the new instance reaches OnLaunched in the same account.
-    static string ReadyName(Guid ticket)=>@"Local\ControllerHelper.Relaunch."+ticket.ToString("N");
+    static string ReadyName(Guid ticket)=>@"Local\DualFusion.Relaunch."+ticket.ToString("N");
     static void AwaitPrevious(string[] args){
         if(!VirtualSense.Elevated || args.Length<4 || !Guid.TryParseExact(args[2],"N",out var ticket)
             || !int.TryParse(args[3],out int pid))throw new InvalidOperationException("重启参数无效。");
@@ -72,7 +72,7 @@ public partial class App
             // Windows UAC was declined. Do not retry during this session.
         }catch(Exception ex){
             Log.Write("申请权限："+ex.Message);
-            if(!tray)Shell.MessageBox(owner,ex.Message,"ControllerHelper",48);
+            if(!tray)Shell.MessageBox(owner,ex.Message,"DualFusion",48);
         }
         return false;
     }

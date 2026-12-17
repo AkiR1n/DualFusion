@@ -1,7 +1,7 @@
 using System;
 using System.Buffers.Binary;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int Bits,short Pitch,short Yaw,int Battery,bool Charging,bool Full,bool BT,int TouchX=-1,int TouchY=-1,int Finger=-1,int TouchX2=-1,int TouchY2=-1,int Finger2=-1)
 {

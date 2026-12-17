@@ -44,27 +44,23 @@ jobs:
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git fetch origin main preview --tags
+          git fetch origin main --tags
           main=$(git rev-parse origin/main)
-          preview=$(git rev-parse origin/preview)
-          git switch --detach "$preview"
-
-          # The web upload of 0.0.5 included all changes through PR #5.
-          # Record both parents only for that reviewed pair of histories.
-          if [[ "$preview" == 3413acbe6d7d44b48f028d44ccb277eedbf536ac ]] &&
-             git merge-base --is-ancestor 07337a3e4cec63e6049bc9a35220e5cc95cf990b "$main"; then
-            tree=$(git rev-parse '07337a3e4cec63e6049bc9a35220e5cc95cf990b^{tree}')
-            bridge=$(git commit-tree "$tree" -p "$preview" -p 07337a3e4cec63e6049bc9a35220e5cc95cf990b -m "Record preview changes already shipped in 0.0.5")
-            git switch --detach "$bridge"
-          fi
-          if ! git merge --no-edit "$main"; then
-            echo "::error::Resolve the main to preview merge before publishing."
-            git diff --name-only --diff-filter=U
-            exit 1
+          if git ls-remote --exit-code --heads origin preview >/dev/null 2>&1; then
+            git fetch origin preview
+            preview=$(git rev-parse origin/preview)
+            git switch --detach "$preview"
+            if ! git merge --no-edit "$main"; then
+              echo "::error::Resolve the main to preview merge before publishing."
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+          else
+            preview=""
+            git switch --detach "$main"
           fi
           head=$(git rev-parse HEAD)
           git merge-base --is-ancestor "$main" "$head"
-          git merge-base --is-ancestor "$preview" "$head"
           if [[ "$head" != "$preview" ]]; then
             git push origin HEAD:refs/heads/preview
           fi
@@ -115,7 +111,7 @@ jobs:
             exit 0
           }
 
-          $projectPath = 'winui\ControllerHelper.csproj'
+          $projectPath = 'winui\DualFusion.csproj'
           $xml = [xml](Get-Content -LiteralPath $projectPath -Raw)
           $baseVersion = $xml.Project.PropertyGroup.Version
           if ($baseVersion -match '^(\d+)\.(\d+)\.(\d+)-preview\.\d+$') {
@@ -149,7 +145,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $path = 'winui\ControllerHelper.csproj'
+          $path = 'winui\DualFusion.csproj'
           $content = Get-Content -LiteralPath $path -Raw
           $ver = '${{ steps.check.outputs.version }}'
           $updated = [regex]::Replace($content, '<Version>[^<]+</Version>', "<Version>$ver</Version>", 1)
@@ -191,7 +187,7 @@ jobs:
           $version = '${{ steps.check.outputs.version }}'
           $tag = '${{ steps.check.outputs.tag }}'
           $head = '${{ steps.check.outputs.head }}'
-          $setup = "ControllerHelper-$version-Setup.exe"
+          $setup = "DualFusion-$version-Setup.exe"
           if (!(Test-Path -LiteralPath $setup)) { throw "Missing $setup" }
 
           $prevTag = (git tag --sort=-creatordate | Where-Object { $_ -match '^v\d+\.\d+\.\d+(?:-preview\.\d+)?$' } | Select-Object -First 1)
@@ -213,7 +209,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (git rev-parse origin/preview) -ne $head) {
             throw "Branches changed during build. Skipping stale preview."
           }
-          gh release create $tag $setup --target $head --title "ControllerHelper $version (Nightly)" --prerelease --notes $notes
+          gh release create $tag $setup --target $head --title "DualFusion $version (Nightly)" --prerelease --notes $notes
           if ($LASTEXITCODE -ne 0) { throw "Preview publication failed" }
 
           # Keep only the 5 most recent preview releases

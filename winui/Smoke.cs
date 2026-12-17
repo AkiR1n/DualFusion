@@ -9,7 +9,7 @@ using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using System.Runtime.InteropServices.WindowsRuntime;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public partial class App
 {
@@ -146,7 +146,7 @@ public partial class App
         Check(!StartAtLogin && !General.Silent && !StartInTray("--login", false, false) &&
             StartInTray("--login", true, false) && StartInTray("", true, false) &&
             StartInTray("--tray", false, true) && !StartInTray("--restart-admin", true, false), "independent login and tray flags");
-        Check(LoginCommand(@"C:\Apps Folder\ControllerHelper.exe") == "\"C:\\Apps Folder\\ControllerHelper.exe\" --login", "quoted login command");
+        Check(LoginCommand(@"C:\Apps Folder\DualFusion.exe") == "\"C:\\Apps Folder\\DualFusion.exe\" --login", "quoted login command");
         Check(Bound(0) && !Bound(1) && General.Bindings[0].ToString() == "Ctrl + Alt + F12", "default global shortcuts");
         Check(ChangeShortcut(1, new(3, 123)) != "" && !Bound(1) && Bound(0), "reject duplicate shortcuts");
         Check(ChangeShortcut(1, new(4, 65)) != "" && ChangeShortcut(1, new(1, 115)) != "" && !Bound(1), "reject unsafe shortcuts");
@@ -394,14 +394,14 @@ public partial class App
         // ---- Update Release Parser & Debug Bundle ----
         byte[] bytes = [12, 2, 34, 71, 90];
         string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
-        string assetName = "ControllerHelper-0.0.10-Setup.exe";
+        string assetName = "DualFusion-0.2.0-Setup.exe";
         string Remote(string hash, string repository) => System.Text.Json.JsonSerializer.Serialize(new
         {
-            tag_name = "v0.0.10", draft = false, prerelease = false,
-            assets = new[] { new { name = assetName, size = bytes.Length, digest = "sha256:" + hash, browser_download_url = repository + "/releases/download/v0.0.10/" + assetName } }
+            tag_name = "v0.2.0", draft = false, prerelease = false,
+            assets = new[] { new { name = assetName, size = bytes.Length, digest = "sha256:" + hash, browser_download_url = repository + "/releases/download/v0.2.0/" + assetName } }
         });
-        var rel = Release.Parse(Remote(digest, Dashboard.Repository), new BuildId(new Version(0, 0, 9)))!;
-        Check(rel.Version == new BuildId(new Version(0, 0, 10)), "update release parser");
+        var rel = Release.Parse(Remote(digest, Dashboard.Repository), new BuildId(new Version(0, 1, 0)))!;
+        Check(rel.Version == new BuildId(new Version(0, 2, 0)), "update release parser");
         var fixture = Directory.CreateDirectory(FileInApp("support-" + Guid.NewGuid().ToString("N"))).FullName;
         var reportSnap = companion.Snapshot(true, false);
         string bundle = await Task.Run(() => reportSnap.Export(fixture, fixture, false));

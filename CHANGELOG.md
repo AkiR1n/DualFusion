@@ -1,33 +1,30 @@
 # 更新日志 · Changelog
 
-## 0.0.5
+## 0.1.0
 
-第一次装，连上 PS5 手柄后，等快捷面板显示「Xbox 已连接」就能进游戏了。默认模拟 Xbox 360 手柄，不用先绑定游戏。游戏本身支持 DualSense 的话，点「直连」就行。
+**DualFusion** 独立首个正式版本发布。
 
-从旧版升级，原来的方案、游戏绑定和 PS 键设置都会保留。0.0.4 的更新入口还在「调试与支持」，升到这版后移到了「关于」。
+### 新特性与界面重构
+- **全新品牌与无箭头双圆 Logo**：启用独立品牌名称 **DualFusion**，同步更新无箭头双圆 Logo 与 14 枚 MD3E 扁平托盘图标。
+- **高透亚克力托盘主控**：取消厚重完整工作台，以托盘弹出窗口为主控；去除强制偏蓝底色，全面联动 Windows 主题色与系统明暗模式。
+- **MD3E 扁平双圆与全新动效**：
+  - 替换为无高光的 MD3E 扁平低饱和色板，滚轮切模式升级为 **170ms Win11 Fluent 快速扫色 + 轻回弹微缩放**，消除末帧闪烁。
+  - 新增**初次/手动启动融合动画**（双环汇聚重合变蓝再展开）与**暂停拉开动画**（暂停时双球变灰并沿对角线拉开）。
+  - 输入圆外侧集成弧形电量条与百分比，USB 频率栏直接融合标准 DualSense 的 **1000Hz 一键超频**（免关内存完整性，HIDUSBF NoPatch）。
+- **快捷轮盘重构**：左侧采用原生 WinUI 垂直滑块（左摇杆调节），中央采用无文字 MD3E 融合圆盘（右摇杆选模式，直连以 `◎` 区分 DS4 `○`），右侧为顶部 `R1 改键` + 大号矢量 PlayStation 菱形键簇（`△ 暂停 / □ 隐藏 / ○ 退出 / × 存方案`）。
+- **Win11 扁平 5 页无滚动设置**：重组为 **通用 / 外观 / 驱动 / 调试 / 关于** 5 页，去除嵌套框与折叠面板，全部页面严格零滚动；操作日志收敛至「调试」页。
 
-### 这次改了什么
-
-- 方案能改名了。点完整面板标题旁的铅笔就能改，留空保存会恢复原名。
-- 快捷面板只留了 Xbox 和直连两种输出。DS4、DS5、DSE 和键盘移到了完整面板的「其他」里。
-- 新方案按 PS 键默认不会弹出任何窗口。需要呼出 Game Bar 的话，可以在「按键映射」里改。
-- 现在能分清「手柄已连上电脑」和「Xbox 转换已就绪」了。托盘图标也会跟着手柄和输出模式变化。感谢 [@AkiR1n](https://github.com/ExusiaiSkraCovenant/ControllerHelper/pull/5) 画的新图标。
-- 只开快捷面板时不记录按键。完整面板的日志会随窗口高度调整行数，鼠标移上去时，底色和文字之间也留了些空隙。
-
-### 修复
-
-- 部分 Windows 11 电脑打开 Game Bar 后，虚拟 Xbox 手柄会断开。现在这段时间会继续从同一只手柄读取输入。
-- 调整了鼠标跟随光效的计算方式，移除了上次崩溃时调用的 WinUI 查询。安装后也会通知 Windows 刷新图标。
+### 底层修复与性能优化
+- **修复模拟模式下 Steam 仍收到原始 DualSense 信号**：启用 HidHide 隐藏后自动重置对应 HID 设备节点切断已存在的旧句柄，切回直连时自动释放恢复，并检测提示 Steam 白名单冲突。
+- **修复 Xbox 360 模式按 PS 键呼出 Game Bar 断连**：Game Bar 接管输入期间不再误判 HID 读取超时为拔出，保持虚拟手柄与状态稳定。
+- **消除高频界面卡顿**：将 `GameBar.IsInputRedirected` WinRT RPC、前台进程扫描与 `Process.GetProcessesByName` 移至后台非阻塞线程，主界面刷新增加脏值门控与画刷复用。
 
 ### English
-
-On a fresh install, connect your PS5 controller and wait for **Xbox 已连接** in the tray panel. You're ready to play. For games with native DualSense support, choose **直连** (Direct).
-
-Upgrading keeps your profiles, game bindings and PS button settings. In 0.0.4, check for updates under **调试与支持**. In 0.0.5, updates have moved to **关于** (About).
-
-- Click the pencil next to a profile name to rename it. Clear the field and save to restore the original name.
-- The quick panel now offers Xbox and Direct. You'll find DS4, DS5, DSE and keyboard output under **其他** in the full panel.
-- The PS button no longer opens anything by default in new profiles. You can still assign it to Game Bar.
-- The panel shows when Windows sees the controller and when Xbox output is ready. Thanks to [@AkiR1n](https://github.com/ExusiaiSkraCovenant/ControllerHelper/pull/5) for the new tray icons.
-- The quick panel alone no longer logs button presses. The full panel log fits the available space.
-- Fixed a disconnect when opening Game Bar on some Windows 11 systems. Also changed how the hover effect works after a WinUI crash and added an icon refresh during setup.
+Initial standalone public release of **DualFusion 0.1.0**:
+- Rebranded to **DualFusion** with a clean arrow-less logo and 14 flat MD3E tray icons.
+- Frameless Win11 acrylic tray-first flyout harmonized with Windows system accent colors (no forced blue wash).
+- Flat MD3E orb palette, crisp 170ms Win11 Fluent directional sweep + tactile micro-spring mode switching (zero flash), launch fusion intro, and pause separation motion.
+- Redesigned non-activating Radial Overlay with native WinUI vertical Slider, icon-only MD3E mode wheel, and large PlayStation diamond action cluster.
+- 5 zero-scroll, flat Win11 Settings tabs (`General`, `Appearance`, `Drivers`, `Debug` with embedded operation log, `About`).
+- Integrated HVCI-safe USB 1000Hz overclocking (Microsoft-signed HIDUSBF NoPatch) directly in the USB rate telemetry strip.
+- Fixed Steam receiving raw DualSense input under emulation via targeted HID devnode cycling on HidHide cloak/uncloak, fixed Xbox 360 disconnects when opening Game Bar, and eliminated UI-thread hangs.

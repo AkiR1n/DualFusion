@@ -11,7 +11,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public sealed partial class Dashboard
 {
@@ -276,7 +276,7 @@ public sealed partial class Dashboard
     void DirectGuardPage(Profile p)
     {
         var bannerCard = SupportGroup("原生直连已启用", "\uE703");
-        Hint(bannerCard, "ControllerHelper 已完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉。下方音频与麦克风护航不占用 HID，直连期间可持续生效。");
+        Hint(bannerCard, "DualFusion 已完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉。下方音频与麦克风护航不占用 HID，直连期间可持续生效。");
 
         var refreshBtn = new Button { Content = "刷新", Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right };
         var audioCard = SupportGroup("DualSense 四声道触觉与音频护航（USB）", "\uE767", refreshBtn);

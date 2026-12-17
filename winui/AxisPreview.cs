@@ -5,7 +5,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 public sealed partial class Dashboard
 {

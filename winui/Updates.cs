@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal readonly record struct BuildId(Version Core,int Preview=0):IComparable<BuildId>
 {
@@ -63,7 +63,7 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
     internal const string Latest=Dashboard.Repository+"/releases";
     internal const string Api="https://api.github.com/repos/"+Dashboard.Slug+"/releases";
     internal static readonly HttpClient Client=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false}){
-        Timeout=TimeSpan.FromSeconds(15),DefaultRequestHeaders={{"User-Agent","ControllerHelper/"+DebugReport.Version}}};
+        Timeout=TimeSpan.FromSeconds(15),DefaultRequestHeaders={{"User-Agent","DualFusion/"+DebugReport.Version}}};
     internal static Release? Parse(string json,BuildId current,bool preview=false){
         using var doc=JsonDocument.Parse(json);
         var root=doc.RootElement;
@@ -79,7 +79,7 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
             selected=item;
         }
         if(selected.ValueKind==JsonValueKind.Undefined)return null;
-        string name=$"ControllerHelper-{highest}-Setup.exe";
+        string name=$"DualFusion-{highest}-Setup.exe";
         var asset=selected.GetProperty("assets").EnumerateArray().Single(a=>a.GetProperty("name").GetString()==name);
         string url=Dashboard.Repository+"/releases/download/v"+highest+"/"+name;
         var size=asset.GetProperty("size").GetInt64();
@@ -153,7 +153,7 @@ public partial class App
     const long Interval=12*60*60*1000L;
     bool pendingAuto,autoHandoff;
     static bool Installed=>string.Equals(Environment.ProcessPath,Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","ControllerHelper","ControllerHelper.exe"),
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","DualFusion","DualFusion.exe"),
         StringComparison.OrdinalIgnoreCase);
     void StartUpdates(){
         if(!Installed)return;

@@ -1,4 +1,4 @@
-# ControllerHelper · PS 手柄转 Xbox 手柄
+# DualFusion · PS 手柄转 Xbox 手柄
 
 让只支持 Xbox 手柄的 Windows 11 x64 游戏识别 DualSense / DualSense Edge。
 
@@ -6,7 +6,7 @@
 2. 在托盘打开快捷面板，确认显示「Xbox 已连接」后再启动游戏。默认 × 对应 A，○ 对应 B，□ 对应 X，△ 对应 Y。
 3. 游戏原生支持 PS 手柄时，选「直连」。临时停用所有转换可点「暂停」。如有重复输入，请检查 Steam 输入、其他映射软件或「设备诊断 → 全局接管」。
 
-双击安装包 在后台安装到当前用户的 %LOCALAPPDATA%\Programs\ControllerHelper，完成后自动启动到系统托盘。更新时会请求正在运行的版本保存配置、释放手柄并退出。若旧版正以管理员权限运行，Windows 会请求确认权限以完成更新。正常更新不显示向导。Windows「设置 → 应用 → 已安装的应用」可卸载，保留 %LOCALAPPDATA%\ControllerHelper 下的方案和外观设置。安装记录见同目录 setup.log。
+双击安装包 在后台安装到当前用户的 %LOCALAPPDATA%\Programs\DualFusion，完成后自动启动到系统托盘。更新时会请求正在运行的版本保存配置、释放手柄并退出。若旧版正以管理员权限运行，Windows 会请求确认权限以完成更新。正常更新不显示向导。Windows「设置 → 应用 → 已安装的应用」可卸载，保留 %LOCALAPPDATA%\DualFusion 下的方案和外观设置。安装记录见同目录 setup.log。
 
 安装时检测 ViGEmBus 和 HidHide，仅缺失时调用内置的官方安装器，可能需要 Windows 管理员确认及重新连接设备。已有驱动跳过，HIDMaestro 需另外确认。
 
@@ -34,7 +34,7 @@
 - 默认启动时在鼠标所在屏幕的右下角打开快捷面板。单击托盘图标呼出或收起。点面板外部会自动收起，图钉可固定并置顶，Esc 可收起。
 - 快捷面板可切换 Xbox 和直连、调整震动、打开操作日志及绑定游戏。其他输出模式请在「完整面板 → 其他」中选择。选中的方案是编辑对象，两个窗口的底栏中央显示状态和生效方案，悬停可查看完整信息。暂停对所有方案有效。
 - 单击「完整面板」打开独立编辑窗口，右下角的「快捷面板」可再次呼出小窗口。固定快捷面板可以同时查看两个窗口，方案、参数和主题会同步。右键托盘图标也能分别打开两个窗口。
-- 首次使用读取 Windows 应用配色。单击太阳或月亮切换深浅色，偏好保存在 %LOCALAPPDATA%\ControllerHelper\appearance.txt，独立于游戏方案。
+- 首次使用读取 Windows 应用配色。单击太阳或月亮切换深浅色，偏好保存在 %LOCALAPPDATA%\DualFusion\appearance.txt，独立于游戏方案。
 - 两个窗口的关闭按钮都会收至托盘。两个窗口的右下角「…」菜单可重新连接或退出程序，快捷面板还可打开设备诊断。
 
 ### 托盘图标
@@ -48,7 +48,7 @@
 ## 外观与支持
 
 外观页可跟随 Windows 明暗模式、选择系统主题色、桌面壁纸取色、软件背景图取色或自选颜色。图片不可读时使用系统主题色。点击色块打开取色器。字体、透明度、磨砂和暗色压暗强度独立于游戏方案保存。
-[项目主页](https://github.com/ExusiaiSkraCovenant/ControllerHelper) · [提交问题](https://github.com/ExusiaiSkraCovenant/ControllerHelper/issues/new)
+[项目主页](https://github.com/AkiR1n/DualFusion) · [提交问题](https://github.com/AkiR1n/DualFusion/issues/new)
 
 设备诊断页显示驱动与组件状态。在「关于」点「复制环境信息」，可将 Markdown 摘要粘贴到 GitHub Issue。摘要不含应用名、路径或操作记录。请另外说明复现步骤、预期结果和实际表现。
 
@@ -68,10 +68,10 @@ USB 和蓝牙完整报告支持两个触点。实心和空心标记分别对应�
 
 如缺失，可在「软件设置 → 设备诊断」安装官方 HidHide，按安装器提示重新连接手柄或重启。关闭 HidHide 配置器，再点「开启全局接管」。请先确认面板显示「全局接管」，再启动游戏。
 
-- 接管当前一只 DualSense / Edge 的游戏控制器 HID 接口，不接管音频端点、其他手柄、鼠标或键盘。全局接管只在虚拟手柄方案生效。接管偏好单独保存在 %LOCALAPPDATA%\ControllerHelper\takeover.enabled，导入或导出游戏配置不会改变它。
+- 接管当前一只 DualSense / Edge 的游戏控制器 HID 接口，不接管音频端点、其他手柄、鼠标或键盘。全局接管只在虚拟手柄方案生效。接管偏好单独保存在 %LOCALAPPDATA%\DualFusion\takeover.enabled，导入或导出游戏配置不会改变它。
 - 在虚拟输出可用后，HidHide 限制普通程序新打开实体手柄。已有连接不会被强制断开，已在 HidHide 允许名单中的程序仍可访问。先前已运行的游戏可能需要重新打开。
 - 直连和键盘方案会撤销本程序本次添加的隐藏规则。DS4、DSE 或 DS5 创建失败时尝试 XInput。两个面板底部显示实际输出。所有输出均失败或过滤未就绪时，实体手柄可能仍可见，请检查警告。
-- 暂停、正常退出或连接中断时撤销本次添加的规则。任务管理器中会多一个用于意外退出恢复的 ControllerHelper 进程。断电或两个进程同时停止时，下次运行会尝试恢复。请在卸载前正常退出。若手柄仍不可用，关闭 HidHide 配置器后重开本程序，或在 HidHide 中手动取消隐藏该手柄。
+- 暂停、正常退出或连接中断时撤销本次添加的规则。任务管理器中会多一个用于意外退出恢复的 DualFusion 进程。断电或两个进程同时停止时，下次运行会尝试恢复。请在卸载前正常退出。若手柄仍不可用，关闭 HidHide 配置器后重开本程序，或在 HidHide 中手动取消隐藏该手柄。
 - 要使用游戏原生触觉，选择直连即可。HidHide 独立安装，卸载本程序会保留驱动。
 
 ## 快速使用
@@ -101,7 +101,7 @@ USB 和蓝牙完整报告支持两个触点。实心和空心标记分别对应�
 - 体感与触控鼠标会移动 Windows 指针。若游戏不支持手柄与鼠标混用，建议将体感输出设为右摇杆。将手柄平放后点静置校准，重新连接后需重新校准。
 - 原生高级触觉及动态扳机由支持它们的游戏提供。XInput 只转发普通震动。音频面板调整 Windows 识别的 DualSense 扬声器音量及麦克风静音，默认保持原状，不修改默认音频设备。主动启用后会影响使用该端点的其他应用。正常退出尝试恢复，异常退出请检查 Windows 音量。
 - 请避免与 DSX、DS4Windows 或 Steam Input 同时映射同一个手柄。关闭全局接管后，仍可在诊断页尝试独占，失败时退回共享访问。
-- 本地配置和日志保存在 %LOCALAPPDATA%\ControllerHelper。profiles.json.bak 为上一次保存的副本。导入和导出包含所有游戏的完整路径。只导入可信的方案。
+- 本地配置和日志保存在 %LOCALAPPDATA%\DualFusion。profiles.json.bak 为上一次保存的副本。导入和导出包含所有游戏的完整路径。只导入可信的方案。
 
 
 ## 运行依赖
@@ -119,6 +119,6 @@ USB 和蓝牙完整报告支持两个触点。实心和空心标记分别对应�
 
 WinUI 3 源码在 winui/，构建直接引用 src/ 下的手柄引擎、配置、映射、设备和测试源码。
 
-ControllerHelper.exe --test 运行合成输入测试。--device 增加实体输入读取。--loopback 还会短暂创建虚拟手柄并验证 XInput，运行前请让手柄静置并避免游戏正在使用它。结果保存到程序旁的 test-results.txt。--smoke 使用隔离的模拟输入测试托盘、双窗口、页面、配置同步和进程筛选，输出示例 PNG 与 smoke-results.txt。测试模式不加载用户方案。
+DualFusion.exe --test 运行合成输入测试。--device 增加实体输入读取。--loopback 还会短暂创建虚拟手柄并验证 XInput，运行前请让手柄静置并避免游戏正在使用它。结果保存到程序旁的 test-results.txt。--smoke 使用隔离的模拟输入测试托盘、双窗口、页面、配置同步和进程筛选，输出示例 PNG 与 smoke-results.txt。测试模式不加载用户方案。
 
 第三方版权说明见 THIRD-PARTY.txt。

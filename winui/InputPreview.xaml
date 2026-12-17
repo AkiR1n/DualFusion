@@ -1,5 +1,5 @@
-<UserControl x:Class="ControllerHelper.InputPreview"
- xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:ControllerHelper">
+<UserControl x:Class="DualFusion.InputPreview"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:DualFusion">
  <Grid Background="Transparent">
   <local:ThemeSurface x:Name="Surface" Visibility="Collapsed" IsHitTestVisible="False"/>
   <Border x:Name="Card" CornerRadius="6" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" Padding="10,8,10,8">

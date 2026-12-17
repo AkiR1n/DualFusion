@@ -3,7 +3,7 @@ using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.UI;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal enum GlassLevel
 {

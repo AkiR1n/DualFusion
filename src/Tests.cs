@@ -5,7 +5,7 @@ using System.Threading;
 using System.Diagnostics;
 using System.Collections.Generic;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 static class Tests
 {
@@ -562,10 +562,10 @@ static class Tests
                 var ocHealth=Overclock.Inspect();
                 Check(ocHealth.Summary.Length>0,"Overclock.Inspect succeeds");
             }
-            // ModeCandidateController (1.0s hover / 0.2s leave with monotonic fill progress), PassiveRateMeter, and ProfileDraftSession
+            // ModeCandidateController (520ms hover / 150ms leave with monotonic fill progress), PassiveRateMeter, and ProfileDraftSession
             {
                 var mc = new ModeCandidateController();
-                // 21 rapid scroll steps: timer resets on every step and commits at 1000ms after last step while hovered
+                // 21 rapid scroll steps: timer resets on every step and commits at HoverDelayMs after last step while hovered
                 OutputMode[] seq = [OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4, OutputMode.XInput];
                 long t = 1000;
                 for (int i = 0; i < 21; i++)
@@ -574,25 +574,26 @@ static class Tests
                     mc.StartOrStep("<default>", OutputMode.XInput, seq[i % seq.Length], t, ModeCandidateController.HoverDelayMs, fromTray: false, direction: +1);
                 }
                 Check(mc.Active && mc.TargetMode == OutputMode.Direct, "21-step rapid scroll targets final step");
-                Check(!mc.TryConsumeDue(t + 999, out _, out _, out _), "hovered candidate does not commit at 999ms");
-                Check(mc.TryConsumeDue(t + 1000, out var dueMode, out var dueKey, out _) && dueMode == OutputMode.Direct && dueKey == "<default>", "hovered candidate commits once at 1000ms");
-                Check(!mc.Active && !mc.TryConsumeDue(t + 1500, out _, out _, out _), "candidate is strictly one-shot");
+                Check(!mc.TryConsumeDue(t + ModeCandidateController.HoverDelayMs - 1, out _, out _, out _), "hovered candidate does not commit early");
+                Check(mc.TryConsumeDue(t + ModeCandidateController.HoverDelayMs, out var dueMode, out var dueKey, out _) && dueMode == OutputMode.Direct && dueKey == "<default>", "hovered candidate commits once at HoverDelayMs");
+                Check(!mc.Active && !mc.TryConsumeDue(t + ModeCandidateController.HoverDelayMs + 500, out _, out _, out _), "candidate is strictly one-shot");
 
-                // Leaving orb at 350ms shortens deadline to +200ms (550ms) and keeps FillProgress monotonic
+                // Leaving orb mid-way shortens deadline to +LeaveDelayMs and keeps FillProgress monotonic
                 mc.StartOrStep("<default>", OutputMode.Direct, OutputMode.Keyboard, 4000, ModeCandidateController.HoverDelayMs, fromTray: false, direction: +1);
-                double pBefore = mc.FillProgress(4350);
-                Check(Math.Abs(pBefore - 0.35) < 0.02, $"fill progress at 350ms is ~0.35 ({pBefore:0.00})");
-                Check(mc.OnPointerLeft(4350), "leaving orb accelerates remaining commit to 200ms");
-                double pAfter = mc.FillProgress(4350);
-                double pMid = mc.FillProgress(4450);
+                long leaveAt = 4000 + 200;
+                double pBefore = mc.FillProgress(leaveAt);
+                Check(pBefore > 0.30 && pBefore < 0.45, $"fill progress at +200ms is ~0.38 ({pBefore:0.00})");
+                Check(mc.OnPointerLeft(leaveAt), "leaving orb accelerates remaining commit to LeaveDelayMs");
+                double pAfter = mc.FillProgress(leaveAt);
+                double pMid = mc.FillProgress(leaveAt + ModeCandidateController.LeaveDelayMs / 2);
                 Check(Math.Abs(pAfter - pBefore) < 0.001 && pMid > pBefore && pMid < 1.0, "leave acceleration is monotonic with no jump");
-                Check(!mc.TryConsumeDue(4549, out _, out _, out _), "leave debounce waits full 200ms");
-                Check(mc.TryConsumeDue(4550, out var leftMode, out _, out _) && leftMode == OutputMode.Keyboard, "leave commits at +200ms");
+                Check(!mc.TryConsumeDue(leaveAt + ModeCandidateController.LeaveDelayMs - 1, out _, out _, out _), "leave debounce waits full LeaveDelayMs");
+                Check(mc.TryConsumeDue(leaveAt + ModeCandidateController.LeaveDelayMs, out var leftMode, out _, out _) && leftMode == OutputMode.Keyboard, "leave commits at +LeaveDelayMs");
 
-                // Anti-jitter: re-entering orb within 200ms cancels premature leave commit
+                // Anti-jitter: re-entering orb within LeaveDelayMs cancels premature leave commit
                 mc.StartOrStep("<default>", OutputMode.Direct, OutputMode.DS4, 4800, ModeCandidateController.HoverDelayMs, fromTray: false, direction: -1);
-                mc.OnPointerLeft(4900);
-                Check(mc.OnPointerEntered(4980) && !mc.TryConsumeDue(5120, out _, out _, out _), "re-entering orb cancels 200ms leave debounce");
+                mc.OnPointerLeft(4860);
+                Check(mc.OnPointerEntered(4920) && !mc.TryConsumeDue(5020, out _, out _, out _), "re-entering orb cancels leave debounce");
                 mc.Cancel();
 
                 // Scroll back to origin cancels cleanly

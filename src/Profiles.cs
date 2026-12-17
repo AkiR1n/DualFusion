@@ -5,7 +5,7 @@ using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Encodings.Web;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 enum OutputMode { Direct, XInput, DS4, DS5, DSE, Keyboard }
 enum GuideMethod { Auto=0, Native=1, GameBar=2, Disabled=3 }
@@ -252,7 +252,7 @@ sealed record Profile
 }
 sealed class Settings
 {
-    public static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ControllerHelper");
+    public static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DualFusion");
     public static readonly string FileName = Path.Combine(Folder,"profiles.json");
     public static readonly JsonSerializerOptions Format = new() { WriteIndented=true, IgnoreReadOnlyProperties=true, Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     public bool KeepRunning { get; set; }

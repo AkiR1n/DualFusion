@@ -8,7 +8,7 @@ using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal sealed record OverclockHealth(
     bool DriverFileExists,
@@ -353,7 +353,7 @@ internal static class Overclock
             if (modified.Count == 0)
                 throw new InvalidOperationException("未找到通过 USB 连接的标准 DualSense 手柄。请使用 USB 线连接后再试。");
 
-            // Release ControllerHelper HID handle cleanly before PnP restart
+            // Release DualFusion HID handle cleanly before PnP restart
             beforeRestart?.Invoke();
             Thread.Sleep(200);
 
@@ -515,7 +515,7 @@ internal static class Overclock
         if (needCopy)
         {
             if (!File.Exists(BundledDriverPath))
-                throw new FileNotFoundException("缺少内置 HVCI 兼容驱动 drivers\\hidusbf.sys，请重新安装 ControllerHelper。");
+                throw new FileNotFoundException("缺少内置 HVCI 兼容驱动 drivers\\hidusbf.sys，请重新安装 DualFusion。");
 
             string bundledHash = Sha256Of(BundledDriverPath);
             if (!string.Equals(bundledHash, NoPatchSha256, StringComparison.OrdinalIgnoreCase))

@@ -12,7 +12,7 @@ using Microsoft.UI.Xaml.Media;
 using Windows.System;
 using Windows.UI;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Primary Tray-First Win11 Fluent 2 Flyout (392 DIP, bottom-right anchored across all modes):
 // Frameless high-transparency acrylic surface with living Dual-Orb, progressive directional fill
@@ -140,6 +140,7 @@ internal sealed class QuickFlyout : UserControl
     GlassLevel glassLevel = GlassLevel.High;
     Color accentColor = ProtocolTheme.DS5Light;
     OutputMode lastVirtualMode = OutputMode.XInput;
+    OutputMode lastPreviewedMode = OutputMode.Direct;
     long lastRumbleShakeTick;
     long nextAudioCheckTick;
     long nextOcCheckTick;
@@ -301,7 +302,7 @@ internal sealed class QuickFlyout : UserControl
         // ---- Hero Living Dual-Orb + Auto-Reveal Labeled Vertical Protocol Rail ----
         Orb = new DualCircleOrb(OrbSize.Hero);
         Orb.InputTooltip = "点击打开驱动与 1000Hz 设置";
-        Orb.OutputTooltip = "滚轮切换输出模式（停留 1 秒 / 移开 0.2 秒生效）· 单击快捷切换直连";
+        Orb.OutputTooltip = "滚轮切模式 · 单击快捷切换直连";
         Orb.OutputClicked += OnOutputOrbClicked;
         Orb.InputClicked += OnInputOrbClicked;
         Orb.ModeScrolled += OnOrbModeScrolled;
@@ -1236,9 +1237,14 @@ internal sealed class QuickFlyout : UserControl
 
     internal void PreviewOrbTransition(OutputMode nextMode, int dir)
     {
+        OutputMode prevMode = app.ModeCandidate.Active ? lastPreviewedMode : CommittedMode;
+        if (prevMode == nextMode) prevMode = app.ModeCandidate.OriginMode;
+        lastPreviewedMode = nextMode;
         lastVisualKey = default;
+        lastTelemetryKey = default;
         UpdateRailVisibility();
-        RefreshCandidateVisuals();
+        Orb.TriggerModeSweep(prevMode, nextMode, dir);
+        if (!App.Testing && !fillTimer.IsRunning) fillTimer.Start();
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
     }
 
@@ -1253,12 +1259,8 @@ internal sealed class QuickFlyout : UserControl
         if (app.ModeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
         {
             fillTimer.Stop();
-            Orb.ClearPendingFill();
             app.CommitModeCandidateFromUi(targetMode, profileKey);
-            return;
         }
-        double prog = app.ModeCandidate.FillProgress(now);
-        Orb.SetPendingFill(app.ModeCandidate.OriginMode, app.ModeCandidate.TargetMode, app.ModeCandidate.Direction, prog);
     }
 
     internal void RefreshCandidateVisuals(double? progressOverrideForTesting = null)
@@ -1266,15 +1268,15 @@ internal sealed class QuickFlyout : UserControl
         var cand = app.ModeCandidate;
         if (cand.Active && !cand.FromTray && !app.Paused)
         {
-            double prog = progressOverrideForTesting ?? cand.FillProgress(Environment.TickCount64);
-            Orb.SetPendingFill(cand.OriginMode, cand.TargetMode, cand.Direction, prog);
+            if (progressOverrideForTesting.HasValue)
+                Orb.SetPendingFill(cand.OriginMode, cand.TargetMode, cand.Direction, progressOverrideForTesting.Value);
             if (!App.Testing && !fillTimer.IsRunning) fillTimer.Start();
             UpdateRailVisibility();
         }
         else
         {
             if (fillTimer.IsRunning) fillTimer.Stop();
-            Orb.ClearPendingFill();
+            lastPreviewedMode = CommittedMode;
             UpdateRailVisibility();
         }
     }
@@ -1282,8 +1284,14 @@ internal sealed class QuickFlyout : UserControl
     internal void OnCandidateCanceled()
     {
         fillTimer.Stop();
-        Orb.ClearPendingFill();
+        OutputMode prev = lastPreviewedMode;
+        lastPreviewedMode = CommittedMode;
+        if (prev != CommittedMode)
+            Orb.TriggerModeSweep(prev, CommittedMode, -1);
+        else
+            Orb.ClearPendingFill();
         lastVisualKey = default;
+        lastTelemetryKey = default;
         UpdateRailVisibility();
         Sync();
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);

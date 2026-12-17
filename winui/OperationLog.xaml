@@ -1,4 +1,4 @@
-<UserControl x:Class="ControllerHelper.OperationLog"
+<UserControl x:Class="DualFusion.OperationLog"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
  <Grid ColumnSpacing="5" RowSpacing="5">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>

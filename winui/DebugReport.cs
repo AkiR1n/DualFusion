@@ -12,7 +12,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 // Created on the UI thread. No window, mutable profile or engine reference leaves it.
 internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,int EditingIndex,
@@ -41,7 +41,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
         var pad=raw==null?Link:$"{Status.Model} / {Link} / {(raw.Value.Full?"完整报告":"基础报告")} / {Status.Rate} Hz";
         string Driver(int i)=>Components.Names[i].Name+" "+components[i];
         return string.Join("\n",new[]{
-            $"### ControllerHelper {Version}",
+            $"### DualFusion {Version}",
             $"- 系统　{WindowsBuild()} / {RuntimeInformation.OSArchitecture} / {CultureInfo.CurrentUICulture.Name} / 缩放 {Scale:P0}",
             $"- 运行环境　.NET {Environment.Version} / WinUI {components[8]} / {(VirtualSense.Elevated?"管理员":"标准权限")}",
             $"- 手柄　{pad}",
@@ -105,7 +105,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
     }
     internal string Export(string folder,string? source,bool original){
         var stamp=DateTimeOffset.Now;
-        string name=$"ControllerHelper-{Version}-{stamp:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
+        string name=$"DualFusion-{Version}-{stamp:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
         string file=Path.Combine(folder,name+".zip"),temp=file+".partial";
         using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
             try{

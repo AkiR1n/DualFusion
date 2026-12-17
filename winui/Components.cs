@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 using System.IO;
 using System.Diagnostics;
 using System.Linq;
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal static class Components
 {

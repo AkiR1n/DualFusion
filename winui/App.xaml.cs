@@ -12,7 +12,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Media;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal static class Program
 {
@@ -127,7 +127,7 @@ public partial class App : Application
         if (name.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("StartMenuExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("ControllerHelper.exe", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("DualFusion.exe", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("DualFusion.exe", StringComparison.OrdinalIgnoreCase)) return;
         Recent = path;
     }
@@ -237,12 +237,12 @@ public partial class App : Application
         {
             if (mode == "--install-sony")
             {
-                if (!VirtualSense.Elevated) { Shell.MessageBox(0, "安装驱动需要管理员权限。", "ControllerHelper", 48); Exit(); return; }
+                if (!VirtualSense.Elevated) { Shell.MessageBox(0, "安装驱动需要管理员权限。", "DualFusion", 48); Exit(); return; }
                 if (Shell.MessageBox(0, "安装 HIDMaestro 2.4.2 的虚拟手柄驱动和本机受信任签名证书？此操作会更改 Windows 驱动和证书存储，仅虚拟 DS5 需要。", "确认安装驱动", 0x134) == 6)
                 {
                     using var ctx = new HIDMaestro.HMContext();
                     ctx.InstallDriver();
-                    Shell.MessageBox(0, "驱动已安装。使用虚拟 DS5 时，请在软件设置 → 通用中申请管理员权限。", "ControllerHelper", 64);
+                    Shell.MessageBox(0, "驱动已安装。使用虚拟 DS5 时，请在软件设置 → 通用中申请管理员权限。", "DualFusion", 64);
                 }
                 Exit(); return;
             }
@@ -255,10 +255,10 @@ public partial class App : Application
                 if (restart) AwaitPrevious(command);
                 LoadGeneral();
                 trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
-                mutex = new Mutex(true, @"Local\ControllerHelper.Desktop", out bool owner);
+                mutex = new Mutex(true, @"Local\DualFusion.Desktop", out bool owner);
                 if (!owner)
                 {
-                    if (!trayLaunch) Shell.MessageBox(0, "已有 ControllerHelper 在运行，请先从托盘退出旧版。", "ControllerHelper", 64);
+                    if (!trayLaunch) Shell.MessageBox(0, "已有 DualFusion 在运行，请先从托盘退出旧版。", "DualFusion", 64);
                     Environment.ExitCode = 32; Exit(); return;
                 }
                 Paused = (trayLaunch || restart) && command.Contains("--paused");
@@ -350,7 +350,7 @@ public partial class App : Application
                 RegisterShortcuts();
                 await Smoke(); Quit(); return;
             }
-            Log.Write("ControllerHelper " + DebugReport.Version + " 启动，管理员=" + VirtualSense.Elevated);
+            Log.Write("DualFusion " + DebugReport.Version + " 启动，管理员=" + VirtualSense.Elevated);
             shell = new(Handle(quickWindow), id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)));
             shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
             shell.SetTrayScrollEnabled(General.TrayScroll);
@@ -379,12 +379,12 @@ public partial class App : Application
                     ShowQuick();
                 }
             Tick();
-            updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ControllerHelper.Update." + Environment.ProcessId);
+            updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId);
         }
         catch (Exception ex)
         {
             Report(ex);
-            if (!Testing && !trayLaunch) Shell.MessageBox(0, ex.Message, "ControllerHelper", 16);
+            if (!Testing && !trayLaunch) Shell.MessageBox(0, ex.Message, "DualFusion", 16);
             Quit(); Environment.ExitCode = 1;
         }
     }
@@ -483,7 +483,7 @@ public partial class App : Application
             return !name.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) &&
                    !name.Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase) &&
                    !name.Equals("StartMenuExperienceHost.exe", StringComparison.OrdinalIgnoreCase) &&
-                   !name.Equals("ControllerHelper.exe", StringComparison.OrdinalIgnoreCase);
+                   !name.Equals("DualFusion.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         if (anchorHwnd != 0)
@@ -718,7 +718,7 @@ public partial class App : Application
         quickView?.Dispose();
         companion?.Dispose();
         companionWindow?.Close(); quickWindow?.Close();
-        if (!Testing && mutex != null) Log.Write("ControllerHelper 退出");
+        if (!Testing && mutex != null) Log.Write("DualFusion 退出");
         mutex?.Dispose(); Exit();
     }
 
@@ -1156,7 +1156,7 @@ public partial class App : Application
             }
             if (dirty) Save();
             if (dirty) { Log.Write("未能保存配置，取消更新"); return; }
-            if (Paused && EventWaitHandle.TryOpenExisting(@"Local\ControllerHelper.Paused." + Environment.ProcessId, out var ack))
+            if (Paused && EventWaitHandle.TryOpenExisting(@"Local\DualFusion.Paused." + Environment.ProcessId, out var ack))
                 using (ack) ack.Set();
             Quit();
             return;

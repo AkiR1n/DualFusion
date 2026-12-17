@@ -8,7 +8,7 @@ using Nefarius.ViGEm.Client;
 using Nefarius.ViGEm.Client.Targets;
 using HIDMaestro;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 static class SonyReport
 {

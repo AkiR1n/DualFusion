@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 
-namespace ControllerHelper;
+namespace DualFusion;
 
 internal enum CompanionRoute
 {
