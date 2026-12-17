@@ -22,7 +22,8 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         b=b[(b[0]==0x31?2:1)..];
         byte f=b[full?7:4], s=b[full?8:5], t=b[full?9:6];
         int bits=(f>>4) | ((f&15) switch {0=>16,1=>144,2=>128,3=>160,4=>32,5=>96,6=>64,7=>80,_=>0});
-        bits |= ((s&0x30)<<4) | ((s&3)<<10) | ((s&0xc0)<<6) | ((t&7)<<16) | ((t&0xf0)<<15);
+        // On BT simple report 0x01 (!full), byte t bits 2..7 are a 6-bit rolling packet counter — never read them as Mute/Edge buttons!
+        bits |= ((s&0x30)<<4) | ((s&3)<<10) | ((s&0xc0)<<6) | (full ? (((t&7)<<16) | ((t&0xf0)<<15)) : ((t&3)<<16));
         byte l=b[full?4:7],r=b[full?5:8];
         if(l>0) bits|=1<<14;
         if(r>0) bits|=1<<15;

@@ -87,7 +87,7 @@ public partial class App
         // ---- Scheme B: Polar Radial Wheel Overlay (Right Stick Mode, Left Stick Intensity, △/□/×/R1/○) ----
         radial!.Open("DualSense", OutputMode.XInput, "艾尔登法环", false, false, true, 80, fromGamepad: true, epoch: 10);
         await Task.Delay(180);
-        Check(radial.IsOpen && !radial.StickArmed, "radial overlay open (DS5 4-mode, waiting right-stick neutral)");
+        Check(radial.IsOpen && radial.VisualRoot.IsLoaded && !radial.StickArmed, "radial overlay cold-start loads XAML and opens (DS5 4-mode)");
         // Tilted right stick before 60ms neutral must NOT select or close
         radial.FeedGamepad(Demo.Raw!.Value with { RX = 245, RY = 128 }, 1000);
         Check(radial.IsOpen && !radial.StickArmed && radial.PreviewMode == OutputMode.XInput, "radial ignores tilted right stick before neutral");
@@ -123,7 +123,8 @@ public partial class App
         Check(!radial.IsOpen, "radial overlay close (DSE)");
 
         NotifyHud("测试 HUD 胶囊", "DualSense Edge · Xbox 360", modeOverride: OutputMode.XInput);
-        Check(hud is { IsVisible: true }, "overlay hud shown (bottom-center)");
+        await Task.Delay(160);
+        Check(hud is { IsVisible: true } && hud.VisualRoot.IsLoaded, "overlay hud cold-start loads XAML and shows (bottom-center)");
         hud?.Hide();
         Check(hud is { IsVisible: false }, "overlay hud hidden");
 

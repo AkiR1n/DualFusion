@@ -1,5 +1,28 @@
 # 更新日志 · Changelog
 
+## 0.1.1
+
+重点修复全新机器/标准权限首次冷启动叠加层呼出失效、蓝牙直连与无线抖动问题，以及手柄麦克风开关延迟。
+
+### 修复与优化
+- **修复全新安装 / 冷启动首次用手柄呼出轮盘与底部提示胶囊失效**：将 `RadialOverlay`（手柄模式）与 `OverlayHud` 从原生 `ShowWindow` 改为 WinUI 3 原生无焦点 `AppWindow.Show(false)` + 顶层无激活置顶，确保未曾点开托盘菜单时首次冷启动即刻挂载 XAML 与亚克力材质，同时不抢游戏焦点。
+- **直连模式标准权限 / UIPI 只读共享兜底**：新增 `PassiveHidReader`（纯 `GENERIC_READ` + `FILE_SHARE_READ|WRITE`，不发特征报告、不干扰原生游戏），当全新安装默认标准权限运行且 `WM_INPUT` 被管理员前台窗口（UIPI）拦截静默时自动接管监听组合键与状态；同时补齐 `Raw Input` 设备过滤诊断日志。
+- **手柄麦克风开关与指示灯提速 180×～1500×**：
+  - 绕过 NAudio `MMDevice.FriendlyName` 每次枚举全量 COM 属性存储的高耗时（多虚拟声卡环境下单次达 6 秒以上），改为直读 `HKLM\MMDevices` 属性键并按端点 ID 缓存，`AudioGuard.Inspect()` 从 ~6.7s 降至 **~37ms**。
+  - 新增单跳 `AudioGuard.ToggleMicMuteFast()` 与零枚举直写 `Reports.TryWriteMicLed()`，实体静音键与 UI 开关端到端延迟降至 **4–11ms**（指示灯同步 ~1ms）。
+- **蓝牙 DualSense 全链路完善**：
+  - 修复蓝牙简化报告 `0x01` 下 `Frame.Parse` 将 6-bit 滚动计数器误读为静音键与 Edge 背键（250Hz 乱触发）的 Bug。
+  - 蓝牙模式下自动跳过 USB 音频/麦克风检测与无意义报错，抑制无线微抖动导致的 Xbox 模式误松键，限制蓝牙反馈发送节奏至 60Hz，延长 HidHide 节点重载后的蓝牙重连等待窗口，并修正直连日志/报告中的 USB/蓝牙连接方式显示。
+- **界面提示收敛**：主界面中间提示条收敛至底栏左侧小徽章 + 点击浮层（零窗口高度抖动），去除双圆悬浮提示气泡并精简按钮提示文案；优化 HidHide 接管句柄释放时序，避免重置 HID 节点时出现瞬时拒绝访问。
+
+### English
+Bug-fix and responsiveness release **DualFusion 0.1.1**:
+- **Fixed cold-start Radial Overlay & HUD rendering**: switched gamepad-invoked `RadialOverlay` and `OverlayHud` from raw Win32 `ShowWindow` to WinUI 3's non-activating `AppWindow.Show(false)`, ensuring the XAML Island & acrylic backdrop initialize immediately on fresh installs before ever clicking the tray button.
+- **Direct-mode UIPI / standard-user fallback**: added a passive read-only `PassiveHidReader` (`GENERIC_READ`, `FILE_SHARE_READ|WRITE`, zero feature writes) that automatically engages when `WM_INPUT` goes silent (e.g., standard-user DualFusion behind an elevated game/app under Windows UIPI), plus rate-limited Raw Input rejection diagnostics.
+- **180×–1500× faster DualSense mic mute & orange LED**: bypassed NAudio's slow COM `IPropertyStore` `FriendlyName` reads via cached `HKLM\MMDevices` lookup (`Inspect` 6.7s → ~37ms), added single-hop `ToggleMicMuteFast()` and zero-enumeration USB HID LED writes (4–11ms end-to-end).
+- **Bluetooth DualSense hardening**: fixed BT simple `0x01` 6-bit rolling counter leaking into Mute/Edge bits, suppressed false USB audio warnings/polling on BT, prevented wireless micro-jitter from zeroing held Xbox buttons, paced BT feedback to 60Hz, extended BT HidHide cycle re-acquire window, and fixed Direct-mode link reporting.
+- **Quieter flyout & HidHide polish**: moved inline notices into a zero-shift footer badge + flyout, removed dual-orb hover tooltips, and released the HidHide control handle before HID devnode cycling.
+
 ## 0.1.0
 
 **DualFusion** 独立首个正式版本发布。

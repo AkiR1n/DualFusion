@@ -219,10 +219,12 @@ sealed class Engine : IDisposable
     public bool RadialOpen => radialOpen;
     public long ActiveRadialEpoch => Interlocked.Read(ref activeRadialEpoch);
     public void NotifyManualMicToggle() => Interlocked.Increment(ref manualMicGen);
-    public void SetMicLed(bool muted)
+    public void SetMicLed(bool muted, bool alreadyWritten = false, bool force = false)
     {
-        Volatile.Write(ref desiredMicLed, muted ? 1 : 0);
-        Interlocked.Increment(ref micLedGen);
+        int next = muted ? 1 : 0;
+        int prev = Interlocked.Exchange(ref desiredMicLed, next);
+        if (!alreadyWritten && (force || prev != next))
+            Interlocked.Increment(ref micLedGen);
     }
 
     long suspendUntil;
@@ -409,6 +411,7 @@ sealed class Engine : IDisposable
         // Single process-wide Raw Input receiver owned by the engine thread.
         // Shared cleanly between Direct/Paused passive combo + telemetry sampling and Xbox Game Bar fallback.
         using var rawReceiver = new GameBarInput();
+        using var passiveHid = new PassiveHidReader();
         var passiveBatch = new List<GameBarInput.RawFrame>(32);
         var rateMeter = new PassiveRateMeter();
         string lastSelectedPath = "";
@@ -419,6 +422,7 @@ sealed class Engine : IDisposable
                 if (waitMs > 0)
                 {
                     rawReceiver.Stop();
+                    passiveHid.Stop();
                     if (stop.WaitOne((int)Math.Min(waitMs, 200))) break;
                     continue;
                 }
@@ -433,8 +437,9 @@ sealed class Engine : IDisposable
                     int lastSpeaker = initial.Speaker;
                     bool lastMuteMic = initial.MuteMic;
                     string directWarning="";
+                    var probe=Reports.ProbePhysical(lastSelectedPath);
                     void ApplyDirectAudio(Profile prof){
-                        if(prof.Speaker<0 && !prof.MuteMic){
+                        if(probe.Bluetooth || (prof.Speaker<0 && !prof.MuteMic)){
                             directAudio.Dispose();
                             directWarning="";
                             return;
@@ -442,7 +447,6 @@ sealed class Engine : IDisposable
                         try{directAudio.Apply(prof);directWarning="";}
                         catch(Exception e){directWarning="音频："+e.Message;Log.Write(e.Message);}
                     }
-                    var probe=Reports.ProbePhysical(lastSelectedPath);
                     if (probe.Path != lastSelectedPath)
                     {
                         lastSelectedPath = probe.Path;
@@ -451,8 +455,8 @@ sealed class Engine : IDisposable
                     long devGen = Interlocked.Read(ref deviceGenCounter);
                     if(probe.Connected){
                         ApplyDirectAudio(initial);
-                        if(Volatile.Read(ref desiredMicLed) is int initLed and >=0)
-                            Reports.TryWriteMicLed(probe.Path, initLed==1);
+                        if(!probe.Bluetooth && Volatile.Read(ref desiredMicLed) is int initLed and >=0)
+                            Reports.TryWriteMicLed(probe.Path, initLed==1, probe.Bluetooth);
                     }
 
                     rateMeter.Reset();
@@ -462,10 +466,12 @@ sealed class Engine : IDisposable
                     long nextRetryAt = 0;
                     bool passiveUnavailable = false;
                     bool loggedRegisterFail = false;
+                    bool loggedFallback = false;
+                    long lastRawFrameTick = Environment.TickCount64;
 
                     bool WantRadial() => RadialMode != RadialTrigger.Disabled || radialOpen || radialOpening;
                     bool WantTelemetry() => !IsPaused && TelemetryRequested && probe.Connected;
-                    bool WantMuteButton() => !IsPaused && probe.Connected;
+                    bool WantMuteButton() => !IsPaused && probe.Connected && !probe.Bluetooth;
 
                     void SyncReceiver(long nowTick)
                     {
@@ -480,6 +486,7 @@ sealed class Engine : IDisposable
                                 nextRetryAt = 0;
                                 passiveUnavailable = false;
                                 loggedRegisterFail = false;
+                                lastRawFrameTick = nowTick;
                             }
                             else
                             {
@@ -494,9 +501,10 @@ sealed class Engine : IDisposable
                                 }
                             }
                         }
-                        else if (!need && rawReceiver.IsActive)
+                        else if (!need && (rawReceiver.IsActive || passiveHid.IsActive))
                         {
                             rawReceiver.Stop();
+                            passiveHid.Stop();
                             rateMeter.Reset();
                             passiveBat = -1;
                             passiveChg = false;
@@ -505,6 +513,44 @@ sealed class Engine : IDisposable
                             retryStep = 0;
                             nextRetryAt = 0;
                         }
+                    }
+
+                    void ConsumePassiveBatch(bool wantRadial, bool wantTelem, bool wantMute, Stopwatch mono)
+                    {
+                        long frameWall = Environment.TickCount64;
+                        long frameMono = mono.ElapsedMilliseconds;
+                        int matchedCount = 0;
+                        for (int i = 0; i < passiveBatch.Count; i++)
+                        {
+                            var item = passiveBatch[i];
+                            bool radialSup = false;
+                            if (wantRadial)
+                                HandleRadialFrame(item.Frame, frameWall, out radialSup, out _, out _, out _);
+                            if (wantMute && muteTap.Update(item.Frame, RadialMode, !radialSup && !radialOpen && !radialOpening, frameWall))
+                                PhysicalMicTapRequested?.Invoke();
+                            if (wantTelem && probe.Path.Length > 0 &&
+                                item.DevicePath.Equals(probe.Path, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matchedCount++;
+                                if (item.Frame.Full)
+                                {
+                                    passiveBat = item.Frame.Battery;
+                                    passiveChg = item.Frame.Charging;
+                                    passiveFull = true;
+                                }
+                                else
+                                {
+                                    // Brief BT report has no battery bytes: never inherit stale full battery.
+                                    passiveBat = -1;
+                                    passiveChg = false;
+                                    passiveFull = false;
+                                }
+                            }
+                        }
+                        if (matchedCount > 0)
+                            rateMeter.Record(matchedCount, frameMono);
+                        else if (wantTelem)
+                            rateMeter.Tick(frameMono);
                     }
 
                     long startTick = Environment.TickCount64;
@@ -521,13 +567,13 @@ sealed class Engine : IDisposable
                         Released = true,
                         ProbedConnected = probe.Connected,
                         ProbedBluetooth = probe.Bluetooth,
-                        PassiveRadialReady = WantRadial() && rawReceiver.IsActive,
+                        PassiveRadialReady = WantRadial() && (rawReceiver.IsActive || passiveHid.IsActive),
                         PassiveBattery = passiveFull && rateMeter.Fresh ? passiveBat : -1,
                         PassiveCharging = passiveFull && rateMeter.Fresh && passiveChg,
                         PassiveFull = passiveFull && rateMeter.Fresh,
                         PassiveFresh = rateMeter.Fresh,
-                        PassiveMeasuring = probe.Connected && rawReceiver.IsActive && rateMeter.Measuring,
-                        PassiveUnavailable = probe.Connected && passiveUnavailable,
+                        PassiveMeasuring = probe.Connected && (rawReceiver.IsActive || passiveHid.IsActive) && rateMeter.Measuring,
+                        PassiveUnavailable = probe.Connected && passiveUnavailable && !passiveHid.IsActive,
                         DeviceGeneration = devGen,
                         DevicePath = probe.Path
                     };
@@ -553,8 +599,8 @@ sealed class Engine : IDisposable
                         if (curLedGen != seenLedGen)
                         {
                             seenLedGen = curLedGen;
-                            if (probe.Connected && Volatile.Read(ref desiredMicLed) is int ledVal and >= 0)
-                                Reports.TryWriteMicLed(probe.Path, ledVal == 1);
+                            if (probe.Connected && !probe.Bluetooth && Volatile.Read(ref desiredMicLed) is int ledVal and >= 0)
+                                Reports.TryWriteMicLed(probe.Path, ledVal == 1, probe.Bluetooth);
                         }
                         if (!ReferenceEquals(desired, currentProfile))
                         {
@@ -571,56 +617,47 @@ sealed class Engine : IDisposable
                         SyncReceiver(tick);
 
                         bool deviceChanged = false;
+                        bool wantRadial = WantRadial();
+                        bool wantTelem = WantTelemetry();
+                        bool wantMute = WantMuteButton();
+                        bool needPassive = wantRadial || wantTelem || wantMute;
+
+                        int rawCount = 0;
                         if (rawReceiver.IsActive)
+                            rawCount = rawReceiver.DrainFrames(passiveHid.IsActive ? 0 : 18, passiveBatch, out deviceChanged);
+
+                        if (rawCount > 0)
                         {
-                            bool wantRadial = WantRadial();
-                            bool wantTelem = WantTelemetry();
-                            bool wantMute = WantMuteButton();
-                            if (rawReceiver.DrainFrames(20, passiveBatch, out deviceChanged) > 0)
+                            lastRawFrameTick = Environment.TickCount64;
+                            if (passiveHid.IsActive)
+                                passiveHid.Stop();
+                            ConsumePassiveBatch(wantRadial, wantTelem, wantMute, monoClock);
+                        }
+                        else if (needPassive && probe.Connected && (!rawReceiver.IsActive || tick - lastRawFrameTick >= 550))
+                        {
+                            if (passiveHid.TryEnsure(probe.Path, probe.Bluetooth, tick))
                             {
-                                long frameWall = Environment.TickCount64;
-                                long frameMono = monoClock.ElapsedMilliseconds;
-                                int matchedCount = 0;
-                                for (int i = 0; i < passiveBatch.Count; i++)
+                                if (!loggedFallback)
                                 {
-                                    var item = passiveBatch[i];
-                                    bool radialSup = false;
-                                    if (wantRadial)
-                                        HandleRadialFrame(item.Frame, frameWall, out radialSup, out _, out _, out _);
-                                    if (wantMute && muteTap.Update(item.Frame, RadialMode, !radialSup && !radialOpen && !radialOpening, frameWall))
-                                        PhysicalMicTapRequested?.Invoke();
-                                    if (wantTelem && probe.Path.Length > 0 &&
-                                        item.DevicePath.Equals(probe.Path, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        matchedCount++;
-                                        if (item.Frame.Full)
-                                        {
-                                            passiveBat = item.Frame.Battery;
-                                            passiveChg = item.Frame.Charging;
-                                            passiveFull = true;
-                                        }
-                                        else
-                                        {
-                                            // Brief BT report has no battery bytes: never inherit stale full battery.
-                                            passiveBat = -1;
-                                            passiveChg = false;
-                                            passiveFull = false;
-                                        }
-                                    }
+                                    loggedFallback = true;
+                                    Log.Write("直连模式启用只读共享监听兜底（Raw Input 静默或受 UIPI 拦截）");
                                 }
-                                if (matchedCount > 0)
-                                    rateMeter.Record(matchedCount, frameMono);
+                                if (passiveHid.DrainFrames(12, passiveBatch) > 0)
+                                    ConsumePassiveBatch(wantRadial, wantTelem, wantMute, monoClock);
                                 else if (wantTelem)
-                                    rateMeter.Tick(frameMono);
+                                    rateMeter.Tick(monoClock.ElapsedMilliseconds);
                             }
-                            else if (wantTelem)
+                            else
                             {
-                                rateMeter.Tick(monoClock.ElapsedMilliseconds);
+                                if (wantTelem) rateMeter.Tick(monoClock.ElapsedMilliseconds);
+                                if (!rawReceiver.IsActive && stop.WaitOne(20)) break;
                             }
                         }
-                        else if (stop.WaitOne(25))
+                        else
                         {
-                            break;
+                            if (!needPassive || !probe.Connected) passiveHid.Stop();
+                            if (wantTelem) rateMeter.Tick(monoClock.ElapsedMilliseconds);
+                            if (!rawReceiver.IsActive && stop.WaitOne(25)) break;
                         }
 
                         tick = Environment.TickCount64;
@@ -642,24 +679,28 @@ sealed class Engine : IDisposable
                             bool pathSwapped = !updated.Path.Equals(probe.Path, StringComparison.OrdinalIgnoreCase);
                             if (pathSwapped || updated.Connected != probe.Connected)
                             {
+                                passiveHid.Stop();
                                 rateMeter.Reset();
                                 passiveBat = -1;
                                 passiveChg = false;
                                 passiveFull = false;
+                                lastRawFrameTick = tick;
                                 lastSelectedPath = updated.Path;
                                 devGen = Interlocked.Increment(ref deviceGenCounter);
                                 forcePublish = true;
                             }
                             if (updated.Connected && (!probe.Connected || pathSwapped || (probe.Bluetooth && !updated.Bluetooth)))
                             {
+                                probe = updated;
                                 directAudio.ClearManualMicOverride();
                                 ApplyDirectAudio(currentProfile);
-                                if (Volatile.Read(ref desiredMicLed) is int reconLed and >= 0)
-                                    Reports.TryWriteMicLed(updated.Path, reconLed == 1);
+                                if (!updated.Bluetooth && Volatile.Read(ref desiredMicLed) is int reconLed and >= 0)
+                                    Reports.TryWriteMicLed(updated.Path, reconLed == 1, updated.Bluetooth);
                                 forcePublish = true;
                             }
                             else if (!updated.Connected && probe.Connected)
                             {
+                                passiveHid.Stop();
                                 directAudio.Dispose();
                                 directWarning = "";
                                 rawReceiver.InvalidateDevices();
@@ -679,9 +720,11 @@ sealed class Engine : IDisposable
                             Current = BuildDirectStatus(currentProfile);
                         }
                     }
+                    passiveHid.Stop();
                     continue;
                 }
                 rawReceiver.Stop();
+                passiveHid.Stop();
                 var d=Reports.Find();
                 if(!ReferenceEquals(initial,Desired))continue;
                 string preFilterWarning = "";
@@ -690,10 +733,11 @@ sealed class Engine : IDisposable
                         if(!filter.Active)filter.Start(d.DevicePath, cycleHandle: true);
                         if(filter.SteamAllowlisted)preFilterWarning="HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。";
                         // Re-acquire HidDevice after HID devnode hot-reload so InputStream binds to the fresh interface.
+                        // Generous 1200 ms window covers slower Bluetooth HID re-enumeration as well as USB.
                         HidDevice? refreshed = null;
-                        for(int attempt=0;attempt<16 && !stop.WaitOne(0);attempt++){
+                        for(int attempt=0;attempt<24 && !stop.WaitOne(0);attempt++){
                             try{ refreshed = Reports.Find(); break; }
-                            catch(IOException){ Thread.Sleep(45); }
+                            catch(IOException){ Thread.Sleep(50); }
                         }
                         if(refreshed!=null)d=refreshed;
                     }catch(Exception ex){
@@ -714,11 +758,13 @@ sealed class Engine : IDisposable
                     else Session(d,s,request,rawReceiver,preFilterWarning);
                 }finally{
                     rawReceiver.Stop();
+                    passiveHid.Stop();
                     bool goingDirect = Desired.Mode == OutputMode.Direct;
                     try{ObserveInput?.Invoke(new(null));}finally{filter.Release(cycleOnRelease: goingDirect);}
                 }
             }catch(Exception e){
                 rawReceiver.Stop();
+                passiveHid.Stop();
                 NotifyRadialDisconnect();
                 if(error!=e.Message){error=e.Message;Log.Write(error);}
                 Current=new(Note:e.Message);
@@ -741,7 +787,7 @@ sealed class Engine : IDisposable
         string audioWarning="";
         bool bt = d.GetMaxInputReportLength() > 64;
         int kbSeq = 0;
-        if (p.MuteMic)
+        if (!bt && p.MuteMic)
         {
             try { audio.Apply(-1, true); }
             catch (Exception e) { audioWarning = "音频：" + e.Message; Log.Write(e.Message); }
@@ -777,7 +823,7 @@ sealed class Engine : IDisposable
             if (curLedGen != seenLedGen)
             {
                 seenLedGen = curLedGen;
-                if (Volatile.Read(ref desiredMicLed) is int ledVal and >= 0)
+                if (!bt && Volatile.Read(ref desiredMicLed) is int ledVal and >= 0)
                 {
                     try { stream.Write(Reports.MakeMicLed(bt, kbSeq++, ledVal == 1)); }
                     catch { }
@@ -790,8 +836,11 @@ sealed class Engine : IDisposable
                 if (desired.MuteMic != p.MuteMic)
                 {
                     audio.ClearManualMicOverride();
-                    try { audio.Apply(-1, desired.MuteMic); audioWarning = ""; }
-                    catch (Exception e) { audioWarning = "音频：" + e.Message; Log.Write(e.Message); }
+                    if (!bt)
+                    {
+                        try { audio.Apply(-1, desired.MuteMic); audioWarning = ""; }
+                        catch (Exception e) { audioWarning = "音频：" + e.Message; Log.Write(e.Message); }
+                    }
                 }
                 p = desired;
                 pid = -1;
@@ -806,7 +855,7 @@ sealed class Engine : IDisposable
             }
             long now=Environment.TickCount64;
             HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
-            if(!radialSuppressed && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
+            if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
                 PhysicalMicTapRequested?.Invoke();
             if(radialSuppressed){
                 if(!wasRadialSuppressed){
@@ -872,7 +921,7 @@ sealed class Engine : IDisposable
         var navigation=GuideSwitch.Navigation();
         var barMapper=new Mapper();
         rawReceiver.SetTargetPath(d.DevicePath);
-        bool previousBar=false,rawInput=false,wasRadialSuppressed=false,pendingFeedback=false;
+        bool previousBar=false,rawInput=false,wasRadialSuppressed=false,pendingFeedback=false,zeroedOnQuiet=false;
         long quietSince=-1,lastPresentCheck=0;
         Frame? lastFrame=null;
         int seq=0,motors=0,rate=0,count=0,calN=0,invalid=0;
@@ -934,14 +983,18 @@ sealed class Engine : IDisposable
                         }
                         continue;
                     }
-                    try{len=stream.Read(raw,xbox?48:450);}
+                    try{len=stream.Read(raw,xbox?(bt?96:48):450);}
                     catch(TimeoutException) when(xbox){
                         long tick=Environment.TickCount64;
                         if(quietSince<0){
                             quietSince=tick;
-                            target?.Submit(default);
+                            zeroedOnQuiet=false;
                         }
                         if(GameBarFocused){
+                            if(!zeroedOnQuiet){
+                                target?.Submit(default);
+                                zeroedOnQuiet=true;
+                            }
                             if(!rawInput && rawReceiver.Start()){
                                 rawInput=true;
                                 Log.Write("Game Bar · 切换至 Raw Input");
@@ -956,6 +1009,11 @@ sealed class Engine : IDisposable
                             }
                             continue;
                         }
+                        // Avoid releasing held buttons on brief wireless radio jitter (zero only after sustained silence).
+                        if(!zeroedOnQuiet && tick-quietSince>=(bt?220:120)){
+                            target?.Submit(default);
+                            zeroedOnQuiet=true;
+                        }
                         // Outside Game Bar: allow up to 1500 ms grace if the physical HID node is still present
                         // (covers UAC / Game Bar opening before IsInputRedirected fires without dropping the slot!).
                         if(tick-quietSince>=400 && tick-lastPresentCheck>=350){
@@ -968,6 +1026,7 @@ sealed class Engine : IDisposable
                     fromOverlay=false;
                 }
                 quietSince=-1;
+                zeroedOnQuiet=false;
                 var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
                 if(!Desired.Virtual || Restart || stop.WaitOne(0))break;
                 if(fromOverlay && !GameBarFocused)continue;
@@ -1014,7 +1073,7 @@ sealed class Engine : IDisposable
                         bool fallbackActive = target is Xbox && !desired.Xbox;
                         effective = fallbackActive ? desired with { Mode = OutputMode.XInput } : desired;
                         if (desired.MuteMic != last!.MuteMic) audio.ClearManualMicOverride();
-                        if (effective.Speaker != last.Speaker || effective.MuteMic != last.MuteMic)
+                        if (!bt && (effective.Speaker != last.Speaker || effective.MuteMic != last.MuteMic))
                         {
                             try { audio.Apply(effective); }
                             catch (Exception e) { warning = "音频：" + e.Message; Log.Write(e.Message); }
@@ -1058,7 +1117,7 @@ sealed class Engine : IDisposable
                             filter.Release();
                             filterWarning="";
                         }
-                        if(last==null || effective.Speaker!=last.Speaker || effective.MuteMic!=last.MuteMic){
+                        if(!bt && (last==null || effective.Speaker!=last.Speaker || effective.MuteMic!=last.MuteMic)){
                             if (last != null && effective.MuteMic != last.MuteMic) audio.ClearManualMicOverride();
                             try{audio.Apply(effective);}catch(Exception e){warning+=" 音频："+e.Message;Log.Write(e.Message);}
                         }
@@ -1078,7 +1137,7 @@ sealed class Engine : IDisposable
                     }
                 }
                 HandleRadialFrame(f,wallNow,out bool radialSuppressed,out var guarded,out bool psSuppressed,out bool touchSuppressed);
-                if(!radialSuppressed && muteTap.Update(f,RadialMode,!IsPaused && p.Keys[18]==0,wallNow))
+                if(!radialSuppressed && !bt && muteTap.Update(f,RadialMode,!IsPaused && p.Keys[18]==0,wallNow))
                     PhysicalMicTapRequested?.Invoke();
                 if(radialSuppressed){
                     if(change)pendingFeedback=true;
@@ -1174,11 +1233,12 @@ sealed class Engine : IDisposable
                     int next=wallNow<Interlocked.Read(ref PulseUntil)?Volatile.Read(ref pulseMotors):target.Motors;
                     if(p.Rumble==0)next=0;
                     bool fbChange=change || pendingFeedback;
-                    if(fbChange || now-feedback>=6){
+                    int minFbGap=bt?16:6;
+                    if(fbChange || now-feedback>=minFbGap){
                         bool led=fbChange && (p.Light!=0 || lit),triggers=fbChange && (p.HasResistance || resist || p.Adaptive!=null);
                         bool vib=motors!=next || (next!=0 && (fbChange || now-feedback>200));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
-                        bool sendMicLed = pendingMicLed && desiredLed >= 0;
+                        bool sendMicLed = !bt && pendingMicLed && desiredLed >= 0;
                         if((led || triggers || vib || sendMicLed) && (!warning.StartsWith("手柄反馈") || now-feedback>1000)){
                             Write(p,next,led,triggers,vib,sendMicLed,desiredLed==1);
                             feedback=now;

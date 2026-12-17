@@ -1425,11 +1425,19 @@ internal sealed class QuickFlyout : UserControl
             bool targetMute = lastAudio.CaptureState == EndpointState.Unique && lastAudio.MicMuteValid
                 ? !lastAudio.MicMuted
                 : !Edited.MuteMic;
-            var res = await Task.Run(() => AudioGuard.SetMicMuteExplicit(targetMute));
+            var snap = app.CurrentStatusSnapshot;
+            bool directUsb = snap.Released && !snap.ProbedBluetooth && snap.DevicePath.Length > 0;
+            string devPath = snap.DevicePath;
+            var (res, ledWritten) = await Task.Run(() =>
+            {
+                var r = AudioGuard.SetMicMuteExplicit(targetMute);
+                bool wrote = r.Ok && directUsb && Reports.TryWriteMicLed(devPath, r.Muted, isBluetooth: false);
+                return (r, wrote);
+            });
             if (res.Ok)
             {
                 app.engine?.NotifyManualMicToggle();
-                app.engine?.SetMicLed(res.Muted);
+                app.engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten);
                 lastAudio = lastAudio with { CaptureState = EndpointState.Unique, HasCapture = true, MicMuteValid = true, MicMuted = res.Muted };
                 app.NotifyHud(
                     res.Muted ? "手柄麦克风已静音" : "手柄麦克风已开启",
@@ -1659,10 +1667,13 @@ internal sealed class QuickFlyout : UserControl
     {
         bool unique = lastAudio.CaptureState == EndpointState.Unique && lastAudio.MicMuteValid;
         bool ambiguous = lastAudio.CaptureState == EndpointState.Ambiguous;
+        var curSnap = app.CurrentStatusSnapshot;
+        bool isBt = curSnap.Connected && (curSnap.Raw is Frame curRf ? curRf.BT : curSnap.ProbedBluetooth);
         bool muted = unique ? lastAudio.MicMuted : Edited.MuteMic;
 
         string glyph = unique && muted ? "\uF781" : "\uE720";
-        string tip = ambiguous ? "多个麦克风"
+        string tip = isBt && !unique ? "蓝牙不支持手柄麦"
+            : ambiguous ? "多个麦克风"
             : !unique ? "未检测到麦克风"
             : muted ? "取消静音"
             : "静音麦克风";
@@ -2044,7 +2055,7 @@ internal sealed class QuickFlyout : UserControl
             ApplyMicButtons();
         }
 
-        bool needAudioRefresh = app.Coordinator?.IsPrimaryVisible == true && connected &&
+        bool needAudioRefresh = app.Coordinator?.IsPrimaryVisible == true && connected && !isBt &&
             (committed == OutputMode.Direct ||
              (lastAudio.RenderState == EndpointState.Missing && lastAudio.CaptureState == EndpointState.Missing));
         if (needAudioRefresh && Environment.TickCount64 >= nextAudioCheckTick)

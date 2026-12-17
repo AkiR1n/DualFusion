@@ -124,7 +124,7 @@ sealed class Takeover : IDisposable
     }
     public static bool Recover(int owner=0){
         if(!File.Exists(Journal))return true;
-        for(int attempt=0;attempt<12;attempt++){
+        for(int attempt=0;attempt<15;attempt++){
             try{
                 using var h=new HideDriver();
                 if(!File.Exists(Journal))return true;
@@ -135,8 +135,8 @@ sealed class Takeover : IDisposable
                 Log.Write("HidHide 已撤销本次接管规则");
                 return true;
             }catch(Exception e){
-                if(attempt==11)Log.Write("HidHide 恢复失败："+e.Message);
-                else Thread.Sleep(100);
+                if(attempt==14)Log.Write("HidHide 恢复失败："+e.Message);
+                else Thread.Sleep(90);
             }
         }
         return false;
@@ -148,29 +148,31 @@ sealed class Takeover : IDisposable
         Protect();
         if(!Recover())throw new IOException("请先在 HidHide 中恢复手柄");
         Directory.CreateDirectory(Settings.Folder);
-        using var h=new HideDriver();
-        var apps=h.Apps;
-        var devices=h.Devices;
-        SteamAllowlisted = !h.Inverse && apps.Any(a=>a.EndsWith(@"\steam.exe",StringComparison.OrdinalIgnoreCase));
-        var plan=HideChange.Plan(id,HideDriver.Image(),apps,devices,h.Active,h.Inverse);
-        string tmp=Journal+".new";
-        using(var file=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None)){
-            JsonSerializer.Serialize(file,plan);
-            file.Flush(true);
+        using(var h=new HideDriver()){
+            var apps=h.Apps;
+            var devices=h.Devices;
+            SteamAllowlisted = !h.Inverse && apps.Any(a=>a.EndsWith(@"\steam.exe",StringComparison.OrdinalIgnoreCase));
+            var plan=HideChange.Plan(id,HideDriver.Image(),apps,devices,h.Active,h.Inverse);
+            string tmp=Journal+".new";
+            using(var file=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None)){
+                JsonSerializer.Serialize(file,plan);
+                file.Flush(true);
+            }
+            File.Move(tmp,Journal);
+            try{
+                if(plan.AddApp)h.Apps=[..apps,plan.Image];
+                h.Devices=[..devices,id];
+                if(plan.Activate)h.Active=true;
+                if(!plan.Ready(h))throw new IOException("HidHide 规则校验失败");
+                lease=plan;
+                Log.Write("HidHide 接管已验证 "+id+(SteamAllowlisted?"（警告：白名单含 Steam）":""));
+            }catch{
+                plan.Restore(h);
+                File.Delete(Journal);
+                throw;
+            }
         }
-        File.Move(tmp,Journal);
-        try{
-            if(plan.AddApp)h.Apps=[..apps,plan.Image];
-            h.Devices=[..devices,id];
-            if(plan.Activate)h.Active=true;
-            if(!plan.Ready(h))throw new IOException("HidHide 规则校验失败");
-            lease=plan;
-            Log.Write("HidHide 接管已验证 "+id+(SteamAllowlisted?"（警告：白名单含 Steam）":""));
-        }catch{
-            plan.Restore(h);
-            File.Delete(Journal);
-            throw;
-        }
+        // Always release the exclusive \\.\HidHide control handle BEFORE cycling the HID devnode.
         if(cycleHandle && VirtualSense.Elevated)
             Reports.CycleHidDevice(id);
     }

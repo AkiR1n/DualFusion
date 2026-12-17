@@ -442,29 +442,33 @@ public partial class App : Application
         physicalMicBusy = true;
         try
         {
-            var health = await Task.Run(AudioGuard.Inspect);
-            if (health.CaptureState == EndpointState.Unique && health.MicMuteValid)
+            var snap = CurrentStatusSnapshot;
+            bool directUsb = snap.Released && !snap.ProbedBluetooth && snap.DevicePath.Length > 0;
+            string devPath = snap.DevicePath;
+            var (res, ledWritten) = await Task.Run(() =>
             {
-                var res = await Task.Run(() => AudioGuard.SetMicMuteExplicit(!health.MicMuted));
-                if (res.Ok)
-                {
-                    engine?.NotifyManualMicToggle();
-                    engine?.SetMicLed(res.Muted);
-                    quickView?.NotifyMicStateChanged(res.Muted);
-                    NotifyHud(res.Muted ? "手柄麦克风已静音" : "手柄麦克风已开启", (active ?? Edited).Title, 1400);
-                }
-                else
-                {
-                    NotifyHud("麦克风状态修改失败", res.Message, 1800);
-                }
+                var r = AudioGuard.ToggleMicMuteFast();
+                bool wrote = r.Ok && directUsb && Reports.TryWriteMicLed(devPath, r.Muted, isBluetooth: false);
+                return (r, wrote);
+            });
+            if (res.Ok)
+            {
+                engine?.NotifyManualMicToggle();
+                engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten);
+                quickView?.NotifyMicStateChanged(res.Muted);
+                NotifyHud(res.Muted ? "手柄麦克风已静音" : "手柄麦克风已开启", (active ?? Edited).Title, 1400);
             }
-            else if (health.CaptureState == EndpointState.Ambiguous)
+            else if (res.State == EndpointState.Ambiguous)
             {
                 NotifyHud("检测到多个手柄麦克风", "请只连接一只 DualSense 手柄", 1800);
             }
-            else
+            else if (res.State == EndpointState.Missing)
             {
                 NotifyHud("未找到 USB 手柄麦克风", "通过 USB 连接即可使用静音键开关麦克风", 1800);
+            }
+            else
+            {
+                NotifyHud("麦克风状态修改失败", res.Message, 1800);
             }
         }
         finally
@@ -1239,11 +1243,13 @@ public partial class App : Application
 
         if (!Testing)
         {
-            var current = (s.Model, s.Raw?.BT, s.Released, s.Mode, s.Managed, Paused, active?.Mode, s.Warning.Length > 0);
+            bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+            var current = (s.Model, effBt, s.Released, s.Mode, s.Managed, Paused, active?.Mode, s.Warning.Length > 0);
             if (current != lastReport)
             {
                 lastReport = current;
-                Log.Write($"设备={s.Model} 连接={(s.Raw == null ? "无" : s.Raw.Value.BT ? "蓝牙" : "USB")} 方案={active?.Mode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={Paused} {s.Warning}");
+                string link = effBt == null ? "无" : effBt.Value ? "蓝牙" : "USB";
+                Log.Write($"设备={s.Model} 连接={link} 方案={active?.Mode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={Paused} {s.Warning}");
             }
             int effBat = s.EffectiveBattery;
             bool effChg = s.EffectiveCharging;

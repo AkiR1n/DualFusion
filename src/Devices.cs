@@ -60,21 +60,40 @@ static class Reports
         return data;
     }
 
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path,uint access,uint share,nint attr,uint mode,uint flags,nint template);
+
     public static byte[] MakeMicLed(bool bt,int seq,bool muted) =>
         Make(bt,seq,new Profile(),0,light:false,triggers:false,vibration:false,micLed:true,micMuted:muted);
 
-    public static bool TryWriteMicLed(string? devicePath,bool muted)
+    // Direct zero-enumeration USB mic LED write (<1 ms) when the physical HID path is already known.
+    // Bluetooth DualSense has no USB microphone endpoint, so BT is skipped intentionally.
+    public static bool TryWriteMicLed(string? devicePath,bool muted,bool isBluetooth=false)
     {
+        if(isBluetooth)return false;
         try
         {
             string norm=NormalizeDevicePath(devicePath);
+            if(norm.Length>0)
+            {
+                // Fast path: write 48-byte USB report 0x02 directly without SetupDi HID enumeration.
+                using var handle=CreateFileW(norm,0x40000000u,3u,0,3u,0u,0);
+                if(!handle.IsInvalid)
+                {
+                    using var fs=new FileStream(handle,FileAccess.Write,48,isAsync:false);
+                    var pkt=MakeMicLed(false,0,muted);
+                    fs.Write(pkt,0,pkt.Length);
+                    fs.Flush();
+                    return true;
+                }
+            }
             HidDevice? target=null;
             foreach(var d in DeviceList.Local.GetHidDevices(0x054c))
             {
                 if(d.ProductID is not (0x0ce6 or 0x0df2))continue;
                 int len;
                 try{len=d.GetMaxInputReportLength();}catch{continue;}
-                if(len<64)continue;
+                if(len!=64)continue; // USB DualSense only
                 if(!IsPhysical(d.DevicePath))continue;
                 if(norm.Length==0 || NormalizeDevicePath(d.DevicePath).Equals(norm,StringComparison.OrdinalIgnoreCase))
                 {
@@ -83,11 +102,10 @@ static class Reports
                 }
             }
             if(target==null)return false;
-            bool bt=target.GetMaxInputReportLength()>64;
             using var s=target.Open();
             s.WriteTimeout=120;
-            var pkt=MakeMicLed(bt,0,muted);
-            s.Write(pkt,0,pkt.Length);
+            var fallbackPkt=MakeMicLed(false,0,muted);
+            s.Write(fallbackPkt,0,fallbackPkt.Length);
             return true;
         }
         catch{return false;}
@@ -158,7 +176,8 @@ static class Reports
             node=parent;
             if(CM_Get_Device_IDW(node,id,id.Capacity,0)!=0)return false;
             string key=id.ToString().ToUpperInvariant();
-            if(key.Contains("HIDMAESTRO") || key.Contains("VIGEM") || key.Contains("VIRTUALPAD") || key.StartsWith(@"ROOT\"))return false;
+            if(key.Contains("HIDMAESTRO") || key.Contains("VIGEM") || key.Contains("VIRTUALPAD"))return false;
+            if(key.StartsWith(@"ROOT\") && !sawBus)return false;
             if(key.StartsWith(@"USB\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\"))sawBus=true;
             if(key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\"))break;
         }

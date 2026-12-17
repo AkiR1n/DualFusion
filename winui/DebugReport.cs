@@ -33,12 +33,12 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
         }catch{return $"{name} ({version})";}
     }
     static string Flag(bool? v)=>v==null?"未知":v.Value?"开":"关";
-    string Link=>Status.Raw is not Frame f?Status.Released?"已释放":"未连接":f.BT?"蓝牙":"USB";
+    string Link=>!Status.Connected?"未连接":(Status.Raw is Frame f?f.BT:Status.ProbedBluetooth)?"蓝牙":"USB";
     string Actual=>Paused?"已暂停":Status.Released?"直连":Status.Raw==null?"未连接":
         Status.Mode==OutputMode.Direct?"输出未就绪":Status.Mode.ToString();
     internal string Summary(string[] components){
         var raw=Status.Raw;
-        var pad=raw==null?Link:$"{Status.Model} / {Link} / {(raw.Value.Full?"完整报告":"基础报告")} / {Status.Rate} Hz";
+        var pad=raw==null?(Status.Connected?$"{Status.Model} / {Link} / 直连{(Status.Rate>0?$" / {Status.Rate} Hz":"")}":Link):$"{Status.Model} / {Link} / {(raw.Value.Full?"完整报告":"基础报告")} / {Status.Rate} Hz";
         string Driver(int i)=>Components.Names[i].Name+" "+components[i];
         return string.Join("\n",new[]{
             $"### DualFusion {Version}",

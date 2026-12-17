@@ -26,6 +26,7 @@ internal sealed class OverlayHud : IDisposable
     const uint SwpNoMove = 0x0002;
     const uint SwpNoActivate = 0x0010;
     const uint SwpFrameChanged = 0x0020;
+    const uint SwpShowWindow = 0x0040;
     const uint MonitorDefaultToNearest = 2;
     const int HudWidthDip = 264;
     const int HudHeightDip = 52;
@@ -83,6 +84,7 @@ internal sealed class OverlayHud : IDisposable
     bool dark;
     GlassLevel level;
     Windows.UI.Color accentColor = ProtocolTheme.DS5;
+    bool pendingEntrance;
     bool disposed;
 
     internal bool IsVisible { get; private set; }
@@ -175,6 +177,14 @@ internal sealed class OverlayHud : IDisposable
             RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light,
             Child = layers
         };
+        shellBorder.Loaded += (_, _) =>
+        {
+            if (pendingEntrance && IsVisible && !App.Testing)
+            {
+                pendingEntrance = false;
+                PlayEntrance();
+            }
+        };
 
         window.Content = shellBorder;
         ApplySurfaceTheme();
@@ -253,17 +263,18 @@ internal sealed class OverlayHud : IDisposable
         ApplyOverlayExStyles();
         GlassBackdrop.ApplyChrome(hwnd, dark, GlassBackdrop.IsHighContrast(), round: true);
 
+        IsVisible = true;
+        pendingEntrance = false;
+        window.AppWindow.Show(false);
         if (!App.Testing)
         {
-            ShowWindow(hwnd, SwShowNoActivate);
-            PlayEntrance();
-        }
-        else
-        {
-            window.AppWindow.Show(false);
+            ApplyOverlayExStyles();
+            GlassBackdrop.ApplyChrome(hwnd, dark, GlassBackdrop.IsHighContrast(), round: true);
+            SetWindowPos(hwnd, new nint(-1), 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow | SwpFrameChanged);
+            if (shellBorder.IsLoaded) PlayEntrance();
+            else pendingEntrance = true;
         }
 
-        IsVisible = true;
         hideTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(durationMs, 400, 6000));
         hideTimer.Start();
     }
@@ -272,14 +283,17 @@ internal sealed class OverlayHud : IDisposable
     {
         if (disposed) return;
         hideTimer.Stop();
+        pendingEntrance = false;
         if (!IsVisible) return;
         IsVisible = false;
         try
         {
-            if (App.Testing) window.AppWindow.Hide();
-            else ShowWindow(hwnd, SwHide);
+            window.AppWindow.Hide();
         }
-        catch { }
+        catch
+        {
+            try { ShowWindow(hwnd, SwHide); } catch { }
+        }
     }
 
     static RectInt32 ResolveTargetWorkArea()

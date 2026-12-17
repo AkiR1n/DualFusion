@@ -1,11 +1,13 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
@@ -46,7 +48,9 @@ internal sealed class AudioGuard : IDisposable
     static readonly AudioHealth Failed = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "",
         EndpointState.Error, EndpointState.Error, false, false, true);
     static readonly byte[] CachedQuadPulse48k = BuildQuadHapticPcm(48000);
+    static readonly ConcurrentDictionary<string, string> EndpointNames = new(StringComparer.OrdinalIgnoreCase);
     static volatile string? cachedRenderId;
+    static volatile string? cachedCaptureId;
 
     MMDevice? renderDevice;
     MMDevice? captureDevice;
@@ -98,9 +102,59 @@ internal sealed class AudioGuard : IDisposable
         return ms.Length >= 28 ? BinaryPrimitives.ReadUInt32LittleEndian(ms.GetBuffer().AsSpan(24, 4)) : 0u;
     }
 
+    // NAudio's MMDevice.FriendlyName opens the full COM IPropertyStore (~450ms per render device on multi-APO hosts!).
+    // Reading PKEY_DeviceInterface_FriendlyName directly from HKLM MMDevices + caching by immutable endpoint ID takes <0.1ms.
+    static string ReadFriendlyName(MMDevice d)
+    {
+        string id;
+        try { id = d.ID; }
+        catch { return ""; }
+        if (string.IsNullOrEmpty(id)) return "";
+        if (EndpointNames.TryGetValue(id, out string? cached)) return cached;
+
+        string? resolved = TryReadFriendlyNameFromRegistry(id);
+        if (string.IsNullOrEmpty(resolved))
+        {
+            try { resolved = d.FriendlyName; }
+            catch { resolved = ""; }
+        }
+        if (EndpointNames.Count > 256) EndpointNames.Clear();
+        EndpointNames[id] = resolved;
+        return resolved;
+    }
+
+    static string? TryReadFriendlyNameFromRegistry(string endpointId)
+    {
+        try
+        {
+            // Format: {0.0.0.00000000}.{GUID} (Render) or {0.0.1.00000000}.{GUID} (Capture)
+            int dot = endpointId.LastIndexOf('.');
+            if (dot <= 0 || dot >= endpointId.Length - 1) return null;
+            string prefix = endpointId[..dot];
+            string guid = endpointId[(dot + 1)..];
+            string flow = prefix.StartsWith("{0.0.0.", StringComparison.Ordinal) ? "Render"
+                : prefix.StartsWith("{0.0.1.", StringComparison.Ordinal) ? "Capture"
+                : "";
+            if (flow.Length == 0 || !guid.StartsWith('{') || !guid.EndsWith('}')) return null;
+
+            using var key = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{flow}\{guid}\Properties");
+            if (key == null) return null;
+            string iface = key.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},6") as string ?? "";
+            string desc = key.GetValue("{a45c254e-df1c-4efd-8020-67d146a850e0},2") as string ?? "";
+            if (iface.Length > 0 && desc.Length > 0) return $"{desc} ({iface})";
+            if (iface.Length > 0) return iface;
+            if (desc.Length > 0) return desc;
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     static bool IsDualSense(MMDevice d)
     {
-        try { return d.FriendlyName.Contains("DualSense", StringComparison.OrdinalIgnoreCase); }
+        try { return ReadFriendlyName(d).Contains("DualSense", StringComparison.OrdinalIgnoreCase); }
         catch { return false; }
     }
 
@@ -115,18 +169,22 @@ internal sealed class AudioGuard : IDisposable
             bool renderMuted = false, micMuted = false;
             bool volumeValid = false, micMuteValid = false;
             string deviceName = "", renderId = "", captureId = "";
+            var dualSenseRenderIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var dualSenseCaptureIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var d in enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active))
             {
                 using (d)
                 {
-                    if (!IsDualSense(d)) continue;
+                    string name = ReadFriendlyName(d);
+                    if (!name.Contains("DualSense", StringComparison.OrdinalIgnoreCase)) continue;
                     if (d.DataFlow == DataFlow.Render)
                     {
                         renderCount++;
+                        dualSenseRenderIds.Add(d.ID);
                         if (renderCount == 1)
                         {
-                            deviceName = d.FriendlyName;
+                            deviceName = name;
                             renderId = d.ID;
                             try
                             {
@@ -149,9 +207,10 @@ internal sealed class AudioGuard : IDisposable
                     else if (d.DataFlow == DataFlow.Capture)
                     {
                         captureCount++;
+                        dualSenseCaptureIds.Add(d.ID);
                         if (captureCount == 1)
                         {
-                            if (string.IsNullOrEmpty(deviceName)) deviceName = d.FriendlyName;
+                            if (string.IsNullOrEmpty(deviceName)) deviceName = name;
                             captureId = d.ID;
                             try
                             {
@@ -169,33 +228,49 @@ internal sealed class AudioGuard : IDisposable
             if (renderState != EndpointState.Unique)
             {
                 channels = 0; channelMask = 0u; volumePercent = 0; renderMuted = false; volumeValid = false; renderId = "";
+                cachedRenderId = null;
+            }
+            else
+            {
+                cachedRenderId = renderId;
             }
             if (captureState != EndpointState.Unique)
             {
                 micMuted = false; micMuteValid = false; captureId = "";
+                cachedCaptureId = null;
+            }
+            else
+            {
+                cachedCaptureId = captureId;
             }
 
             bool defaultRenderHijacked = false;
-            try
+            if (dualSenseRenderIds.Count > 0)
             {
-                if (enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia))
+                try
                 {
-                    using var defRender = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                    defaultRenderHijacked = IsDualSense(defRender);
+                    if (enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia))
+                    {
+                        using var defRender = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                        defaultRenderHijacked = dualSenseRenderIds.Contains(defRender.ID);
+                    }
                 }
+                catch { }
             }
-            catch { }
 
             bool defaultCaptureHijacked = false;
-            try
+            if (dualSenseCaptureIds.Count > 0)
             {
-                if (enumerator.HasDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia))
+                try
                 {
-                    using var defCapture = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
-                    defaultCaptureHijacked = IsDualSense(defCapture);
+                    if (enumerator.HasDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia))
+                    {
+                        using var defCapture = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
+                        defaultCaptureHijacked = dualSenseCaptureIds.Contains(defCapture.ID);
+                    }
                 }
+                catch { }
             }
-            catch { }
 
             bool hasRender = renderState == EndpointState.Unique;
             bool hasCapture = captureState == EndpointState.Unique;
@@ -217,9 +292,22 @@ internal sealed class AudioGuard : IDisposable
         }
     }
 
-    static (MMDevice? Device, string? Error) FindUniqueCaptureEndpoint()
+    static (MMDevice? Device, EndpointState State, string? Error) FindUniqueCaptureEndpoint(bool allowCache = false)
     {
         using var enumerator = new MMDeviceEnumerator();
+        if (allowCache && cachedCaptureId is { Length: > 0 } id)
+        {
+            try
+            {
+                var fast = enumerator.GetDevice(id);
+                if (fast != null && fast.State == DeviceState.Active && IsDualSense(fast))
+                    return (fast, EndpointState.Unique, null);
+                fast?.Dispose();
+            }
+            catch { }
+            cachedCaptureId = null;
+        }
+
         MMDevice? mic = null;
         try
         {
@@ -230,45 +318,90 @@ internal sealed class AudioGuard : IDisposable
                 {
                     d.Dispose();
                     mic.Dispose();
-                    return (null, "检测到多个 DualSense 麦克风，请只连接一只手柄。");
+                    cachedCaptureId = null;
+                    return (null, EndpointState.Ambiguous, "检测到多个 DualSense 麦克风，请只连接一只手柄。");
                 }
                 mic = d;
             }
             if (mic == null)
-                return (null, "未找到 DualSense USB 麦克风。");
-            return (mic, null);
+            {
+                cachedCaptureId = null;
+                return (null, EndpointState.Missing, "未找到 DualSense USB 麦克风。");
+            }
+            cachedCaptureId = mic.ID;
+            return (mic, EndpointState.Unique, null);
         }
         catch
         {
             mic?.Dispose();
+            cachedCaptureId = null;
             throw;
         }
     }
 
-    // Explicit user action on the DualSense USB microphone endpoint with readback verification.
+    // Explicit user action on the DualSense USB microphone endpoint with cached direct lookup (~2 ms)
+    // and one automatic cache-bypass retry if USB was replugged.
     public static (bool Ok, bool Muted, string Message) SetMicMuteExplicit(bool mute)
     {
-        MMDevice? mic = null;
-        try
+        for (int pass = 0; pass < 2; pass++)
         {
-            string? err;
-            (mic, err) = FindUniqueCaptureEndpoint();
-            if (mic == null) return (false, false, err ?? "未找到手柄麦克风");
-            var vol = mic.AudioEndpointVolume;
-            vol.Mute = mute;
-            bool actual = vol.Mute;
-            if (actual != mute)
-                return (false, actual, "系统未接受麦克风状态修改。");
-            return (true, actual, actual ? "手柄麦克风已静音" : "手柄麦克风已开启");
+            MMDevice? mic = null;
+            try
+            {
+                var (dev, _, err) = FindUniqueCaptureEndpoint(allowCache: pass == 0);
+                mic = dev;
+                if (mic == null) return (false, false, err ?? "未找到手柄麦克风");
+                var vol = mic.AudioEndpointVolume;
+                vol.Mute = mute;
+                bool actual = vol.Mute;
+                if (actual != mute)
+                    return (false, actual, "系统未接受麦克风状态修改。");
+                return (true, actual, actual ? "手柄麦克风已静音" : "手柄麦克风已开启");
+            }
+            catch (Exception ex)
+            {
+                cachedCaptureId = null;
+                if (pass == 1) return (false, false, "无法修改麦克风状态：" + ex.Message);
+            }
+            finally
+            {
+                mic?.Dispose();
+            }
         }
-        catch (Exception ex)
+        return (false, false, "无法修改麦克风状态。");
+    }
+
+    // Single-shot physical Mute button toggle: reads current mute and flips it on the cached
+    // DualSense capture endpoint in one COM hop (~2-5 ms instead of dual full endpoint scans).
+    public static (bool Ok, bool Muted, EndpointState State, string Message) ToggleMicMuteFast()
+    {
+        for (int pass = 0; pass < 2; pass++)
         {
-            return (false, false, "无法修改麦克风状态：" + ex.Message);
+            MMDevice? mic = null;
+            try
+            {
+                var (dev, state, err) = FindUniqueCaptureEndpoint(allowCache: pass == 0);
+                mic = dev;
+                if (mic == null) return (false, false, state, err ?? "未找到手柄麦克风");
+                var vol = mic.AudioEndpointVolume;
+                bool target = !vol.Mute;
+                vol.Mute = target;
+                bool actual = vol.Mute;
+                if (actual != target)
+                    return (false, actual, EndpointState.Unique, "系统未接受麦克风状态修改。");
+                return (true, actual, EndpointState.Unique, actual ? "手柄麦克风已静音" : "手柄麦克风已开启");
+            }
+            catch (Exception ex)
+            {
+                cachedCaptureId = null;
+                if (pass == 1) return (false, false, EndpointState.Error, "无法修改麦克风状态：" + ex.Message);
+            }
+            finally
+            {
+                mic?.Dispose();
+            }
         }
-        finally
-        {
-            mic?.Dispose();
-        }
+        return (false, false, EndpointState.Error, "无法修改麦克风状态。");
     }
 
     // Snappy simultaneous dual-channel haptic pulse on ch3 + ch4 (front ch1/ch2 strictly zero).

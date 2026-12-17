@@ -48,6 +48,7 @@ internal sealed class RadialOverlay : IDisposable
     const uint SwpNoMove = 0x0002;
     const uint SwpNoActivate = 0x0010;
     const uint SwpFrameChanged = 0x0020;
+    const uint SwpShowWindow = 0x0040;
     const uint MonitorDefaultToNearest = 2;
 
     static readonly double[] FourModeAngles = [-90, 0, 90, 180];
@@ -759,8 +760,12 @@ internal sealed class RadialOverlay : IDisposable
 
         if (fromGamepad)
         {
-            ShowWindow(hwnd, SwShowNoActivate);
-            SetWindowPos(hwnd, new nint(-1), 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpFrameChanged);
+            // WinUI 3 requires AppWindow.Show(false) (not raw Win32 ShowWindow) to initialize
+            // the XAML Island / Composition visual root on cold start without stealing game focus.
+            window.AppWindow.Show(false);
+            ApplyExStyles(noActivate: true);
+            GlassBackdrop.ApplyChrome(hwnd, dark, GlassBackdrop.IsHighContrast(), round: true);
+            SetWindowPos(hwnd, new nint(-1), 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow | SwpFrameChanged);
         }
         else
         {
@@ -894,10 +899,12 @@ internal sealed class RadialOverlay : IDisposable
         ResetVisualTransform();
         try
         {
-            if (App.Testing) window.AppWindow.Hide();
-            else ShowWindow(hwnd, SwHide);
+            window.AppWindow.Hide();
         }
-        catch { }
+        catch
+        {
+            try { ShowWindow(hwnd, SwHide); } catch { }
+        }
     }
 
     void ResetVisualTransform()

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -70,6 +71,7 @@ sealed class GameBarInput : IDisposable
     internal readonly record struct RawFrame(Frame Frame, string DevicePath);
 
     readonly Dictionary<nint, string?> verifiedPaths = new();
+    readonly HashSet<string> loggedRejects = new(StringComparer.OrdinalIgnoreCase);
     byte[] buffer = new byte[4096];
     string targetPath;
     nint window;
@@ -171,7 +173,10 @@ sealed class GameBarInput : IDisposable
             return null;
 
         // Step 4: Verify physical USB/BT ancestry and reject virtual personas (HIDMaestro / ViGEm / VirtualPad).
-        return Reports.IsPhysical(name) ? name : null;
+        if (Reports.IsPhysical(name)) return name;
+        if (loggedRejects.Count < 16 && loggedRejects.Add(name))
+            Log.Write($"Raw Input 忽略非物理设备路径: {name}");
+        return null;
     }
 
     // Legacy single-latest report copy helper preserved for unit tests and Game Bar raw buffer path.
@@ -330,6 +335,112 @@ sealed class GameBarInput : IDisposable
         }
         deviceChanged = changed;
         return dest.Count;
+    }
+
+    public void Dispose() => Stop();
+}
+
+// Read-only shared HID fallback listener for Direct mode when WM_INPUT (RIDEV_INPUTSINK) is blocked
+// (e.g., standard-user DualFusion while an elevated window/game holds focus under Windows UIPI).
+// Opens strictly GENERIC_READ + FILE_SHARE_READ|FILE_SHARE_WRITE without writing output or feature reports,
+// so native DualSense games and BT simple/full report modes are never disturbed.
+sealed class PassiveHidReader : IDisposable
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+        string path, uint access, uint share, nint attr, uint mode, uint flags, nint template);
+
+    const uint GenericRead = 0x80000000u;
+    const uint FileShareReadWrite = 3u;
+    const uint OpenExisting = 3u;
+    const uint FileFlagOverlapped = 0x40000000u;
+
+    FileStream? stream;
+    string activePath = "";
+    byte[] readBuf = new byte[78];
+    System.Threading.Tasks.Task<int>? pendingRead;
+    long backoffUntil;
+
+    public bool IsActive => stream != null;
+    public string ActivePath => activePath;
+
+    public bool TryEnsure(string devicePath, bool isBluetooth, long nowTick)
+    {
+        string norm = Reports.NormalizeDevicePath(devicePath);
+        if (norm.Length == 0) { Stop(); return false; }
+        if (stream != null && norm.Equals(activePath, StringComparison.OrdinalIgnoreCase))
+            return true;
+        Stop();
+        if (nowTick < backoffUntil) return false;
+
+        try
+        {
+            var handle = CreateFileW(norm, GenericRead, FileShareReadWrite, 0, OpenExisting, FileFlagOverlapped, 0);
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                backoffUntil = nowTick + 2000;
+                return false;
+            }
+            int reportLen = isBluetooth ? 78 : 64;
+            if (readBuf.Length != reportLen) readBuf = new byte[reportLen];
+            stream = new FileStream(handle, System.IO.FileAccess.Read, bufferSize: reportLen, isAsync: true);
+            activePath = norm;
+            pendingRead = stream.ReadAsync(readBuf, 0, readBuf.Length);
+            return true;
+        }
+        catch
+        {
+            Stop();
+            backoffUntil = nowTick + 2000;
+            return false;
+        }
+    }
+
+    public int DrainFrames(int waitMs, List<GameBarInput.RawFrame> dest)
+    {
+        dest.Clear();
+        if (stream == null || pendingRead == null) return 0;
+
+        try
+        {
+            if (!pendingRead.IsCompleted && waitMs > 0)
+                pendingRead.Wait(waitMs);
+
+            int guard = 0;
+            while (stream != null && pendingRead != null && pendingRead.IsCompleted && guard++ < 24)
+            {
+                int n = pendingRead.GetAwaiter().GetResult();
+                if (n <= 0)
+                {
+                    Stop();
+                    backoffUntil = Environment.TickCount64 + 1500;
+                    break;
+                }
+                if (Frame.Parse(readBuf.AsSpan(0, n), out var frame))
+                    dest.Add(new GameBarInput.RawFrame(frame, activePath));
+                pendingRead = stream.ReadAsync(readBuf, 0, readBuf.Length);
+            }
+            return dest.Count;
+        }
+        catch
+        {
+            Stop();
+            backoffUntil = Environment.TickCount64 + 2000;
+            return dest.Count;
+        }
+    }
+
+    public void Stop()
+    {
+        var s = stream;
+        stream = null;
+        pendingRead = null;
+        activePath = "";
+        if (s != null)
+        {
+            try { s.Dispose(); } catch { }
+        }
     }
 
     public void Dispose() => Stop();

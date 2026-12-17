@@ -62,6 +62,24 @@ static class Tests
             bt[11]^=1;Check(!Frame.Parse(bt,out _) && !Frame.Parse(b.AsSpan(0,5),out _),"corrupt and short packets");
             Array.Clear(bt);bt[0]=1;bt[5]=0x28;bt[8]=187;
             Check(Frame.Parse(bt,out f)&&!f.Full&&f.Held(1)&&f.LT==187 && Frame.Parse(bt.AsSpan(0,10),out f) && f.BT,"Bluetooth simple report");
+            {
+                // BT simple report 0x01 byte 7 bits 2..7 are a 6-bit rolling packet counter — must NEVER leak into Mute (18) or Edge (19..22)!
+                var btCounter=new byte[78]; btCounter[0]=1;
+                var btMuteDet=new MuteTapDetector();
+                var btRadDet=new RadialDetector();
+                bool phantomMute=false,phantomEdge=false,phantomRadial=false;
+                for(int step=0;step<64;step++){
+                    btCounter[7]=(byte)((step<<2) | (step==32?3:0)); // counter 0..63, plus PS+TouchClick on step 32
+                    Check(Frame.Parse(btCounter,out var bf) && bf.BT && !bf.Full,"BT simple counter frame parse");
+                    if(bf.Held(18))phantomMute=true;
+                    if(bf.Held(19) || bf.Held(20) || bf.Held(21) || bf.Held(22))phantomEdge=true;
+                    if(btMuteDet.Update(bf,RadialTrigger.PsOptions,true,step*10))phantomMute=true;
+                    if(btRadDet.Update(bf,RadialTrigger.MuteHold,step*20))phantomRadial=true;
+                    if(step==32)Check(bf.Held(16) && bf.Held(17),"BT simple PS + TouchClick bits preserved");
+                    else Check(!bf.Held(16) && !bf.Held(17),"BT simple PS + TouchClick clear when unpressed");
+                }
+                Check(!phantomMute && !phantomEdge && !phantomRadial,"BT simple rolling counter never leaks Mute/Edge/MuteHold");
+            }
             Check(Reports.Crc((byte)'1',"23456789"u8)==0xcbf43926u,"CRC32 reference");
             var data=Reports.Make(true,1,p,0xffff,true,true,true);
             Check(data.Length==78 && data[5]==204 && data[6]==204 && data[1]==16,"BT feedback");
@@ -732,6 +750,36 @@ static class Tests
                     if(Frame.Parse(raw.AsSpan(0,len),out f)){n++;peak=Math.Max(peak,f.Contacts);}
                 }while(sw.ElapsedMilliseconds<1050);
                 Check(n>0,$"HID PID={d.ProductID:X4} frames={n} peakContacts={peak} in {sw.ElapsedMilliseconds}ms length={raw.Length} full={f.Full} BT={f.BT} battery={f.Battery} axes={f.LX},{f.LY},{f.RX},{f.RY}");
+                // Live PassiveHidReader read-only shared HID check + fast mic mute & direct LED round-trip timing
+                {
+                    var probe=Reports.ProbePhysical(d.DevicePath);
+                    using var pReader=new PassiveHidReader();
+                    var pBatch=new List<GameBarInput.RawFrame>(16);
+                    bool pOpen=pReader.TryEnsure(probe.Path,probe.Bluetooth,Environment.TickCount64);
+                    int pFrames=0;
+                    var pSw=Stopwatch.StartNew();
+                    while(pOpen && pSw.ElapsedMilliseconds<120)pFrames+=pReader.DrainFrames(12,pBatch);
+                    Check(pOpen && pFrames>0,$"PassiveHidReader live frames={pFrames} in {pSw.ElapsedMilliseconds}ms");
+                    var aSw=Stopwatch.StartNew();
+                    var ah=AudioGuard.Inspect();
+                    long inspectMs=aSw.ElapsedMilliseconds;
+                    if(!probe.Bluetooth && ah.CaptureState==EndpointState.Unique && ah.MicMuteValid){
+                        aSw.Restart();
+                        var r1=AudioGuard.ToggleMicMuteFast();
+                        long t1Audio=aSw.ElapsedMilliseconds;
+                        aSw.Restart();
+                        bool led1=r1.Ok && Reports.TryWriteMicLed(probe.Path,r1.Muted,false);
+                        long t1Led=aSw.ElapsedMilliseconds;
+                        aSw.Restart();
+                        var r2=AudioGuard.ToggleMicMuteFast();
+                        long t2Audio=aSw.ElapsedMilliseconds;
+                        aSw.Restart();
+                        bool led2=r2.Ok && Reports.TryWriteMicLed(probe.Path,r2.Muted,false);
+                        long t2Led=aSw.ElapsedMilliseconds;
+                        Check(r1.Ok && r2.Ok && r1.Muted!=ah.MicMuted && r2.Muted==ah.MicMuted && led1 && led2,
+                            $"Fast mic+LED round-trip inspect={inspectMs}ms t1={t1Audio}+{t1Led}ms t2={t2Audio}+{t2Led}ms");
+                    }
+                }
                 output.Add("Audio: "+AudioScope.Describe());
                 int before=Native.Count();
                 output.Add("Existing XInput devices: "+before);
