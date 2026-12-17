@@ -4,21 +4,30 @@
 
 # DualFusion
 
-面向 Windows 11 的 DualSense / DualSense Edge 多协议融合助手：高透亚克力托盘主控、双圆动效与快捷轮盘、免关内存完整性 USB 1000Hz 超频、四声道声学触觉护航与按游戏自动切换。
+面向 Windows 11 的 **DualSense / DualSense Edge** 多协议融合助手  
+高透亚克力托盘主控 · MD3E 双圆动效 · 游戏内无焦点轮盘 · 免关内存完整性 USB 1000Hz 超频 · 四声道触觉护航
 
-Windows 11 x64　·　USB / 蓝牙　·　WinUI 3
+<p>
+  <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/Windows%2011-x64-2B2D31?style=flat-square" alt="Windows 11 x64">
+  <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
+  <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
+</p>
 
 **简体中文** · [English](README.en.md) · [更新日志](CHANGELOG.md)
 
-[**下载最新正式版**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[所有版本](https://github.com/AkiR1n/DualFusion/releases)　·　[使用指南](docs/GUIDE.zh-CN.md)　·　[反馈问题](https://github.com/AkiR1n/DualFusion/issues/new)
+[**下载最新安装包**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[所有版本](https://github.com/AkiR1n/DualFusion/releases)　·　[使用指南](docs/GUIDE.zh-CN.md)　·　[反馈问题](https://github.com/AkiR1n/DualFusion/issues/new)
 
 <br>
 
 <table>
 <tr>
-<td align="center" width="33%"><img src="docs/images/dualfusion-primary.png" alt="DualFusion 虚拟输出主控"><br><sub><b>双圆主控 · 虚拟输出</b></sub></td>
-<td align="center" width="33%"><img src="docs/images/dualfusion-direct.png" alt="DualFusion 原生直连与 1000Hz"><br><sub><b>原生直连 · 四声道与 1000Hz</b></sub></td>
-<td align="center" width="34%"><img src="docs/images/dualfusion-radial.png" alt="DualFusion 游戏内快捷轮盘"><br><sub><b>无焦点游戏内快捷轮盘</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/dualfusion-primary.png" alt="DualFusion 虚拟输出主控"><br><sub><b>双圆主控 · Xbox 360 虚拟输出与 HidHide 防双输入</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/dualfusion-direct.png" alt="DualFusion 原生直连与 1000Hz"><br><sub><b>原生直连 · 四声道触觉检测与 1000Hz 一键超频</b></sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="docs/images/dualfusion-radial.png" alt="DualFusion 游戏内无焦点快捷轮盘"><br><sub><b>无焦点游戏内快捷轮盘（支持 7 方位自定义）</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/dualfusion-settings.png" alt="DualFusion Win11 扁平无滚动设置"><br><sub><b>Win11 扁平 5 页零滚动设置 · 主题、浮窗与融合动效</b></sub></td>
 </tr>
 </table>
 
@@ -28,46 +37,75 @@ Windows 11 x64　·　USB / 蓝牙　·　WinUI 3
 
 ## 为什么会有 DualFusion？
 
-> 起因其实很简单：**因为想狠狠吐槽朋友写的 [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**，本来只是提提交互建议顺手画了套双圆图标，结果越吐槽越上头、干脆撸起袖子一路重做交互、轮盘、动效、1000Hz 超频与句柄管理，最后直接单开了这个独立项目 ✌️  
-> 欢迎顺路去围观朋友的原版项目：[ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+> 起因其实很简单：**因为想狠狠吐槽朋友写的 [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**。  
+> 本来只是提提交互建议、顺手画了套双圆图标，结果越吐槽越上头，干脆撸起袖子把托盘主控、快捷轮盘、动效语言、免关内存完整性 1000Hz 超频、触控板鼠标手势、4ms 硬件静音同步和 HidHide 句柄管理全部重做了一遍，最后直接单开了这个独立项目 ✌️  
+> 也欢迎顺路去围观朋友的原版项目：[ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+
+---
+
+## 上手速查
+
+| 操作 | 默认行为 |
+| --- | --- |
+| **长按手柄静音键** | 在游戏上层呼出**无焦点快捷轮盘**（可在设置改为 `PS + 选项` 等组合） |
+| **短按手柄静音键** | **4ms 极速静音/取消静音**手柄麦克风，并同步手柄橙色指示灯 |
+| **滚轮滚动输出圆 / 托盘图标** | 170ms Win11 Fluent 扫色切模式，停顿确认并弹出轻量状态浮窗 |
+| **Xbox 360 模式按 PS 键** | 默认自动打开 **Xbox Game Bar**（支持 Game Bar 期间保持虚拟手柄不断连） |
+| **触控板鼠标手势** | 单指移动（20%–250% 灵敏度+惯性）· 单/双指轻触左/右键 · 按压左/中拖选、右侧右键 · 双指平滑滚轮 |
+
+---
+
+## 五种输出模式
+
+| 模式 | 适用场景 | 核心特点 | 所需驱动 |
+| --- | --- | --- | --- |
+| **原生直连（默认）** | 原生支持 DualSense 的 PC 游戏 | 完全释放 HID 零延迟，保留自适应扳机与声学触觉；提供四声道检测、振动测试与音量同步 | 无需额外驱动 |
+| **Xbox 360** | 仅支持 XInput 的绝大多数 PC 游戏 | 虚拟 Xbox 360 手柄，默认开启 PS 键呼出 Game Bar，内置摇杆死区/曲线/陀螺仪/组合键映射 | ViGEmBus + HidHide |
+| **DualShock 4** | 需要 PlayStation 键位提示的老游戏 | 虚拟 DS4 手柄，保留触控板与陀螺仪输入 | ViGEmBus + HidHide |
+| **键盘** | 不支持手柄的网游 / 桌面操作 | 全键位 + 扳机映射为键盘，同时支持触控板鼠标与双指滚轮 | 无需额外驱动 |
+| **虚拟 DS5** *(Edge 专属)* | 识别 DualSense 但不识别 Edge 的游戏 | 将 DualSense Edge 伪装为标准 DualSense（普通 DualSense 自动隐藏此项） | HIDMaestro + 管理员 |
 
 ---
 
 ## 核心特性
 
-### 双圆主控与极速切模式
-- **无边框高透亚克力托盘主控**：点击系统托盘图标即用，中性玻璃与系统主题色自动联动。
-- **MD3E 扁平双圆状态语言**：输入圆（左侧，附带外环电量弧与数值）+ 输出圆（右侧）直观呈现连接状态与输出协议；滚轮滚动输出圆即可通过 170ms Win11 Fluent 扫色与轻回弹动效极速预选模式（Xbox 360 / 原生直连 / 键盘 / DS4 / Edge 专属虚拟 DS5），暂停时双球自动变灰并沿对角线拉开。
-- **托盘图标滚轮切换**：鼠标悬停系统托盘图标滚轮即可盲切模式（可在设置中关闭），底部 Win11 风格轻量 HUD 胶囊即时提示。
+### 1. 高透亚克力双圆主控 & 融合动效
+- **无边框托盘即用**：点击托盘图标展开，中性亚克力与 Windows 系统主题色及明暗模式自动联动；非阻塞拖拽零卡死，配套侧窗平滑跟随。
+- **MD3E 扁平双圆状态语言**：左侧输入圆外环直接显示电量弧与百分比，右侧输出圆以扁平色板与符号区分协议；展开面板可播放**双环融合开启动画**（支持在「外观」开关控制），暂停时双球自动变灰并沿对角线拉开。
+- **双浮窗 7 方位自由定位**：状态切换提示浮窗与游戏内快捷轮盘均支持在「设置 → 外观」独立选择屏幕 7 方位（居中 / 四角 / 顶底居中），冷启动首次呼出即刻渲染且不抢游戏焦点。
 
-### 游戏内快捷轮盘（不抢焦点）
-- 手柄组合键（默认 `PS + 选项`）直接在游戏上层呼出无焦点轮盘浮窗：
-  - **左摇杆**：原生 WinUI 垂直滑块实时调节震动强度 / 直连扬声器音量
-  - **右摇杆**：MD3E 纯图标融合圆盘选择输出协议，松手确认
-  - **右侧键簇**：`△` 暂停/恢复 · `□` HidHide 隐藏实体手柄 · `×` 为当前游戏保存方案 · `R1` 快捷改键 · `○` 退出
+### 2. 游戏内无焦点快捷轮盘
+- **左摇杆**：原生 WinUI 垂直滑块实时调节震动强度 / 直连扬声器音量。
+- **右摇杆**：MD3E 纯图标融合圆盘选模式（直连 `◎` / DS4 `○` / Xbox `A` / 键盘 `K`），松手确认。
+- **右侧键簇**：`△` 暂停/恢复 · `□` HidHide 隐藏实体手柄 · `×` 为当前前台游戏一键保存方案 · `R1` 快捷改键 · `○` 退出。
+- **标准权限 / UIPI 兜底**：直连模式下若标准用户权限被管理员前台窗口拦截 `WM_INPUT`，自动启用只读共享 HID 兜底监听（零独占、零特征写入，不干扰原生游戏）。
 
-### 原生直连护航 & USB 1000Hz 超频
-- **原生直连（默认模式）**：完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉；内置四声道状态检测、一键声学振动测试、音量跟随系统与硬件静音键灯联动。
-- **USB 1000Hz 超频（免关内存完整性）**：封装微软签名 HIDUSBF NoPatch，主界面点击 `USB · 250 Hz ⚡` 即可一键开启/恢复标准 DualSense 的 1000Hz 回报率，无需关闭 Windows 核心隔离 / HVCI。
+### 3. 原生直连护航、4ms 硬件静音 & USB 1000Hz 超频
+- **四声道声学触觉护航**：自动检测 DualSense 4 声道配置状态，一键发送 3/4 声道声学振动脉冲测试，支持音量跟随系统或按方案接管。
+- **极速硬件静音联动**：直读 Windows 音频注册表端点缓存 + 零枚举 USB HID 写灯，实体静音键与面板开关端到端延迟 **4–11ms**。
+- **免关内存完整性 USB 1000Hz 超频**：封装微软签名 HIDUSBF NoPatch，主界面点击 `USB · 250 Hz ⚡` 即可一键开启/恢复标准 DualSense 的 1000Hz 回报率，无需关闭 Windows 核心隔离（HVCI）。
 
-### HidHide 防双输入 & 游戏自动方案
-- **智能 HidHide 句柄重置**：开启虚拟输出隐藏实体手柄时自动重置 HID 节点切断 Steam 等已占用的旧句柄，切回直连时自动释放恢复，避免双输入串键。
-- **按游戏自动切换**：绑定 `.exe` 即可在前台/运行期间自动切换对应方案（按键映射、长按/组合键、摇杆死区与曲线、触控板鼠标、陀螺仪、自适应扳机）。
+### 4. HidHide 防双输入、触控板鼠标 & 蓝牙优化
+- **智能 HidHide 句柄重置**：进入虚拟输出隐藏实体手柄时，自动热重载对应 HID 节点切断 Steam 等已有占用句柄；切回直连时自动恢复并提示 Steam 白名单冲突。
+- **类笔记本触控板鼠标**：支持灵敏度（`20%–250%`）、惯性滑行、按压瞬间 45ms 微抖动防偏针、按压左/中拖拽框选、右侧或双指按压右键、单/双指轻触点击与双指水平/垂直滚轮，虚拟手柄与键盘模式均可用。
+- **蓝牙 DualSense 专项加固**：修复蓝牙简化报告滚动计数器误触静音键问题，无线微抖动不误松键，自动跳过蓝牙无意义的 USB 音频告警与轮询。
+- **按游戏自动切换**：绑定 `.exe` 即可在前台或运行期间自动切换专属方案（按键映射、组合层/长按层、摇杆曲线、体感、自适应扳机）。
 
 ---
 
 ## 安装与驱动
 
-下载最新的 **`DualFusion-<Version>-Setup.exe`** 运行即可（已包含运行时与全部依赖）：
+前往 [Releases](https://github.com/AkiR1n/DualFusion/releases/latest) 下载最新的 **`DualFusion-<Version>-Setup.exe`** 运行即可（自包含 .NET 10 与 Windows App SDK 运行时，开箱即用）：
 
 > [!IMPORTANT]
-> 安装器会自动检查并补装缺失的 **ViGEmBus**（用于模拟 Xbox 360 / DS4）与 **HidHide**（用于隐藏实体手柄防双输入），过程中 Windows 可能会请求管理员确认。仅 DualSense Edge 虚拟为标准 DS5 时需要额外在「软件设置 → 驱动」安装 HIDMaestro 驱动。请遵守各类游戏的外设与第三方软件使用规范。
+> 安装器会自动检测并静默补装缺失的 **ViGEmBus**（虚拟 Xbox 360 / DS4）与 **HidHide**（防双输入隐藏实体手柄），期间 Windows 会请求一次管理员确认。  
+> 仅 DualSense Edge 需要模拟标准 DS5 时，才需在「软件设置 → 驱动」额外安装 HIDMaestro。请遵守各游戏的外设与第三方工具规范。
 
 ---
 
 ## 从源码构建
 
-需要 Windows 11 x64 与 .NET 10 SDK，在 PowerShell 中执行：
+需要 Windows 11 x64 与 .NET 10 SDK：
 
 ```powershell
 dotnet restore winui --locked-mode
@@ -75,7 +113,7 @@ dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
 ```
 
-运行核心单元测试与 WinUI 冒烟测试：
+运行自动化验证（328 项核心单测 + 85 项 WinUI 冒烟与零滚动检验）：
 
 ```powershell
 .\release\DualFusion.exe --test
@@ -84,7 +122,7 @@ dotnet publish winui -c Release -o release --no-restore
 
 ---
 
-## 友链与相关项目
+## 友链与致谢
 
 | 项目 | 说明 |
 | --- | --- |
@@ -97,4 +135,6 @@ dotnet publish winui -c Release -o release --no-restore
 
 第三方组件与驱动许可请见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
 
-[使用指南](docs/GUIDE.zh-CN.md) · [发布渠道约定](docs/RELEASING.md) · [第三方声明](THIRD-PARTY.txt)
+<div align="center">
+<sub><a href="docs/GUIDE.zh-CN.md">使用指南</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="docs/RELEASING.md">发布约定</a> · <a href="THIRD-PARTY.txt">第三方声明</a></sub>
+</div>

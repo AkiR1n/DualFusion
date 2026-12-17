@@ -4,21 +4,30 @@
 
 # DualFusion
 
-A modern Windows 11 companion for DualSense and DualSense Edge controllers — featuring a frameless high-transparency acrylic tray flyout, expressive dual-orb motion, non-activating in-game radial wheel, HVCI-safe USB 1000Hz overclocking, quadraphonic haptics guard, and per-game auto profiles.
+A modern Windows 11 companion for **DualSense & DualSense Edge** controllers  
+High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activating in-game radial wheel · HVCI-safe USB 1000Hz overclock · Quadraphonic haptics guard
 
-Windows 11 x64　·　USB / Bluetooth　·　WinUI 3
+<p>
+  <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/Windows%2011-x64-2B2D31?style=flat-square" alt="Windows 11 x64">
+  <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
+  <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
+</p>
 
 [简体中文](README.md) · **English** · [Changelog](CHANGELOG.md)
 
-[**Download Latest Release**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[All Releases](https://github.com/AkiR1n/DualFusion/releases)　·　[Report an Issue](https://github.com/AkiR1n/DualFusion/issues/new)
+[**Download Latest Installer**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[All Releases](https://github.com/AkiR1n/DualFusion/releases)　·　[Report an Issue](https://github.com/AkiR1n/DualFusion/issues/new)
 
 <br>
 
 <table>
 <tr>
-<td align="center" width="33%"><img src="docs/images/dualfusion-primary.png" alt="DualFusion Tray Flyout"><br><sub><b>Dual-Orb Tray Flyout</b></sub></td>
-<td align="center" width="33%"><img src="docs/images/dualfusion-direct.png" alt="DualFusion Direct Mode & 1000Hz"><br><sub><b>Direct Mode & 1000Hz Overclock</b></sub></td>
-<td align="center" width="34%"><img src="docs/images/dualfusion-radial.png" alt="DualFusion In-Game Radial Wheel"><br><sub><b>Non-Activating Radial Wheel</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/dualfusion-primary.png" alt="DualFusion Virtual Output Flyout"><br><sub><b>Dual-Orb Flyout · Xbox 360 & HidHide Cloaking</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/dualfusion-direct.png" alt="DualFusion Direct Mode & 1000Hz"><br><sub><b>Native Direct Mode · Quad Haptics & 1000Hz Overclock</b></sub></td>
+</tr>
+<tr>
+<td align="center" width="50%"><img src="docs/images/dualfusion-radial.png" alt="DualFusion In-Game Radial Overlay"><br><sub><b>Non-Activating Radial Wheel (7 Screen Anchors)</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/dualfusion-settings.png" alt="DualFusion Zero-Scroll Win11 Settings"><br><sub><b>Zero-Scroll Win11 Settings · Theme, Anchors & Motion</b></sub></td>
 </tr>
 </table>
 
@@ -28,18 +37,53 @@ Windows 11 x64　·　USB / Bluetooth　·　WinUI 3
 
 ## Why DualFusion?
 
-> Honestly, it started because **I wanted to relentlessly roast my friend's project [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**. What began as "just giving UI feedback and drawing a quick icon" spiraled into redesigning the entire tray flyout, radial overlay, motion language, HVCI-safe 1000Hz overclock, and HidHide handle management — until it grew into its own standalone project ✌️  
+> Honestly, it started because **I wanted to relentlessly roast my friend's project [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**.  
+> What began as "just giving UI feedback and sketching a dual-circle icon" spiraled into redesigning the entire tray flyout, radial overlay, motion language, HVCI-safe 1000Hz overclock, touchpad mouse gestures, 4ms hardware mic-mute sync, and HidHide handle management — until it became its own standalone project ✌️  
 > Go check out my friend's original repo too: [ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+
+---
+
+## Quick Controls
+
+| Action | Default Behavior |
+| --- | --- |
+| **Hold Controller Mute Button** | Opens the **non-activating Radial Overlay** over games (configurable to `PS + Options`, etc.) |
+| **Tap Controller Mute Button** | **~4ms mic mute toggle** with instant DualSense orange LED sync |
+| **Scroll Output Orb / Tray Icon** | Snappy 170ms Win11 Fluent directional sweep to preview & switch output modes |
+| **Press PS in Xbox 360 Mode** | Opens **Xbox Game Bar** automatically (`GuideMethod.Auto`) without dropping the virtual controller |
+| **Touchpad Mouse Gestures** | 1-finger cursor (20%–250% sens + inertia) · 1/2-finger tap L/R click · press-drag & right-zone RMB · 2-finger smooth scroll |
+
+---
+
+## Output Modes
+
+| Mode | Best For | Highlights | Drivers |
+| --- | --- | --- | --- |
+| **Direct (Default)** | Games with native DualSense support | Zero-latency HID passthrough (adaptive triggers + acoustic haptics), 4ch readiness check, haptic test pulse | None |
+| **Xbox 360** | XInput-only PC games | Virtual Xbox 360 pad, PS → Game Bar out of the box, remapping, layers, deadzones, curves, gyro, touchpad mouse | ViGEmBus + HidHide |
+| **DualShock 4** | Legacy PlayStation-prompt PC games | Virtual DS4 pad with touchpad & gyro support | ViGEmBus + HidHide |
+| **Keyboard** | Non-controller games & desktop navigation | Full button/trigger keyboard mapping plus full touchpad mouse & 2-finger scroll | None |
+| **Virtual DS5** *(Edge only)* | Games recognizing DualSense but not Edge | Exposes DualSense Edge as standard DualSense (auto-hidden on standard DualSense) | HIDMaestro + Admin |
 
 ---
 
 ## Highlights
 
-- **Tray-First Acrylic Dual-Orb Flyout**: Neutral Windows 11 acrylic harmonized with your system accent color, paired with flat MD3E tonal orbs, outer battery arc readout, launch fusion intro, pause separation motion, and snappy 170ms Fluent directional mode switching (`Xbox 360`, `Direct`, `Keyboard`, `DS4`, and `DS5` for DualSense Edge).
-- **Non-Activating In-Game Radial Overlay**: Invoke over borderless/windowed games with a controller chord (default `PS + Options`) without stealing focus — vertical WinUI Slider on the left stick, icon-only MD3E mode wheel on the right stick, and PlayStation diamond actions (`△ Pause`, `□ HidHide`, `× Save Game Profile`, `R1 Remap`, `○ Close`).
-- **Native Direct Mode & Quadraphonic Audio Guard**: Releases HID completely for zero-latency native PlayStation PC support (adaptive triggers, lightbar, acoustic haptics) with 4-channel readiness checks, haptic test pulse, speaker volume sync, and physical mic-mute LED feedback.
-- **HVCI-Safe USB 1000Hz Overclocking**: Bundles Microsoft-signed HIDUSBF NoPatch so standard DualSense controllers can toggle 1000Hz USB polling directly from the main flyout without disabling Windows Memory Integrity.
-- **Reliable HidHide Cloaking & Game Bar Stability**: Automatically cycles the HID devnode on cloak/uncloak to sever pre-existing handles (e.g., Steam) and keeps virtual Xbox 360 alive seamlessly when opening Xbox Game Bar.
+- **Tray-First Acrylic Dual-Orb Flyout**: Neutral Windows 11 acrylic harmonized with your system accent and light/dark theme, non-blocking zero-hang window dragging with live companion follow, outer battery arc readout, toggleable Dual-Ring Fusion intro on open, and diagonal pause separation.
+- **Non-Activating Overlays with 7 Screen Anchors**: Independently place both the Status HUD and the In-Game Radial Wheel at any screen edge/corner or center in `Settings → Appearance`. Cold-start uses WinUI 3 `AppWindow.Show(false)` plus an automatic read-only shared HID fallback (`PassiveHidReader`) if Windows UIPI blocks `WM_INPUT` under standard user privileges.
+- **Native Direct Guard, 4ms Mic Mute & HVCI-Safe 1000Hz**: Instant 4-channel haptics check & pulse test, ~4ms hardware mic mute + orange LED sync via cached registry endpoint lookup & zero-enumeration HID writes, and one-click Microsoft-signed HIDUSBF NoPatch 1000Hz USB overclocking without disabling Memory Integrity.
+- **Reliable HidHide Cloaking, Trackpad-Grade Touchpad Mouse & Bluetooth Hardening**: Cycles the HID devnode on cloak/uncloak to sever pre-existing handles (e.g., Steam); full touchpad mouse with sensitivity, click-drag stabilization, tap-to-click, and 2-finger scroll in Virtual & Keyboard modes; hardened Bluetooth `0x01`/`0x31` parsing and radio-jitter immunity.
+
+---
+
+## Installation
+
+Download and run the latest **`DualFusion-<Version>-Setup.exe`** from [Releases](https://github.com/AkiR1n/DualFusion/releases/latest) (self-contained .NET 10 + Windows App SDK):
+
+> [!IMPORTANT]
+> The installer automatically detects and installs **ViGEmBus** (Xbox 360 / DS4 emulation) and **HidHide** (double-input prevention) if missing; Windows may prompt for elevation. HIDMaestro is only needed for DualSense Edge → Virtual DS5 emulation and can be installed from `Settings → Drivers`.
+
+---
 
 ## Build from Source
 
@@ -51,12 +95,14 @@ dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
 ```
 
-Run tests:
+Run automated tests (328 unit checks + 85 WinUI smoke & zero-scroll checks):
 
 ```powershell
 .\release\DualFusion.exe --test
 .\release\DualFusion.exe --smoke
 ```
+
+---
 
 ## Related Projects & Friend Links
 
