@@ -57,6 +57,12 @@ sealed class Mapper
     bool prevTwoValid;
     int twoId1=-1,twoId2=-1,twoX1,twoY1,twoX2,twoY2;
     double scrollCarryX,scrollCarryY;
+    // Touchpad iPod Click Wheel rotary scroll state (Full / Left / Right zone-latched on touchdown)
+    bool touchDialLatched;
+    int touchDialFingerId=-1;
+    bool touchDialAngleValid;
+    double touchDialPrevAngle;
+    double touchDialScrollCarry;
     // Physical click-and-drag + tap-to-click state
     bool prevPhysClick;
     byte physPressBtn;
@@ -74,6 +80,10 @@ sealed class Mapper
         moveCarryX=moveCarryY=0;
         prevTwoValid=false;
         scrollCarryX=scrollCarryY=0;
+        touchDialLatched=false;
+        touchDialFingerId=-1;
+        touchDialAngleValid=false;
+        touchDialScrollCarry=0;
         prevPhysClick=false;
         physPressBtn=0;
         pressStabilize=0;
@@ -161,10 +171,65 @@ sealed class Mapper
             scrollCarryX=scrollCarryY=0;
         }
 
-        // 3. Single-finger pointer motion, sensitivity scaling, click stabilization, and inertia glide.
-        bool glide=continuous && p.TouchInertia>0 && !physClick && f.Contacts<2;
+        // 3. Single-finger Touchpad iPod Click Wheel rotary scroll (Full / Left / Right zone-latched)
+        bool handledSingleFingerDial=false;
+        if(!handledTwoFingerScroll && p.TouchDial!=TouchDialMode.Off && f.Contacts==1 && !physClick && id>=0){
+            if(id!=touchDialFingerId){
+                touchDialFingerId=id;
+                touchDialAngleValid=false;
+                touchDialScrollCarry=0;
+                touchDialLatched=p.TouchDial switch{
+                    TouchDialMode.Full=>true,
+                    TouchDialMode.Left=>x<760,
+                    TouchDialMode.Right=>x>=1160,
+                    _=>false
+                };
+            }
+            if(touchDialLatched){
+                handledSingleFingerDial=true;
+                StopGlide();
+                moveCarryX=moveCarryY=0;
+                double cx=p.TouchDial switch{TouchDialMode.Left=>380.0,TouchDialMode.Right=>1540.0,_=>960.0};
+                double rx=x-cx;
+                double ry=(y-540.0)*0.79; // Aspect-normalize DualSense 52x23mm pad so circular motion feels round
+                double dist=Math.Sqrt(rx*rx+ry*ry);
+                if(dist>=70.0){
+                    double angle=Math.Atan2(ry,rx);
+                    if(touchDialAngleValid && continuous){
+                        double dTheta=angle-touchDialPrevAngle;
+                        if(dTheta>Math.PI)dTheta-=2.0*Math.PI;
+                        else if(dTheta<-Math.PI)dTheta+=2.0*Math.PI;
+                        if(Math.Abs(dTheta)<=1.1){
+                            tapTravel+=(int)Math.Round(Math.Abs(dTheta)*Math.Max(dist,80.0));
+                            double angVel=Math.Abs(dTheta)/safeDt;
+                            double accel=angVel>5.0?Math.Min(2.2,1.0+(angVel-5.0)*0.14):1.0;
+                            double sens=Math.Clamp(p.TouchSensitivity,20,250)*0.01;
+                            // Clockwise (dTheta > 0) -> scroll DOWN (WheelY < 0); CCW -> scroll UP (WheelY > 0)
+                            touchDialScrollCarry-=dTheta*172.0*accel*sens;
+                            if(Math.Abs(touchDialScrollCarry)>=15.0){
+                                int wy=(int)touchDialScrollCarry;
+                                wheelY+=wy;
+                                touchDialScrollCarry-=wy;
+                            }
+                        }
+                    }
+                    touchDialPrevAngle=angle;
+                    touchDialAngleValid=true;
+                }else{
+                    touchDialAngleValid=false;
+                }
+            }
+        }else{
+            touchDialLatched=false;
+            touchDialFingerId=-1;
+            touchDialAngleValid=false;
+            touchDialScrollCarry=0;
+        }
+
+        // 4. Single-finger pointer motion, sensitivity scaling, click stabilization, and inertia glide.
+        bool glide=continuous && p.TouchInertia>0 && !physClick && f.Contacts<2 && !handledSingleFingerDial;
         if(!glide || (id>=0 && id!=lastId))StopGlide();
-        if(!handledTwoFingerScroll){
+        if(!handledTwoFingerScroll && !handledSingleFingerDial){
             double sens=Math.Clamp(p.TouchSensitivity,20,250)*0.01;
             if(id>=0 && id==lastId && continuous){
                 int sx=Math.Clamp(x-lastX,-100,100),sy=Math.Clamp(y-lastY,-100,100);
@@ -323,5 +388,155 @@ sealed class Mapper
         else gx=gy=mx=my=0;
         Pointer(f,p,pointerDt,ref dx,ref dy,out int wheelY,out int wheelX,out byte mouseButtons);
         return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy,wheelY,wheelX,mouseButtons);
+    }
+}
+
+// Stick-to-Mouse / Stick-to-Scroll / Stick iPod Click Wheel rotary dial engine for Keyboard mode.
+// Supports independent Left and Right stick modes with quadratic precision curves and velocity-adaptive rotary acceleration.
+sealed class StickMouseMapper
+{
+    struct DialState
+    {
+        public bool Armed;
+        public double PrevAngle;
+        public double Carry;
+    }
+
+    double moveCarryX,moveCarryY;
+    double scrollCarryX,scrollCarryY;
+    DialState leftDial,rightDial;
+
+    public void Reset()
+    {
+        moveCarryX=moveCarryY=0;
+        scrollCarryX=scrollCarryY=0;
+        leftDial=default;
+        rightDial=default;
+    }
+
+    public void Apply(Frame f,Profile p,double dt,out int dx,out int dy,out int wheelY,out int wheelX)
+    {
+        dx=0;dy=0;wheelY=0;wheelX=0;
+        if(p.Mode!=OutputMode.Keyboard)
+        {
+            Reset();
+            return;
+        }
+
+        bool continuous=dt>0 && dt<=0.05;
+        double safeDt=continuous?dt:0.004;
+        double speedScale=Math.Clamp(p.KeyboardMouseSpeed,20,250)*0.01;
+
+        bool anyMove=false,anyScroll=false;
+        ProcessStick(f.LX,f.LY,p.Left,p.KeyboardLeftStick,safeDt,continuous,speedScale,ref leftDial,ref anyMove,ref anyScroll,ref wheelY);
+        ProcessStick(f.RX,f.RY,p.Right,p.KeyboardRightStick,safeDt,continuous,speedScale,ref rightDial,ref anyMove,ref anyScroll,ref wheelY);
+
+        if(anyMove)
+        {
+            dx=(int)moveCarryX;
+            dy=(int)moveCarryY;
+            moveCarryX-=dx;
+            moveCarryY-=dy;
+        }
+        else
+        {
+            moveCarryX=moveCarryY=0;
+        }
+
+        if(anyScroll)
+        {
+            if(Math.Abs(scrollCarryY)>=15.0)
+            {
+                int wy=(int)scrollCarryY;
+                wheelY+=wy;
+                scrollCarryY-=wy;
+            }
+            if(Math.Abs(scrollCarryX)>=15.0)
+            {
+                int wx=(int)scrollCarryX;
+                wheelX+=wx;
+                scrollCarryX-=wx;
+            }
+        }
+        else
+        {
+            scrollCarryX=scrollCarryY=0;
+        }
+    }
+
+    void ProcessStick(byte rawX,byte rawY,int deadPct,StickKeyboardMode mode,double safeDt,bool continuous,
+        double speedScale,ref DialState dial,ref bool anyMove,ref bool anyScroll,ref int wheelY)
+    {
+        if(mode!=StickKeyboardMode.WheelDial)
+            dial=default;
+
+        if(mode is not (StickKeyboardMode.MouseMove or StickKeyboardMode.MouseScroll or StickKeyboardMode.WheelDial))
+            return;
+
+        // Screen Y-down coordinates: right = +X, down = +Y (matches Atan2 clockwise rotation).
+        double x=(rawX-127.5)/127.5;
+        double y=(rawY-127.5)/127.5;
+        double r=Math.Sqrt(x*x+y*y);
+
+        if(mode==StickKeyboardMode.MouseMove)
+        {
+            anyMove=true;
+            double dz=Math.Clamp(Math.Max(deadPct,8),0,50)*0.01;
+            if(r<=dz)return;
+            double norm=Math.Min(1.0,(r-dz)/(1.0-dz));
+            // Quadratic response: crisp pixel precision at small tilts, fast full-screen sweep at rim.
+            double vel=norm*norm*1350.0*speedScale;
+            moveCarryX+=(x/r)*vel*safeDt;
+            moveCarryY+=(y/r)*vel*safeDt;
+        }
+        else if(mode==StickKeyboardMode.MouseScroll)
+        {
+            anyScroll=true;
+            double dz=Math.Clamp(Math.Max(deadPct,12),0,50)*0.01;
+            if(r<=dz)return;
+            double norm=Math.Min(1.0,(r-dz)/(1.0-dz));
+            double vel=norm*norm*1800.0*speedScale;
+            // Push stick UP (y < 0) -> scroll UP (WheelY > 0); push DOWN (y > 0) -> scroll DOWN (WheelY < 0).
+            scrollCarryY+=(-y/r)*vel*safeDt;
+            scrollCarryX+=(x/r)*vel*safeDt*0.8;
+        }
+        else if(mode==StickKeyboardMode.WheelDial)
+        {
+            // Outer-rim hysteresis gate (arm >= 0.48, disarm < 0.38) prevents center jitter.
+            if(!dial.Armed)
+            {
+                if(r<0.48)return;
+                dial.Armed=true;
+                dial.PrevAngle=Math.Atan2(y,x);
+                dial.Carry=0;
+                return;
+            }
+            if(r<0.38)
+            {
+                dial=default;
+                return;
+            }
+            double angle=Math.Atan2(y,x);
+            if(continuous)
+            {
+                double dTheta=angle-dial.PrevAngle;
+                if(dTheta>Math.PI)dTheta-=2.0*Math.PI;
+                else if(dTheta<-Math.PI)dTheta+=2.0*Math.PI;
+                if(Math.Abs(dTheta)<=1.2)
+                {
+                    double angVel=Math.Abs(dTheta)/safeDt;
+                    double accel=angVel>6.0?Math.Min(2.3,1.0+(angVel-6.0)*0.14):1.0;
+                    // Clockwise (dTheta > 0) -> scroll DOWN (WheelY < 0); CCW -> scroll UP (WheelY > 0).
+                    dial.Carry-=dTheta*165.0*accel*speedScale;
+                    if(Math.Abs(dial.Carry)>=15.0)
+                    {
+                        int wy=(int)dial.Carry;
+                        wheelY+=wy;
+                        dial.Carry-=wy;
+                    }
+                }
+            }
+            dial.PrevAngle=angle;
+        }
     }
 }

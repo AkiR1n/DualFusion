@@ -131,6 +131,7 @@ internal sealed class QuickFlyout : UserControl
     // Frameless Mode-Adaptive Inline Settings: Keyboard Mode
     readonly StackPanel keyboardSection;
     readonly TextBlock kbdTriggerInfo;
+    readonly Button kbdPresetBtn;
     readonly Button kbdMicBtn;
     readonly FontIcon kbdMicIcon;
     internal readonly Button KbdMappingPopoutBtn;
@@ -819,13 +820,36 @@ internal sealed class QuickFlyout : UserControl
         };
 
         // ---- Frameless Section 3: Keyboard Mode ----
-        kbdTriggerInfo = new TextBlock { Text = "扳机触发死区 · 3%", FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+        kbdTriggerInfo = new TextBlock { Text = "扳机触发死区 · 3%", FontSize = 12, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        kbdPresetBtn = new Button
+        {
+            Content = "桌面预设",
+            Height = 28,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 11.5,
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"]
+        };
+        AutomationProperties.SetName(kbdPresetBtn, "一键应用桌面键鼠预设");
+        ToolTipService.SetToolTip(kbdPresetBtn, "桌面键鼠预设");
+        kbdPresetBtn.Click += (_, _) =>
+        {
+            app.CancelModeCandidate();
+            Edited.ApplyDesktopKeyboardPreset();
+            app.Draft.Bind(Edited);
+            app.Change();
+            Sync();
+            app.NotifyHud("已应用桌面键鼠预设", "左摇杆 iPod 转盘 · 右摇杆鼠标 · ×/R2 左键", 1800, modeOverride: OutputMode.Keyboard);
+        };
         (kbdMicBtn, kbdMicIcon) = CreateMicIconButton();
-        var kRow1 = new Grid { ColumnSpacing = 8, MinHeight = 30 };
+        var kRow1 = new Grid { ColumnSpacing = 6, MinHeight = 30 };
         kRow1.ColumnDefinitions.Add(new ColumnDefinition());
         kRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        kRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         kRow1.Children.Add(kbdTriggerInfo);
-        Grid.SetColumn(kbdMicBtn, 1);
+        Grid.SetColumn(kbdPresetBtn, 1);
+        Grid.SetColumn(kbdMicBtn, 2);
+        kRow1.Children.Add(kbdPresetBtn);
         kRow1.Children.Add(kbdMicBtn);
 
         kbdMapBtnText = new TextBlock { Text = "键盘映射配置", FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -1876,14 +1900,34 @@ internal sealed class QuickFlyout : UserControl
         }
         UpdateDirectFollowStyle();
 
-        touchStatusText.Text = p.TouchMouse ? $"触控板鼠标 · 开（{p.TouchSensitivity}% · 惯性 {p.TouchInertia}%）" : "触控板鼠标 · 关";
+        string dialTag = p.TouchDial switch
+        {
+            TouchDialMode.Full => " · 整块转盘",
+            TouchDialMode.Left => " · 左转盘",
+            TouchDialMode.Right => " · 右转盘",
+            _ => ""
+        };
+        touchStatusText.Text = p.TouchMouse ? $"触控板鼠标 · 开（{p.TouchSensitivity}%{dialTag}）" : "触控板鼠标 · 关";
 
         int modKeys = CountVirtualModifiedKeys(p);
         mappingBtnText.Text = modKeys > 0 ? $"按键与摇杆 · {modKeys} 改" : "按键与摇杆配置";
 
-        kbdTriggerInfo.Text = $"扳机触发死区 · {p.Trigger}%";
+        static string StickShort(StickKeyboardMode m) => m switch
+        {
+            StickKeyboardMode.Wasd => "WASD",
+            StickKeyboardMode.Arrows => "方向",
+            StickKeyboardMode.MouseMove => "鼠标",
+            StickKeyboardMode.MouseScroll => "滚轮",
+            StickKeyboardMode.WheelDial => "iPod转盘",
+            _ => "关"
+        };
+        if (p.KeyboardLeftStick != StickKeyboardMode.Off || p.KeyboardRightStick != StickKeyboardMode.Off)
+            kbdTriggerInfo.Text = $"左: {StickShort(p.KeyboardLeftStick)} · 右: {StickShort(p.KeyboardRightStick)}";
+        else
+            kbdTriggerInfo.Text = $"扳机死区 · {p.Trigger}%";
         int boundKeys = CountKeyboardBoundKeys(p);
-        kbdMapBtnText.Text = boundKeys > 0 ? $"键盘映射 · {boundKeys} 键" : "键盘映射配置";
+        kbdMapBtnText.Text = boundKeys > 0 ? $"键鼠映射 · {boundKeys} 键" : "键鼠映射配置";
+        kbdPresetBtn.Style = (Style)Application.Current.Resources[!p.HasAnyKeyboardControl ? "AccentButtonStyle" : "SubtleButtonStyle"];
 
         pauseIcon.Glyph = app.Paused ? "\uE768" : "\uE769";
         ToolTipService.SetToolTip(pauseButton, app.Paused ? "继续" : "暂停");

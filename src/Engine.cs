@@ -781,6 +781,7 @@ sealed class Engine : IDisposable
         using var mouse=new MouseOutput();
         using var audio=new AudioGuard();
         var touchMapper=new Mapper();
+        var stickMouse=new StickMouseMapper();
         var kbClock=Stopwatch.StartNew();
         long kbPrevTicks=0;
         var p = initialProfile;
@@ -841,6 +842,7 @@ sealed class Engine : IDisposable
                     keys.Reset();
                     mouse.Reset();
                     touchMapper = new Mapper();
+                    stickMouse.Reset();
                 }
                 if (desired.MuteMic != p.MuteMic)
                 {
@@ -861,6 +863,7 @@ sealed class Engine : IDisposable
             if(!Frame.Parse(raw.AsSpan(0,len),out var frame)){
                 if(!keys.Reset())throw new IOException("键盘松开失败");
                 mouse.Reset();
+                stickMouse.Reset();
                 Report(null);continue;
             }
             long now=Environment.TickCount64;
@@ -872,6 +875,7 @@ sealed class Engine : IDisposable
                     wasRadialSuppressed=true;
                     if(!keys.Reset())throw new IOException("键盘松开失败");
                     mouse.Reset();
+                    stickMouse.Reset();
                     Report(null);
                 }
                 kbPrevTicks=kbClock.ElapsedTicks;
@@ -887,6 +891,7 @@ sealed class Engine : IDisposable
                 wasRadialSuppressed=false;
                 if(!keys.Reset())throw new IOException("键盘松开失败");
                 mouse.Reset();
+                stickMouse.Reset();
                 touchMapper=new Mapper();
                 kbPrevTicks=kbClock.ElapsedTicks;
             }
@@ -894,18 +899,24 @@ sealed class Engine : IDisposable
             if(pid!=foreground){
                 if(!keys.Reset())throw new IOException("键盘松开失败");
                 mouse.Reset();
+                stickMouse.Reset();
                 pid=foreground;
                 matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
             }
             bool allowed=matched && !GameBarFocused;
-            bool ok=keys.Submit(guarded,p,allowed);
+            bool ok=keys.Submit(guarded,p,allowed,out byte kbMouseButtons);
             long kbTicks=kbClock.ElapsedTicks;
             double kbElapsed=kbPrevTicks==0?0.004:(kbTicks-kbPrevTicks)/(double)Stopwatch.Frequency;
             kbPrevTicks=kbTicks;
-            if(p.TouchMouse && !GameBarFocused){
-                var ptr=touchMapper.ApplyPointerOnly(guarded,p,kbElapsed);
-                mouse.Submit(ptr.DX,ptr.DY,ptr.WheelY,ptr.WheelX,ptr.MouseButtons);
-            }else mouse.Reset();
+            bool mouseAllowed=!GameBarFocused && (p.Exe=="" || matched);
+            if(mouseAllowed){
+                var ptr=p.TouchMouse?touchMapper.ApplyPointerOnly(guarded,p,kbElapsed):default;
+                stickMouse.Apply(guarded,p,kbElapsed,out int sdx,out int sdy,out int swy,out int swx);
+                mouse.Submit(ptr.DX+sdx,ptr.DY+sdy,ptr.WheelY+swy,ptr.WheelX+swx,(byte)(ptr.MouseButtons|kbMouseButtons));
+            }else{
+                mouse.Reset();
+                stickMouse.Reset();
+            }
             Report(guarded,!allowed,received);
             if(!ok)throw new IOException("Windows 未接受键盘输入，请检查目标程序");
             count++;

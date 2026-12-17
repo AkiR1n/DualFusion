@@ -392,11 +392,77 @@ public sealed partial class Dashboard
         _ = RefreshHealth();
     }
 
+    static readonly string[] StickKeyboardLabels = ["关闭", "WASD", "方向键", "鼠标移动", "上下滚轮", "iPod 转盘滚轮"];
+    static readonly string[] TouchDialLabels = ["关闭", "整块触控板", "左侧区域", "右侧区域"];
+
     // ==================== KEYBOARD MAPPING WITH DIRECT KEY CAPTURE ====================
     void KeyboardPage(Profile p)
     {
-        Header(Page, "键盘映射");
-        Hint(Page, "点击右侧键帽，可直接按物理键盘录入或从网格选择。");
+        var stickCard = SupportGroup("摇杆与桌面键鼠", "\uE962");
+        var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var applyPresetBtn = new Button
+        {
+            Content = "一键桌面键鼠预设",
+            Height = 30,
+            Padding = new(11, 0, 11, 0),
+            CornerRadius = new(5),
+            FontSize = 12,
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"]
+        };
+        applyPresetBtn.Click += (_, _) =>
+        {
+            p.ApplyDesktopKeyboardPreset();
+            MarkDraftDirty();
+            BuildEditor();
+        };
+        var clearPresetBtn = new Button
+        {
+            Content = "清空键鼠",
+            Height = 30,
+            Padding = new(10, 0, 10, 0),
+            CornerRadius = new(5),
+            FontSize = 12
+        };
+        clearPresetBtn.Click += (_, _) =>
+        {
+            p.ClearKeyboardPreset();
+            MarkDraftDirty();
+            BuildEditor();
+        };
+        presetRow.Children.Add(applyPresetBtn);
+        presetRow.Children.Add(clearPresetBtn);
+        stickCard.Children.Add(presetRow);
+
+        static bool UsesStickMouse(Profile prof) =>
+            prof.KeyboardLeftStick is StickKeyboardMode.MouseMove or StickKeyboardMode.MouseScroll or StickKeyboardMode.WheelDial ||
+            prof.KeyboardRightStick is StickKeyboardMode.MouseMove or StickKeyboardMode.MouseScroll or StickKeyboardMode.WheelDial;
+
+        var speedBox = new StackPanel { Spacing = 6, Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed };
+        Choice(stickCard, "左摇杆", StickKeyboardLabels, (int)p.KeyboardLeftStick, v =>
+        {
+            p.KeyboardLeftStick = (StickKeyboardMode)v;
+            speedBox.Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed;
+        }, 148);
+        Choice(stickCard, "右摇杆", StickKeyboardLabels, (int)p.KeyboardRightStick, v =>
+        {
+            p.KeyboardRightStick = (StickKeyboardMode)v;
+            speedBox.Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed;
+        }, 148);
+        SliderRow(speedBox, "摇杆鼠标 / 滚轮速度", 20, 250, p.KeyboardMouseSpeed, v => p.KeyboardMouseSpeed = v);
+        stickCard.Children.Add(speedBox);
+
+        var kbTouchDialBox = new StackPanel { Spacing = 6, Visibility = p.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
+        Toggle(stickCard, "触控板控制鼠标", p.TouchMouse, v =>
+        {
+            p.TouchMouse = v;
+            kbTouchDialBox.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
+        }, 200);
+        Choice(kbTouchDialBox, "触控板 iPod 转盘", TouchDialLabels, (int)p.TouchDial, v => p.TouchDial = (TouchDialMode)v, 148);
+        stickCard.Children.Add(kbTouchDialBox);
+        Hint(stickCard, "桌面预设：左摇杆 iPod 转盘滚轮 · 右摇杆鼠标 · ×/R2 左键 · ○/L2 右键 · R3 中键。");
+
+        Header(Page, "按键与鼠标键映射");
+        Hint(Page, "点击右侧键帽，可直接按物理键盘录入或从网格选择（顶部含鼠标左/右/中键）。");
         var grid = MappingTiles = new Grid { ColumnSpacing = 14, RowSpacing = 9 };
         Page.Children.Add(grid);
         for (int i = 0; i < Profile.Sources.Length; i++)
@@ -976,7 +1042,8 @@ public sealed partial class Dashboard
             SliderRow(touchDetails, "滑动惯性", 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
             Toggle(touchDetails, "轻触点击（单指左键 / 双指右键）", draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
             Toggle(touchDetails, "双指滑动滚轮", draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
-            Hint(touchDetails, "按压触控板左/中为左键拖拽，按压右侧或双指按压为右键；惯性设 0% 关闭。");
+            Choice(touchDetails, "iPod 转盘滚轮", TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 148);
+            Hint(touchDetails, "按压左/中为左键拖拽，右侧或双指按压为右键；开启 iPod 转盘后画圈顺时针下滚、逆时针上滚。");
             touchCard.Children.Add(touchDetails);
 
             var gyroCard = SupportGroup("陀螺仪", "\uE809");

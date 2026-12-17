@@ -9,7 +9,7 @@ sealed class KeyboardOutput : IDisposable
 {
     public static readonly Dictionary<int,string> Labels=Names();
     static Dictionary<int,string> Names(){
-        var names=new Dictionary<int,string>{{0,"未绑定"},{32,"空格"},{13,"Enter"},{27,"Esc"},{9,"Tab"},{8,"退格"},
+        var names=new Dictionary<int,string>{{0,"未绑定"},{1,"左键"},{2,"右键"},{4,"中键"},{32,"空格"},{13,"Enter"},{27,"Esc"},{9,"Tab"},{8,"退格"},
             {16,"Shift"},{17,"Ctrl"},{18,"Alt"},{37,"←"},{38,"↑"},{40,"↓"},{39,"→"},
             {36,"Home"},{35,"End"},{33,"PgUp"},{34,"PgDn"},{45,"Ins"},{46,"Del"}};
         for(int k='A';k<='Z';k++)names[k]=((char)k).ToString();
@@ -29,7 +29,26 @@ sealed class KeyboardOutput : IDisposable
     bool armed;
     public KeyboardOutput(Func<int,bool,bool>? writer=null)=>send=writer??Write;
     internal static bool PastThreshold(byte value,int dead)=>value>dead*255/100;
-    public bool Submit(Frame frame,Profile profile,bool allowed){
+    internal static bool IsMouseKey(int vk)=>vk is 1 or 2 or 4;
+
+    static void AddStickDigitalKeys(byte rawX,byte rawY,int deadPct,StickKeyboardMode mode,HashSet<int> dest){
+        if(mode is not (StickKeyboardMode.Wasd or StickKeyboardMode.Arrows))return;
+        double nx=(rawX-127.5)/127.5,ny=(rawY-127.5)/127.5;
+        double mag=Math.Sqrt(nx*nx+ny*ny);
+        double thresh=Math.Clamp(Math.Max(0.28,deadPct*0.01+0.14),0.20,0.75);
+        if(mag<thresh)return;
+        double cut=thresh*0.65;
+        bool wasd=mode==StickKeyboardMode.Wasd;
+        if(ny<-cut)dest.Add(wasd?'W':38);
+        else if(ny>cut)dest.Add(wasd?'S':40);
+        if(nx<-cut)dest.Add(wasd?'A':37);
+        else if(nx>cut)dest.Add(wasd?'D':39);
+    }
+
+    public bool Submit(Frame frame,Profile profile,bool allowed)=>Submit(frame,profile,allowed,out _);
+
+    public bool Submit(Frame frame,Profile profile,bool allowed,out byte mouseButtons){
+        mouseButtons=0;
         if(!allowed || profile.Mode!=OutputMode.Keyboard)return Reset();
         int bits=frame.Bits;
         if(!PastThreshold(frame.LT,profile.Trigger))bits&=~(1<<14);
@@ -41,8 +60,16 @@ sealed class KeyboardOutput : IDisposable
         while(bits!=0){
             int i=System.Numerics.BitOperations.TrailingZeroCount((uint)bits);
             bits&=bits-1;
-            if(i<profile.KeyboardKeys.Length && profile.KeyboardKeys[i]>0)wanted.Add(profile.KeyboardKeys[i]);
+            if(i<profile.KeyboardKeys.Length){
+                int vk=profile.KeyboardKeys[i];
+                if(vk==1)mouseButtons|=1;
+                else if(vk==2)mouseButtons|=2;
+                else if(vk==4)mouseButtons|=4;
+                else if(vk>0)wanted.Add(vk);
+            }
         }
+        AddStickDigitalKeys(frame.LX,frame.LY,profile.Left,profile.KeyboardLeftStick,wanted);
+        AddStickDigitalKeys(frame.RX,frame.RY,profile.Right,profile.KeyboardRightStick,wanted);
         if(!ReleaseUnused())return false;
         foreach(int key in wanted){
             if(held.Contains(key))continue;

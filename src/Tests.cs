@@ -286,10 +286,113 @@ static class Tests
                     try{(touch with{TouchSensitivity=badSens}).Validate();throw new Exception("invalid touch sensitivity accepted");}
                     catch(InvalidDataException){Check(true,"reject invalid touch sensitivity "+badSens);}
                 }
-                var customTouch=touch with{TouchSensitivity=165,TouchTapClick=false,TouchTwoFingerScroll=false};
+                var customTouch=touch with{TouchSensitivity=165,TouchTapClick=false,TouchTwoFingerScroll=false,TouchDial=TouchDialMode.Left};
                 var rtTouch=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(customTouch,Settings.Format))!;
                 rtTouch.Validate();
-                Check(rtTouch.TouchSensitivity==165 && !rtTouch.TouchTapClick && !rtTouch.TouchTwoFingerScroll,"touchpad mouse profile fields round-trip");
+                Check(rtTouch.TouchSensitivity==165 && !rtTouch.TouchTapClick && !rtTouch.TouchTwoFingerScroll && rtTouch.TouchDial==TouchDialMode.Left,"touchpad mouse profile fields round-trip");
+
+                // Touchpad iPod Click Wheel rotary scroll: Full, Left zone-latch, and Right zone-latch (including +-PI wraparound)
+                int SpinTouchCircle(Mapper map,Profile prof,double cx,double cy,double rad,bool clockwise,int steps,int fingerId){
+                    int totalW=0;
+                    bool anyCursor=false;
+                    for(int k=0;k<=steps;k++){
+                        double a=(clockwise?1.0:-1.0)*(Math.PI*0.7+k*(Math.PI*1.4/steps)); // crosses +-PI boundary!
+                        int tx=Math.Clamp((int)Math.Round(cx+Math.Cos(a)*rad),0,1919);
+                        int ty=Math.Clamp((int)Math.Round(cy+Math.Sin(a)*rad),0,1079);
+                        var o=map.Apply(firstContact with{Finger=fingerId,TouchX=tx,TouchY=ty},prof,.012);
+                        totalW+=o.WheelY;
+                        if(o.DX!=0 || o.DY!=0)anyCursor=true;
+                    }
+                    var lift=map.Apply(firstContact with{Finger=-1},prof,.012);
+                    if(lift.MouseButtons!=0)throw new Exception("iPod dial spin triggered false tap click");
+                    if(anyCursor)throw new Exception("iPod dial moved cursor");
+                    return totalW;
+                }
+                var fullDialProf=touch with{TouchDial=TouchDialMode.Full};
+                int fullCw=SpinTouchCircle(new Mapper(),fullDialProf,960,540,260,clockwise:true,24,20);
+                int fullCcw=SpinTouchCircle(new Mapper(),fullDialProf,960,540,260,clockwise:false,24,21);
+                Check(fullCw<-200 && fullCcw>200,$"touchpad iPod Full dial CW={fullCw} CCW={fullCcw}");
+
+                var leftDialProf=touch with{TouchDial=TouchDialMode.Left};
+                var leftMap=new Mapper();
+                int leftCw=SpinTouchCircle(leftMap,leftDialProf,380,540,220,clockwise:true,20,22);
+                leftMap.Apply(firstContact with{Finger=23,TouchX=1200,TouchY=540},leftDialProf,.01);
+                var rightSideCursor=leftMap.Apply(firstContact with{Finger=23,TouchX=1225,TouchY=540},leftDialProf,.01);
+                Check(leftCw<-150 && rightSideCursor.DX==25 && rightSideCursor.WheelY==0,$"touchpad iPod Left zone scrolls ({leftCw}) while right side moves cursor");
+
+                var rightDialProf=touch with{TouchDial=TouchDialMode.Right};
+                var rightMap=new Mapper();
+                int rightCcw=SpinTouchCircle(rightMap,rightDialProf,1540,540,220,clockwise:false,20,24);
+                rightMap.Apply(firstContact with{Finger=25,TouchX=400,TouchY=540},rightDialProf,.01);
+                var leftSideCursor=rightMap.Apply(firstContact with{Finger=25,TouchX=420,TouchY=540},rightDialProf,.01);
+                Check(rightCcw>150 && leftSideCursor.DX==20 && leftSideCursor.WheelY==0,$"touchpad iPod Right zone scrolls ({rightCcw}) while left side moves cursor");
+
+                // Keyboard mode: Desktop preset, Stick iPod dial, Stick mouse/scroll, Stick WASD/Arrows, and Mouse L/R/M keys
+                var desk=new Profile{Mode=OutputMode.Keyboard};
+                desk.ApplyDesktopKeyboardPreset();
+                desk.Validate();
+                var deskRt=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(desk,Settings.Format))!;
+                deskRt.Validate();
+                Check(deskRt.KeyboardLeftStick==StickKeyboardMode.WheelDial && deskRt.KeyboardRightStick==StickKeyboardMode.MouseMove &&
+                      deskRt.KeyboardKeys[1]==1 && deskRt.KeyboardKeys[2]==2 && deskRt.KeyboardKeys[13]==4 && deskRt.TouchMouse,
+                      "desktop keyboard+mouse preset and round-trip");
+
+                // Stick iPod WheelDial (left stick CW -> down, CCW -> up, center -> silent)
+                var smm=new StickMouseMapper();
+                smm.Apply(firstContact,desk,.01,out int zdx,out int zdy,out int zwy,out int zwx);
+                Check(zdx==0 && zdy==0 && zwy==0 && zwx==0,"centered sticks emit zero mouse/scroll");
+                int stickCw=0,stickCcw=0;
+                for(int k=0;k<=24;k++){
+                    double a=Math.PI*0.7+k*(Math.PI*1.4/24);
+                    byte lx=(byte)Math.Clamp(Math.Round(127.5+Math.Cos(a)*115),0,255);
+                    byte ly=(byte)Math.Clamp(Math.Round(127.5+Math.Sin(a)*115),0,255);
+                    smm.Apply(firstContact with{LX=lx,LY=ly},desk,.012,out _,out _,out int wy,out _);
+                    stickCw+=wy;
+                }
+                smm.Apply(firstContact,desk,.012,out _,out _,out _,out _); // release to center
+                for(int k=0;k<=24;k++){
+                    double a=-(Math.PI*0.7+k*(Math.PI*1.4/24));
+                    byte lx=(byte)Math.Clamp(Math.Round(127.5+Math.Cos(a)*115),0,255);
+                    byte ly=(byte)Math.Clamp(Math.Round(127.5+Math.Sin(a)*115),0,255);
+                    smm.Apply(firstContact with{LX=lx,LY=ly},desk,.012,out _,out _,out int wy,out _);
+                    stickCcw+=wy;
+                }
+                Check(stickCw<-200 && stickCcw>200,$"stick iPod WheelDial CW={stickCw} CCW={stickCcw}");
+
+                // Stick MouseMove & MouseScroll
+                smm.Reset();
+                int moveX=0,moveY=0;
+                for(int k=0;k<10;k++){
+                    smm.Apply(firstContact with{RX=255,RY=220},desk,.01,out int mdx,out int mdy,out _,out _);
+                    moveX+=mdx;moveY+=mdy;
+                }
+                Check(moveX>80 && moveY>30,$"stick MouseMove dx={moveX} dy={moveY}");
+                var scrollProf=desk with{KeyboardLeftStick=StickKeyboardMode.MouseScroll,KeyboardRightStick=StickKeyboardMode.Off};
+                smm.Reset();
+                int upW=0,dnW=0;
+                for(int k=0;k<10;k++){smm.Apply(firstContact with{LY=0},scrollProf,.01,out _,out _,out int wy,out _);upW+=wy;}
+                for(int k=0;k<10;k++){smm.Apply(firstContact with{LY=255},scrollProf,.01,out _,out _,out int wy,out _);dnW+=wy;}
+                Check(upW>100 && dnW<-100,$"stick MouseScroll up={upW} down={dnW}");
+
+                // Stick WASD / Arrows + Mouse L/R/M keys in KeyboardOutput
+                var kbSent=new List<(int Key,bool Down)>();
+                using var kbStickOut=new KeyboardOutput((k,down)=>{kbSent.Add((k,down));return true;});
+                var wasdProf=desk with{KeyboardLeftStick=StickKeyboardMode.Wasd,KeyboardRightStick=StickKeyboardMode.Arrows};
+                kbStickOut.Submit(firstContact,wasdProf,true,out byte mb0);
+                kbStickOut.Submit(firstContact with{LX=240,LY=10,RX=128,RY=245,Bits=(1<<1)|(1<<2)|(1<<13)},wasdProf,true,out byte mbAll);
+                Check(mb0==0 && mbAll==7 && kbSent.Contains(('W',true)) && kbSent.Contains(('D',true)) && kbSent.Contains((40,true)) &&
+                      !kbSent.Any(x=>x.Key is 1 or 2 or 4),
+                      "KeyboardOutput maps sticks to WASD/Arrows and routes LMB/RMB/MMB out without keyboard SendInput");
+                kbStickOut.Submit(firstContact,wasdProf,true,out byte mbRel);
+                Check(mbRel==0 && kbSent.Contains(('W',false)) && kbSent.Contains(('D',false)) && kbSent.Contains((40,false)),
+                      "KeyboardOutput releases stick keys and mouse buttons cleanly");
+
+                foreach(int badSpd in new[]{0,19,251}){
+                    try{(desk with{KeyboardMouseSpeed=badSpd}).Validate();throw new Exception("invalid stick mouse speed accepted");}
+                    catch(InvalidDataException){Check(true,"reject invalid keyboard mouse speed "+badSpd);}
+                }
+                desk.ClearKeyboardPreset();
+                Check(!desk.HasAnyKeyboardControl,"ClearKeyboardPreset resets keys and sticks");
             }
             var appConfig=new Settings();
             var first=appConfig.Profiles[appConfig.Bind(@"C:\One\App.exe")];

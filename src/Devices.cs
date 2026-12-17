@@ -435,6 +435,8 @@ sealed class MouseOutput : IDisposable
     const uint FlagLeftUp=0x0004u;
     const uint FlagRightDown=0x0008u;
     const uint FlagRightUp=0x0010u;
+    const uint FlagMiddleDown=0x0020u;
+    const uint FlagMiddleUp=0x0040u;
     const uint FlagWheel=0x0800u;
     const uint FlagHWheel=0x1000u;
 
@@ -455,6 +457,10 @@ sealed class MouseOutput : IDisposable
         if(wantRight && !hadRight)moveAndBtnFlags|=FlagRightDown;
         else if(!wantRight && hadRight)moveAndBtnFlags|=FlagRightUp;
 
+        bool wantMiddle=(buttons&4)!=0,hadMiddle=(held&4)!=0;
+        if(wantMiddle && !hadMiddle)moveAndBtnFlags|=FlagMiddleDown;
+        else if(!wantMiddle && hadMiddle)moveAndBtnFlags|=FlagMiddleUp;
+
         if(moveAndBtnFlags!=0)
             batch[count++]=new MouseInput{Type=0,DX=dx,DY=dy,Flags=moveAndBtnFlags};
         if(wheelY!=0)
@@ -463,7 +469,7 @@ sealed class MouseOutput : IDisposable
             batch[count++]=new MouseInput{Type=0,Data=wheelX,Flags=FlagHWheel};
 
         if(count>0)SendInput((uint)count,batch,Marshal.SizeOf<MouseInput>());
-        held=(byte)(buttons&3);
+        held=(byte)(buttons&7);
     }
 
     public void Reset()

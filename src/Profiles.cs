@@ -10,6 +10,8 @@ namespace DualFusion;
 enum OutputMode { Direct, XInput, DS4, DS5, DSE, Keyboard }
 enum GuideMethod { Auto=0, Native=1, GameBar=2, Disabled=3 }
 enum RadialTrigger { Disabled = 0, PsOptions = 1, PsCreate = 2, TouchOptions = 3, L1R1Options = 4, MuteHold = 5 }
+enum StickKeyboardMode { Off = 0, Wasd = 1, Arrows = 2, MouseMove = 3, MouseScroll = 4, WheelDial = 5 }
+enum TouchDialMode { Off = 0, Full = 1, Left = 2, Right = 3 }
 
 static class RadialTriggers
 {
@@ -172,6 +174,10 @@ sealed record Profile
     public int TouchSensitivity { get; set; } = 100;
     public bool TouchTapClick { get; set; } = true;
     public bool TouchTwoFingerScroll { get; set; } = true;
+    public TouchDialMode TouchDial { get; set; } = TouchDialMode.Off;
+    public StickKeyboardMode KeyboardLeftStick { get; set; } = StickKeyboardMode.Off;
+    public StickKeyboardMode KeyboardRightStick { get; set; } = StickKeyboardMode.Off;
+    public int KeyboardMouseSpeed { get; set; } = 100;
     public int Gyro { get; set; }
     public int Gain { get; set; } = 100;
     public bool InvertGyro { get; set; }
@@ -195,7 +201,9 @@ sealed record Profile
         && Shift == other.Shift && HoldMs == other.HoldMs
         && TouchMouse == other.TouchMouse && TouchInertia == other.TouchInertia
         && TouchSensitivity == other.TouchSensitivity && TouchTapClick == other.TouchTapClick
-        && TouchTwoFingerScroll == other.TouchTwoFingerScroll
+        && TouchTwoFingerScroll == other.TouchTwoFingerScroll && TouchDial == other.TouchDial
+        && KeyboardLeftStick == other.KeyboardLeftStick && KeyboardRightStick == other.KeyboardRightStick
+        && KeyboardMouseSpeed == other.KeyboardMouseSpeed
         && Gyro == other.Gyro && Gain == other.Gain && InvertGyro == other.InvertGyro && Smooth == other.Smooth
         && Resistance == other.Resistance && Equals(TriggerEffects, other.TriggerEffects) && Equals(Adaptive, other.Adaptive)
         && Keys.SequenceEqual(other.Keys) && Alternate.SequenceEqual(other.Alternate)
@@ -227,6 +235,46 @@ sealed record Profile
             if (Keys[17] == 0) Keys[17] = 9;
         }
     }
+    public bool HasAnyKeyboardControl =>
+        KeyboardLeftStick != StickKeyboardMode.Off || KeyboardRightStick != StickKeyboardMode.Off ||
+        KeyboardKeys.Any(k => k > 0);
+
+    // One-click Desktop Mouse & Keyboard preset:
+    // Left Stick = iPod rotary dial scroll, Right Stick = smooth mouse cursor,
+    // × / R2 = LMB, ○ / L2 = RMB, R3 = MMB, □ = Space, △ = Esc, L1 = Backspace, R1 = Enter, D-pad = Arrows, Touchpad Mouse ON.
+    public void ApplyDesktopKeyboardPreset()
+    {
+        Array.Clear(KeyboardKeys);
+        KeyboardKeys[0] = 32;  // □ -> Space
+        KeyboardKeys[1] = 1;   // × -> LMB
+        KeyboardKeys[2] = 2;   // ○ -> RMB
+        KeyboardKeys[3] = 27;  // △ -> Esc
+        KeyboardKeys[4] = 38;  // ↑
+        KeyboardKeys[5] = 40;  // ↓
+        KeyboardKeys[6] = 37;  // ←
+        KeyboardKeys[7] = 39;  // →
+        KeyboardKeys[8] = 9;   // Create -> Tab
+        KeyboardKeys[10] = 8;  // L1 -> Backspace
+        KeyboardKeys[11] = 13; // R1 -> Enter
+        KeyboardKeys[12] = 17; // L3 -> Ctrl
+        KeyboardKeys[13] = 4;  // R3 -> MMB
+        KeyboardKeys[14] = 2;  // L2 -> RMB
+        KeyboardKeys[15] = 1;  // R2 -> LMB
+        KeyboardLeftStick = StickKeyboardMode.WheelDial;
+        KeyboardRightStick = StickKeyboardMode.MouseMove;
+        KeyboardMouseSpeed = 100;
+        TouchMouse = true;
+        TouchTapClick = true;
+        TouchTwoFingerScroll = true;
+    }
+
+    public void ClearKeyboardPreset()
+    {
+        Array.Clear(KeyboardKeys);
+        KeyboardLeftStick = StickKeyboardMode.Off;
+        KeyboardRightStick = StickKeyboardMode.Off;
+    }
+
     public Profile WithParametersFrom(Profile source) => source.Copy() with { Exe = Exe, Name = Name, WhileRunning = WhileRunning };
     public string ToSingleJson() => JsonSerializer.Serialize(this with { Exe = "" }, Settings.Format);
     public static Profile FromSingleJson(string json)
@@ -244,13 +292,15 @@ sealed record Profile
     {
         if (Name==null || Name.Length>MaxNameLength || Name.Any(char.IsControl))throw new InvalidDataException("方案名称无效");
         Name=Name.Trim();
-        if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
+        if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
+            || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick)
+            || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
             || KeyboardKeys==null || KeyboardKeys.Length!=Sources.Length || KeyboardKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
             || Keys == null || Keys.Length != Sources.Length || Keys.Any(x => x < 0 || x >= Targets.Length)
             || Alternate==null || Hold==null || Alternate.Length!=Keys.Length || Hold.Length!=Keys.Length
             || Alternate.Concat(Hold).Any(x=>x< -1 || x>=Targets.Length) || Shift<0 || Shift>Sources.Length || HoldMs is <150 or >1200
             || Left is <0 or >50 || Right is <0 or >50 || Trigger is <0 or >90 || Curve is <50 or >250
-            || TouchInertia is <0 or >100 || TouchSensitivity is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
+            || TouchInertia is <0 or >100 || TouchSensitivity is <20 or >250 || KeyboardMouseSpeed is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
             || TriggerEffects is {Valid:false} || Light is <0 or >5 || Resistance is <0 or >3 || Speaker is <-1 or >100)
             throw new InvalidDataException("配置内容无效或版本不匹配");
     }

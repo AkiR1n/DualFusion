@@ -221,6 +221,10 @@ internal sealed class ProfileDraftSession
             if (Working.TouchSensitivity != Baseline.TouchSensitivity) count++;
             if (Working.TouchTapClick != Baseline.TouchTapClick) count++;
             if (Working.TouchTwoFingerScroll != Baseline.TouchTwoFingerScroll) count++;
+            if (Working.TouchDial != Baseline.TouchDial) count++;
+            if (Working.KeyboardLeftStick != Baseline.KeyboardLeftStick) count++;
+            if (Working.KeyboardRightStick != Baseline.KeyboardRightStick) count++;
+            if (Working.KeyboardMouseSpeed != Baseline.KeyboardMouseSpeed) count++;
             if (Working.Gyro != Baseline.Gyro) count++;
             if (Working.Gain != Baseline.Gain) count++;
             if (Working.InvertGyro != Baseline.InvertGyro) count++;
@@ -262,6 +266,10 @@ internal sealed class ProfileDraftSession
         if (Working.TouchSensitivity != Baseline.TouchSensitivity) target.TouchSensitivity = Working.TouchSensitivity;
         if (Working.TouchTapClick != Baseline.TouchTapClick) target.TouchTapClick = Working.TouchTapClick;
         if (Working.TouchTwoFingerScroll != Baseline.TouchTwoFingerScroll) target.TouchTwoFingerScroll = Working.TouchTwoFingerScroll;
+        if (Working.TouchDial != Baseline.TouchDial) target.TouchDial = Working.TouchDial;
+        if (Working.KeyboardLeftStick != Baseline.KeyboardLeftStick) target.KeyboardLeftStick = Working.KeyboardLeftStick;
+        if (Working.KeyboardRightStick != Baseline.KeyboardRightStick) target.KeyboardRightStick = Working.KeyboardRightStick;
+        if (Working.KeyboardMouseSpeed != Baseline.KeyboardMouseSpeed) target.KeyboardMouseSpeed = Working.KeyboardMouseSpeed;
         if (Working.Gyro != Baseline.Gyro) target.Gyro = Working.Gyro;
         if (Working.Gain != Baseline.Gain) target.Gain = Working.Gain;
         if (Working.InvertGyro != Baseline.InvertGyro) target.InvertGyro = Working.InvertGyro;
