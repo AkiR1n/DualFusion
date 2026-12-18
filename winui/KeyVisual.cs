@@ -17,7 +17,15 @@ public sealed class PageComboBox : ComboBox
         MinHeight=32;
         VerticalContentAlignment=VerticalAlignment.Center;
         DropDownOpened+=(_,_)=>{
-            if(GetTemplateChild("PopupBorder") is Border border)border.CornerRadius=new(8);
+            if(GetTemplateChild("PopupBorder") is Border border){
+                bool dark=ActualTheme==ElementTheme.Dark;
+                border.CornerRadius=new(8);
+                border.Background=new SolidColorBrush(dark
+                    ? Windows.UI.Color.FromArgb(255,44,44,46)
+                    : Windows.UI.Color.FromArgb(255,249,249,250));
+                border.BorderBrush=GlassBackdrop.CardStroke(dark);
+                border.BorderThickness=new(1);
+            }
         };
     }
     protected override void OnPointerWheelChanged(PointerRoutedEventArgs e) { }
@@ -32,8 +40,22 @@ public sealed class KeyVisual
 {
     public string Name { get; }
     readonly string path;
-    internal Microsoft.UI.Xaml.Shapes.Path CreatePath()=>(Microsoft.UI.Xaml.Shapes.Path)XamlReader.Load(
-        $"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='20' Height='20' StrokeThickness='1.8' StrokeLineJoin='Round' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Data='{path}'/>");
+    internal Microsoft.UI.Xaml.Shapes.Path CreatePath(){
+        try{
+            var geom=(Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry),path);
+            return new Microsoft.UI.Xaml.Shapes.Path{
+                Width=20,Height=20,
+                StrokeThickness=1.8,
+                StrokeLineJoin=PenLineJoin.Round,
+                StrokeStartLineCap=PenLineCap.Round,
+                StrokeEndLineCap=PenLineCap.Round,
+                Data=geom
+            };
+        }catch{
+            return (Microsoft.UI.Xaml.Shapes.Path)XamlReader.Load(
+                $"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='20' Height='20' StrokeThickness='1.8' StrokeLineJoin='Round' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Data='{path}'/>");
+        }
+    }
     public Brush? Color { get; }
     public KeyVisual(string name){
         Name=name;

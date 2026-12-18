@@ -198,6 +198,7 @@ public sealed partial class Dashboard
         ApplyAccent();
     }
     static readonly Lazy<string[]> CachedSystemFonts=new(SystemFonts);
+    internal static void PrewarmFonts()=>_=CachedSystemFonts.Value;
     static string[] Fonts()=>new[]{L.T("系统默认","System Default")}.Concat(CachedSystemFonts.Value).ToArray();
     static string[] SystemFonts(){
         var list=new System.Collections.Generic.SortedSet<string>(StringComparer.CurrentCultureIgnoreCase);

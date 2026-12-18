@@ -777,7 +777,11 @@ public sealed partial class Dashboard
         };
     }
 
-    Border SettingsGroupCard(params FrameworkElement[] rows)
+    Border SettingsGroupCard(params FrameworkElement[] rows) => SettingsGroupCardStyled(5, new Thickness(12, 8, 12, 8), rows);
+
+    Border SettingsGroupCardCompact(params FrameworkElement[] rows) => SettingsGroupCardStyled(3, new Thickness(12, 5, 12, 5), rows);
+
+    Border SettingsGroupCardStyled(int dividerMarginY, Thickness padding, params FrameworkElement[] rows)
     {
         var stack = new StackPanel { Spacing = 0 };
         bool isDark = ActualTheme == ElementTheme.Dark;
@@ -788,18 +792,18 @@ public sealed partial class Dashboard
                 stack.Children.Add(new Border
                 {
                     Height = 1,
-                    Margin = new Thickness(0, 5, 0, 5),
+                    Margin = new Thickness(0, dividerMarginY, 0, dividerMarginY),
                     Background = GlassBackdrop.SubtleDividerBrush(isDark)
                 });
             }
             stack.Children.Add(rows[i]);
         }
-        return SettingsCard(stack, new Thickness(12, 8, 12, 8));
+        return SettingsCard(stack, padding);
     }
 
-    static Grid MakeInlineRow(string? glyph, string title, string? subtitle, FrameworkElement trailing)
+    static Grid MakeInlineRow(string? glyph, string title, string? subtitle, FrameworkElement trailing, bool compact = false)
     {
-        var grid = new Grid { ColumnSpacing = 9, MinHeight = subtitle == null ? 30 : 34 };
+        var grid = new Grid { ColumnSpacing = 9, MinHeight = compact ? (subtitle == null ? 26 : 32) : (subtitle == null ? 30 : 34) };
         int col = 0;
         if (!string.IsNullOrEmpty(glyph))
         {
@@ -926,11 +930,11 @@ public sealed partial class Dashboard
         return toggle;
     }
 
-    internal void BuildEditor()
+    internal void BuildEditor(bool force = false)
     {
         if (!editor) return;
         FlushPendingTriggerCommit();
-        if (Route == CompanionRoute.None || !window.AppWindow.IsVisible)
+        if (Route == CompanionRoute.None || (!force && !window.AppWindow.IsVisible))
         {
             EditorPending = true;
             return;

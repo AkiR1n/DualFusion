@@ -7,9 +7,27 @@
    <ResourceDictionary.MergedDictionaries>
     <controls:XamlControlsResources/>
    </ResourceDictionary.MergedDictionaries>
+   <ResourceDictionary.ThemeDictionaries>
+    <ResourceDictionary x:Key="Dark">
+     <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#FF2C2C2E"/>
+     <SolidColorBrush x:Key="ComboBoxDropDownBorderBrush" Color="#28FFFFFF"/>
+     <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FF2C2C2E"/>
+     <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#28FFFFFF"/>
+     <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#FF2C2C2E"/>
+     <SolidColorBrush x:Key="FlyoutPresenterBorderBrush" Color="#28FFFFFF"/>
+    </ResourceDictionary>
+    <ResourceDictionary x:Key="Light">
+     <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#FFF9F9FA"/>
+     <SolidColorBrush x:Key="ComboBoxDropDownBorderBrush" Color="#1E000000"/>
+     <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FFF9F9FA"/>
+     <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#1E000000"/>
+     <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#FFF9F9FA"/>
+     <SolidColorBrush x:Key="FlyoutPresenterBorderBrush" Color="#1E000000"/>
+    </ResourceDictionary>
+   </ResourceDictionary.ThemeDictionaries>
    <CornerRadius x:Key="ControlCornerRadius">4</CornerRadius>
    <CornerRadius x:Key="OverlayCornerRadius">8</CornerRadius>
-   <CornerRadius x:Key="ComboBoxDropDownCornerRadius">4</CornerRadius>
+   <CornerRadius x:Key="ComboBoxDropDownCornerRadius">8</CornerRadius>
    <CornerRadius x:Key="ComboBoxCornerRadius">4</CornerRadius>
   </ResourceDictionary>
  </Application.Resources>

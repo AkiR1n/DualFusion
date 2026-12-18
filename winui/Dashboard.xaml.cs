@@ -221,6 +221,30 @@ public sealed partial class Dashboard : UserControl
         Reset.Visibility = hasDraft ? Visibility.Collapsed : Visibility.Visible;
     }
 
+    internal void WarmUpTemplates()
+    {
+        if (Route != CompanionRoute.None || Page.Children.Count > 0) return;
+        // Inflate WinUI 3 ToggleSwitch, PageComboBox, and Button templates once while off-screen
+        // so the very first visible click on Settings / Mapping / Profiles renders in ~15 ms.
+        Page.Children.Add(new StackPanel
+        {
+            Opacity = 0,
+            IsHitTestVisible = false,
+            Children =
+            {
+                new ToggleSwitch { OnContent = "", OffContent = "" },
+                new PageComboBox { ItemsSource = new[] { "A" }, SelectedIndex = 0 },
+                new Button { Content = "W" }
+            }
+        });
+    }
+
+    internal void ClearWarmUpTemplates()
+    {
+        if (Route != CompanionRoute.None) return;
+        Page.Children.Clear();
+    }
+
     internal void PrepareEditor()
     {
         if (EditorPending) BuildEditor();
@@ -288,7 +312,7 @@ public sealed partial class Dashboard : UserControl
 
         navigating = false;
         Heading();
-        BuildEditor();
+        BuildEditor(force: true);
         if (showEditorFooter) RefreshDraftFooter();
     }
 

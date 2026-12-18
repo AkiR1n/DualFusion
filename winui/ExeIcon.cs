@@ -95,9 +95,36 @@ internal static class ExeIcon
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool DeleteObject(nint ho);
 
-    static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.Ordinal);
+    readonly record struct RawIcon(int Width, int Height, byte[] Pixels);
 
-    internal static void ClearCache() => Cache.Clear();
+    static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.Ordinal);
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, RawIcon?> PixelCache = new(StringComparer.Ordinal);
+
+    internal static void ClearCache()
+    {
+        Cache.Clear();
+        PixelCache.Clear();
+    }
+
+    // Safe to run on a background thread at startup so Profiles opens with zero SHGetFileInfo UI stall.
+    internal static void PrewarmPixels(IEnumerable<string> paths, bool large = true)
+    {
+        if (App.Testing) return;
+        foreach (string path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            string key = (large ? "L:" : "S:") + path.Trim().ToLowerInvariant();
+            if (PixelCache.ContainsKey(key)) continue;
+            try
+            {
+                PixelCache[key] = File.Exists(path) ? ExtractPixels(path, large) : null;
+            }
+            catch
+            {
+                PixelCache[key] = null;
+            }
+        }
+    }
 
     internal static ImageSource? Get(string? path, bool large = false)
     {
@@ -109,7 +136,16 @@ internal static class ExeIcon
         ImageSource? loaded = null;
         try
         {
-            if (File.Exists(path)) loaded = Extract(path, large);
+            if (PixelCache.TryGetValue(key, out var raw))
+            {
+                loaded = raw is RawIcon r ? ToBitmap(r) : null;
+            }
+            else if (File.Exists(path))
+            {
+                var extracted = ExtractPixels(path, large);
+                PixelCache[key] = extracted;
+                loaded = extracted is RawIcon r ? ToBitmap(r) : null;
+            }
         }
         catch
         {
@@ -121,7 +157,16 @@ internal static class ExeIcon
         return loaded;
     }
 
-    static WriteableBitmap? Extract(string path, bool large)
+    static WriteableBitmap ToBitmap(RawIcon raw)
+    {
+        var bitmap = new WriteableBitmap(raw.Width, raw.Height);
+        using (var stream = bitmap.PixelBuffer.AsStream())
+            stream.Write(raw.Pixels, 0, raw.Pixels.Length);
+        bitmap.Invalidate();
+        return bitmap;
+    }
+
+    static RawIcon? ExtractPixels(string path, bool large)
     {
         var info = new ShFileInfo();
         uint flags = ShgfiIcon | (large ? ShgfiLargeIcon : ShgfiSmallIcon);
@@ -205,11 +250,7 @@ internal static class ExeIcon
                 }
             }
 
-            var bitmap = new WriteableBitmap(w, h);
-            using (var stream = bitmap.PixelBuffer.AsStream())
-                stream.Write(pixels, 0, pixels.Length);
-            bitmap.Invalidate();
-            return bitmap;
+            return new RawIcon(w, h, pixels);
         }
         finally
         {

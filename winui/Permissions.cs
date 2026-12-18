@@ -133,6 +133,6 @@ public sealed partial class Dashboard
             };
         }
         string sub=elevated?L.T("当前：管理员权限","Active: Administrator"):L.T("当前：标准权限（1000Hz 与虚拟 DS5 需提权）","Standard (1000Hz & DS5 require admin)");
-        return MakeInlineRow("\uEA18",L.T("管理员模式","Run as admin"),sub,trailing);
+        return MakeInlineRow("\uEA18",L.T("管理员模式","Run as admin"),sub,trailing,compact:true);
     }
 }

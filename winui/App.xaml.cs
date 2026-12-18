@@ -390,6 +390,7 @@ public partial class App : Application
                 }
             Tick();
             updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId);
+            ScheduleBackgroundWarmup();
         }
         catch (Exception ex)
         {
@@ -397,6 +398,32 @@ public partial class App : Application
             if (!Testing && !trayLaunch) Shell.MessageBox(0, ex.Message, "DualFusion", 16);
             Quit(); Environment.ExitCode = 1;
         }
+    }
+
+    void ScheduleBackgroundWarmup()
+    {
+        if (Testing || quitting) return;
+        // 1. Pre-warm registry fonts, driver/library health, and bound game exe icons off the UI thread.
+        var boundPaths = Config.Profiles.Skip(1).Select(p => p.Exe).Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+        _ = Task.Run(() =>
+        {
+            try { Dashboard.PrewarmFonts(); } catch { }
+            try { Components.Prewarm(); } catch { }
+            try { ExeIcon.PrewarmPixels(boundPaths, large: true); } catch { }
+        });
+
+        // 2. Silently pre-realize the Companion WinUI Window, DesktopAcrylicController, and control templates
+        // off-screen once after startup settles so the very first click on Settings/Mapping opens instantly.
+        var warmTimer = quickWindow.DispatcherQueue.CreateTimer();
+        warmTimer.Interval = TimeSpan.FromMilliseconds(320);
+        warmTimer.IsRepeating = false;
+        warmTimer.Tick += (_, _) =>
+        {
+            warmTimer.Stop();
+            if (quitting || Testing) return;
+            Coordinator?.WarmUpCompanion(companion.WarmUpTemplates, companion.ClearWarmUpTemplates);
+        };
+        warmTimer.Start();
     }
 
     internal static nint Handle(Window w) => WinRT.Interop.WindowNative.GetWindowHandle(w);

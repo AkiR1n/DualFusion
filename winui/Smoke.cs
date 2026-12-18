@@ -491,6 +491,14 @@ public partial class App
         Check(companion.SettingsScrollableHeight <= 1.0, $"English General settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
         await Capture(companion, "companion-settings-general-en-dark");
 
+        // Verify opaque Win11 Fluent 2 dropdown surface in both Dark & Light ThemeDictionaries (no transparent bleed)
+        var darkDict = (ResourceDictionary)Application.Current.Resources.ThemeDictionaries["Dark"];
+        var lightDict = (ResourceDictionary)Application.Current.Resources.ThemeDictionaries["Light"];
+        Check(darkDict["ComboBoxDropDownBackground"] is Microsoft.UI.Xaml.Media.SolidColorBrush db && db.Color.A == 255 &&
+              lightDict["ComboBoxDropDownBackground"] is Microsoft.UI.Xaml.Media.SolidColorBrush lb && lb.Color.A == 255 &&
+              darkDict["MenuFlyoutPresenterBackground"] is Microsoft.UI.Xaml.Media.SolidColorBrush dmb && dmb.Color.A == 255,
+              "opaque ComboBox and MenuFlyout dropdown backgrounds in Dark and Light themes");
+
         OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
         await Task.Delay(80);
         Check(companion.SettingsScrollableHeight <= 1.0, $"English Appearance settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");

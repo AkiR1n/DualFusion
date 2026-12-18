@@ -81,6 +81,7 @@ internal sealed class TrayCoordinator : IDisposable
     bool userDragged;
     bool dragging;
     bool darkChrome = true;
+    bool companionWarmed;
     bool disposed;
     long lastDismissedTick = -1000;
     int primaryWidthDip = PrimaryWidthDip;
@@ -213,6 +214,32 @@ internal sealed class TrayCoordinator : IDisposable
         VisibilityChanged?.Invoke(true);
     }
 
+    internal void WarmUpCompanion(Action? prepareTemplates = null, Action? clearTemplates = null)
+    {
+        if (App.Testing || disposed || companionWarmed || IsCompanionVisible || currentRoute != CompanionRoute.None)
+            return;
+        companionWarmed = true;
+        using var _ = BeginTransfer();
+        try
+        {
+            double scale = Math.Max(1.0, GetDpiForWindow(companionHwnd) / 96.0);
+            int cw = (int)Math.Ceiling(CompanionWidthDip * scale);
+            int ch = (int)Math.Ceiling(CompanionHeightDip * scale);
+            EnsureOwnerLink();
+            prepareTemplates?.Invoke();
+            companion.AppWindow.MoveAndResize(new RectInt32(-32000, -32000, cw, ch));
+            companion.AppWindow.Show(false);
+            GlassBackdrop.ApplyChrome(companionHwnd, darkChrome, GlassBackdrop.IsHighContrast());
+            dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            {
+                if (disposed || currentRoute != CompanionRoute.None) return;
+                try { companion.AppWindow.Hide(); } catch { }
+                clearTemplates?.Invoke();
+            });
+        }
+        catch { }
+    }
+
     internal void OpenRoute(CompanionRoute route, bool toggleIfSame = true)
     {
         if (route == CompanionRoute.None)
@@ -236,6 +263,7 @@ internal sealed class TrayCoordinator : IDisposable
         }
 
         EnsureOwnerLink();
+        companionWarmed = true;
         currentRoute = route;
         RouteChanged?.Invoke(route);
 

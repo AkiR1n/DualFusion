@@ -211,13 +211,13 @@ public sealed partial class Dashboard
         TrayScrollToggle=CreateBoundToggle(L.T("托盘滚轮切模式","Tray scroll"),app.General.TrayScroll,v=>app.SaveGeneral(app.General with {TrayScroll=v}));
         HudToggle=CreateBoundToggle(L.T("状态切换提示","Status HUD"),app.General.HudEnabled,v=>app.SaveGeneral(app.General with {HudEnabled=v}));
 
-        var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=5};
+        var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=2};
         toggleGrid.ColumnDefinitions.Add(new());
         toggleGrid.ColumnDefinitions.Add(new());
         toggleGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
         toggleGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
         void AddToggleCell(int r,int c,string label,ToggleSwitch sw){
-            var cell=MakeInlineRow(null,label,null,sw);
+            var cell=MakeInlineRow(null,label,null,sw,compact:true);
             Grid.SetRow(cell,r);Grid.SetColumn(cell,c);
             toggleGrid.Children.Add(cell);
         }
@@ -225,7 +225,7 @@ public sealed partial class Dashboard
         AddToggleCell(0,1,L.T("静默收至托盘","Start in tray"),SilentToggle);
         AddToggleCell(1,0,L.T("托盘滚轮切模式","Tray scroll"),TrayScrollToggle);
         AddToggleCell(1,1,L.T("状态切换提示","Status HUD"),HudToggle);
-        Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,6,12,6)));
+        Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,5,12,5)));
 
         SettingsSection(Page,L.T("语言、轮盘与权限","Language, Radial & Access"));
         LanguageChoice=new PageComboBox{
@@ -241,7 +241,7 @@ public sealed partial class Dashboard
             if(next==app.General.Language)return;
             app.SaveGeneral(app.General with{Language=next});
         };
-        var langRow=MakeInlineRow("\uE774",L.T("界面语言","Language"),null,LanguageChoice);
+        var langRow=MakeInlineRow("\uE774",L.T("界面语言","Language"),null,LanguageChoice,compact:true);
 
         var radialChoice=new PageComboBox{
             ItemsSource=RadialTriggers.Labels,
@@ -274,12 +274,12 @@ public sealed partial class Dashboard
             app.SaveGeneral(app.General with{RadialTrigger=(RadialTrigger)radialChoice.SelectedIndex});
             radialSaveBtn.Visibility=Visibility.Collapsed;
         };
-        var radialRow=MakeInlineRow("\uE762",L.T("呼出轮盘","Radial trigger"),null,radialTrailing);
+        var radialRow=MakeInlineRow("\uE762",L.T("呼出轮盘","Radial trigger"),null,radialTrailing,compact:true);
         var permRow=BuildPermissionInlineRow();
-        Page.Children.Add(SettingsGroupCard(langRow,radialRow,permRow));
+        Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow,permRow));
 
         SettingsSection(Page,L.T("全局快捷键","Global Hotkeys"));
-        var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=5};
+        var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=3};
         shortcutGrid.ColumnDefinitions.Add(new());
         shortcutGrid.ColumnDefinitions.Add(new());
         for(int r=0;r<3;r++)shortcutGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
@@ -322,7 +322,7 @@ public sealed partial class Dashboard
             if(i==Shortcut.Count-1 && Shortcut.Count%2==1)Grid.SetColumnSpan(cell,2);
             shortcutGrid.Children.Add(cell);
         }
-        Page.Children.Add(SettingsCard(shortcutGrid,new Thickness(12,6,12,6)));
+        Page.Children.Add(SettingsCard(shortcutGrid,new Thickness(12,5,12,5)));
     }
     internal ContentDialog ShortcutDialog(int slot)=>
         HotkeyBox.CreateShortcutDialog(XamlRoot,RequestedTheme,Shortcut.Labels[slot],app.General.Bindings[slot],key=>app.ChangeShortcut(slot,key));

@@ -61,10 +61,38 @@ internal static class Components
         ("ViGEmBus","Xbox / DS4"),("HidHide",L.T("隐藏实体手柄","Hide physical")),("HIDUSBF","USB 1000Hz"),("HIDMaestro",L.T("虚拟 DS5","Virtual DS5")),
         ("HIDMaestro.Core",L.T("虚拟手柄组件","Virtual controller")),("ViGEm Client",L.T("Xbox / DS4 组件","Xbox / DS4 client")),
         ("HidSharp",L.T("手柄读取","HID transport")),("NAudio",L.T("音频控制","Audio control")),(".NET",L.T("运行时","Runtime")),("WinUI 3",L.T("界面运行库","UI framework"))];
+    static volatile string[]? cachedSnapshot;
+    static volatile bool cachedSnapshotEn;
+    static long cachedSnapshotTick;
+
+    internal static void Prewarm()
+    {
+        if (App.Testing) return;
+        try { _ = Read(forceSony: false); } catch { }
+    }
+
+    internal static bool TryGetCached(out string[] result)
+    {
+        if (cachedSnapshot is { } snap && cachedSnapshotEn == L.IsEnglish)
+        {
+            result = snap;
+            return true;
+        }
+        result = [];
+        return false;
+    }
+
     internal static string[] Read(bool forceSony=false){
+        long now=Environment.TickCount64;
+        if(!forceSony && cachedSnapshot is {} snap && cachedSnapshotEn==L.IsEnglish && now-cachedSnapshotTick<12000)
+            return snap;
         var versions=StaticVersions();
-        return [Driver("ViGEmBus"),Driver("HidHide"),HidUsbfStatus(),Sony(forceSony),
+        string[] result=[Driver("ViGEmBus"),Driver("HidHide"),HidUsbfStatus(),Sony(forceSony),
             versions[0],versions[1],versions[2],versions[3],versions[4],versions[5]];
+        cachedSnapshot=result;
+        cachedSnapshotEn=L.IsEnglish;
+        cachedSnapshotTick=now;
+        return result;
     }
 }
 
@@ -120,6 +148,7 @@ public sealed partial class Dashboard
             Cell(componentRows[i]=new(){Text=L.T("检测中…","Checking…"),FontSize=12,HorizontalAlignment=HorizontalAlignment.Right},2);
         }
         Page.Children.Add(SettingsCard(panel,new Thickness(12,9,12,9)));
+        if(lastComponents==null && Components.TryGetCached(out var prewarmed))lastComponents=prewarmed;
         if(lastComponents!=null)ApplyComponents(componentRows,lastComponents);
         RefreshComponents();
     }
@@ -146,6 +175,7 @@ public sealed partial class Dashboard
             libGrid.Children.Add(cell);
         }
         Page.Children.Add(SettingsCard(libGrid,new Thickness(12,8,12,8)));
+        if(lastComponents==null && Components.TryGetCached(out var prewarmed))lastComponents=prewarmed;
         if(lastComponents!=null)ApplyComponents(componentRows,lastComponents);
         RefreshComponents();
     }
