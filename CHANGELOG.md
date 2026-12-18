@@ -1,5 +1,28 @@
 # 更新日志 · Changelog
 
+## 0.2.0
+
+完整「键鼠模式」与 iPod Click Wheel 环绕滚动上线，同时彻底解决 Windows 11 后台 `GameInputSvc` 导致的键盘模式断连超时。
+
+### 新特性
+- **键盘模式全面进化为「桌面键鼠闭环」**：
+  - **左右摇杆独立映射**：各支持 `关闭 / WASD / 方向键 / 鼠标移动 / 上下滚轮 / iPod 转盘滚轮`，搭配 `20%–250%` 速度滑块与平方精度曲线（微推精准点按钮、推满顺滑跨屏）。
+  - **按键可绑鼠标键**：键帽选择器顶部新增 `左键 / 右键 / 中键`，直走批量 `SendInput` 的 `MouseOutput`，与触控板鼠标按位合并且在开轮盘/暂停/切出/断连时可靠松键防粘连。
+  - **一键「桌面键鼠预设」**：主界面键盘卡片和「键鼠映射配置」页均支持一键填入（左摇杆 iPod 转盘滚轮 · 右摇杆鼠标 · `×/R2` 左键 · `○/L2` 右键 · `R3` 中键 · `□` 空格 · `△` Esc · `L1` 退格 · `R1` Enter · 十字键方向键 · 触控板鼠标开启）与一键清空。
+- **iPod Click Wheel 环绕滚动（摇杆 + 触控板双支持）**：
+  - **摇杆 iPod 转盘**：外圈滞回门限（`≥0.48` 进入、`<0.38` 退出，中心零抖动），跨 `±π` 最短弧连续无跳变，顺时针下滚 / 逆时针上滚，带角速度自适应加速。
+  - **触控板 iPod 转盘**：支持 `关闭 / 整块触控板 / 左侧区域 / 右侧区域`，按 DualSense `52×23mm` 物理长宽比校准圆形手势 + 落指锁区（选左/右分区时另一侧仍保持完整触控板光标与点击，互不干扰），虚拟手柄与键盘模式均可用。
+
+### 修复
+- **修复关闭主界面后键鼠模式 `Operation timed out (450 ms)` 失效**：Windows 11 `GameInputSvc` 在窗口失焦后会暂停后台 `HidStream.Read` 投递；现为 `KeyboardSession` 与未开 HidHide 的虚拟 `Session` 补齐 `HidStream ↔ Raw Input (RIDEV_INPUTSINK)` 双向无缝兜底，关闭主界面全程零超时、零断连。
+- **修复静默托盘/开机自启时未立即生效已保存默认方案**：启动流程补齐 `Apply(true)`，后台静默启动后直接应用上次保存的全局方案，无需先切前景窗口。
+
+### English
+Desktop Mouse & Keyboard + iPod Click Wheel release **DualFusion 0.2.0**:
+- **Complete Keyboard + Mouse mode**: independent Left/Right stick modes (`Off`, `WASD`, `Arrows`, `Mouse Move`, `Mouse Scroll`, `iPod Rotary Dial`), mouse speed slider (`20%–250%`) with quadratic precision curve, `LMB / RMB / MMB` bindings in the key picker, and a **1-click Desktop Mouse & Keyboard preset** on both the main flyout and the mapping editor.
+- **iPod Click Wheel rotary scrolling (Stick & Touchpad)**: outer-rim hysteresis + `±π`-safe velocity-adaptive rotary scroll on either thumbstick, plus zone-latched Touchpad iPod Dial (`Off / Full / Left Zone / Right Zone`) calibrated to DualSense's physical `52×23mm` aspect ratio so the opposite side remains a full precision trackpad.
+- **Fixed `Operation timed out (450 ms)` when closing the main window**: added seamless bidirectional `HidStream ↔ Raw Input (RIDEV_INPUTSINK)` failover in `KeyboardSession` and uncloaked virtual `Session` to bypass Windows 11 `GameInputSvc` background HID read suspension; also ensured silent `--tray` / login launches immediately apply the saved default profile.
+
 ## 0.1.3
 
 调整开箱默认体验与面板动画选项。

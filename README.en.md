@@ -51,7 +51,7 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 | **Tap Controller Mute Button** | **~4ms mic mute toggle** with instant DualSense orange LED sync |
 | **Scroll Output Orb / Tray Icon** | Snappy 170ms Win11 Fluent directional sweep to preview & switch output modes |
 | **Press PS in Xbox 360 Mode** | Opens **Xbox Game Bar** automatically (`GuideMethod.Auto`) without dropping the virtual controller |
-| **Touchpad Mouse Gestures** | 1-finger cursor (20%–250% sens + inertia) · 1/2-finger tap L/R click · press-drag & right-zone RMB · 2-finger smooth scroll |
+| **Touchpad & Stick Mouse** | 1-finger cursor (20%–250% sens + inertia) · tap/press L/R click · 2-finger scroll · **iPod Click Wheel rotary scroll** (stick & touchpad) · 1-click Desktop preset |
 
 ---
 
@@ -62,7 +62,7 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 | **Direct (Default)** | Games with native DualSense support | Zero-latency HID passthrough (adaptive triggers + acoustic haptics), 4ch readiness check, haptic test pulse | None |
 | **Xbox 360** | XInput-only PC games | Virtual Xbox 360 pad, PS → Game Bar out of the box, remapping, layers, deadzones, curves, gyro, touchpad mouse | ViGEmBus + HidHide |
 | **DualShock 4** | Legacy PlayStation-prompt PC games | Virtual DS4 pad with touchpad & gyro support | ViGEmBus + HidHide |
-| **Keyboard** | Non-controller games & desktop navigation | Full button/trigger keyboard mapping plus full touchpad mouse & 2-finger scroll | None |
+| **Keyboard & Mouse** | Non-controller games & couch desktop control | 1-click Desktop preset: Left stick iPod rotary scroll, Right stick cursor, LMB/RMB/MMB + keyboard keys, touchpad gestures | None |
 | **Virtual DS5** *(Edge only)* | Games recognizing DualSense but not Edge | Exposes DualSense Edge as standard DualSense (auto-hidden on standard DualSense) | HIDMaestro + Admin |
 
 ---
@@ -72,7 +72,7 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 - **Tray-First Acrylic Dual-Orb Flyout**: Neutral Windows 11 acrylic harmonized with your system accent and light/dark theme, non-blocking zero-hang window dragging with live companion follow, outer battery arc readout, toggleable Dual-Ring Fusion intro on open, and diagonal pause separation.
 - **Non-Activating Overlays with 7 Screen Anchors**: Independently place both the Status HUD and the In-Game Radial Wheel at any screen edge/corner or center in `Settings → Appearance`. Cold-start uses WinUI 3 `AppWindow.Show(false)` plus an automatic read-only shared HID fallback (`PassiveHidReader`) if Windows UIPI blocks `WM_INPUT` under standard user privileges.
 - **Native Direct Guard, 4ms Mic Mute & HVCI-Safe 1000Hz**: Instant 4-channel haptics check & pulse test, ~4ms hardware mic mute + orange LED sync via cached registry endpoint lookup & zero-enumeration HID writes, and one-click Microsoft-signed HIDUSBF NoPatch 1000Hz USB overclocking without disabling Memory Integrity.
-- **Reliable HidHide Cloaking, Trackpad-Grade Touchpad Mouse & Bluetooth Hardening**: Cycles the HID devnode on cloak/uncloak to sever pre-existing handles (e.g., Steam); full touchpad mouse with sensitivity, click-drag stabilization, tap-to-click, and 2-finger scroll in Virtual & Keyboard modes; hardened Bluetooth `0x01`/`0x31` parsing and radio-jitter immunity.
+- **Reliable HidHide Cloaking, Trackpad-Grade Mouse, iPod Rotary Scroll & Bluetooth Hardening**: Cycles the HID devnode on cloak/uncloak to sever pre-existing handles (e.g., Steam); full touchpad & stick mouse with sensitivity, click-drag stabilization, tap-to-click, 2-finger scroll, and **iPod Click Wheel rotary scrolling** (on either stick or Full/Left/Right touchpad zones); bidirectional `HidStream ↔ Raw Input` failover prevents Windows 11 `GameInputSvc` background timeouts when the main window hides; hardened Bluetooth `0x01`/`0x31` parsing and radio-jitter immunity.
 
 ---
 
@@ -95,7 +95,7 @@ dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
 ```
 
-Run automated tests (328 unit checks + 85 WinUI smoke & zero-scroll checks):
+Run automated tests (342 unit checks + 85 WinUI smoke & zero-scroll checks):
 
 ```powershell
 .\release\DualFusion.exe --test

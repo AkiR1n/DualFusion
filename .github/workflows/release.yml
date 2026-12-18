@@ -76,13 +76,22 @@ jobs:
           $tag = if ($inputTag) { $inputTag } elseif ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { "v$version" }
           $prerelease = $version -match '-preview\.'
 
+          $notesFile = "work\release-notes.md"
+          $changelog = Get-Content -LiteralPath CHANGELOG.md -Raw -Encoding UTF8
+          $pattern = "(?ms)^##\s+" + [regex]::Escape($version) + "\s*\r?\n(.*?)(?=^##\s+|\z)"
+          $m = [regex]::Match($changelog, $pattern)
+          $hasNotes = $m.Success -and $m.Groups[1].Value.Trim().Length -gt 0
+          if ($hasNotes) {
+            Set-Content -LiteralPath $notesFile -Value $m.Groups[1].Value.Trim() -Encoding UTF8
+          }
+
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            if ($prerelease) {
-              gh release create $tag $setup --title "DualFusion $version" --prerelease --generate-notes
-            } else {
-              gh release create $tag $setup --title "DualFusion $version" --latest --generate-notes
-            }
+            $argsList = @('release', 'create', $tag, $setup, '--title', "DualFusion $version")
+            if ($prerelease) { $argsList += '--prerelease' } else { $argsList += '--latest' }
+            if ($hasNotes) { $argsList += @('--notes-file', $notesFile) } else { $argsList += '--generate-notes' }
+            & gh @argsList
           } else {
             gh release upload $tag $setup --clobber
+            if ($hasNotes) { gh release edit $tag --title "DualFusion $version" --notes-file $notesFile }
           }
