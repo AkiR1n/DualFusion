@@ -754,7 +754,7 @@ sealed class Engine : IDisposable
                 bool request=initial.Virtual && initial.Exclusive && initial!=failedExclusive;
                 using var s=new InputStream(d,request,true);
                 try{
-                    if(initial.Mode==OutputMode.Keyboard)KeyboardSession(d,s,initial);
+                    if(initial.Mode==OutputMode.Keyboard)KeyboardSession(d,s,initial,rawReceiver);
                     else Session(d,s,request,rawReceiver,preFilterWarning);
                 }finally{
                     rawReceiver.Stop();
@@ -776,12 +776,13 @@ sealed class Engine : IDisposable
         try{filter.Dispose();}catch(Exception e){Log.Write(e.Message);}
     }
 
-    void KeyboardSession(HidDevice d,InputStream stream,Profile initialProfile){
+    void KeyboardSession(HidDevice d,InputStream stream,Profile initialProfile,GameBarInput rawReceiver){
         using var keys=new KeyboardOutput();
         using var mouse=new MouseOutput();
         using var audio=new AudioGuard();
         var touchMapper=new Mapper();
         var stickMouse=new StickMouseMapper();
+        var rawBatch=new List<GameBarInput.RawFrame>(32);
         var kbClock=Stopwatch.StartNew();
         long kbPrevTicks=0;
         var p = initialProfile;
@@ -792,6 +793,9 @@ sealed class Engine : IDisposable
         string audioWarning="";
         bool bt = d.GetMaxInputReportLength() > 64;
         int kbSeq = 0;
+        rawReceiver.SetTargetPath(d.DevicePath);
+        bool useRawInput=false,loggedRawSwitch=false;
+        long lastRawRxTick=0,lastPresentCheck=0;
         if (!bt && p.MuteMic)
         {
             try { audio.Apply(-1, true); }
@@ -814,6 +818,62 @@ sealed class Engine : IDisposable
         int pid=-1,count=0,rate=0;
         bool matched=false;
         bool wasRadialSuppressed=false;
+        void ProcessFrame(Frame frame,double kbElapsed,DateTimeOffset received){
+            long now=Environment.TickCount64;
+            HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
+            if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
+                PhysicalMicTapRequested?.Invoke();
+            if(radialSuppressed){
+                if(!wasRadialSuppressed){
+                    wasRadialSuppressed=true;
+                    if(!keys.Reset())throw new IOException("键盘松开失败");
+                    mouse.Reset();
+                    stickMouse.Reset();
+                    Report(null);
+                }
+                count++;
+                if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
+                if(now-ui>=32){
+                    Current=new(model,"键盘 · 轮盘菜单",frame,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
+                    ui=now;
+                }
+                return;
+            }
+            if(wasRadialSuppressed){
+                wasRadialSuppressed=false;
+                if(!keys.Reset())throw new IOException("键盘松开失败");
+                mouse.Reset();
+                stickMouse.Reset();
+                touchMapper=new Mapper();
+            }
+            int foreground=Native.ForegroundPid();
+            if(pid!=foreground){
+                if(!keys.Reset())throw new IOException("键盘松开失败");
+                mouse.Reset();
+                stickMouse.Reset();
+                pid=foreground;
+                matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
+            }
+            bool allowed=matched && !GameBarFocused;
+            bool ok=keys.Submit(guarded,p,allowed,out byte kbMouseButtons);
+            bool mouseAllowed=!GameBarFocused && (p.Exe=="" || matched);
+            if(mouseAllowed){
+                var ptr=p.TouchMouse?touchMapper.ApplyPointerOnly(guarded,p,kbElapsed):default;
+                stickMouse.Apply(guarded,p,kbElapsed,out int sdx,out int sdy,out int swy,out int swx);
+                mouse.Submit(ptr.DX+sdx,ptr.DY+sdy,ptr.WheelY+swy,ptr.WheelX+swx,(byte)(ptr.MouseButtons|kbMouseButtons));
+            }else{
+                mouse.Reset();
+                stickMouse.Reset();
+            }
+            Report(guarded,!allowed,received);
+            if(!ok)throw new IOException("Windows 未接受键盘输入，请检查目标程序");
+            count++;
+            if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
+            if(now-ui>=32){
+                Current=new(model,allowed?"键盘":"键盘 · 等待前台",guarded,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
+                ui=now;
+            }
+        }
         try{
         while(!Restart && !stop.WaitOne(0)){
             var desired = Desired;
@@ -856,8 +916,56 @@ sealed class Engine : IDisposable
                 p = desired;
                 pid = -1;
             }
-            int len=stream.Read(raw);
-            var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
+            if(useRawInput){
+                int got=rawReceiver.DrainFrames(16,rawBatch,out bool devChanged);
+                var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
+                if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
+                long tick=Environment.TickCount64;
+                if(got>0){
+                    lastRawRxTick=tick;
+                    error="";
+                    long kbTicks=kbClock.ElapsedTicks;
+                    double totalElapsed=kbPrevTicks==0?0.004*got:Math.Clamp((kbTicks-kbPrevTicks)/(double)Stopwatch.Frequency,0.0005,0.05);
+                    kbPrevTicks=kbTicks;
+                    double perFrame=totalElapsed/rawBatch.Count;
+                    for(int i=0;i<rawBatch.Count;i++){
+                        if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
+                        ProcessFrame(rawBatch[i].Frame,perFrame,received);
+                    }
+                }else{
+                    if(devChanged || tick-lastPresentCheck>=400){
+                        lastPresentCheck=tick;
+                        if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                    }
+                    // If Raw Input is blocked (e.g., standard-user UIPI behind an elevated window), probe HidStream back.
+                    if(tick-lastRawRxTick>=650){
+                        rawReceiver.Stop();
+                        useRawInput=false;
+                        kbPrevTicks=kbClock.ElapsedTicks;
+                    }
+                }
+                continue;
+            }
+            int len;
+            try{len=stream.Read(raw,bt?120:80);}
+            catch(TimeoutException){
+                long tick=Environment.TickCount64;
+                if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                // Windows 11 GameInput / foreground HID arbitration suspends background HidStream reads when
+                // DualFusion's window hides; seamlessly fail over to RIDEV_INPUTSINK Raw Input without disconnecting!
+                if(rawReceiver.Start()){
+                    useRawInput=true;
+                    lastRawRxTick=tick;
+                    lastPresentCheck=tick;
+                    kbPrevTicks=kbClock.ElapsedTicks;
+                    if(!loggedRawSwitch){
+                        loggedRawSwitch=true;
+                        Log.Write("键盘模式 · 切换至 Raw Input（后台防超时）");
+                    }
+                }
+                continue;
+            }
+            var rxAt=ObserveInput==null?default:DateTimeOffset.UtcNow;
             if(len==0)throw new IOException("连接已断开");
             if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
             if(!Frame.Parse(raw.AsSpan(0,len),out var frame)){
@@ -866,65 +974,11 @@ sealed class Engine : IDisposable
                 stickMouse.Reset();
                 Report(null);continue;
             }
-            long now=Environment.TickCount64;
-            HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
-            if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
-                PhysicalMicTapRequested?.Invoke();
-            if(radialSuppressed){
-                if(!wasRadialSuppressed){
-                    wasRadialSuppressed=true;
-                    if(!keys.Reset())throw new IOException("键盘松开失败");
-                    mouse.Reset();
-                    stickMouse.Reset();
-                    Report(null);
-                }
-                kbPrevTicks=kbClock.ElapsedTicks;
-                count++;
-                if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
-                if(now-ui>=32){
-                    Current=new(model,"键盘 · 轮盘菜单",frame,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
-                    ui=now;
-                }
-                continue;
-            }
-            if(wasRadialSuppressed){
-                wasRadialSuppressed=false;
-                if(!keys.Reset())throw new IOException("键盘松开失败");
-                mouse.Reset();
-                stickMouse.Reset();
-                touchMapper=new Mapper();
-                kbPrevTicks=kbClock.ElapsedTicks;
-            }
-            int foreground=Native.ForegroundPid();
-            if(pid!=foreground){
-                if(!keys.Reset())throw new IOException("键盘松开失败");
-                mouse.Reset();
-                stickMouse.Reset();
-                pid=foreground;
-                matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
-            }
-            bool allowed=matched && !GameBarFocused;
-            bool ok=keys.Submit(guarded,p,allowed,out byte kbMouseButtons);
-            long kbTicks=kbClock.ElapsedTicks;
-            double kbElapsed=kbPrevTicks==0?0.004:(kbTicks-kbPrevTicks)/(double)Stopwatch.Frequency;
-            kbPrevTicks=kbTicks;
-            bool mouseAllowed=!GameBarFocused && (p.Exe=="" || matched);
-            if(mouseAllowed){
-                var ptr=p.TouchMouse?touchMapper.ApplyPointerOnly(guarded,p,kbElapsed):default;
-                stickMouse.Apply(guarded,p,kbElapsed,out int sdx,out int sdy,out int swy,out int swx);
-                mouse.Submit(ptr.DX+sdx,ptr.DY+sdy,ptr.WheelY+swy,ptr.WheelX+swx,(byte)(ptr.MouseButtons|kbMouseButtons));
-            }else{
-                mouse.Reset();
-                stickMouse.Reset();
-            }
-            Report(guarded,!allowed,received);
-            if(!ok)throw new IOException("Windows 未接受键盘输入，请检查目标程序");
-            count++;
-            if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
-            if(now-ui>=32){
-                Current=new(model,allowed?"键盘":"键盘 · 等待前台",guarded,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
-                ui=now;
-            }
+            error="";
+            long ticks=kbClock.ElapsedTicks;
+            double elapsed=kbPrevTicks==0?0.004:(ticks-kbPrevTicks)/(double)Stopwatch.Frequency;
+            kbPrevTicks=ticks;
+            ProcessFrame(frame,elapsed,rxAt);
         }
         }finally{
             keys.Reset();
@@ -957,8 +1011,8 @@ sealed class Engine : IDisposable
         var navigation=GuideSwitch.Navigation();
         var barMapper=new Mapper();
         rawReceiver.SetTargetPath(d.DevicePath);
-        bool previousBar=false,rawInput=false,wasRadialSuppressed=false,pendingFeedback=false,zeroedOnQuiet=false;
-        long quietSince=-1,lastPresentCheck=0;
+        bool previousBar=false,rawInput=false,rawForHidStall=false,loggedStallFallback=false,wasRadialSuppressed=false,pendingFeedback=false,zeroedOnQuiet=false;
+        long quietSince=-1,lastPresentCheck=0,lastRawRxTick=0;
         Frame? lastFrame=null;
         int seq=0,motors=0,rate=0,count=0,calN=0,invalid=0;
         double pitch=0,yaw=0;
@@ -994,45 +1048,55 @@ sealed class Engine : IDisposable
                 // engages HidHide and cycles the HID node to sever pre-existing Steam/game handles immediately!
                 if(Desired.Managed && !filter.Active && string.IsNullOrEmpty(filterWarning) && last!=null)break;
                 bool xbox=target is Xbox || Desired.Xbox;
-                if(rawInput && (!xbox || !GameBarFocused)){
+                if(rawInput && !rawForHidStall && (!xbox || !GameBarFocused)){
                     rawReceiver.Stop();
                     rawInput=false;
                     Log.Write("Game Bar · 恢复 HID 输入");
                 }
                 int len=0;
                 bool fromOverlay=rawInput;
-                if(fromOverlay)len=rawReceiver.Read(raw);
+                if(fromOverlay){
+                    len=rawReceiver.Read(raw);
+                    if(len>0)lastRawRxTick=Environment.TickCount64;
+                }
                 if(len==0){
                     if(fromOverlay){
-                        if(!GameBarFocused)continue;
-                        // While Windows Game Bar holds exclusive input redirection, idle Raw Input returns 0
-                        // and HID ReadFile is suspended. Keep virtual Xbox + HidHide alive as long as the
-                        // physical DualSense devnode is still present!
-                        long tickBar=Environment.TickCount64;
-                        if(tickBar-lastPresentCheck>=400){
-                            lastPresentCheck=tickBar;
+                        long tickRaw=Environment.TickCount64;
+                        if(!rawForHidStall && !GameBarFocused)continue;
+                        if(tickRaw-lastPresentCheck>=400){
+                            lastPresentCheck=tickRaw;
                             if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                        }
+                        if(rawForHidStall && !GameBarFocused && tickRaw-lastRawRxTick>=650){
+                            rawReceiver.Stop();
+                            rawInput=false;
+                            rawForHidStall=false;
+                            continue;
                         }
                         if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                             ui=clock.ElapsedMilliseconds;
-                            Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,filterWarning!=""?filterWarning:warning,effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
+                            string idleNote=GameBarFocused?effective.ModeName+" · Game Bar":effective.ModeName+" · 已连接";
+                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,filterWarning!=""?filterWarning:warning,effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
                         }
                         continue;
                     }
-                    try{len=stream.Read(raw,xbox?(bt?96:48):450);}
-                    catch(TimeoutException) when(xbox){
+                    try{len=stream.Read(raw,xbox?(bt?96:48):(bt?140:96));}
+                    catch(TimeoutException){
                         long tick=Environment.TickCount64;
+                        if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
                         if(quietSince<0){
                             quietSince=tick;
                             zeroedOnQuiet=false;
                         }
-                        if(GameBarFocused){
+                        if(xbox && GameBarFocused){
                             if(!zeroedOnQuiet){
                                 target?.Submit(default);
                                 zeroedOnQuiet=true;
                             }
                             if(!rawInput && rawReceiver.Start()){
                                 rawInput=true;
+                                rawForHidStall=false;
+                                lastRawRxTick=tick;
                                 Log.Write("Game Bar · 切换至 Raw Input");
                             }
                             if(tick-lastPresentCheck>=400){
@@ -1045,13 +1109,24 @@ sealed class Engine : IDisposable
                             }
                             continue;
                         }
+                        // Outside Game Bar: if Windows GameInput / focus arbitration pauses background HidStream reads
+                        // (typical when HidHide is off), seamlessly fail over to Raw Input without dropping the virtual pad!
+                        if(tick-quietSince>=(bt?180:90) && !rawInput && rawReceiver.Start()){
+                            rawInput=true;
+                            rawForHidStall=true;
+                            lastRawRxTick=tick;
+                            lastPresentCheck=tick;
+                            if(!loggedStallFallback){
+                                loggedStallFallback=true;
+                                Log.Write("虚拟模式 · 切换至 Raw Input（后台防超时）");
+                            }
+                            continue;
+                        }
                         // Avoid releasing held buttons on brief wireless radio jitter (zero only after sustained silence).
                         if(!zeroedOnQuiet && tick-quietSince>=(bt?220:120)){
                             target?.Submit(default);
                             zeroedOnQuiet=true;
                         }
-                        // Outside Game Bar: allow up to 1500 ms grace if the physical HID node is still present
-                        // (covers UAC / Game Bar opening before IsInputRedirected fires without dropping the slot!).
                         if(tick-quietSince>=400 && tick-lastPresentCheck>=350){
                             lastPresentCheck=tick;
                             if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
@@ -1065,7 +1140,7 @@ sealed class Engine : IDisposable
                 zeroedOnQuiet=false;
                 var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
                 if(!Desired.Virtual || Restart || stop.WaitOne(0))break;
-                if(fromOverlay && !GameBarFocused)continue;
+                if(fromOverlay && !rawForHidStall && !GameBarFocused)continue;
                 if(len==0)throw new IOException("连接已断开");
                 if(!Frame.Parse(raw.AsSpan(0,len),out var f)){
                     if(++invalid>=3)target?.Submit(default);
@@ -1216,7 +1291,7 @@ sealed class Engine : IDisposable
                     prev=clock.ElapsedTicks;
                 }
                 var ticks=clock.ElapsedTicks;
-                bool bar=p.Xbox && (fromOverlay || GameBarFocused);
+                bool bar=p.Xbox && (GameBarFocused || (fromOverlay && !rawForHidStall));
                 if(previousBar!=bar){
                     mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
                     barMapper=new Mapper();
