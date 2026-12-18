@@ -368,6 +368,7 @@ public partial class App : Application
             timer.Start();
             try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged += BarChanged; } catch (Exception) { }
             Observe(Native.Foreground());
+            Apply(true);
                 bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
                 if (firstLaunch) trayLaunch = false;
                 if (restart && command.Contains("--permissions"))
@@ -1200,7 +1201,7 @@ public partial class App : Application
                 bool bar = bgGameBar;
                 if (engine != null) engine.GameBarFocused = bar;
                 Observe(bar || (opening && (path == "" || Path.GetFileName(path).Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase))) ? "GameBar.exe" : path);
-                if (before != focused || bgRunningPaths.Count > 0) Apply();
+                if (active == null || before != focused || bgRunningPaths.Count > 0) Apply();
             }
             long interval = opening || engine?.GameBarFocused == true ? 100 : 240;
             if (now >= Interlocked.Read(ref nextFocus))
