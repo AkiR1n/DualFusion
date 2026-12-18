@@ -33,11 +33,15 @@ public partial class App
     {
         await Task.Delay(260);
         var bitmap = new RenderTargetBitmap();
-        await bitmap.RenderAsync(view);
+        int targetW = view is FrameworkElement fe && fe.ActualWidth > 0
+            ? (int)Math.Round(fe.ActualWidth * 2.0)
+            : 0;
+        if (targetW > 0) await bitmap.RenderAsync(view, targetW, 0);
+        else await bitmap.RenderAsync(view);
         var data = await bitmap.GetPixelsAsync();
         using var stream = new InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, data.ToArray());
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 192, 192, data.ToArray());
         await encoder.FlushAsync();
         stream.Seek(0);
         using var reader = new DataReader(stream.GetInputStreamAt(0));
