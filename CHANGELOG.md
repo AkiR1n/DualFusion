@@ -1,5 +1,30 @@
 # 更新日志 · Changelog
 
+## 0.2.2
+
+大幅增强内置自更新与 GitHub 镜像加速体验，并将按键映射、键鼠映射与高级手感统一升级为标准 WinUI 3 Fluent 2 扁平界面。
+
+### 新特性
+- **自更新内置 GitHub 镜像加速与自定义源**：
+  - 默认启用 **`https://gh-proxy.org/`**（失败自动切换备用镜像 `https://hk.gh-proxy.org/` 并回退 GitHub 官方直连），国内网络下可秒级检查更新并稳定下载安装包。
+  - 在「设置 → 关于 → GitHub 镜像」支持切换 `默认镜像 / 直连 GitHub / 自定义`，支持任意 HTTPS 前缀或 `{url}` 模板，全链路强制校验官方 SHA-256 哈希，安全防篡改。
+- **自更新全面加固**：移除 15 秒总超时切流，新增实时下载进度显示（MB / 百分比）与「取消」按钮、单块 45 秒断流自动重试、清晰 HTTP / 安装器退出码提示；同步修复 NSIS 安装器对非标准目录误报退出码 80 的问题。
+- **全新四扇区快捷轮盘图标**：主界面底栏与「设置 → 通用」的快捷轮盘图标替换为定制 16×16 Fluent 线宽四扇区圆形轮盘矢量图标。
+
+### 界面与交互优化
+- **按键映射 & 键鼠映射统一标准 WinUI 3 风格**：
+  - 映射层级（普通映射 / 组合层 / 长按）改用原生 `SelectorBar` + 4px 圆角筛选按钮，去掉大胶囊风格；`PS / Guide 键` 与 `触控板按压` 收入单层扁平卡片；DualSense Edge 扩展键去掉厚重 `Expander` 外框，改为扁平可折叠分组。
+  - 全局隐去 `iPod` 字样，统一为「转盘滚轮 / Rotary Dial」。
+- **高级手感去「框套框」与主界面去重**：
+  - 移除高级手感中与主面板重复的震动/音量滑块，全部改为与设置一致的单层扁平卡片并精简文案；修复四个震动/扬声器测试按钮底部文字裁切；主面板「触控板鼠标」由重复跳转按钮改为直接一键开关 `ToggleSwitch`。
+
+### English
+Mirror-accelerated auto-updater & unified WinUI 3 Fluent 2 polish **DualFusion 0.2.2**:
+- **Built-in GitHub Mirror acceleration & custom mirror support**: defaults to `gh-proxy.org` with automatic failover to `hk.gh-proxy.org` and direct GitHub (`Settings → About → GitHub mirror` supports `Default`, `Direct`, or `Custom` HTTPS prefix / `{url}` template), while strictly verifying official SHA-256 checksums on every download.
+- **Hardened auto-updater**: removed the 15s download timeout cap, added live MB/% download progress with a Cancel button, 45s read-stall recovery, clear HTTP & installer exit-code diagnostics, and fixed NSIS exit code 80 when upgrading over non-standard installs.
+- **Custom 4-sector Radial Wheel vector icon** in the main flyout footer and `Settings → General`.
+- **Unified WinUI 3 Fluent 2 UI across Mapping, Keyboard & Feel**: replaced capsule layer pills with a native `SelectorBar`, flattened DualSense Edge extra keys and Feel sections (zero nested boxes), fixed bottom text clipping on motor/speaker test buttons, replaced the duplicate main-flyout touchpad shortcut with a direct `ToggleSwitch`, and renamed all `iPod` dial labels to `Rotary Dial`.
+
 ## 0.2.1
 
 新增全量中英双语界面（即时切换），修复设置页下拉菜单透底透明问题，并大幅提速设置/配置独立面板的首次打开响应。
