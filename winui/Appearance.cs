@@ -20,13 +20,13 @@ internal enum PanelLayout
 
 internal sealed class Appearance
 {
-    public GlassLevel Glass{get;set;}=GlassLevel.High;
+    public GlassLevel Glass{get;set;}=GlassLevel.Solid;
     public PanelLayout Layout{get;set;}=PanelLayout.Standard;
     public string Picture{get;set;}="";
     public string Font{get;set;}="";
     public int Palette{get;set;}
     public uint Custom{get;set;}=0x2882ed;
-    public bool FollowSystem{get;set;}
+    public bool FollowSystem{get;set;}=true;
     public int Transparency{get;set;}=32;
     public int Frost{get;set;}=25;
     // Retired legacy Win10 reveal field kept only for backwards-compatible JSON deserialization.
@@ -35,7 +35,7 @@ internal sealed class Appearance
     public int Dim{get;set;}=42;
     public static Appearance Parse(string json){
         var a=JsonSerializer.Deserialize<Appearance>(json)??new();
-        a.Glass = Enum.IsDefined(a.Glass) ? a.Glass : GlassLevel.High;
+        a.Glass = Enum.IsDefined(a.Glass) ? a.Glass : GlassLevel.Solid;
         a.Layout = PanelLayout.Standard;
         a.Picture??="";a.Font??="";a.Palette=Math.Clamp(a.Palette,0,3);
         a.Transparency=Math.Clamp(a.Transparency,0,100);
@@ -223,7 +223,7 @@ public sealed partial class Dashboard
             await app.SwitchTheme(look.FollowSystem?app.SystemDark:mode.SelectedIndex==1);
         };
 
-        var glass=new PageComboBox{ItemsSource=new[]{L.T("极透","Ultra"),L.T("高透（推荐）","High (Default)"),L.T("实底","Solid")},SelectedIndex=(int)look.Glass,Width=156};
+        var glass=new PageComboBox{ItemsSource=new[]{L.T("极透","Ultra"),L.T("高透","High"),L.T("实底（默认）","Solid (Default)")},SelectedIndex=(int)look.Glass,Width=156};
         glass.SelectionChanged+=(_,_)=>{
             if(glass.SelectedIndex<0)return;
             look.Glass=(GlassLevel)glass.SelectedIndex;
@@ -294,9 +294,10 @@ public sealed partial class Dashboard
         });
         remove.Click+=async (_,_)=>await app.LoadPicture("");
         reset.Click+=async (_,_)=>{
-            app.Look=new();await app.LoadPicture("");app.SetTheme(app.RequestedTheme==ApplicationTheme.Dark);
+            app.Look=new();await app.LoadPicture("");app.SetTheme(app.SystemDark);
         };
-        string picSub=app.PictureError!=""?app.PictureError:look.Picture!=""?Path.GetFileName(look.Picture):L.T("未设置 · 使用系统亚克力","None · System acrylic");
+        string picSub=app.PictureError!=""?app.PictureError:look.Picture!=""?Path.GetFileName(look.Picture)
+            :look.Glass==GlassLevel.Solid?L.T("未设置 · 实底表面","None · Solid surface"):L.T("未设置 · 使用系统亚克力","None · System acrylic");
         SettingsRow(Page,"\uEB9F",L.T("背景图片","Wallpaper"),picSub,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={choose,remove,reset}},minHeight:42);
 
         void CompactRangeRow(string title,int current,Action<int> change,bool enabled=true,Action<PageSlider>? bind=null){

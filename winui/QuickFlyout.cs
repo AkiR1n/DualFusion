@@ -160,7 +160,7 @@ internal sealed class QuickFlyout : UserControl
 
     bool syncing;
     bool dark = true;
-    GlassLevel glassLevel = GlassLevel.High;
+    GlassLevel glassLevel = GlassLevel.Solid;
     Color accentColor = ProtocolTheme.DS5Light;
     OutputMode lastVirtualMode = OutputMode.XInput;
     OutputMode lastPreviewedMode = OutputMode.Direct;

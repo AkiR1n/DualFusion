@@ -1,5 +1,18 @@
 # 更新日志 · Changelog
 
+## 0.2.3
+
+调整开箱默认外观为「跟随系统 + 实底」，首次安装界面更清爽稳重。
+
+### 改动
+- **默认明暗模式改为「跟随系统」**：新安装或点击外观页「恢复默认」时自动同步 Windows 系统浅色 / 深色主题。
+- **默认窗口材质改为「实底」**：默认使用高对比度的实底表面（仍可在「设置 → 外观 → 玻璃透度」随时切回高透或极透亚克力）。
+
+### English
+Default appearance update **DualFusion 0.2.3**:
+- **Follow system theme by default**: fresh installs and Appearance Reset now default to `Follow system` (`Appearance.FollowSystem = true`).
+- **Solid surface by default**: default `Acrylic level` is now `Solid` (`GlassLevel.Solid`) for crisp readability out of the box, with `High` and `Ultra` acrylic still selectable in `Settings → Appearance`.
+
 ## 0.2.2
 
 大幅增强内置自更新与 GitHub 镜像加速体验，并将按键映射、键鼠映射与高级手感统一升级为标准 WinUI 3 Fluent 2 扁平界面。

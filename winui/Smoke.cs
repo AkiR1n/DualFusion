@@ -193,6 +193,8 @@ public partial class App
         }
         var legacy4 = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
         Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
+        var appDefault = new Appearance();
+        Check(appDefault.FollowSystem && appDefault.Glass == GlassLevel.Solid, "appearance defaults to FollowSystem and Solid");
         var appParsed = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":0}");
         Check(appParsed.Layout == PanelLayout.Standard && !appParsed.PointerLight && appParsed.Glass == GlassLevel.Ultra, "appearance legacy Layout & PointerLight retirement");
         Check(ChangeShortcut(4, default) == "" && !Bound(4), "unbind shortcut");
