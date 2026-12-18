@@ -856,12 +856,16 @@ public sealed partial class Dashboard
         {
             if (i > 0)
             {
-                stack.Children.Add(new Border
+                var row = rows[i];
+                var div = new Border
                 {
                     Height = 1,
                     Margin = new Thickness(0, dividerMarginY, 0, dividerMarginY),
-                    Background = GlassBackdrop.SubtleDividerBrush(isDark)
-                });
+                    Background = GlassBackdrop.SubtleDividerBrush(isDark),
+                    Visibility = row.Visibility
+                };
+                row.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (s, _) => div.Visibility = ((UIElement)s).Visibility);
+                stack.Children.Add(div);
             }
             stack.Children.Add(rows[i]);
         }
