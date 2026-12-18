@@ -1,5 +1,27 @@
 # 更新日志 · Changelog
 
+## 0.2.1
+
+新增全量中英双语界面（即时切换），修复设置页下拉菜单透底透明问题，并大幅提速设置/配置独立面板的首次打开响应。
+
+### 新特性
+- **全量中英双语（i18n）与即时切换**：
+  - 在「设置 → 通用」新增 **界面语言 / Language**（`跟随系统` / `简体中文` / `English`），覆盖主面板、快捷轮盘、状态 HUD、设置五分页、键位/摇杆/手感/方案弹窗、托盘菜单与核心状态提示。
+  - 切换语言无需重启，全窗口与托盘菜单即时刷新，并保持 `profiles.json` 向后兼容及中英文全设置页严格零滚动。
+
+### 修复与优化
+- **修复下拉菜单拉开透底透明**：在主题字典覆写 `ComboBox` / `MenuFlyout` / `Flyout` / `ToolTip` 的应用内亚克力弹窗资源为实色 Fluent 2 面板底色，并在 `PageComboBox` 展开时动态同步深浅主题背景与描边，在透明亚克力窗口上清晰不透底。
+- **独立面板首次打开提速**：
+  - 启动 320ms 后静默屏外预热配套窗口、亚克力合成器与常用控件模板（不激活、不进任务栏），消除首次点击设置/映射的冷启动卡顿。
+  - `ShowRoute` 改为在窗口显现前同步构建首屏内容，消除首帧空白闪现。
+  - 启动时后台线程预缓存系统字体、驱动/运行库状态快照与已绑定游戏 `.exe` 图标，并将按键映射页 50+ 次 `XamlReader.Load` 替换为直接 `Geometry` 转换。
+
+### English
+Bilingual localization & UI responsiveness update **DualFusion 0.2.1**:
+- **Full Chinese / English (i18n) with instant live switching**: choose `Follow system`, `简体中文`, or `English` in `Settings → General` to switch the primary flyout, radial overlay, status HUD, all settings tabs, companion editors, tray menu, and engine status labels immediately without restarting, while preserving zero-scroll layouts in both languages.
+- **Opaque Fluent 2 dropdown popups**: replaced WinUI 3's in-app acrylic popup backgrounds (`ComboBox`, `MenuFlyout`, `Flyout`, `ToolTip`) with solid Dark/Light Fluent 2 surfaces so dropdowns stay crisp over `DesktopAcrylicController`.
+- **Faster first-open for Settings & Companion panels**: silently pre-warms the companion window and templates off-screen 320 ms after startup, pre-builds content before first `Show()`, caches system fonts / driver status / bound game icons off the UI thread, and replaces per-tile `XamlReader.Load` calls with direct `Geometry` conversion.
+
 ## 0.2.0
 
 完整「键鼠模式」与 iPod Click Wheel 环绕滚动上线，同时彻底解决 Windows 11 后台 `GameInputSvc` 导致的键盘模式断连超时。
