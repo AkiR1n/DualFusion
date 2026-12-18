@@ -42,7 +42,7 @@
     <local:ThemeSurface x:Name="Surface" IsHitTestVisible="False"/>
     <Border x:Name="BloomLayer" CornerRadius="0" IsHitTestVisible="False"/>
 
-    <Grid RowSpacing="6" Padding="16,10,16,10">
+    <Grid RowSpacing="6" Padding="16,8,16,8">
      <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
@@ -50,8 +50,8 @@
       <RowDefinition Height="Auto"/>
      </Grid.RowDefinitions>
 
-     <!-- Row 0: Companion Header (34 DIP) -->
-     <Grid x:Name="HeaderRow" Height="34" ColumnSpacing="8">
+     <!-- Row 0: Companion Header (38 DIP min so subtitle descenders never clip) -->
+     <Grid x:Name="HeaderRow" MinHeight="38" ColumnSpacing="8">
       <Grid.ColumnDefinitions>
        <ColumnDefinition Width="Auto"/>
        <ColumnDefinition/>

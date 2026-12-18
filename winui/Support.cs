@@ -229,7 +229,7 @@ public sealed partial class Dashboard
 
         var titleCol=new StackPanel{Spacing=1,VerticalAlignment=VerticalAlignment.Center};
         titleCol.Children.Add(new TextBlock{Text="DualFusion",FontSize=15.5,FontWeight=FontWeights.SemiBold});
-        titleCol.Children.Add(new TextBlock{Text=$"v{DebugReport.Version} · {L.T("DualSense 多协议融合助手","DualSense Multi-Protocol Companion")}",FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
+        titleCol.Children.Add(new TextBlock{Text=$"v{DebugReport.Version} · {L.T("DualSense 多协议融合助手","DualSense Protocol Companion")}",FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
         Grid.SetColumn(titleCol,1);
         brandGrid.Children.Add(titleCol);
 
