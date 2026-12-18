@@ -51,22 +51,30 @@ public sealed partial class Dashboard
         commit();
     }
 
-    // Inline controller rumble & speaker test bar embedded inside Feedback & Audio (replaces standalone empty tab).
+    // Inline controller rumble & speaker test bar embedded inside Lighting & Diagnostics.
     void AddInlineTestBar(Panel host){
         var controls=new Grid{ColumnSpacing=6,RowSpacing=6};
         controls.ColumnDefinitions.Add(new());controls.ColumnDefinitions.Add(new());
         controls.RowDefinitions.Add(new(){Height=GridLength.Auto});controls.RowDefinitions.Add(new(){Height=GridLength.Auto});
-        var message=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.78,FontSize=12,
-            Text=L.T("每次震动 0.35 秒，强度取自当前方案；测试音从 USB 手柄播放。","0.35s rumble pulse at profile strength; speaker chime requires USB.")};
+        var message=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.66,FontSize=11.5,
+            Text=L.T("点按触发 0.35s 震动（按当前强度）或播放 USB 手柄提示音","Trigger a 0.35s rumble pulse or USB speaker chime")};
         var tests=new[]{(L.T("左侧震动","Left Rumble"),0x7500),(L.T("右侧震动","Right Rumble"),0x0075),(L.T("双侧震动","Both Motors"),0x6565)};
         for(int i=0;i<tests.Length;i++){
             var (name,mask)=tests[i];
-            var test=new Button{Content=name,Height=30,HorizontalAlignment=HorizontalAlignment.Stretch};
+            var test=new Button{
+                Content=name,
+                MinHeight=34,
+                Padding=new Thickness(8,5,8,5),
+                CornerRadius=new CornerRadius(4),
+                FontSize=12.5,
+                HorizontalAlignment=HorizontalAlignment.Stretch,
+                VerticalContentAlignment=VerticalAlignment.Center
+            };
             test.Click+=(_,_)=>{
                 if(app.engine is not {Current:{Virtual:true,Raw:not null}} engine || app.Paused || !engine.Desired.Virtual){
-                    message.Text=L.T("请连接手柄并启用虚拟输出（或点主面板「试玩」）后再测试震动。","Connect controller in a virtual mode (or click Preview) to test rumble.");return;
+                    message.Text=L.T("请先连接手柄并切到虚拟输出后再测试震动。","Connect a controller in a virtual mode to test rumble.");return;
                 }
-                if(engine.Desired.Rumble==0){message.Text=L.T("当前生效方案的震动强度为零。","Rumble strength is set to 0% on the active profile.");return;}
+                if(engine.Desired.Rumble==0){message.Text=L.T("当前震动强度为 0%，请先在主面板调高震动。","Rumble strength is 0%; raise it on the main panel first.");return;}
                 engine.TestRumble(mask);
                 app.quickView.Orb.TriggerRumbleShake(320);
                 message.Text=name+" · "+engine.Desired.Rumble+"%";
@@ -74,7 +82,15 @@ public sealed partial class Dashboard
             Grid.SetRow(test,i/2);Grid.SetColumn(test,i%2);
             controls.Children.Add(test);
         }
-        var tone=new Button{Content=L.T("试听双音","Speaker Chime"),Height=30,HorizontalAlignment=HorizontalAlignment.Stretch};
+        var tone=new Button{
+            Content=L.T("试听双音","Speaker Chime"),
+            MinHeight=34,
+            Padding=new Thickness(8,5,8,5),
+            CornerRadius=new CornerRadius(4),
+            FontSize=12.5,
+            HorizontalAlignment=HorizontalAlignment.Stretch,
+            VerticalContentAlignment=VerticalAlignment.Center
+        };
         tone.Click+=async (_,_)=>{
             if(testingSound || App.Testing)return;
             testingSound=true;tone.IsEnabled=false;message.Text=L.T("正在播放…","Playing…");
@@ -88,32 +104,30 @@ public sealed partial class Dashboard
         host.Children.Add(message);
     }
 
-    // Instant 220ms debounced adaptive triggers (no manual Apply button required!).
+    // Instant 220ms debounced adaptive triggers rendered inside a single flat Win11 card.
     void AdaptiveControls(Panel container,Profile profile){
-        Header(container,L.T("自适应扳机","Adaptive Triggers"));
         var scope=TriggerScope=new PageComboBox{ItemsSource=new[]{L.T("当前方案","Current Profile"),L.T("全局覆盖","Global Override")},
-            SelectedIndex=app.Triggers.Enabled?1:0,HorizontalAlignment=HorizontalAlignment.Stretch};
-        Row(container,L.T("设置范围","Scope"),130,scope);
+            SelectedIndex=app.Triggers.Enabled?1:0,Width=140,HorizontalAlignment=HorizontalAlignment.Right};
+        container.Children.Add(MakeInlineRow("\uE7FC",L.T("生效范围","Scope"),L.T("起点每档 10%，阻力 8 级","10% start steps · 8 force levels"),scope,compact:true));
         var host=new StackPanel{Spacing=8};
         container.Children.Add(host);
         void Show(){
             host.Children.Clear();
             bool global=scope.SelectedIndex==1;
             var pair=global?app.Triggers:profile.TriggerEffects??TriggerPair.Default;
-            if(!global && app.Triggers.Enabled)Hint(host,L.T("全局覆盖已开启，关闭后此方案的扳机设置才会生效。","Global Override is on; turn it off to use per-profile trigger settings."));
+            if(!global && app.Triggers.Enabled)Hint(host,L.T("全局覆盖已开启，关闭后当前方案的扳机设置才会生效。","Global Override is on; turn it off for per-profile triggers."));
             GlobalOverride=null;
             if(global){
                 GlobalOverride=new ToggleSwitch{IsOn=pair.Enabled,OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
                 Describe(GlobalOverride,L.T("覆盖所有方案","Override all profiles"));
-                Row(host,L.T("覆盖所有方案","Override all profiles"),180,GlobalOverride);
+                host.Children.Add(MakeInlineRow(null,L.T("覆盖所有方案","Override all profiles"),L.T("独立即时保存","Saves immediately"),GlobalOverride,compact:true));
             }
             Effects(host,profile,global,pair,GlobalOverride);
         }
         scope.SelectionChanged+=(_,_)=>Show();
         Show();
-        Hint(container,profile.Virtual
-            ?L.T("调整后点击右下角「保存」写入当前方案（全局覆盖开关单独保存）。起点每档 10%，阻力分 8 级。","Click Save to write profile triggers (Global Override saves immediately). Start steps by 10%; 8 resistance levels.")
-            :L.T("切到虚拟手柄后，自适应扳机设置才会生效。","Switch to a virtual controller mode for adaptive trigger effects to apply."));
+        if(!profile.Virtual)
+            Hint(container,L.T("切到虚拟手柄后，自适应扳机设置才会生效。","Switch to a virtual controller mode for adaptive triggers."));
     }
 
     void Effects(StackPanel host,Profile profile,bool global,TriggerPair initial,ToggleSwitch? enabled){

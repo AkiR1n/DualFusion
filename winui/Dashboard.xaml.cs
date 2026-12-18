@@ -28,6 +28,7 @@ public sealed partial class Dashboard : UserControl
 
     bool syncing;
     bool navigating;
+    bool? edgeKeysExpanded;
     string lastModel = "";
     InputPreview? embeddedLog;
 

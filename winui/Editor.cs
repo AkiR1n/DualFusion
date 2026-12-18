@@ -400,7 +400,7 @@ public sealed partial class Dashboard
         L.T("方向键", "Arrow Keys"),
         L.T("鼠标移动", "Mouse Move"),
         L.T("上下滚轮", "Mouse Scroll"),
-        L.T("iPod 转盘滚轮", "iPod Rotary Dial")
+        L.T("转盘滚轮", "Rotary Dial")
     ];
     static string[] TouchDialLabels =>
     [
@@ -413,15 +413,14 @@ public sealed partial class Dashboard
     // ==================== KEYBOARD MAPPING WITH DIRECT KEY CAPTURE ====================
     void KeyboardPage(Profile p)
     {
-        var stickCard = SupportGroup(L.T("摇杆与桌面键鼠", "Sticks & Desktop Mouse"), "\uE962");
-        var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var applyPresetBtn = new Button
         {
-            Content = L.T("一键桌面键鼠预设", "Desktop Preset"),
-            Height = 30,
-            Padding = new(11, 0, 11, 0),
-            CornerRadius = new(5),
-            FontSize = 12,
+            Content = L.T("桌面预设", "Desktop Preset"),
+            Height = 26,
+            Padding = new(9, 0, 9, 0),
+            CornerRadius = new(4),
+            FontSize = 11.5,
             Style = (Style)Application.Current.Resources["AccentButtonStyle"]
         };
         applyPresetBtn.Click += (_, _) =>
@@ -432,11 +431,11 @@ public sealed partial class Dashboard
         };
         var clearPresetBtn = new Button
         {
-            Content = L.T("清空键鼠", "Clear All"),
-            Height = 30,
-            Padding = new(10, 0, 10, 0),
-            CornerRadius = new(5),
-            FontSize = 12
+            Content = L.T("清空", "Clear"),
+            Height = 26,
+            Padding = new(9, 0, 9, 0),
+            CornerRadius = new(4),
+            FontSize = 11.5
         };
         clearPresetBtn.Click += (_, _) =>
         {
@@ -446,41 +445,66 @@ public sealed partial class Dashboard
         };
         presetRow.Children.Add(applyPresetBtn);
         presetRow.Children.Add(clearPresetBtn);
-        stickCard.Children.Add(presetRow);
+        SettingsSection(Page, L.T("摇杆与桌面键鼠", "Sticks & Desktop Mouse"), presetRow);
 
         static bool UsesStickMouse(Profile prof) =>
             prof.KeyboardLeftStick is StickKeyboardMode.MouseMove or StickKeyboardMode.MouseScroll or StickKeyboardMode.WheelDial ||
             prof.KeyboardRightStick is StickKeyboardMode.MouseMove or StickKeyboardMode.MouseScroll or StickKeyboardMode.WheelDial;
 
-        var speedBox = new StackPanel { Spacing = 6, Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed };
         var stickLabels = StickKeyboardLabels;
-        Choice(stickCard, L.T("左摇杆", "Left Stick"), stickLabels, (int)p.KeyboardLeftStick, v =>
+        var speedBox = new StackPanel { Spacing = 6, Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed };
+        var leftChoice = new PageComboBox { ItemsSource = stickLabels, SelectedIndex = (int)p.KeyboardLeftStick, Width = 144 };
+        var rightChoice = new PageComboBox { ItemsSource = stickLabels, SelectedIndex = (int)p.KeyboardRightStick, Width = 144 };
+        leftChoice.SelectionChanged += (_, _) =>
         {
-            p.KeyboardLeftStick = (StickKeyboardMode)v;
+            if (leftChoice.SelectedIndex < 0 || syncing) return;
+            p.KeyboardLeftStick = (StickKeyboardMode)leftChoice.SelectedIndex;
             speedBox.Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed;
-        }, 148);
-        Choice(stickCard, L.T("右摇杆", "Right Stick"), stickLabels, (int)p.KeyboardRightStick, v =>
+            MarkDraftDirty();
+        };
+        rightChoice.SelectionChanged += (_, _) =>
         {
-            p.KeyboardRightStick = (StickKeyboardMode)v;
+            if (rightChoice.SelectedIndex < 0 || syncing) return;
+            p.KeyboardRightStick = (StickKeyboardMode)rightChoice.SelectedIndex;
             speedBox.Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed;
-        }, 148);
-        SliderRow(speedBox, L.T("摇杆鼠标 / 滚轮速度", "Stick Pointer / Scroll"), 20, 250, p.KeyboardMouseSpeed, v => p.KeyboardMouseSpeed = v);
-        stickCard.Children.Add(speedBox);
+            MarkDraftDirty();
+        };
+        SliderRow(speedBox, L.T("指针 / 滚轮速度", "Pointer / Scroll Speed"), 20, 250, p.KeyboardMouseSpeed, v => p.KeyboardMouseSpeed = v);
 
-        var kbTouchDialBox = new StackPanel { Spacing = 6, Visibility = p.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-        Toggle(stickCard, L.T("触控板控制鼠标", "Touchpad Mouse"), p.TouchMouse, v =>
+        var kbTouchDialChoice = new PageComboBox { ItemsSource = TouchDialLabels, SelectedIndex = (int)p.TouchDial, Width = 144 };
+        kbTouchDialChoice.SelectionChanged += (_, _) =>
         {
-            p.TouchMouse = v;
-            kbTouchDialBox.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
-        }, 200);
-        Choice(kbTouchDialBox, L.T("触控板 iPod 转盘", "Touchpad iPod Dial"), TouchDialLabels, (int)p.TouchDial, v => p.TouchDial = (TouchDialMode)v, 148);
-        stickCard.Children.Add(kbTouchDialBox);
-        Hint(stickCard, L.T("桌面预设：左摇杆 iPod 转盘滚轮 · 右摇杆鼠标 · ×/R2 左键 · ○/L2 右键 · R3 中键。",
-            "Desktop Preset: L-Stick iPod Rotary Dial · R-Stick Mouse · ×/R2 LMB · ○/L2 RMB · R3 MMB."));
+            if (kbTouchDialChoice.SelectedIndex < 0 || syncing) return;
+            p.TouchDial = (TouchDialMode)kbTouchDialChoice.SelectedIndex;
+            MarkDraftDirty();
+        };
+        var kbTouchDialRow = MakeInlineRow("\uE9D9", L.T("触控板转盘", "Touchpad Dial"), null, kbTouchDialChoice, compact: true);
+        kbTouchDialRow.Visibility = p.TouchMouse ? Visibility.Visible : Visibility.Collapsed;
 
-        Header(Page, L.T("按键与鼠标键映射", "Button & Mouse Bindings"));
-        Hint(Page, L.T("点击右侧键帽，可直接按物理键盘录入或从网格选择（顶部含鼠标左/右/中键）。",
-            "Click any keycap to capture a physical key or pick from the grid (LMB / RMB / MMB at top)."));
+        var kbTouchToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = p.TouchMouse, HorizontalAlignment = HorizontalAlignment.Right };
+        kbTouchToggle.Toggled += (_, _) =>
+        {
+            if (syncing) return;
+            p.TouchMouse = kbTouchToggle.IsOn;
+            kbTouchDialRow.Visibility = p.TouchMouse ? Visibility.Visible : Visibility.Collapsed;
+            MarkDraftDirty();
+        };
+
+        var stickCardRows = new List<FrameworkElement>
+        {
+            MakeInlineRow("\uE7FC", L.T("左摇杆", "Left Stick"), null, leftChoice, compact: true),
+            MakeInlineRow("\uE7FC", L.T("右摇杆", "Right Stick"), null, rightChoice, compact: true),
+            speedBox,
+            MakeInlineRow("\uE962", L.T("触控板鼠标", "Touchpad Mouse"), null, kbTouchToggle, compact: true),
+            kbTouchDialRow
+        };
+        Page.Children.Add(SettingsGroupCardCompact(stickCardRows.ToArray()));
+        Hint(Page, L.T("桌面预设：左摇杆转盘滚轮 · 右摇杆鼠标 · ×/R2 左键 · ○/L2 右键 · R3 中键。",
+            "Desktop Preset: L-Stick Rotary Dial · R-Stick Mouse · ×/R2 LMB · ○/L2 RMB · R3 MMB."));
+
+        SettingsSection(Page, L.T("按键与鼠标键映射", "Button & Mouse Bindings"));
+        Hint(Page, L.T("点击右侧键帽，可直接按键盘录入或从网格选择（顶部含鼠标键）。",
+            "Click any keycap to capture a key or pick from the grid (mouse buttons at top)."));
         var grid = MappingTiles = new Grid { ColumnSpacing = 14, RowSpacing = 9 };
         Page.Children.Add(grid);
         for (int i = 0; i < Profile.Sources.Length; i++)
@@ -555,17 +579,9 @@ public sealed partial class Dashboard
         Hint(Page, p.Exe == "" ? L.T("全局方案会向前台窗口发送按键。", "Global profile sends keys to the active foreground window.") : L.T("切出应用时自动松键。", "Held keys release automatically when switching windows."));
     }
 
-    // ==================== GAMEPAD MAPPING WITH GROUPS, DIFF, EDGE COLLAPSE & TOUCH EXCLUSION ====================
+    // ==================== GAMEPAD MAPPING (WINUI 3 FLUENT 2: SELECTORBAR + FLAT CARDS) ====================
     void MappingPage(Profile p)
     {
-        if (p.Xbox)
-        {
-            GuideMethod[] methods = [GuideMethod.Auto, GuideMethod.Native, GuideMethod.GameBar, GuideMethod.Disabled];
-            Choice(Page, L.T("PS / Guide 键", "PS / Guide Button"),
-                [L.T("自动打开 Game Bar（默认）", "Auto open Game Bar (Default)"), L.T("原生 Xbox Guide", "Native Xbox Guide"), L.T("兼容方式呼出 Game Bar", "Game Bar fallback"), L.T("不呼出任何功能", "Disabled")],
-                Array.IndexOf(methods, p.Guide), v => p.Guide = methods[v]);
-        }
-
         var sources = Profile.Sources;
         var targets = p.Mode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4
             ? (L.IsEnglish
@@ -578,85 +594,118 @@ public sealed partial class Dashboard
         int normalModCount = Enumerable.Range(0, sources.Length).Count(i => p.Keys[i] != DefaultProfileRef.Keys[i]);
         int activeModCount = mappingLayerIndex == 0 ? normalModCount : mappingLayerIndex == 1 ? altCount : holdCount;
 
-        // Segmented Pill Layer Selector + Modified Filter
+        // Native WinUI 3 SelectorBar for mapping layers + standard 4px-radius Filter ToggleButton
         var toolbar = new Grid { ColumnSpacing = 8 };
         toolbar.ColumnDefinitions.Add(new());
         toolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-        var pills = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var layerBar = new SelectorBar { HorizontalAlignment = HorizontalAlignment.Left };
         string[] layerNames =
         [
-            normalModCount > 0 ? L.F("普通映射 ({0})", "Normal ({0})", normalModCount) : L.T("普通映射", "Normal"),
+            normalModCount > 0 ? L.F("普通 ({0})", "Normal ({0})", normalModCount) : L.T("普通映射", "Normal"),
             altCount > 0 ? L.F("组合层 ({0})", "Shift ({0})", altCount) : L.T("组合层", "Shift"),
             holdCount > 0 ? L.F("长按 ({0})", "Hold ({0})", holdCount) : L.T("长按", "Hold")
         ];
         for (int i = 0; i < 3; i++)
+            layerBar.Items.Add(new SelectorBarItem { Text = layerNames[i], Tag = i });
+        layerBar.SelectedItem = layerBar.Items[Math.Clamp(mappingLayerIndex, 0, 2)];
+        layerBar.SelectionChanged += (_, _) =>
         {
-            int layer = i;
-            var pill = new Button
+            if (layerBar.SelectedItem?.Tag is int next && next != mappingLayerIndex)
             {
-                Content = layerNames[i],
-                Height = 32,
-                Padding = new Thickness(12, 0, 12, 0),
-                CornerRadius = new CornerRadius(16),
-                Style = (Style)Application.Current.Resources[layer == mappingLayerIndex ? "AccentButtonStyle" : "DefaultButtonStyle"]
-            };
-            pill.Click += (_, _) => { mappingLayerIndex = layer; BuildEditor(); };
-            pills.Children.Add(pill);
-        }
+                mappingLayerIndex = next;
+                BuildEditor();
+            }
+        };
 
         var diffToggle = new ToggleButton
         {
-            Content = activeModCount > 0 ? L.F("仅看已改 ({0})", "Edited ({0})", activeModCount) : L.T("仅看已改", "Edited"),
             IsChecked = onlyModifiedFilter,
-            Height = 32,
-            Padding = new Thickness(10, 0, 10, 0),
-            CornerRadius = new CornerRadius(16)
+            Height = 30,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                Children =
+                {
+                    new FontIcon { Glyph = "\uE71C", FontSize = 11, VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = activeModCount > 0 ? L.F("仅看已改 ({0})", "Edited ({0})", activeModCount) : L.T("仅看已改", "Edited"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center }
+                }
+            }
         };
         diffToggle.Click += (_, _) => { onlyModifiedFilter = diffToggle.IsChecked == true; BuildEditor(); };
 
-        toolbar.Children.Add(pills);
+        toolbar.Children.Add(layerBar);
         Grid.SetColumn(diffToggle, 1);
         toolbar.Children.Add(diffToggle);
         Page.Children.Add(toolbar);
 
-        if (mappingLayerIndex == 1)
+        // Layer-specific options grouped cleanly in one flat Win11 SettingsGroupCardCompact
+        var optionRows = new List<FrameworkElement>();
+        if (mappingLayerIndex == 0)
         {
-            Choice(Page, L.T("修饰键", "Shift Key"), new[] { L.T("关闭组合层", "Layer Off") }.Concat(sources).ToArray(), p.Shift, v => p.Shift = v, isModifier: true);
-            Hint(Page, L.T("不想单独触发修饰键，可将它的普通映射设为「不输出」。", "To avoid triggering the shift button on its own, set its Normal binding to None."));
+            if (p.Xbox)
+            {
+                GuideMethod[] methods = [GuideMethod.Auto, GuideMethod.Native, GuideMethod.GameBar, GuideMethod.Disabled];
+                var guideBox = new PageComboBox
+                {
+                    ItemsSource = new[] { L.T("自动打开 Game Bar", "Auto Game Bar"), L.T("原生 Xbox Guide", "Native Xbox Guide"), L.T("兼容呼出 Game Bar", "Game Bar fallback"), L.T("关闭", "Disabled") },
+                    SelectedIndex = Math.Max(0, Array.IndexOf(methods, p.Guide)),
+                    Width = 172
+                };
+                guideBox.SelectionChanged += (_, _) =>
+                {
+                    if (guideBox.SelectedIndex < 0 || syncing) return;
+                    p.Guide = methods[guideBox.SelectedIndex];
+                    MarkDraftDirty();
+                };
+                optionRows.Add(MakeInlineRow("\uE7FC", L.T("PS / Guide 键", "PS / Guide Button"), null, guideBox, compact: true));
+            }
+            var touchBox = new PageComboBox
+            {
+                ItemsSource = new[] { L.T("整板按压", "Whole Pad"), L.T("左右分区", "Left / Right Split") },
+                SelectedIndex = p.IsTouchSplit ? 1 : 0,
+                Width = 172
+            };
+            touchBox.SelectionChanged += (_, _) =>
+            {
+                if (touchBox.SelectedIndex < 0 || syncing) return;
+                bool split = touchBox.SelectedIndex == 1;
+                if (split == p.IsTouchSplit) return;
+                p.SetTouchSplit(split);
+                MarkDraftDirty();
+                BuildEditor();
+            };
+            optionRows.Add(MakeInlineRow("\uE962", L.T("触控板按压", "Touchpad Click"), null, touchBox, compact: true));
         }
-        else if (mappingLayerIndex == 2)
+        else if (mappingLayerIndex == 1)
         {
-            int[] msOptions = [200, 300, 400, 600, 800, 1000];
-            Choice(Page, L.T("长按阈值", "Hold Delay"), ["200 ms", "300 ms", "400 ms", "600 ms", "800 ms", "1000 ms"],
-                Math.Max(0, Array.IndexOf(msOptions, p.HoldMs)), v => p.HoldMs = msOptions[v]);
-            Hint(Page, L.T("配置长按后，短按改为松开时触发。", "Buttons with a Hold binding fire their short-press action on release."));
+            var modifier = KeyPicker(L.T("修饰键", "Shift Key"), new[] { L.T("关闭组合层", "Layer Off") }.Concat(sources).ToArray(), p.Shift, v => p.Shift = v, isModifier: true);
+            modifier.Width = 112;
+            optionRows.Add(MakeInlineRow("\uE765", L.T("修饰键", "Shift Key"), L.T("普通映射设为「不输出」可防单按触发", "Set Normal to None to prevent single-press"), modifier, compact: true));
         }
         else
         {
-            // Mutually exclusive Touchpad Click Mode switch (eliminates manual disable-whole-pad warning!)
-            var touchRow = new Grid { ColumnSpacing = 8 };
-            touchRow.ColumnDefinitions.Add(new() { Width = new(130) });
-            touchRow.ColumnDefinitions.Add(new());
-            touchRow.Children.Add(new TextBlock { Text = L.T("触控板按压", "Touchpad Click"), VerticalAlignment = VerticalAlignment.Center, FontSize = 13 });
-            var touchModes = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            bool split = p.IsTouchSplit;
-            var wholeBtn = new Button
+            int[] msOptions = [200, 300, 400, 600, 800, 1000];
+            var holdBox = new PageComboBox
             {
-                Content = L.T("整板按压", "Whole Pad"), Height = 30, Padding = new(12, 0, 12, 0), CornerRadius = new(8),
-                Style = (Style)Application.Current.Resources[!split ? "AccentButtonStyle" : "DefaultButtonStyle"]
+                ItemsSource = new[] { "200 ms", "300 ms", "400 ms", "600 ms", "800 ms", "1000 ms" },
+                SelectedIndex = Math.Max(0, Array.IndexOf(msOptions, p.HoldMs)),
+                Width = 112
             };
-            var splitBtn = new Button
+            holdBox.SelectionChanged += (_, _) =>
             {
-                Content = L.T("左右分区", "Left / Right"), Height = 30, Padding = new(12, 0, 12, 0), CornerRadius = new(8),
-                Style = (Style)Application.Current.Resources[split ? "AccentButtonStyle" : "DefaultButtonStyle"]
+                if (holdBox.SelectedIndex < 0 || syncing) return;
+                p.HoldMs = msOptions[holdBox.SelectedIndex];
+                MarkDraftDirty();
             };
-            wholeBtn.Click += (_, _) => { if (p.IsTouchSplit) { p.SetTouchSplit(false); MarkDraftDirty(); BuildEditor(); } };
-            splitBtn.Click += (_, _) => { if (!p.IsTouchSplit) { p.SetTouchSplit(true); MarkDraftDirty(); BuildEditor(); } };
-            touchModes.Children.Add(wholeBtn); touchModes.Children.Add(splitBtn);
-            Grid.SetColumn(touchModes, 1); touchRow.Children.Add(touchModes);
-            Page.Children.Add(touchRow);
+            optionRows.Add(MakeInlineRow("\uE916", L.T("长按阈值", "Hold Delay"), L.T("配置长按后，短按改为松开时触发", "Short press fires on release when Hold is set"), holdBox, compact: true));
         }
+        if (optionRows.Count > 0)
+            Page.Children.Add(SettingsGroupCardCompact(optionRows.ToArray()));
 
         bool IsModified(int idx) => mappingLayerIndex switch
         {
@@ -665,12 +714,12 @@ public sealed partial class Dashboard
             _ => p.Hold[idx] >= 0
         };
 
-        void AddKeyGroup(Panel host, string? title, int[] indices, bool setPrimaryTiles = false)
+        void AddKeyGroup(Panel host, string? title, int[] indices, bool setPrimaryTiles = false, FrameworkElement? trailing = null)
         {
             var filtered = onlyModifiedFilter ? indices.Where(IsModified).ToArray() : indices;
             if (filtered.Length == 0) return;
             if (!string.IsNullOrEmpty(title))
-                host.Children.Add(new TextBlock { Text = title, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Opacity = .75, Margin = new(0, 4, 0, 0) });
+                SettingsSection(host, title, trailing);
             var grid = new Grid { ColumnSpacing = 14, RowSpacing = 8 };
             if (setPrimaryTiles) MappingTiles = grid;
             host.Children.Add(grid);
@@ -704,29 +753,47 @@ public sealed partial class Dashboard
             : [8, 9, 16, 18, 17, 23, 24];
         AddKeyGroup(Page, L.T("系统与触控板", "System & Touchpad"), sysKeys);
 
-        // Hardware-Adaptive DualSense Edge Extension Keys (auto-collapsed for regular DualSense!)
+        // Flat DualSense Edge Extension Section (zero heavy Win10 Expander box!)
         int[] edgeKeys = [19, 20, 21, 22];
-        bool edgeConnected = ProtocolTheme.IsEdge(app.engine?.Current.Model);
-        bool hasEdgeConfig = edgeKeys.Any(IsModified);
-        var edgeHost = new StackPanel { Spacing = 8 };
-        AddKeyGroup(edgeHost, null, edgeKeys);
-        if (edgeHost.Children.Count > 0)
+        int[] visibleEdge = onlyModifiedFilter ? edgeKeys.Where(IsModified).ToArray() : edgeKeys;
+        if (visibleEdge.Length > 0)
         {
-            var edgeExpander = new Expander
+            bool edgeConnected = ProtocolTheme.IsEdge(app.engine?.Current.Model);
+            bool hasEdgeConfig = edgeKeys.Any(IsModified);
+            bool expanded = edgeKeysExpanded ?? (edgeConnected || hasEdgeConfig);
+            string edgeTitle = edgeConnected
+                ? L.T("DualSense Edge · 背键与 Fn", "DualSense Edge · Paddles & Fn")
+                : L.T("DualSense Edge 扩展键", "DualSense Edge Extra Keys");
+
+            var edgeGridHost = new StackPanel { Spacing = 8, Visibility = expanded ? Visibility.Visible : Visibility.Collapsed };
+            AddKeyGroup(edgeGridHost, null, visibleEdge);
+
+            var toggleChevron = new FontIcon { Glyph = expanded ? "\uE70E" : "\uE70D", FontSize = 10, VerticalAlignment = VerticalAlignment.Center };
+            var toggleLabel = new TextBlock { Text = expanded ? L.T("收起", "Hide") : L.T("展开", "Show"), FontSize = 11.5, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center };
+            var toggleBtn = new Button
             {
-                Header = edgeConnected ? L.T("DualSense Edge 扩展键（已识别 Edge）", "DualSense Edge Extra Keys (Edge detected)") : L.T("DualSense Edge 扩展键（Fn 与背键）", "DualSense Edge Extra Keys (Fn & Paddles)"),
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                IsExpanded = edgeConnected || hasEdgeConfig,
-                Content = edgeHost
+                Height = 24,
+                Padding = new Thickness(7, 0, 7, 0),
+                CornerRadius = new CornerRadius(4),
+                Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+                Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { toggleLabel, toggleChevron } }
             };
-            Page.Children.Add(edgeExpander);
+            toggleBtn.Click += (_, _) =>
+            {
+                expanded = !expanded;
+                edgeKeysExpanded = expanded;
+                edgeGridHost.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+                toggleChevron.Glyph = expanded ? "\uE70E" : "\uE70D";
+                toggleLabel.Text = expanded ? L.T("收起", "Hide") : L.T("展开", "Show");
+            };
+            SettingsSection(Page, edgeTitle, toggleBtn);
+            Page.Children.Add(edgeGridHost);
         }
 
         if (onlyModifiedFilter && sourceBadges.Count == 0)
             Hint(Page, L.T("当前层级没有修改过任何按键。", "No modified bindings in this layer."));
         else
-            Hint(Page, L.T("按下实体手柄任意按键，上方对应源键图标将实时高亮；已改按键带高亮边框。", "Press any physical button to highlight its source tile; modified bindings show an accent border."));
+            Hint(Page, L.T("按下实体手柄按键可高亮对应源键；已修改的按键带主题色边框。", "Press any physical button to highlight its source tile; edited keys show an accent border."));
     }
 
     // ==================== WIN11 SETTINGS FLAT ROW HELPERS (ZERO NESTED BOXES) ====================
@@ -1057,36 +1124,87 @@ public sealed partial class Dashboard
         }
         else if (Route == CompanionRoute.Feel)
         {
-            var feedbackCard = SupportGroup(L.T("即时反馈与声音", "Live Feedback & Audio"), "\uE7F5");
-            SliderRow(feedbackCard, L.T("震动强度", "Rumble Strength"), 0, 100, p.Rumble, v => p.Rumble = v, live: true, bindMotor: true);
-            AddInlineTestBar(feedbackCard);
-            SliderRow(feedbackCard, L.T("手柄音量", "Controller Volume"), -1, 100, p.Speaker, v => p.Speaker = v, live: true);
-            Toggle(feedbackCard, L.T("方案生效时自动静音手柄麦克风", "Auto-mute mic while profile is active"), p.MuteMic, v => p.MuteMic = v, 220, live: true);
-            Choice(feedbackCard, L.T("灯条颜色", "Lightbar"), [L.T("不接管", "Default"), L.T("蓝色", "Blue"), L.T("青绿", "Teal"), L.T("紫色", "Purple"), L.T("橙色", "Orange"), L.T("熄灭", "Off")], p.Light, v => p.Light = v, 96, live: true);
-            Hint(feedbackCard, L.T("震动、音量与灯条即时生效；下方触控板、陀螺仪与扳机点右下角「保存」生效。", "Rumble, volume, and lightbar apply immediately; click Save for touchpad, gyro, and triggers."));
-
-            var touchCard = SupportGroup(L.T("触控板鼠标", "Touchpad Mouse"), "\uE962");
-            var touchDetails = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-            Toggle(touchCard, L.T("启用触控板控制 Windows 鼠标", "Control Windows mouse with touchpad"), draft.TouchMouse, v =>
+            // Section 1: Lighting & Diagnostics (flat Win11 card; Rumble & Volume sliders stay exclusively on Main Flyout)
+            SettingsSection(Page, L.T("灯效与硬件测试", "Lighting & Diagnostics"));
+            var lightChoice = new PageComboBox
             {
-                draft.TouchMouse = v;
-                touchDetails.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
-            }, 220);
+                ItemsSource = new[] { L.T("不接管", "Default"), L.T("蓝色", "Blue"), L.T("青绿", "Teal"), L.T("紫色", "Purple"), L.T("橙色", "Orange"), L.T("熄灭", "Off") },
+                SelectedIndex = p.Light,
+                Width = 120
+            };
+            lightChoice.SelectionChanged += (_, _) =>
+            {
+                if (lightChoice.SelectedIndex < 0 || syncing) return;
+                p.Light = lightChoice.SelectedIndex;
+                app.ChangeLive();
+            };
+            var lightRow = MakeInlineRow("\uE793", L.T("灯条颜色", "Lightbar"), L.T("即时生效", "Applies immediately"), lightChoice, compact: true);
+
+            var autoMuteSwitch = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = p.MuteMic, HorizontalAlignment = HorizontalAlignment.Right };
+            autoMuteSwitch.Toggled += (_, _) =>
+            {
+                if (syncing) return;
+                p.MuteMic = autoMuteSwitch.IsOn;
+                app.ChangeLive();
+            };
+            var muteRow = MakeInlineRow("\uE720", L.T("切入自动静音麦克风", "Auto-mute mic"), L.T("方案激活时生效", "While profile is active"), autoMuteSwitch, compact: true);
+
+            var testHost = new StackPanel { Spacing = 6, Margin = new Thickness(0, 2, 0, 0) };
+            AddInlineTestBar(testHost);
+            Page.Children.Add(SettingsGroupCard(lightRow, muteRow, testHost));
+
+            // Section 2: Touchpad Mouse (single flat Win11 card, progressive disclosure)
+            SettingsSection(Page, L.T("触控板鼠标", "Touchpad Mouse"));
+            var touchDetails = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
+            var touchToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.TouchMouse, HorizontalAlignment = HorizontalAlignment.Right };
+            touchToggle.Toggled += (_, _) =>
+            {
+                if (syncing) return;
+                draft.TouchMouse = touchToggle.IsOn;
+                touchDetails.Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed;
+                MarkDraftDirty();
+            };
+            var touchHeaderRow = MakeInlineRow("\uE962", L.T("启用触控板鼠标", "Touchpad mouse"), L.T("左/中按左键 · 右侧或双指按右键", "Left/center LMB · right/2-finger RMB"), touchToggle, compact: true);
+
             SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 20, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
             SliderRow(touchDetails, L.T("滑动惯性", "Glide Inertia"), 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
-            Toggle(touchDetails, L.T("轻触点击（单指左键 / 双指右键）", "Tap to click (1-finger LMB / 2-finger RMB)"), draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
+            Toggle(touchDetails, L.T("轻触点击（单指左键 / 双指右键）", "Tap to click (1F LMB / 2F RMB)"), draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
             Toggle(touchDetails, L.T("双指滑动滚轮", "Two-finger scroll"), draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
-            Choice(touchDetails, L.T("iPod 转盘滚轮", "iPod Rotary Dial"), TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 148);
-            Hint(touchDetails, L.T("按压左/中为左键拖拽，右侧或双指按压为右键；开启 iPod 转盘后画圈顺时针下滚、逆时针上滚。",
-                "Press left/center to LMB-drag, right edge or 2-finger click for RMB. With iPod Dial on, trace circles clockwise to scroll down."));
-            touchCard.Children.Add(touchDetails);
+            Choice(touchDetails, L.T("转盘滚轮", "Rotary Dial"), TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 140);
+            Hint(touchDetails, L.T("开启转盘滚轮后，单指画圈顺时针下滚、逆时针上滚。", "Trace circles clockwise to scroll down, counter-clockwise to scroll up."));
 
-            var gyroCard = SupportGroup(L.T("陀螺仪", "Gyro Aim"), "\uE809");
-            Choice(gyroCard, L.T("输出方式", "Output Mode"), [L.T("关闭", "Off"), L.T("按住 L2 → 右摇杆", "Hold L2 → R-Stick"), L.T("始终 → 右摇杆", "Always → R-Stick"), L.T("按住 L2 → 鼠标", "Hold L2 → Mouse"), L.T("始终 → 鼠标", "Always → Mouse")], draft.Gyro, v => draft.Gyro = v, 96);
-            SliderRow(gyroCard, L.T("灵敏度", "Sensitivity"), 1, 400, draft.Gain, v => draft.Gain = v);
-            SliderRow(gyroCard, L.T("平滑", "Smoothing"), 0, 95, draft.Smooth, v => draft.Smooth = v);
-            Toggle(gyroCard, L.T("反转陀螺仪 Y 轴", "Invert Gyro Y"), draft.InvertGyro, v => draft.InvertGyro = v);
-            ButtonRow(gyroCard, L.T("静置校准  ·  1.5 秒", "Calibrate Gyro  ·  1.5s"), async () =>
+            var touchStack = new StackPanel { Spacing = 8, Children = { touchHeaderRow, touchDetails } };
+            Page.Children.Add(SettingsCard(touchStack, new Thickness(12, 8, 12, 8)));
+
+            // Section 3: Gyro Aim (single flat Win11 card, progressive disclosure when enabled)
+            SettingsSection(Page, L.T("陀螺仪", "Gyro Aim"));
+            var gyroDetails = new StackPanel { Spacing = 6, Visibility = draft.Gyro != 0 ? Visibility.Visible : Visibility.Collapsed };
+            var gyroModeBox = new PageComboBox
+            {
+                ItemsSource = new[] { L.T("关闭", "Off"), L.T("按住 L2 → 右摇杆", "Hold L2 → R-Stick"), L.T("始终 → 右摇杆", "Always → R-Stick"), L.T("按住 L2 → 鼠标", "Hold L2 → Mouse"), L.T("始终 → 鼠标", "Always → Mouse") },
+                SelectedIndex = draft.Gyro,
+                Width = 160
+            };
+            gyroModeBox.SelectionChanged += (_, _) =>
+            {
+                if (gyroModeBox.SelectedIndex < 0 || syncing) return;
+                draft.Gyro = gyroModeBox.SelectedIndex;
+                gyroDetails.Visibility = draft.Gyro != 0 ? Visibility.Visible : Visibility.Collapsed;
+                MarkDraftDirty();
+            };
+            var gyroHeaderRow = MakeInlineRow("\uE809", L.T("输出方式", "Output Mode"), null, gyroModeBox, compact: true);
+            SliderRow(gyroDetails, L.T("灵敏度", "Sensitivity"), 1, 400, draft.Gain, v => draft.Gain = v);
+            SliderRow(gyroDetails, L.T("平滑", "Smoothing"), 0, 95, draft.Smooth, v => draft.Smooth = v);
+            Toggle(gyroDetails, L.T("反转 Y 轴", "Invert Gyro Y"), draft.InvertGyro, v => draft.InvertGyro = v);
+            var calBtn = new Button
+            {
+                Content = L.T("校准 (1.5s)", "Calibrate (1.5s)"),
+                Height = 28,
+                Padding = new Thickness(10, 0, 10, 0),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 12
+            };
+            calBtn.Click += async (_, _) =>
             {
                 if (app.engine?.Current.Raw is { Full: true })
                 {
@@ -1097,10 +1215,16 @@ public sealed partial class Dashboard
                 {
                     await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("无法校准", "Cannot Calibrate"), L.T("请连接支持完整报告的 DualSense 手柄。", "Connect a DualSense controller with full HID reports."));
                 }
-            });
+            };
+            gyroDetails.Children.Add(MakeInlineRow(null, L.T("静置校准", "Gyro Calibration"), L.T("平放手柄保持静止", "Rest flat while calibrating"), calBtn, compact: true));
+            var gyroStack = new StackPanel { Spacing = 8, Children = { gyroHeaderRow, gyroDetails } };
+            Page.Children.Add(SettingsCard(gyroStack, new Thickness(12, 8, 12, 8)));
 
-            var triggerCard = SupportGroup(L.T("自适应扳机", "Adaptive Triggers"), "\uE7FC");
-            AdaptiveControls(triggerCard, draft);
+            // Section 4: Adaptive Triggers (single flat Win11 card, zero nested boxes)
+            SettingsSection(Page, L.T("自适应扳机", "Adaptive Triggers"));
+            var triggerStack = new StackPanel { Spacing = 8 };
+            AdaptiveControls(triggerStack, draft);
+            Page.Children.Add(SettingsCard(triggerStack, new Thickness(12, 8, 12, 8)));
         }
 
         RefreshDraftFooter();

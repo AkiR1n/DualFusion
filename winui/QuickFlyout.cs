@@ -108,7 +108,7 @@ internal sealed class QuickFlyout : UserControl
     readonly Button virtualMicBtn;
     readonly FontIcon virtualMicIcon;
     readonly TextBlock touchStatusText;
-    readonly Button touchEditBtn;
+    internal readonly ToggleSwitch TouchMouseToggle;
     internal readonly Button MappingPopoutBtn;
     readonly TextBlock mappingBtnText;
     internal readonly Button FeelPopoutBtn;
@@ -628,23 +628,32 @@ internal sealed class QuickFlyout : UserControl
         virtualVolLabel = new TextBlock { Text = L.T("音量", "Volume"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
         var vRow2 = MakeSliderActionRow(virtualVolLabel, virtualSpeakerSlider, virtualSpeakerVal, virtualMicBtn);
 
-        touchStatusText = new TextBlock { Text = L.T("触控板鼠标 · 关", "Touchpad Mouse · Off"), FontSize = 12, Opacity = 0.74, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        touchEditBtn = new Button
+        touchStatusText = new TextBlock { Text = L.T("触控板鼠标", "Touchpad Mouse"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        TouchMouseToggle = new ToggleSwitch
         {
-            Content = L.T("调整 ›", "Tune ›"),
-            Padding = new Thickness(8, 3, 8, 3),
-            MinHeight = 26,
-            FontSize = 12,
-            CornerRadius = new CornerRadius(4),
-            Style = (Style)Application.Current.Resources["SubtleButtonStyle"]
+            OffContent = "",
+            OnContent = "",
+            MinWidth = 0,
+            Width = 40,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
         };
-        touchEditBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Feel); };
-        var vRow3 = new Grid { ColumnSpacing = 8, MinHeight = 26 };
+        AutomationProperties.SetName(TouchMouseToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
+        TouchMouseToggle.Toggled += (_, _) =>
+        {
+            if (syncing || Edited.TouchMouse == TouchMouseToggle.IsOn) return;
+            Edited.TouchMouse = TouchMouseToggle.IsOn;
+            app.Draft.Bind(Edited);
+            app.ChangeLive();
+            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion.BuildEditor();
+            Sync();
+        };
+        var vRow3 = new Grid { ColumnSpacing = 8, MinHeight = 28 };
         vRow3.ColumnDefinitions.Add(new ColumnDefinition());
         vRow3.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         vRow3.Children.Add(touchStatusText);
-        Grid.SetColumn(touchEditBtn, 1);
-        vRow3.Children.Add(touchEditBtn);
+        Grid.SetColumn(TouchMouseToggle, 1);
+        vRow3.Children.Add(TouchMouseToggle);
 
         mappingBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         MappingPopoutBtn = new Button
@@ -852,7 +861,7 @@ internal sealed class QuickFlyout : UserControl
             app.Draft.Bind(Edited);
             app.Change();
             Sync();
-            app.NotifyHud(L.T("已应用桌面键鼠预设", "Desktop Preset Applied"), L.T("左摇杆 iPod 转盘 · 右摇杆鼠标 · ×/R2 左键", "L-Stick iPod Dial · R-Stick Mouse · ×/R2 LMB"), 1800, modeOverride: OutputMode.Keyboard);
+            app.NotifyHud(L.T("已应用桌面键鼠预设", "Desktop Preset Applied"), L.T("左摇杆转盘滚轮 · 右摇杆鼠标 · ×/R2 左键", "L-Stick Rotary Dial · R-Stick Mouse · ×/R2 LMB"), 1800, modeOverride: OutputMode.Keyboard);
         };
         (kbdMicBtn, kbdMicIcon) = CreateMicIconButton();
         var kRow1 = new Grid { ColumnSpacing = 6, MinHeight = 30 };
@@ -1063,7 +1072,7 @@ internal sealed class QuickFlyout : UserControl
         rumbleRowLabel.Text = L.T("震动", "Rumble");
         virtualVolLabel.Text = L.T("音量", "Volume");
         AutomationProperties.SetName(virtualSpeakerSlider, L.T("手柄音量", "Controller volume"));
-        touchEditBtn.Content = L.T("调整 ›", "Tune ›");
+        AutomationProperties.SetName(TouchMouseToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
         AutomationProperties.SetName(MappingPopoutBtn, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
         feelBtnText.Text = L.T("高级手感", "Feel & Gyro");
         AutomationProperties.SetName(FeelPopoutBtn, L.T("打开高级手感弹出菜单", "Open feel, touchpad, and gyro settings"));
@@ -1988,8 +1997,9 @@ internal sealed class QuickFlyout : UserControl
             _ => ""
         };
         touchStatusText.Text = p.TouchMouse
-            ? L.F("触控板鼠标 · 开（{0}%{1}）", "Touchpad · On ({0}%{1})", p.TouchSensitivity, dialTag)
-            : L.T("触控板鼠标 · 关", "Touchpad Mouse · Off");
+            ? L.F("触控板鼠标 · {0}%{1}", "Touchpad Mouse · {0}%{1}", p.TouchSensitivity, dialTag)
+            : L.T("触控板鼠标", "Touchpad Mouse");
+        TouchMouseToggle.IsOn = p.TouchMouse;
 
         int modKeys = CountVirtualModifiedKeys(p);
         mappingBtnText.Text = modKeys > 0 ? L.F("按键与摇杆 · {0} 改", "Mappings · {0}", modKeys) : L.T("按键与摇杆配置", "Buttons & Sticks");
@@ -2000,7 +2010,7 @@ internal sealed class QuickFlyout : UserControl
             StickKeyboardMode.Arrows => L.T("方向", "Arrows"),
             StickKeyboardMode.MouseMove => L.T("鼠标", "Mouse"),
             StickKeyboardMode.MouseScroll => L.T("滚轮", "Scroll"),
-            StickKeyboardMode.WheelDial => L.T("iPod转盘", "iPod Dial"),
+            StickKeyboardMode.WheelDial => L.T("转盘滚轮", "Rotary Dial"),
             _ => L.T("关", "Off")
         };
         if (p.KeyboardLeftStick != StickKeyboardMode.Off || p.KeyboardRightStick != StickKeyboardMode.Off)

@@ -401,14 +401,18 @@ public partial class App
             }
         }
 
-        // ---- Rumble sync between Primary Tray Popover and Companion Feel Popout ----
+        // ---- Main Flyout live Rumble & Touchpad Mouse toggle sync ----
         Mode(OutputMode.XInput);
         OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
         await Task.Delay(80);
         quickView.RumbleSlider.Value = 57;
-        Check(companion.motor?.Value == 57 && Edited.Rumble == 57, "primary to companion rumble sync");
-        companion.motor!.Value = 25;
-        Check(quickView.RumbleSlider.Value == 25, "companion to primary rumble sync");
+        Check(Edited.Rumble == 57, "primary rumble live sync");
+        quickView.TouchMouseToggle.IsOn = true;
+        await Task.Delay(40);
+        Check(Edited.TouchMouse && Draft.Working.TouchMouse, "primary touchpad mouse toggle sync");
+        quickView.TouchMouseToggle.IsOn = false;
+        await Task.Delay(40);
+        Check(!Edited.TouchMouse, "primary touchpad mouse toggle off sync");
 
         // ---- KeyVisual & Audio PCM ----
         Check(Profile.Targets.Count(key => new KeyVisual(key).SystemGlyph != null) == 16, "Windows controller glyphs");
