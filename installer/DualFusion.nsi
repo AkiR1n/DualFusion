@@ -118,6 +118,7 @@ Function .onInit
   ReadRegDWORD $OldSize HKCU "${KEY}" "EstimatedSize"
   ClearErrors
   IfFileExists "$INSTDIR\*.*" 0 ready
+  IfFileExists "$INSTDIR\DualFusion.exe" ready
   IfFileExists "$INSTDIR\Uninstall.exe" 0 foreign
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
   StrCmp $0 $INSTDIR ready

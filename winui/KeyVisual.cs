@@ -38,6 +38,44 @@ public sealed class PageSlider : Slider
 
 public sealed class KeyVisual
 {
+    // Crisp 16x16 Fluent-weight 4-sector radial wheel + center hub matching DualFusion's RadialOverlay.
+    const string RadialWheelPath =
+        "M 4.18,1.89 A 7.2,7.2 0 0 1 11.82,1.89 L 10.86,3.42 A 5.4,5.4 0 0 0 5.14,3.42 Z " +
+        "M 14.11,4.18 A 7.2,7.2 0 0 1 14.11,11.82 L 12.58,10.86 A 5.4,5.4 0 0 0 12.58,5.14 Z " +
+        "M 11.82,14.11 A 7.2,7.2 0 0 1 4.18,14.11 L 5.14,12.58 A 5.4,5.4 0 0 0 10.86,12.58 Z " +
+        "M 1.89,11.82 A 7.2,7.2 0 0 1 1.89,4.18 L 3.42,5.14 A 5.4,5.4 0 0 0 3.42,10.86 Z " +
+        "M 8,6.25 A 1.75,1.75 0 1 0 8,9.75 A 1.75,1.75 0 1 0 8,6.25 Z";
+
+    internal static Viewbox RadialWheelIcon(double size = 14)
+    {
+        Geometry geom;
+        try { geom = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), RadialWheelPath); }
+        catch
+        {
+            var fallback = (Microsoft.UI.Xaml.Shapes.Path)XamlReader.Load(
+                $"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Data='{RadialWheelPath}'/>");
+            geom = fallback.Data;
+        }
+        var icon = new PathIcon
+        {
+            Data = geom,
+            Width = 16,
+            Height = 16,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        return new Viewbox
+        {
+            Width = size,
+            Height = size,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+            Child = icon
+        };
+    }
+
     public string Name { get; }
     readonly string path;
     internal Microsoft.UI.Xaml.Shapes.Path CreatePath(){

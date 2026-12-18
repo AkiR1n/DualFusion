@@ -801,14 +801,22 @@ public sealed partial class Dashboard
         return SettingsCard(stack, padding);
     }
 
-    static Grid MakeInlineRow(string? glyph, string title, string? subtitle, FrameworkElement trailing, bool compact = false)
+    static Grid MakeInlineRow(string? glyph, string title, string? subtitle, FrameworkElement trailing, bool compact = false) =>
+        MakeInlineRowIcon(
+            string.IsNullOrEmpty(glyph)
+                ? null
+                : new FontIcon { Glyph = glyph, FontSize = 13.5, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center },
+            title, subtitle, trailing, compact);
+
+    static Grid MakeInlineRowIcon(FrameworkElement? icon, string title, string? subtitle, FrameworkElement trailing, bool compact = false)
     {
         var grid = new Grid { ColumnSpacing = 9, MinHeight = compact ? (subtitle == null ? 26 : 32) : (subtitle == null ? 30 : 34) };
         int col = 0;
-        if (!string.IsNullOrEmpty(glyph))
+        if (icon != null)
         {
             grid.ColumnDefinitions.Add(new() { Width = new GridLength(16) });
-            var icon = new FontIcon { Glyph = glyph, FontSize = 13.5, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            icon.VerticalAlignment = VerticalAlignment.Center;
+            icon.HorizontalAlignment = HorizontalAlignment.Center;
             Grid.SetColumn(icon, col++);
             grid.Children.Add(icon);
         }

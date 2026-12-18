@@ -437,6 +437,18 @@ public partial class App
         });
         var rel = Release.Parse(Remote(digest, Dashboard.Repository), new BuildId(new Version(0, 1, 0)))!;
         Check(rel.Version == new BuildId(new Version(0, 2, 0)), "update release parser");
+        Check(Release.Client.Timeout == System.Threading.Timeout.InfiniteTimeSpan &&
+              UpdateRound.IsAllowedHost("github.com") &&
+              UpdateRound.IsAllowedHost("release-assets.githubusercontent.com") &&
+              UpdateRound.IsAllowedHost("github-releases.githubusercontent.com") &&
+              !UpdateRound.IsAllowedHost("example.com"), "update client timeout and redirect host allowlist");
+        long lastProg = -1;
+        using (var srcMs = new MemoryStream(bytes))
+        using (var dstMs = new MemoryStream())
+            await rel.VerifyCopy(srcMs, dstMs, System.Threading.CancellationToken.None, (got, _) => lastProg = got);
+        Check(lastProg == bytes.Length, "update download progress callback");
+        var radialIconView = KeyVisual.RadialWheelIcon(14);
+        Check(radialIconView.Child is PathIcon pi && pi.Data != null && !pi.Data.Bounds.IsEmpty, "custom radial wheel vector icon");
         var fixture = Directory.CreateDirectory(FileInApp("support-" + Guid.NewGuid().ToString("N"))).FullName;
         var reportSnap = companion.Snapshot(true, false);
         string bundle = await Task.Run(() => reportSnap.Export(fixture, fixture, false));

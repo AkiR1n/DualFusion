@@ -930,7 +930,7 @@ internal sealed class QuickFlyout : UserControl
             Children = { savedIcon, SavedStatus }
         };
 
-        radialBtn = FooterGlyph("\uE762", L.T("快捷轮盘", "Radial Menu"), () => app.ToggleRadialOverlay(fromGamepad: false));
+        radialBtn = FooterIcon(KeyVisual.RadialWheelIcon(14), L.T("快捷轮盘", "Radial Menu"), () => app.ToggleRadialOverlay(fromGamepad: false));
         reconnectBtn = FooterGlyph("\uE72C", L.T("重连手柄", "Reconnect controller"), () =>
         {
             if (app.engine != null) app.engine.Restart = true;
@@ -1267,7 +1267,10 @@ internal sealed class QuickFlyout : UserControl
         return (btn, icon);
     }
 
-    static Button FooterGlyph(string glyph, string tip, Action click)
+    static Button FooterGlyph(string glyph, string tip, Action click) =>
+        FooterIcon(new FontIcon { Glyph = glyph, FontFamily = IconFont, FontSize = 13.5 }, tip, click);
+
+    static Button FooterIcon(FrameworkElement icon, string tip, Action click)
     {
         var btn = new Button
         {
@@ -1276,7 +1279,7 @@ internal sealed class QuickFlyout : UserControl
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-            Content = new FontIcon { Glyph = glyph, FontFamily = IconFont, FontSize = 13.5 }
+            Content = icon
         };
         AutomationProperties.SetName(btn, tip);
         ToolTipService.SetToolTip(btn, tip);
