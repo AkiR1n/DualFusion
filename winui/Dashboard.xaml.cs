@@ -124,6 +124,48 @@ public sealed partial class Dashboard : UserControl
         {
             Rise(Root);
         };
+        ApplyStaticLanguage();
+    }
+
+    internal void ApplyStaticLanguage()
+    {
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(BackBtn, L.T("关闭弹出面板", "Close panel"));
+        ToolTipService.SetToolTip(BackBtn, L.T("关闭弹出面板 (Alt + ← / Esc)", "Close panel (Alt + ← / Esc)"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(CloseBtn, L.T("收起面板", "Close panel"));
+        ToolTipService.SetToolTip(CloseBtn, L.T("收起弹出面板", "Close panel"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(MappingTabs, L.T("配置分类", "Mapping categories"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(KeyboardTabs, L.T("键盘配置分类", "Keyboard categories"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SettingsTabs, L.T("软件设置", "Settings"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Scroll, L.T("弹出配置内容", "Configuration content"));
+        TabMapButtons.Text = L.T("按键映射", "Buttons");
+        TabMapAxes.Text = L.T("摇杆与曲线", "Sticks & Curves");
+        TabKbdMap.Text = L.T("键鼠映射", "Key & Mouse");
+        TabKbdTrig.Text = L.T("扳机预览", "Triggers");
+        TabSetGeneral.Text = L.T("通用", "General");
+        TabSetAppearance.Text = L.T("外观", "Appearance");
+        TabSetDrivers.Text = L.T("驱动", "Drivers");
+        TabSetDebug.Text = L.T("调试", "Debug");
+        TabSetAbout.Text = L.T("关于", "About");
+        Import.Content = L.T("导入全部", "Import All");
+        Export.Content = L.T("导出全部", "Export All");
+        Reset.Content = L.T("恢复默认", "Reset");
+        DiscardDraftBtn.Content = L.T("取消", "Cancel");
+        SaveDraftBtn.Content = L.T("保存", "Save");
+        BindText.Text = L.T("绑定新游戏", "Bind Game");
+    }
+
+    internal void ApplyLanguage()
+    {
+        window.Title = L.T("DualFusion · 配置", "DualFusion · Settings");
+        ApplyStaticLanguage();
+        lastComponents = null;
+        Heading();
+        if (Route != CompanionRoute.None)
+        {
+            BuildEditor();
+            RefreshDraftFooter();
+        }
+        embeddedLog?.ApplyLanguage();
     }
 
     async Task CloseWithDraftGuardAsync()
@@ -134,8 +176,8 @@ public sealed partial class Dashboard : UserControl
             var choice = await app.ConfirmThreeWayAsync(
                 XamlRoot,
                 RequestedTheme,
-                "有未保存的方案更改",
-                $"「{Edited.Title}」有 {app.Draft.DirtyCount} 项未保存修改，关闭前要怎么处理？");
+                L.T("有未保存的方案更改", "Unsaved Profile Changes"),
+                L.F("「{0}」有 {1} 项未保存修改，关闭前要怎么处理？", "“{0}” has {1} unsaved change(s). What would you like to do?", Edited.Title, app.Draft.DirtyCount));
             if (choice == App.ThreeWayChoice.Cancel) return;
             if (choice == App.ThreeWayChoice.Save && !app.SaveDraft()) return;
             if (choice == App.ThreeWayChoice.Discard) app.DiscardDraft();
@@ -151,8 +193,8 @@ public sealed partial class Dashboard : UserControl
             var choice = await app.ConfirmThreeWayAsync(
                 XamlRoot,
                 RequestedTheme,
-                "切换方案前有未保存更改",
-                $"当前方案「{Edited.Title}」有 {app.Draft.DirtyCount} 项未保存修改。");
+                L.T("切换方案前有未保存更改", "Unsaved Changes Before Switching"),
+                L.F("当前方案「{0}」有 {1} 项未保存修改。", "Current profile “{0}” has {1} unsaved change(s).", Edited.Title, app.Draft.DirtyCount));
             if (choice == App.ThreeWayChoice.Cancel) return;
             if (choice == App.ThreeWayChoice.Save && !app.SaveDraft()) return;
             if (choice == App.ThreeWayChoice.Discard) app.DiscardDraft();
@@ -172,7 +214,7 @@ public sealed partial class Dashboard : UserControl
         if (!isEditor) return;
         int dirtyCount = app.Draft.Matches(Edited) ? app.Draft.DirtyCount : 0;
         bool hasDraft = dirtyCount > 0;
-        Saved.Text = hasDraft ? $"{Edited.Title} · {dirtyCount} 项未保存" : "已保存";
+        Saved.Text = hasDraft ? L.F("{0} · {1} 项未保存", "{0} · {1} unsaved", Edited.Title, dirtyCount) : L.T("已保存", "Saved");
         SaveDraftBtn.Visibility = hasDraft ? Visibility.Visible : Visibility.Collapsed;
         SaveDraftBtn.IsEnabled = hasDraft;
         DiscardDraftBtn.Visibility = hasDraft ? Visibility.Visible : Visibility.Collapsed;
@@ -271,25 +313,25 @@ public sealed partial class Dashboard : UserControl
     {
         RouteTitle.Text = Route switch
         {
-            CompanionRoute.Profiles => "自动方案与游戏绑定",
-            CompanionRoute.Mapping or CompanionRoute.Axes => Edited.Mode == OutputMode.Keyboard ? "键盘映射与扳机" : "按键与摇杆配置",
-            CompanionRoute.Feel => "高级手感与反馈",
-            CompanionRoute.KeyboardMapping => "键盘映射配置",
+            CompanionRoute.Profiles => L.T("自动方案与游戏绑定", "Game Profiles"),
+            CompanionRoute.Mapping or CompanionRoute.Axes => Edited.Mode == OutputMode.Keyboard ? L.T("键鼠映射与扳机", "Keyboard & Mouse") : L.T("按键与摇杆配置", "Buttons & Sticks"),
+            CompanionRoute.Feel => L.T("高级手感与反馈", "Feel, Touchpad & Gyro"),
+            CompanionRoute.KeyboardMapping => L.T("键鼠映射配置", "Keyboard & Mouse"),
             CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
                 or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug
-                or CompanionRoute.SettingsAbout or CompanionRoute.Log => "软件设置",
+                or CompanionRoute.SettingsAbout or CompanionRoute.Log => L.T("软件设置", "Settings"),
             _ => "DualFusion"
         };
 
         RouteSubtitle.Text = Route switch
         {
-            CompanionRoute.Profiles => $"{app.Config.Profiles.Count} 个方案 · {(app.Config.Auto ? "自动切换已开" : "自动切换已关")}",
+            CompanionRoute.Profiles => L.F("{0} 个方案 · {1}", "{0} profile(s) · {1}", app.Config.Profiles.Count, app.Config.Auto ? L.T("自动切换已开", "Auto-switch on") : L.T("自动切换已关", "Auto-switch off")),
             CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping
                 => $"{Edited.Title} · {ProtocolTheme.OutputFullName(Edited.Mode)}",
-            CompanionRoute.SettingsGeneral => "启动、轮盘、权限与快捷键",
-            CompanionRoute.SettingsAppearance => "主题、玻璃透度与浮窗位置",
-            CompanionRoute.SettingsDrivers => "驱动状态、1000Hz 与隐藏手柄",
-            CompanionRoute.SettingsDebug or CompanionRoute.Log => "操作日志、实时诊断与调试包",
+            CompanionRoute.SettingsGeneral => L.T("启动、语言、轮盘、权限与快捷键", "Startup, language, radial, admin & hotkeys"),
+            CompanionRoute.SettingsAppearance => L.T("主题、玻璃透度与浮窗位置", "Theme, glass translucency & overlays"),
+            CompanionRoute.SettingsDrivers => L.T("驱动状态、1000Hz 与隐藏手柄", "Drivers, 1000Hz overclock & HidHide"),
+            CompanionRoute.SettingsDebug or CompanionRoute.Log => L.T("操作日志、实时诊断与调试包", "Input log, diagnostics & debug report"),
             CompanionRoute.SettingsAbout => $"DualFusion · v{DebugReport.Version}",
             _ => ""
         };
@@ -325,7 +367,7 @@ public sealed partial class Dashboard : UserControl
             Width = 40,
             HorizontalAlignment = HorizontalAlignment.Right
         };
-        Describe(autoToggle, "按前台游戏自动切换");
+        Describe(autoToggle, L.T("按前台游戏自动切换", "Auto-switch by foreground game"));
         autoToggle.Toggled += (_, _) =>
         {
             if (syncing || app.Config.Auto == autoToggle.IsOn) return;
@@ -333,7 +375,7 @@ public sealed partial class Dashboard : UserControl
             app.Change();
             Heading();
         };
-        SwitchRow(topCard, "按前台游戏自动切换", autoToggle);
+        SwitchRow(topCard, L.T("按前台游戏自动切换", "Auto-switch by foreground game"), autoToggle);
 
         string capturedRecent = app.Recent;
         bool unboundRecent = !string.IsNullOrEmpty(capturedRecent) &&
@@ -353,8 +395,8 @@ public sealed partial class Dashboard : UserControl
             };
             ToolTipService.SetToolTip(recentLabel, capturedRecent);
             quickRow.Children.Add(recentLabel);
-            var quickBtn = new Button { Content = "+ 绑定", Height = 26, Padding = new(10, 0, 10, 0), CornerRadius = new(4), FontSize = 11.5 };
-            ToolTipService.SetToolTip(quickBtn, "为最近前台游戏创建自动方案");
+            var quickBtn = new Button { Content = L.T("+ 绑定", "+ Bind"), Height = 26, Padding = new(10, 0, 10, 0), CornerRadius = new(4), FontSize = 11.5 };
+            ToolTipService.SetToolTip(quickBtn, L.T("为最近前台游戏创建自动方案", "Create auto profile for recent foreground app"));
             quickBtn.Click += (_, _) =>
             {
                 if (string.IsNullOrEmpty(capturedRecent) || !capturedRecent.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return;
@@ -362,7 +404,7 @@ public sealed partial class Dashboard : UserControl
                 app.Reload(idx);
                 app.Change();
                 BuildEditor();
-                app.NotifyHud($"已绑定「{app.Config.Profiles[idx].Title}」", ProtocolTheme.OutputFullName(app.Config.Profiles[idx].Mode), modeOverride: app.Config.Profiles[idx].Mode);
+                app.NotifyHud(L.F("已绑定「{0}」", "Bound “{0}”", app.Config.Profiles[idx].Title), ProtocolTheme.OutputFullName(app.Config.Profiles[idx].Mode), modeOverride: app.Config.Profiles[idx].Mode);
             };
             Grid.SetColumn(quickBtn, 1);
             quickRow.Children.Add(quickBtn);
@@ -414,7 +456,7 @@ public sealed partial class Dashboard : UserControl
 
             if (isPreviewing || isLive)
             {
-                string badgeText = isPreviewing ? "试玩" : "生效";
+                string badgeText = isPreviewing ? L.T("试玩", "Preview") : L.T("生效", "Active");
                 Color badgeColor = isPreviewing ? ProtocolTheme.XInput : modeColor;
                 nameLine.Children.Add(new Border
                 {
@@ -431,8 +473,8 @@ public sealed partial class Dashboard : UserControl
             swatch.Update(p.Mode, model, isDark);
             subLine.Children.Add(swatch);
             string subInfo = idx == 0
-                ? $"{ProtocolTheme.OutputShortName(p.Mode)} · 默认"
-                : $"{ProtocolTheme.OutputShortName(p.Mode)} · {((p.WhileRunning ?? app.Config.KeepRunning) ? "运行期间" : "仅前台")}";
+                ? $"{ProtocolTheme.OutputShortName(p.Mode)} · {L.T("默认", "Default")}"
+                : $"{ProtocolTheme.OutputShortName(p.Mode)} · {((p.WhileRunning ?? app.Config.KeepRunning) ? L.T("运行期间", "While running") : L.T("仅前台", "Foreground only"))}";
             subLine.Children.Add(new TextBlock { Text = subInfo, FontSize = 11.5, Opacity = 0.68, TextTrimming = TextTrimming.CharacterEllipsis });
 
             var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center, Children = { nameLine, subLine } };
@@ -449,7 +491,7 @@ public sealed partial class Dashboard : UserControl
                 Content = new FontIcon { Glyph = "\uE712", FontSize = 13 },
                 Flyout = moreMenu
             };
-            Describe(moreBtn, $"更多操作 · {p.Title}");
+            Describe(moreBtn, L.F("更多操作 · {0}", "More actions · {0}", p.Title));
 
             var rowGrid = new Grid { ColumnSpacing = 9 };
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -478,7 +520,7 @@ public sealed partial class Dashboard : UserControl
                     : GlassBackdrop.CardStroke(isDark),
                 Content = rowGrid
             };
-            ToolTipService.SetToolTip(selectBtn, idx == 0 ? "全局默认方案" : $"{p.Title}\n{p.Exe}");
+            ToolTipService.SetToolTip(selectBtn, idx == 0 ? L.T("全局默认方案", "Global default profile") : $"{p.Title}\n{p.Exe}");
             selectBtn.Click += async (_, _) => await SelectProfileWithGuardAsync(idx);
             Page.Children.Add(selectBtn);
         }
@@ -493,7 +535,7 @@ public sealed partial class Dashboard : UserControl
             bool stopPreview = idx == app.index && app.PreviewingProfile;
             var previewItem = new MenuFlyoutItem
             {
-                Text = stopPreview ? "停止临时试玩" : "临时试玩此方案",
+                Text = stopPreview ? L.T("停止临时试玩", "Stop Preview") : L.T("临时试玩此方案", "Preview This Profile"),
                 Icon = new FontIcon { Glyph = stopPreview ? "\uE71A" : "\uE768" }
             };
             previewItem.Click += (_, _) =>
@@ -504,7 +546,7 @@ public sealed partial class Dashboard : UserControl
             menu.Items.Add(previewItem);
         }
 
-        var renameItem = new MenuFlyoutItem { Text = "重命名方案…", Icon = new FontIcon { Glyph = "\uE70F" } };
+        var renameItem = new MenuFlyoutItem { Text = L.T("重命名方案…", "Rename Profile…"), Icon = new FontIcon { Glyph = "\uE70F" } };
         renameItem.Click += async (_, _) => await Guard(async () =>
         {
             if (app.index != idx) app.Select(idx);
@@ -515,9 +557,9 @@ public sealed partial class Dashboard : UserControl
         if (idx > 0)
         {
             bool keep = p.WhileRunning ?? app.Config.KeepRunning;
-            var lifeSub = new MenuFlyoutSubItem { Text = "生效时机", Icon = new FontIcon { Glyph = "\uE823" } };
-            var fgOnly = new ToggleMenuFlyoutItem { Text = "仅在前台时生效", IsChecked = !keep };
-            var whileRun = new ToggleMenuFlyoutItem { Text = "启动即生效，直到退出", IsChecked = keep };
+            var lifeSub = new MenuFlyoutSubItem { Text = L.T("生效时机", "Activation"), Icon = new FontIcon { Glyph = "\uE823" } };
+            var fgOnly = new ToggleMenuFlyoutItem { Text = L.T("仅在前台时生效", "Only when focused"), IsChecked = !keep };
+            var whileRun = new ToggleMenuFlyoutItem { Text = L.T("启动即生效，直到退出", "Active while running"), IsChecked = keep };
             fgOnly.Click += (_, _) => { p.WhileRunning = false; app.Change(); BuildEditor(); };
             whileRun.Click += (_, _) => { p.WhileRunning = true; app.Change(); BuildEditor(); };
             lifeSub.Items.Add(fgOnly);
@@ -527,7 +569,7 @@ public sealed partial class Dashboard : UserControl
 
         if (app.Config.Profiles.Count > 1)
         {
-            var copySub = new MenuFlyoutSubItem { Text = "从其他方案复制参数", Icon = new FontIcon { Glyph = "\uE8C8" } };
+            var copySub = new MenuFlyoutSubItem { Text = L.T("从其他方案复制参数", "Copy Settings From"), Icon = new FontIcon { Glyph = "\uE8C8" } };
             for (int j = 0; j < app.Config.Profiles.Count; j++)
             {
                 if (j == idx) continue;
@@ -535,7 +577,7 @@ public sealed partial class Dashboard : UserControl
                 var item = new MenuFlyoutItem { Text = $"{src.Title} ({ProtocolTheme.OutputShortName(src.Mode)})" };
                 item.Click += async (_, _) => await Guard(async () =>
                 {
-                    if (!await Confirm("复制参数", $"将「{src.Title}」的映射、摇杆、反馈与输出模式复制到「{p.Title}」？")) return;
+                    if (!await Confirm(L.T("复制参数", "Copy Settings"), L.F("将「{0}」的映射、摇杆、反馈与输出模式复制到「{1}」？", "Copy mappings, sticks, feedback, and output mode from “{0}” to “{1}”?", src.Title, p.Title))) return;
                     app.Config.Profiles[idx] = p.WithParametersFrom(src);
                     app.Reload(idx);
                     app.Change();
@@ -545,23 +587,23 @@ public sealed partial class Dashboard : UserControl
             menu.Items.Add(copySub);
         }
 
-        var exportOne = new MenuFlyoutItem { Text = "导出单个方案…", Icon = new FontIcon { Glyph = "\uEDE1" } };
+        var exportOne = new MenuFlyoutItem { Text = L.T("导出单个方案…", "Export Profile…"), Icon = new FontIcon { Glyph = "\uEDE1" } };
         exportOne.Click += async (_, _) => await Guard(async () =>
         {
             var picker = new FileSavePicker(window.AppWindow.Id) { SuggestedFileName = p.Title };
-            picker.FileTypeChoices.Add("单方案配置", new[] { ".json" });
+            picker.FileTypeChoices.Add(L.T("单方案配置", "Profile JSON"), new[] { ".json" });
             var file = await picker.PickSaveFileAsync();
             if (file != null) File.WriteAllText(file.Path, p.ToSingleJson());
         });
         menu.Items.Add(exportOne);
 
-        var importOne = new MenuFlyoutItem { Text = "导入覆盖此方案…", Icon = new FontIcon { Glyph = "\uE8B5" } };
+        var importOne = new MenuFlyoutItem { Text = L.T("导入覆盖此方案…", "Import Over Profile…"), Icon = new FontIcon { Glyph = "\uE8B5" } };
         importOne.Click += async (_, _) => await Guard(async () =>
         {
             var file = await Open(".json");
             if (file == null) return;
             var loaded = Profile.FromSingleJson(File.ReadAllText(file));
-            if (!await Confirm("覆盖方案参数", $"用导入的参数覆盖「{p.Title}」的映射、摇杆与反馈设置？（保留应用绑定）")) return;
+            if (!await Confirm(L.T("覆盖方案参数", "Overwrite Profile"), L.F("用导入的参数覆盖「{0}」的映射、摇杆与反馈设置？（保留应用绑定）", "Overwrite mappings, sticks, and feedback of “{0}”? (Game binding is kept.)", p.Title))) return;
             app.Config.Profiles[idx] = p.WithParametersFrom(loaded);
             app.Reload(idx);
             app.Change();
@@ -571,10 +613,10 @@ public sealed partial class Dashboard : UserControl
         if (idx > 0)
         {
             menu.Items.Add(new MenuFlyoutSeparator());
-            var unbind = new MenuFlyoutItem { Text = "解除游戏绑定", Icon = new FontIcon { Glyph = "\uE74D" } };
+            var unbind = new MenuFlyoutItem { Text = L.T("解除游戏绑定", "Unbind Game"), Icon = new FontIcon { Glyph = "\uE74D" } };
             unbind.Click += async (_, _) => await Guard(async () =>
             {
-                if (!await Confirm("解除绑定", "删除 " + p.Title + " 的应用方案？")) return;
+                if (!await Confirm(L.T("解除绑定", "Unbind Game"), L.F("删除 {0} 的应用方案？", "Delete the profile for {0}?", p.Title))) return;
                 app.Config.Profiles.RemoveAt(idx);
                 app.Reload(0);
                 app.Change();
@@ -585,7 +627,7 @@ public sealed partial class Dashboard : UserControl
 
     async Task ResetCurrentProfileAsync()
     {
-        if (!await Confirm("恢复默认", "保留名称、输出模式和绑定，恢复当前方案的所有参数？")) return;
+        if (!await Confirm(L.T("恢复默认", "Reset Profile"), L.T("保留名称、输出模式和绑定，恢复当前方案的所有参数？", "Reset all settings in this profile while keeping its name, output mode, and game binding?"))) return;
         app.Config.Profiles[app.index] = new() { Exe = Edited.Exe, Name = Edited.Name, Mode = Edited.Mode, WhileRunning = Edited.WhileRunning };
         app.Reload(app.index);
         app.Change();
@@ -596,7 +638,7 @@ public sealed partial class Dashboard : UserControl
         var file = await Open(".json");
         if (file == null) return;
         var imported = Settings.Load(file);
-        if (!await Confirm("替换所有方案", "导入可能启用键盘、鼠标、反馈及音频控制。导入后会暂停，恢复后生效。")) return;
+        if (!await Confirm(L.T("替换所有方案", "Replace All Profiles"), L.T("导入可能启用键盘、鼠标、反馈及音频控制。导入后会暂停，恢复后生效。", "Importing may enable keyboard, mouse, feedback, and audio rules. Output will pause until you resume."))) return;
         app.Config = imported;
         app.Paused = true;
         app.Reload(0);
@@ -606,7 +648,7 @@ public sealed partial class Dashboard : UserControl
     async Task ExportAllAsync()
     {
         var picker = new FileSavePicker(window.AppWindow.Id) { SuggestedFileName = "DualFusion" };
-        picker.FileTypeChoices.Add("配置文件", new[] { ".json" });
+        picker.FileTypeChoices.Add(L.T("配置文件", "Config JSON"), new[] { ".json" });
         var file = await picker.PickSaveFileAsync();
         if (file != null) app.Config.Save(file.Path);
     }
@@ -617,11 +659,11 @@ public sealed partial class Dashboard : UserControl
         {
             if (!Takeover.Available())
             {
-                await app.ShowMessageAsync(XamlRoot, RequestedTheme, "需要 HidHide 驱动",
-                    "请先在「软件设置 → 驱动」安装官方 HidHide，关闭其配置器并确认没有开启反向名单。");
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("需要 HidHide 驱动", "HidHide Driver Required"),
+                    L.T("请先在「软件设置 → 驱动」安装官方 HidHide，关闭其配置器并确认没有开启反向名单。", "Please install official HidHide in Settings → Drivers, close HidHide Client, and ensure inverse mode is off."));
                 return;
             }
-            if (!await Confirm("开启全局接管", "允许 DualFusion 调整 HidHide 规则，隐藏当前实体手柄并允许本程序访问？已有白名单程序仍可访问。"))
+            if (!await Confirm(L.T("开启全局接管", "Enable HidHide Cloaking"), L.T("允许 DualFusion 调整 HidHide 规则，隐藏当前实体手柄并允许本程序访问？已有白名单程序仍可访问。", "Allow DualFusion to manage HidHide rules so the physical controller is hidden from games while DualFusion keeps access?")))
                 return;
         }
         app.SetManage(!app.Manage);
@@ -649,7 +691,7 @@ public sealed partial class Dashboard : UserControl
         app.Busy = true;
         app.quickView.IsEnabled = false;
         try { await action(); }
-        catch (Exception e) { await app.ShowMessageAsync(XamlRoot, RequestedTheme, "操作未完成", e.Message); }
+        catch (Exception e) { await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("操作未完成", "Action Failed"), e.Message); }
         finally { app.quickView.IsEnabled = true; app.Busy = false; }
     }
 
@@ -669,7 +711,7 @@ public sealed partial class Dashboard : UserControl
     {
         var field = input = new TextBox
         {
-            Header = "方案名称",
+            Header = L.T("方案名称", "Profile Name"),
             Text = Edited.Name,
             PlaceholderText = Edited.DefaultTitle,
             MaxLength = Profile.MaxNameLength,
@@ -677,15 +719,15 @@ public sealed partial class Dashboard : UserControl
         };
         var content = new StackPanel { Spacing = 8 };
         content.Children.Add(field);
-        Hint(content, "留空恢复为「" + Edited.DefaultTitle + "」。");
+        Hint(content, L.F("留空恢复为「{0}」。", "Leave empty to use “{0}”.", Edited.DefaultTitle));
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
             RequestedTheme = RequestedTheme,
-            Title = "重命名方案",
+            Title = L.T("重命名方案", "Rename Profile"),
             Content = content,
-            PrimaryButtonText = "保存",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L.T("保存", "Save"),
+            CloseButtonText = L.T("取消", "Cancel"),
             DefaultButton = ContentDialogButton.Primary
         };
         dialog.Opened += (_, _) => { field.Focus(FocusState.Programmatic); field.SelectAll(); };
@@ -743,9 +785,9 @@ public sealed partial class Dashboard : UserControl
                 : null;
         }
 
-        OutputReady = !app.Paused && !s.Released && s.Raw != null && s.Mode != OutputMode.Direct && s.Note != "键盘 · 等待前台";
-        string current = app.Paused ? "已暂停" : s.Released ? "原生直连" : s.Raw == null ? "未连接" :
-            s.Mode == OutputMode.Direct ? "转换未就绪" : s.Note;
+        OutputReady = !app.Paused && !s.Released && s.Raw != null && s.Mode != OutputMode.Direct && !s.WaitingForeground;
+        string current = app.Paused ? L.T("已暂停", "Paused") : s.Released ? L.T("原生直连", "Direct") : s.Raw == null ? L.T("未连接", "Disconnected") :
+            s.Mode == OutputMode.Direct ? L.T("转换未就绪", "Not ready") : s.DisplayNote;
         if (managedState != null) managedState.Text = FormatManagedState(s, current);
 
         if (Route is CompanionRoute.SettingsDebug or CompanionRoute.Log)
@@ -755,11 +797,13 @@ public sealed partial class Dashboard : UserControl
                 if (!app.Paused && !s.Released && s.Raw is Frame f)
                 {
                     var o = s.Mapped;
-                    readings.Text = $"摇杆 L({f.LX},{f.LY}) R({f.RX},{f.RY}) → ({o.LX},{o.LY}) ({o.RX},{o.RY}) · 键 0x{o.Buttons:X4} · 扳机 {o.LT}/{o.RT}";
+                    readings.Text = L.F("摇杆 L({0},{1}) R({2},{3}) → ({4},{5}) ({6},{7}) · 键 0x{8:X4} · 扳机 {9}/{10}",
+                        "Sticks L({0},{1}) R({2},{3}) → ({4},{5}) ({6},{7}) · Btn 0x{8:X4} · Trig {9}/{10}",
+                        f.LX, f.LY, f.RX, f.RY, o.LX, o.LY, o.RX, o.RY, o.Buttons, o.LT, o.RT);
                 }
                 else
                 {
-                    readings.Text = s.Released ? "原生直连 · 已停止采集" : "等待手柄输入";
+                    readings.Text = s.Released ? L.T("原生直连 · 已停止采集", "Direct · Capture paused") : L.T("等待手柄输入", "Waiting for input");
                 }
             }
             if (diag != null)

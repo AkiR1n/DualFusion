@@ -826,6 +826,26 @@ static class Tests
                 draft.MergeInto(committed);
                 Check(committed.Left == 16 && committed.Rumble == 35 && committed.Speaker == 92 && committed.MuteMic && !draft.IsDirty,
                     "draft field-level merge preserves concurrent C-tier volume/rumble/mic changes");
+
+                // Bilingual i18n (zh-CN / en-US / System) coverage
+                var prevLang = L.Current;
+                try
+                {
+                    L.Set(AppLanguage.ZhCn);
+                    Check(!L.IsEnglish && L.T("中", "EN") == "中" && L.ProfileName("默认") == "默认", "L10n ZhCn mode");
+                    Check(Profile.Targets[0] == "不输出" && Profile.Sources[0] == "□ 方块" && KeyboardOutput.Label(1) == "左键", "Chinese core labels");
+                    Check(new Profile { Mode = OutputMode.Direct }.ModeName == "直连" && new Profile().DefaultTitle == "全局默认", "Chinese profile titles");
+
+                    L.Set(AppLanguage.EnUs);
+                    Check(L.IsEnglish && L.T("中", "EN") == "EN" && L.ProfileName("默认") == "Default" && L.ProfileName("Elden Ring") == "Elden Ring", "L10n EnUs mode");
+                    Check(Profile.Targets[0] == "None" && Profile.Sources[0] == "□ Square" && KeyboardOutput.Label(1) == "LMB" && KeyboardOutput.Label(0) == "Unbound", "English core labels");
+                    Check(RadialTriggers.Labels.Length == Enum.GetValues<RadialTrigger>().Length && RadialTriggers.Labels[^1].Contains("Mute"), "English radial trigger labels");
+                    Check(new Profile { Mode = OutputMode.Direct }.ModeName == "Direct" && new Profile().DefaultTitle == "Global Default", "English profile titles");
+                }
+                finally
+                {
+                    L.Set(prevLang);
+                }
             }
             if(mode=="--overclock-test"){
                 int MeasureUsbHz(){

@@ -47,13 +47,26 @@ public sealed partial class InputPreview : UserControl
     internal InputPreview(InputEvents events){
         Events=events;
         InitializeComponent();
+        ApplyLanguage();
         Rows.SizeChanged+=(_,_)=>{if(Freeze.IsChecked!=true)History.ChangeView(null,History.ScrollableHeight,null,true);};
-        Freeze.Click+=(_,_)=>{Freeze.Content=Freeze.IsChecked==true?"继续":"暂停";Drain();};
+        Freeze.Click+=(_,_)=>{Freeze.Content=Freeze.IsChecked==true?L.T("继续","Resume"):L.T("暂停","Pause");Drain();};
         Clear.Click+=(_,_)=>ClearLog();
+    }
+    internal void ApplyLanguage(){
+        TitleLabel.Text=L.T("操作日志","Input Log");
+        Freeze.Content=Freeze.IsChecked==true?L.T("继续","Resume"):L.T("暂停","Pause");
+        Clear.Content=L.T("清空","Clear");
+        ColRaw.Text=L.T("原始输入","Raw Input");
+        ColOut.Text=L.T("实际输出","Output");
+        ColTime.Text=L.T("时间","Time");
+        Empty.Text=L.T("等待手柄输入…","Waiting for controller input…");
+        Summary.Text=Entries.Count==0
+            ?L.T("最多显示 500 条，关闭调试页后停止记录。","Shows up to 500 entries; capture stops when leaving Debug.")
+            :L.F("{0} / 500 条    — 表示无变化。输出时间以软件提交为准。","{0} / 500 entries    — means unchanged. Timestamps reflect software submit.",Entries.Count);
     }
     internal void ClearLog(){
         Events.Clear();tail=null;Rows.Children.Clear();Empty.Visibility=Visibility.Visible;
-        Summary.Text="最多显示 500 条，关闭所有面板后清空。";
+        Summary.Text=L.T("最多显示 500 条，关闭所有面板后清空。","Shows up to 500 entries; cleared when all panels close.");
     }
     internal void ApplyLook(Appearance a,bool dark,ImageSource? image,FontFamily family,Brush brush){
         FontFamily=family;Card.Background=GlassBackdrop.CardFill(dark,a.Glass);Card.BorderBrush=GlassBackdrop.CardStroke(dark);
@@ -77,7 +90,7 @@ public sealed partial class InputPreview : UserControl
         while(expired-- > 0)Rows.Children.RemoveAt(0);
         tail=Entries.Count==0?null:Entries[^1];
         Empty.Visibility=tail==null?Visibility.Visible:Visibility.Collapsed;
-        Summary.Text=$"{Entries.Count} / 500 条    — 表示无变化。输出时间以软件提交为准。";
+        Summary.Text=L.F("{0} / 500 条    — 表示无变化。输出时间以软件提交为准。","{0} / 500 entries    — means unchanged. Timestamps reflect software submit.",Entries.Count);
         DispatcherQueue.TryEnqueue(()=>{if(Freeze.IsChecked!=true)History.ChangeView(null,History.ScrollableHeight,null,true);});
     }
 }

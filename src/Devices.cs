@@ -197,7 +197,7 @@ static class Reports
     }
     public static HidDevice Find() => DeviceList.Local.GetHidDevices(0x054c)
         .Where(d=>d.ProductID is 0x0ce6 or 0x0df2 && d.GetMaxInputReportLength()>=64 && IsPhysical(d.DevicePath))
-        .OrderBy(d=>d.GetMaxInputReportLength()).FirstOrDefault() ?? throw new IOException("等待 DualSense 接入");
+        .OrderBy(d=>d.GetMaxInputReportLength()).FirstOrDefault() ?? throw new IOException(L.T("等待 DualSense 接入","Waiting for DualSense"));
     public readonly record struct ProbedDevice(string Model, bool Connected, bool Bluetooth, string Path);
 
     public static string NormalizeDevicePath(string? path)
@@ -283,7 +283,7 @@ sealed class InputStream : IDisposable
         timeout.CancelAfter(wait);
         try{return exclusive!.ReadAsync(data.AsMemory(),timeout.Token).AsTask().GetAwaiter().GetResult();}
         catch(OperationCanceledException) when(timeout.IsCancellationRequested){
-            throw new TimeoutException("手柄读取超时");
+            throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
         }finally{
             if(!timeout.TryReset()){
                 timeout.Dispose();
@@ -344,7 +344,7 @@ sealed class Xbox : ITarget
             }
             if(!synchronized){
                 pad.Disconnect();
-                throw new IOException("Windows 未确认空闲的 XInput 槽位，请重连或检查其它映射程序。");
+                throw new IOException(L.T("Windows 未确认空闲的 XInput 槽位，请重连或检查其它映射程序。","Windows did not confirm an available XInput slot. Reconnect or check other remappers."));
             }
         } catch {client.Dispose(); throw;}
     }

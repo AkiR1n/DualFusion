@@ -36,7 +36,7 @@ public sealed partial class Dashboard
         button.Click += async (_, _) =>
         {
             try { await action(); }
-            catch (Exception e) { await app.ShowMessageAsync(XamlRoot, RequestedTheme, "操作失败", e.Message); }
+            catch (Exception e) { await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("操作失败", "Action Failed"), e.Message); }
         };
         page.Children.Add(button);
     }
@@ -83,7 +83,7 @@ public sealed partial class Dashboard
         }
     }
 
-    Button KeyPicker(string label, string[] values, int index, Action<int> update, bool modified = false)
+    Button KeyPicker(string label, string[] values, int index, Action<int> update, bool modified = false, bool isModifier = false)
     {
         var button = new Button
         {
@@ -92,12 +92,12 @@ public sealed partial class Dashboard
             HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center
         };
-        bool xbox = Edited.Xbox && label != "修饰键";
+        bool xbox = Edited.Xbox && !isModifier;
         void Display(int selected, bool isMod)
         {
             index = selected;
             button.Content = Key(values[index]).Icon(xbox);
-            Describe(button, label + " → " + values[index] + (isMod ? "（已修改）" : ""));
+            Describe(button, label + " → " + values[index] + (isMod ? L.T("（已修改）", " (Modified)") : ""));
             button.BorderThickness = new Thickness(isMod ? 1.6 : 1);
             if (isMod) button.BorderBrush = new SolidColorBrush(app.Accent);
             else button.ClearValue(Control.BorderBrushProperty);
@@ -178,16 +178,16 @@ public sealed partial class Dashboard
         page.Children.Add(row);
     }
 
-    void Choice(Panel page, string label, string[] values, int index, Action<int> update, int width = 134, int sourceIndex = -1, bool modified = false, bool live = false)
+    void Choice(Panel page, string label, string[] values, int index, Action<int> update, int width = 134, int sourceIndex = -1, bool modified = false, bool live = false, bool isModifier = false)
     {
         if (sourceIndex >= 0)
         {
             MapRow(page, sourceIndex, label, KeyPicker(label, values, index, update, modified));
             return;
         }
-        if (label == "修饰键")
+        if (isModifier)
         {
-            var modifier = KeyPicker(label, values, index, update);
+            var modifier = KeyPicker(label, values, index, update, isModifier: true);
             modifier.Width = 96; modifier.HorizontalAlignment = HorizontalAlignment.Left;
             Row(page, label, width, modifier);
             return;
@@ -237,15 +237,15 @@ public sealed partial class Dashboard
         return box;
     }
 
-    PageSlider SliderRow(Panel page, string label, int min, int max, int value, Action<int> update, bool live = false)
+    PageSlider SliderRow(Panel page, string label, int min, int max, int value, Action<int> update, bool live = false, bool bindMotor = false)
     {
-        string Caption(int n) => n < 0 ? "跟随" : n + "%";
+        string Caption(int n) => n < 0 ? L.T("跟随", "Auto") : n + "%";
         var slider = new PageSlider { Minimum = min, Maximum = max, StepFrequency = 1, Value = value };
         var row = Row(page, label, 130, slider);
         var number = new TextBlock { Text = Caption(value), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
         row.ColumnDefinitions.Add(new() { Width = new(54) }); Grid.SetColumn(number, 2); row.Children.Add(number);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slider, label);
-        if (label == "震动强度") motor = slider;
+        if (bindMotor) motor = slider;
         slider.ValueChanged += (_, e) =>
         {
             int n = (int)e.NewValue; number.Text = Caption(n);
@@ -275,12 +275,13 @@ public sealed partial class Dashboard
     // ==================== DIRECT MODE: DUELSENSE NATIVE 4-CHANNEL AUDIO & HAPTICS GUARD ====================
     void DirectGuardPage(Profile p)
     {
-        var bannerCard = SupportGroup("原生直连已启用", "\uE703");
-        Hint(bannerCard, "DualFusion 已完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉。下方音频与麦克风护航不占用 HID，直连期间可持续生效。");
+        var bannerCard = SupportGroup(L.T("原生直连已启用", "Native Direct Mode Active"), "\uE703");
+        Hint(bannerCard, L.T("DualFusion 已完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉。下方音频与麦克风护航不占用 HID，直连期间可持续生效。",
+            "DualFusion releases the physical DualSense HID interface with zero translation latency, preserving native adaptive triggers, lightbar, and acoustic haptics. Audio & mic guards run without locking HID."));
 
-        var refreshBtn = new Button { Content = "刷新", Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right };
-        var audioCard = SupportGroup("DualSense 四声道触觉与音频护航（USB）", "\uE767", refreshBtn);
-        var statusLine = new TextBlock { Text = "正在检测 Windows 音频端点…", FontSize = 13.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var refreshBtn = new Button { Content = L.T("刷新", "Refresh"), Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right };
+        var audioCard = SupportGroup(L.T("DualSense 四声道触觉与音频护航（USB）", "DualSense Quad Haptics & Audio Guard (USB)"), "\uE767", refreshBtn);
+        var statusLine = new TextBlock { Text = L.T("正在检测 Windows 音频端点…", "Checking Windows audio endpoints…"), FontSize = 13.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
         var detailLine = new TextBlock { Text = "", FontSize = 12, Opacity = .76, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         var hijackBar = new InfoBar { Severity = InfoBarSeverity.Warning, IsClosable = false, IsOpen = false, Visibility = Visibility.Collapsed };
         audioCard.Children.Add(statusLine);
@@ -288,15 +289,15 @@ public sealed partial class Dashboard
         audioCard.Children.Add(hijackBar);
 
         var testFeedback = new TextBlock { FontSize = 12, Opacity = .82, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-        var testQuadBtn = new Button { Content = "测试 4ch 左右触觉", Style = (Style)Application.Current.Resources["AccentButtonStyle"] };
-        var testChimeBtn = new Button { Content = "试听扬声器双音" };
-        var openSoundBtn = new Button { Content = "打开 Windows 扬声器配置" };
+        var testQuadBtn = new Button { Content = L.T("测试 4ch 左右触觉", "Test 4ch Haptics"), Style = (Style)Application.Current.Resources["AccentButtonStyle"] };
+        var testChimeBtn = new Button { Content = L.T("试听扬声器双音", "Speaker Chime") };
+        var openSoundBtn = new Button { Content = L.T("打开 Windows 扬声器配置", "Windows Sound") };
 
         async Task RefreshHealth()
         {
             if (App.Testing)
             {
-                statusLine.Text = "4 声道（Quadraphonic）检测就绪";
+                statusLine.Text = L.T("4 声道（Quadraphonic）检测就绪", "Quadraphonic (4ch) check ready");
                 return;
             }
             refreshBtn.IsEnabled = false;
@@ -305,28 +306,28 @@ public sealed partial class Dashboard
                 var h = await Task.Run(AudioGuard.Inspect);
                 if (!h.Found || !h.HasRender)
                 {
-                    statusLine.Text = "未检测到 DualSense USB 音频设备";
-                    detailLine.Text = "原生高精度触觉需要通过 USB 连接手柄；蓝牙模式下仅支持基础震动。";
+                    statusLine.Text = L.T("未检测到 DualSense USB 音频设备", "DualSense USB audio device not found");
+                    detailLine.Text = L.T("原生高精度触觉需要通过 USB 连接手柄；蓝牙模式下仅支持基础震动。", "Native high-definition haptics require a USB connection; Bluetooth supports basic rumble only.");
                     detailLine.Visibility = Visibility.Visible;
                     hijackBar.IsOpen = false; hijackBar.Visibility = Visibility.Collapsed;
                 }
                 else
                 {
                     statusLine.Text = h.Quadraphonic
-                        ? $"✓ 4 声道（Quadraphonic）已就绪 · 当前音量 {h.VolumePercent}%{(h.RenderMuted ? "（已静音！）" : "")}"
-                        : $"⚠ 当前为 {h.Channels} 声道立体声 — 游戏原生触觉可能失效！";
+                        ? L.F("✓ 4 声道（Quadraphonic）已就绪 · 当前音量 {0}%{1}", "✓ Quadraphonic (4ch) ready · Volume {0}%{1}", h.VolumePercent, h.RenderMuted ? L.T("（已静音！）", " (Muted!)") : "")
+                        : L.F("⚠ 当前为 {0} 声道立体声 — 游戏原生触觉可能失效！", "⚠ Currently {0}-channel — native game haptics may not work!", h.Channels);
                     detailLine.Text = h.Quadraphonic
-                        ? $"{h.DeviceName} · 建议将触觉音量保持在 80%–100% 以获得完整音圈马达振幅。"
-                        : "请点下方「打开 Windows 扬声器配置」→ 选中 Wireless Controller → 配置 → 选择「四声道」。";
+                        ? L.F("{0} · 建议将触觉音量保持在 80%–100% 以获得完整音圈马达振幅。", "{0} · Keep volume at 80%–100% for full voice-coil haptic strength.", h.DeviceName)
+                        : L.T("请点下方「打开 Windows 扬声器配置」→ 选中 Wireless Controller → 配置 → 选择「四声道」。", "Click “Windows Sound” below → select Wireless Controller → Configure → choose Quadraphonic.");
                     detailLine.Visibility = Visibility.Visible;
 
                     if (h.DefaultRenderHijacked || h.DefaultCaptureHijacked)
                     {
                         hijackBar.Message = h.DefaultRenderHijacked && h.DefaultCaptureHijacked
-                            ? "Windows 已将默认播放和录音设备切到了手柄，可能导致电脑主音箱无声或语音软件切麦。"
+                            ? L.T("Windows 已将默认播放和录音设备切到了手柄，可能导致电脑主音箱无声或语音软件切麦。", "Windows switched both default speaker and mic to the controller.")
                             : h.DefaultRenderHijacked
-                                ? "Windows 已将默认播放设备切到了手柄，可能导致电脑主音箱无声。"
-                                : "Windows 已将默认麦克风切到了手柄自带麦。";
+                                ? L.T("Windows 已将默认播放设备切到了手柄，可能导致电脑主音箱无声。", "Windows switched default playback output to the controller speaker.")
+                                : L.T("Windows 已将默认麦克风切到了手柄自带麦。", "Windows switched default microphone to the controller mic.");
                         hijackBar.IsOpen = true; hijackBar.Visibility = Visibility.Visible;
                     }
                     else
@@ -335,7 +336,7 @@ public sealed partial class Dashboard
                     }
                 }
             }
-            catch (Exception ex) { statusLine.Text = "音频检测失败：" + ex.Message; }
+            catch (Exception ex) { statusLine.Text = L.T("音频检测失败：", "Audio inspection failed: ") + ex.Message; }
             finally { refreshBtn.IsEnabled = true; }
         }
 
@@ -344,10 +345,10 @@ public sealed partial class Dashboard
             if (App.Testing) return;
             testQuadBtn.IsEnabled = false;
             testFeedback.Visibility = Visibility.Visible;
-            testFeedback.Text = "正在向 3/4 声道发送左 → 右触觉脉冲…";
+            testFeedback.Text = L.T("正在向 3/4 声道发送左 → 右触觉脉冲…", "Sending ch3/4 haptic pulse…");
             app.quickView.Orb.FireSignalPulse(false);
             try { testFeedback.Text = await Task.Run(AudioGuard.PlayQuadHapticsTest); }
-            catch (Exception ex) { testFeedback.Text = "测试失败：" + ex.Message; }
+            catch (Exception ex) { testFeedback.Text = L.T("测试失败：", "Test failed: ") + ex.Message; }
             finally { testQuadBtn.IsEnabled = true; }
         };
         testChimeBtn.Click += async (_, _) =>
@@ -355,15 +356,15 @@ public sealed partial class Dashboard
             if (App.Testing) return;
             testChimeBtn.IsEnabled = false;
             testFeedback.Visibility = Visibility.Visible;
-            testFeedback.Text = "正在播放双音…";
+            testFeedback.Text = L.T("正在播放双音…", "Playing chime…");
             try { testFeedback.Text = await Task.Run(AudioGuard.PlaySpeakerChime); }
-            catch (Exception ex) { testFeedback.Text = "试听失败：" + ex.Message; }
+            catch (Exception ex) { testFeedback.Text = L.T("试听失败：", "Chime failed: ") + ex.Message; }
             finally { testChimeBtn.IsEnabled = true; }
         };
         openSoundBtn.Click += async (_, _) =>
         {
             try { AudioGuard.OpenSoundControlPanel(); }
-            catch (Exception ex) { await app.ShowMessageAsync(XamlRoot, RequestedTheme, "无法打开声音控制面板", ex.Message); }
+            catch (Exception ex) { await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("无法打开声音控制面板", "Cannot Open Sound Control Panel"), ex.Message); }
         };
         refreshBtn.Click += async (_, _) => await RefreshHealth();
 
@@ -376,33 +377,47 @@ public sealed partial class Dashboard
         audioCard.Children.Add(actionRow);
         audioCard.Children.Add(testFeedback);
 
-        var volSlider = SliderRow(audioCard, "扬声器 / 触觉音量", -1, 100, p.Speaker, v => p.Speaker = v);
+        var volSlider = SliderRow(audioCard, L.T("扬声器 / 触觉音量", "Speaker / Haptics"), -1, 100, p.Speaker, v => p.Speaker = v);
         var boostRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var boost100 = new Button { Content = "一键拉满 100%（保障触觉振幅）", Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12 };
-        var keepOrig = new Button { Content = "保持系统原音量", Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12 };
+        var boost100 = new Button { Content = L.T("一键拉满 100%（保障触觉振幅）", "Boost 100% (Full Haptics)"), Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12 };
+        var keepOrig = new Button { Content = L.T("保持系统原音量", "Follow System"), Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12 };
         boost100.Click += (_, _) => { volSlider.Value = 100; };
         keepOrig.Click += (_, _) => { volSlider.Value = -1; };
         boostRow.Children.Add(boost100); boostRow.Children.Add(keepOrig);
         audioCard.Children.Add(boostRow);
 
-        var micCard = SupportGroup("手柄麦克风护航", "\uE720");
-        Toggle(micCard, "直连方案生效期间自动静音手柄麦克风", p.MuteMic, v => p.MuteMic = v, 280);
-        Hint(micCard, "切出游戏或退出软件时自动恢复原静音状态。");
+        var micCard = SupportGroup(L.T("手柄麦克风护航", "Controller Microphone Guard"), "\uE720");
+        Toggle(micCard, L.T("直连方案生效期间自动静音手柄麦克风", "Auto-mute controller mic in Direct mode"), p.MuteMic, v => p.MuteMic = v, 280);
+        Hint(micCard, L.T("切出游戏或退出软件时自动恢复原静音状态。", "Restores the previous microphone state when switching apps or exiting."));
 
         _ = RefreshHealth();
     }
 
-    static readonly string[] StickKeyboardLabels = ["关闭", "WASD", "方向键", "鼠标移动", "上下滚轮", "iPod 转盘滚轮"];
-    static readonly string[] TouchDialLabels = ["关闭", "整块触控板", "左侧区域", "右侧区域"];
+    static string[] StickKeyboardLabels =>
+    [
+        L.T("关闭", "Off"),
+        "WASD",
+        L.T("方向键", "Arrow Keys"),
+        L.T("鼠标移动", "Mouse Move"),
+        L.T("上下滚轮", "Mouse Scroll"),
+        L.T("iPod 转盘滚轮", "iPod Rotary Dial")
+    ];
+    static string[] TouchDialLabels =>
+    [
+        L.T("关闭", "Off"),
+        L.T("整块触控板", "Full Touchpad"),
+        L.T("左侧区域", "Left Zone"),
+        L.T("右侧区域", "Right Zone")
+    ];
 
     // ==================== KEYBOARD MAPPING WITH DIRECT KEY CAPTURE ====================
     void KeyboardPage(Profile p)
     {
-        var stickCard = SupportGroup("摇杆与桌面键鼠", "\uE962");
+        var stickCard = SupportGroup(L.T("摇杆与桌面键鼠", "Sticks & Desktop Mouse"), "\uE962");
         var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var applyPresetBtn = new Button
         {
-            Content = "一键桌面键鼠预设",
+            Content = L.T("一键桌面键鼠预设", "Desktop Preset"),
             Height = 30,
             Padding = new(11, 0, 11, 0),
             CornerRadius = new(5),
@@ -417,7 +432,7 @@ public sealed partial class Dashboard
         };
         var clearPresetBtn = new Button
         {
-            Content = "清空键鼠",
+            Content = L.T("清空键鼠", "Clear All"),
             Height = 30,
             Padding = new(10, 0, 10, 0),
             CornerRadius = new(5),
@@ -438,31 +453,34 @@ public sealed partial class Dashboard
             prof.KeyboardRightStick is StickKeyboardMode.MouseMove or StickKeyboardMode.MouseScroll or StickKeyboardMode.WheelDial;
 
         var speedBox = new StackPanel { Spacing = 6, Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed };
-        Choice(stickCard, "左摇杆", StickKeyboardLabels, (int)p.KeyboardLeftStick, v =>
+        var stickLabels = StickKeyboardLabels;
+        Choice(stickCard, L.T("左摇杆", "Left Stick"), stickLabels, (int)p.KeyboardLeftStick, v =>
         {
             p.KeyboardLeftStick = (StickKeyboardMode)v;
             speedBox.Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed;
         }, 148);
-        Choice(stickCard, "右摇杆", StickKeyboardLabels, (int)p.KeyboardRightStick, v =>
+        Choice(stickCard, L.T("右摇杆", "Right Stick"), stickLabels, (int)p.KeyboardRightStick, v =>
         {
             p.KeyboardRightStick = (StickKeyboardMode)v;
             speedBox.Visibility = UsesStickMouse(p) ? Visibility.Visible : Visibility.Collapsed;
         }, 148);
-        SliderRow(speedBox, "摇杆鼠标 / 滚轮速度", 20, 250, p.KeyboardMouseSpeed, v => p.KeyboardMouseSpeed = v);
+        SliderRow(speedBox, L.T("摇杆鼠标 / 滚轮速度", "Stick Pointer / Scroll"), 20, 250, p.KeyboardMouseSpeed, v => p.KeyboardMouseSpeed = v);
         stickCard.Children.Add(speedBox);
 
         var kbTouchDialBox = new StackPanel { Spacing = 6, Visibility = p.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-        Toggle(stickCard, "触控板控制鼠标", p.TouchMouse, v =>
+        Toggle(stickCard, L.T("触控板控制鼠标", "Touchpad Mouse"), p.TouchMouse, v =>
         {
             p.TouchMouse = v;
             kbTouchDialBox.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
         }, 200);
-        Choice(kbTouchDialBox, "触控板 iPod 转盘", TouchDialLabels, (int)p.TouchDial, v => p.TouchDial = (TouchDialMode)v, 148);
+        Choice(kbTouchDialBox, L.T("触控板 iPod 转盘", "Touchpad iPod Dial"), TouchDialLabels, (int)p.TouchDial, v => p.TouchDial = (TouchDialMode)v, 148);
         stickCard.Children.Add(kbTouchDialBox);
-        Hint(stickCard, "桌面预设：左摇杆 iPod 转盘滚轮 · 右摇杆鼠标 · ×/R2 左键 · ○/L2 右键 · R3 中键。");
+        Hint(stickCard, L.T("桌面预设：左摇杆 iPod 转盘滚轮 · 右摇杆鼠标 · ×/R2 左键 · ○/L2 右键 · R3 中键。",
+            "Desktop Preset: L-Stick iPod Rotary Dial · R-Stick Mouse · ×/R2 LMB · ○/L2 RMB · R3 MMB."));
 
-        Header(Page, "按键与鼠标键映射");
-        Hint(Page, "点击右侧键帽，可直接按物理键盘录入或从网格选择（顶部含鼠标左/右/中键）。");
+        Header(Page, L.T("按键与鼠标键映射", "Button & Mouse Bindings"));
+        Hint(Page, L.T("点击右侧键帽，可直接按物理键盘录入或从网格选择（顶部含鼠标左/右/中键）。",
+            "Click any keycap to capture a physical key or pick from the grid (LMB / RMB / MMB at top)."));
         var grid = MappingTiles = new Grid { ColumnSpacing = 14, RowSpacing = 9 };
         Page.Children.Add(grid);
         for (int i = 0; i < Profile.Sources.Length; i++)
@@ -534,7 +552,7 @@ public sealed partial class Dashboard
         }
         ArrangeTiles(grid, Page.ActualWidth > 0 ? Page.ActualWidth : 396, 124);
         grid.SizeChanged += (_, args) => ArrangeTiles(grid, args.NewSize.Width, 124);
-        Hint(Page, p.Exe == "" ? "全局方案会向前台窗口发送按键。" : "切出应用时自动松键。");
+        Hint(Page, p.Exe == "" ? L.T("全局方案会向前台窗口发送按键。", "Global profile sends keys to the active foreground window.") : L.T("切出应用时自动松键。", "Held keys release automatically when switching windows."));
     }
 
     // ==================== GAMEPAD MAPPING WITH GROUPS, DIFF, EDGE COLLAPSE & TOUCH EXCLUSION ====================
@@ -543,17 +561,21 @@ public sealed partial class Dashboard
         if (p.Xbox)
         {
             GuideMethod[] methods = [GuideMethod.Auto, GuideMethod.Native, GuideMethod.GameBar, GuideMethod.Disabled];
-            Choice(Page, "PS / Guide 键", ["自动打开 Game Bar（默认）", "原生 Xbox Guide", "兼容方式呼出 Game Bar", "不呼出任何功能"],
+            Choice(Page, L.T("PS / Guide 键", "PS / Guide Button"),
+                [L.T("自动打开 Game Bar（默认）", "Auto open Game Bar (Default)"), L.T("原生 Xbox Guide", "Native Xbox Guide"), L.T("兼容方式呼出 Game Bar", "Game Bar fallback"), L.T("不呼出任何功能", "Disabled")],
                 Array.IndexOf(methods, p.Guide), v => p.Guide = methods[v]);
         }
 
+        var sources = Profile.Sources;
         var targets = p.Mode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4
-            ? new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", p.Mode == OutputMode.DS4 ? "Share" : "创建", p.Mode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" }
+            ? (L.IsEnglish
+                ? new[] { "None", "× Cross", "○ Circle", "□ Square", "△ Triangle", "↑", "↓", "←", "→", p.Mode == OutputMode.DS4 ? "Share" : "Create", "Options", "L1", "R1", "L3", "R3", "L2", "R2", "PS" }
+                : new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", p.Mode == OutputMode.DS4 ? "Share" : "创建", p.Mode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" })
             : Profile.Targets;
 
         int altCount = p.Alternate.Count(v => v >= 0);
         int holdCount = p.Hold.Count(v => v >= 0);
-        int normalModCount = Enumerable.Range(0, Profile.Sources.Length).Count(i => p.Keys[i] != DefaultProfileRef.Keys[i]);
+        int normalModCount = Enumerable.Range(0, sources.Length).Count(i => p.Keys[i] != DefaultProfileRef.Keys[i]);
         int activeModCount = mappingLayerIndex == 0 ? normalModCount : mappingLayerIndex == 1 ? altCount : holdCount;
 
         // Segmented Pill Layer Selector + Modified Filter
@@ -564,9 +586,9 @@ public sealed partial class Dashboard
         var pills = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         string[] layerNames =
         [
-            normalModCount > 0 ? $"普通映射 ({normalModCount})" : "普通映射",
-            altCount > 0 ? $"组合层 ({altCount})" : "组合层",
-            holdCount > 0 ? $"长按 ({holdCount})" : "长按"
+            normalModCount > 0 ? L.F("普通映射 ({0})", "Normal ({0})", normalModCount) : L.T("普通映射", "Normal"),
+            altCount > 0 ? L.F("组合层 ({0})", "Shift ({0})", altCount) : L.T("组合层", "Shift"),
+            holdCount > 0 ? L.F("长按 ({0})", "Hold ({0})", holdCount) : L.T("长按", "Hold")
         ];
         for (int i = 0; i < 3; i++)
         {
@@ -585,7 +607,7 @@ public sealed partial class Dashboard
 
         var diffToggle = new ToggleButton
         {
-            Content = activeModCount > 0 ? $"仅看已改 ({activeModCount})" : "仅看已改",
+            Content = activeModCount > 0 ? L.F("仅看已改 ({0})", "Edited ({0})", activeModCount) : L.T("仅看已改", "Edited"),
             IsChecked = onlyModifiedFilter,
             Height = 32,
             Padding = new Thickness(10, 0, 10, 0),
@@ -600,15 +622,15 @@ public sealed partial class Dashboard
 
         if (mappingLayerIndex == 1)
         {
-            Choice(Page, "修饰键", new[] { "关闭组合层" }.Concat(Profile.Sources).ToArray(), p.Shift, v => p.Shift = v);
-            Hint(Page, "不想单独触发修饰键，可将它的普通映射设为「不输出」。");
+            Choice(Page, L.T("修饰键", "Shift Key"), new[] { L.T("关闭组合层", "Layer Off") }.Concat(sources).ToArray(), p.Shift, v => p.Shift = v, isModifier: true);
+            Hint(Page, L.T("不想单独触发修饰键，可将它的普通映射设为「不输出」。", "To avoid triggering the shift button on its own, set its Normal binding to None."));
         }
         else if (mappingLayerIndex == 2)
         {
             int[] msOptions = [200, 300, 400, 600, 800, 1000];
-            Choice(Page, "长按阈值", ["200 ms", "300 ms", "400 ms", "600 ms", "800 ms", "1000 ms"],
+            Choice(Page, L.T("长按阈值", "Hold Delay"), ["200 ms", "300 ms", "400 ms", "600 ms", "800 ms", "1000 ms"],
                 Math.Max(0, Array.IndexOf(msOptions, p.HoldMs)), v => p.HoldMs = msOptions[v]);
-            Hint(Page, "配置长按后，短按改为松开时触发。");
+            Hint(Page, L.T("配置长按后，短按改为松开时触发。", "Buttons with a Hold binding fire their short-press action on release."));
         }
         else
         {
@@ -616,17 +638,17 @@ public sealed partial class Dashboard
             var touchRow = new Grid { ColumnSpacing = 8 };
             touchRow.ColumnDefinitions.Add(new() { Width = new(130) });
             touchRow.ColumnDefinitions.Add(new());
-            touchRow.Children.Add(new TextBlock { Text = "触控板按压", VerticalAlignment = VerticalAlignment.Center, FontSize = 13 });
+            touchRow.Children.Add(new TextBlock { Text = L.T("触控板按压", "Touchpad Click"), VerticalAlignment = VerticalAlignment.Center, FontSize = 13 });
             var touchModes = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             bool split = p.IsTouchSplit;
             var wholeBtn = new Button
             {
-                Content = "整板按压", Height = 30, Padding = new(12, 0, 12, 0), CornerRadius = new(8),
+                Content = L.T("整板按压", "Whole Pad"), Height = 30, Padding = new(12, 0, 12, 0), CornerRadius = new(8),
                 Style = (Style)Application.Current.Resources[!split ? "AccentButtonStyle" : "DefaultButtonStyle"]
             };
             var splitBtn = new Button
             {
-                Content = "左右分区", Height = 30, Padding = new(12, 0, 12, 0), CornerRadius = new(8),
+                Content = L.T("左右分区", "Left / Right"), Height = 30, Padding = new(12, 0, 12, 0), CornerRadius = new(8),
                 Style = (Style)Application.Current.Resources[split ? "AccentButtonStyle" : "DefaultButtonStyle"]
             };
             wholeBtn.Click += (_, _) => { if (p.IsTouchSplit) { p.SetTouchSplit(false); MarkDraftDirty(); BuildEditor(); } };
@@ -659,15 +681,15 @@ public sealed partial class Dashboard
                 if (mappingLayerIndex == 0)
                 {
                     var list = i == 17 && p.Virtual && !p.Xbox
-                        ? targets.Select((t, n) => n == 9 ? "触板按下" : t).ToArray()
+                        ? targets.Select((t, n) => n == 9 ? L.T("触板按下", "Touchpad") : t).ToArray()
                         : targets;
-                    Choice(grid, Profile.Sources[i], list, p.Keys[i], v => p.Keys[key] = v, 84, sourceIndex: i, modified: mod);
+                    Choice(grid, sources[i], list, p.Keys[i], v => p.Keys[key] = v, 84, sourceIndex: i, modified: mod);
                 }
                 else
                 {
                     var map = mappingLayerIndex == 1 ? p.Alternate : p.Hold;
-                    var list = new[] { mappingLayerIndex == 1 ? "沿用普通" : "无长按" }.Concat(targets).ToArray();
-                    Choice(grid, Profile.Sources[i], list, map[i] + 1, v => map[key] = v - 1, 84, sourceIndex: i, modified: mod);
+                    var list = new[] { mappingLayerIndex == 1 ? L.T("沿用普通", "Inherit") : L.T("无长按", "No Hold") }.Concat(targets).ToArray();
+                    Choice(grid, sources[i], list, map[i] + 1, v => map[key] = v - 1, 84, sourceIndex: i, modified: mod);
                 }
             }
             ArrangeTiles(grid, Page.ActualWidth > 0 ? Page.ActualWidth : 396);
@@ -675,12 +697,12 @@ public sealed partial class Dashboard
         }
 
         // Structured Ergonomic Groups
-        AddKeyGroup(Page, "面键与方向键", [0, 1, 2, 3, 4, 5, 6, 7], setPrimaryTiles: true);
-        AddKeyGroup(Page, "肩键、扳机与摇杆", [10, 11, 14, 15, 12, 13]);
+        AddKeyGroup(Page, L.T("面键与方向键", "Face & D-Pad"), [0, 1, 2, 3, 4, 5, 6, 7], setPrimaryTiles: true);
+        AddKeyGroup(Page, L.T("肩键、扳机与摇杆", "Bumpers, Triggers & Sticks"), [10, 11, 14, 15, 12, 13]);
         int[] sysKeys = mappingLayerIndex == 0
             ? (p.IsTouchSplit ? [8, 9, 16, 18, 23, 24] : [8, 9, 16, 18, 17])
             : [8, 9, 16, 18, 17, 23, 24];
-        AddKeyGroup(Page, "系统与触控板", sysKeys);
+        AddKeyGroup(Page, L.T("系统与触控板", "System & Touchpad"), sysKeys);
 
         // Hardware-Adaptive DualSense Edge Extension Keys (auto-collapsed for regular DualSense!)
         int[] edgeKeys = [19, 20, 21, 22];
@@ -692,7 +714,7 @@ public sealed partial class Dashboard
         {
             var edgeExpander = new Expander
             {
-                Header = edgeConnected ? "DualSense Edge 扩展键（已识别 Edge）" : "DualSense Edge 扩展键（Fn 与背键）",
+                Header = edgeConnected ? L.T("DualSense Edge 扩展键（已识别 Edge）", "DualSense Edge Extra Keys (Edge detected)") : L.T("DualSense Edge 扩展键（Fn 与背键）", "DualSense Edge Extra Keys (Fn & Paddles)"),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 IsExpanded = edgeConnected || hasEdgeConfig,
@@ -702,9 +724,9 @@ public sealed partial class Dashboard
         }
 
         if (onlyModifiedFilter && sourceBadges.Count == 0)
-            Hint(Page, "当前层级没有修改过任何按键。");
+            Hint(Page, L.T("当前层级没有修改过任何按键。", "No modified bindings in this layer."));
         else
-            Hint(Page, "按下实体手柄任意按键，上方对应源键图标将实时高亮；已改按键带高亮边框。");
+            Hint(Page, L.T("按下实体手柄任意按键，上方对应源键图标将实时高亮；已改按键带高亮边框。", "Press any physical button to highlight its source tile; modified bindings show an accent border."));
     }
 
     // ==================== WIN11 SETTINGS FLAT ROW HELPERS (ZERO NESTED BOXES) ====================
@@ -821,7 +843,7 @@ public sealed partial class Dashboard
             catch (Exception ex)
             {
                 rollback = true; toggle.IsOn = !toggle.IsOn; rollback = false;
-                await app.ShowMessageAsync(XamlRoot, RequestedTheme, "无法保存设置", ex.Message);
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("无法保存设置", "Cannot Save Setting"), ex.Message);
             }
         };
         return toggle;
@@ -898,7 +920,7 @@ public sealed partial class Dashboard
             catch (Exception ex)
             {
                 rollback = true; toggle.IsOn = !toggle.IsOn; rollback = false;
-                await app.ShowMessageAsync(XamlRoot, RequestedTheme, "无法保存设置", ex.Message);
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("无法保存设置", "Cannot Save Setting"), ex.Message);
             }
         };
         return toggle;
@@ -982,10 +1004,10 @@ public sealed partial class Dashboard
         {
             if (Route == CompanionRoute.Axes)
             {
-                Header(Page, "扳机触发阈值");
-                SliderRow(Page, "扳机死区", 0, 90, draft.Trigger, v => draft.Trigger = v);
+                Header(Page, L.T("扳机触发阈值", "Trigger Threshold"));
+                SliderRow(Page, L.T("扳机死区", "Trigger Deadzone"), 0, 90, draft.Trigger, v => draft.Trigger = v);
                 AddPreview(draft);
-                Hint(Page, "预览仅显示扳机状态，点右下角「保存」生效。");
+                Hint(Page, L.T("预览仅显示扳机状态，点右下角「保存」生效。", "Preview shows live trigger bars. Click Save to apply."));
             }
             else
             {
@@ -1003,13 +1025,13 @@ public sealed partial class Dashboard
         }
         else if (Route == CompanionRoute.Axes)
         {
-            SliderRow(Page, "左摇杆死区", 0, 50, draft.Left, v => draft.Left = v);
-            SliderRow(Page, "右摇杆死区", 0, 50, draft.Right, v => draft.Right = v);
-            SliderRow(Page, "扳机死区", 0, 90, draft.Trigger, v => draft.Trigger = v);
-            var curveSlider = SliderRow(Page, "响应曲线", 50, 250, draft.Curve, v => draft.Curve = v);
+            SliderRow(Page, L.T("左摇杆死区", "L-Stick Deadzone"), 0, 50, draft.Left, v => draft.Left = v);
+            SliderRow(Page, L.T("右摇杆死区", "R-Stick Deadzone"), 0, 50, draft.Right, v => draft.Right = v);
+            SliderRow(Page, L.T("扳机死区", "Trigger Deadzone"), 0, 90, draft.Trigger, v => draft.Trigger = v);
+            var curveSlider = SliderRow(Page, L.T("响应曲线", "Response Curve"), 50, 250, draft.Curve, v => draft.Curve = v);
 
             var presets = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new(0, -2, 0, 2) };
-            foreach (var (name, val) in new[] { ("敏捷 75%", 75), ("线性 100%", 100), ("微瞄 150%", 150) })
+            foreach (var (name, val) in new[] { (L.T("敏捷 75%", "Snappy 75%"), 75), (L.T("线性 100%", "Linear 100%"), 100), (L.T("微瞄 150%", "Precision 150%"), 150) })
             {
                 var pill = new Button { Content = name, Height = 28, Padding = new(10, 0, 10, 0), CornerRadius = new(4), FontSize = 12 };
                 pill.Click += (_, _) => { curveSlider.Value = val; };
@@ -1018,53 +1040,54 @@ public sealed partial class Dashboard
             Page.Children.Add(presets);
 
             AddPreview(draft);
-            Toggle(Page, "反转右摇杆 Y 轴", draft.Flip, v => { draft.Flip = v; AxisView?.Refresh(); });
-            Toggle(Page, "交换左右摇杆", draft.Swap, v => { draft.Swap = v; AxisView?.Refresh(); });
+            Toggle(Page, L.T("反转右摇杆 Y 轴", "Invert Right Stick Y"), draft.Flip, v => { draft.Flip = v; AxisView?.Refresh(); });
+            Toggle(Page, L.T("交换左右摇杆", "Swap Left & Right Sticks"), draft.Swap, v => { draft.Swap = v; AxisView?.Refresh(); });
         }
         else if (Route == CompanionRoute.Feel)
         {
-            var feedbackCard = SupportGroup("即时反馈与声音", "\uE7F5");
-            SliderRow(feedbackCard, "震动强度", 0, 100, p.Rumble, v => p.Rumble = v, live: true);
+            var feedbackCard = SupportGroup(L.T("即时反馈与声音", "Live Feedback & Audio"), "\uE7F5");
+            SliderRow(feedbackCard, L.T("震动强度", "Rumble Strength"), 0, 100, p.Rumble, v => p.Rumble = v, live: true, bindMotor: true);
             AddInlineTestBar(feedbackCard);
-            SliderRow(feedbackCard, "手柄音量", -1, 100, p.Speaker, v => p.Speaker = v, live: true);
-            Toggle(feedbackCard, "方案生效时自动静音手柄麦克风", p.MuteMic, v => p.MuteMic = v, 220, live: true);
-            Choice(feedbackCard, "灯条颜色", ["不接管", "蓝色", "青绿", "紫色", "橙色", "熄灭"], p.Light, v => p.Light = v, 96, live: true);
-            Hint(feedbackCard, "震动、音量与灯条即时生效；下方触控板、陀螺仪与扳机点右下角「保存」生效。");
+            SliderRow(feedbackCard, L.T("手柄音量", "Controller Volume"), -1, 100, p.Speaker, v => p.Speaker = v, live: true);
+            Toggle(feedbackCard, L.T("方案生效时自动静音手柄麦克风", "Auto-mute mic while profile is active"), p.MuteMic, v => p.MuteMic = v, 220, live: true);
+            Choice(feedbackCard, L.T("灯条颜色", "Lightbar"), [L.T("不接管", "Default"), L.T("蓝色", "Blue"), L.T("青绿", "Teal"), L.T("紫色", "Purple"), L.T("橙色", "Orange"), L.T("熄灭", "Off")], p.Light, v => p.Light = v, 96, live: true);
+            Hint(feedbackCard, L.T("震动、音量与灯条即时生效；下方触控板、陀螺仪与扳机点右下角「保存」生效。", "Rumble, volume, and lightbar apply immediately; click Save for touchpad, gyro, and triggers."));
 
-            var touchCard = SupportGroup("触控板鼠标", "\uE962");
+            var touchCard = SupportGroup(L.T("触控板鼠标", "Touchpad Mouse"), "\uE962");
             var touchDetails = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-            Toggle(touchCard, "启用触控板控制 Windows 鼠标", draft.TouchMouse, v =>
+            Toggle(touchCard, L.T("启用触控板控制 Windows 鼠标", "Control Windows mouse with touchpad"), draft.TouchMouse, v =>
             {
                 draft.TouchMouse = v;
                 touchDetails.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
             }, 220);
-            SliderRow(touchDetails, "指针灵敏度", 20, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
-            SliderRow(touchDetails, "滑动惯性", 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
-            Toggle(touchDetails, "轻触点击（单指左键 / 双指右键）", draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
-            Toggle(touchDetails, "双指滑动滚轮", draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
-            Choice(touchDetails, "iPod 转盘滚轮", TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 148);
-            Hint(touchDetails, "按压左/中为左键拖拽，右侧或双指按压为右键；开启 iPod 转盘后画圈顺时针下滚、逆时针上滚。");
+            SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 20, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
+            SliderRow(touchDetails, L.T("滑动惯性", "Glide Inertia"), 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
+            Toggle(touchDetails, L.T("轻触点击（单指左键 / 双指右键）", "Tap to click (1-finger LMB / 2-finger RMB)"), draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
+            Toggle(touchDetails, L.T("双指滑动滚轮", "Two-finger scroll"), draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
+            Choice(touchDetails, L.T("iPod 转盘滚轮", "iPod Rotary Dial"), TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 148);
+            Hint(touchDetails, L.T("按压左/中为左键拖拽，右侧或双指按压为右键；开启 iPod 转盘后画圈顺时针下滚、逆时针上滚。",
+                "Press left/center to LMB-drag, right edge or 2-finger click for RMB. With iPod Dial on, trace circles clockwise to scroll down."));
             touchCard.Children.Add(touchDetails);
 
-            var gyroCard = SupportGroup("陀螺仪", "\uE809");
-            Choice(gyroCard, "输出方式", ["关闭", "按住 L2 → 右摇杆", "始终 → 右摇杆", "按住 L2 → 鼠标", "始终 → 鼠标"], draft.Gyro, v => draft.Gyro = v, 96);
-            SliderRow(gyroCard, "灵敏度", 1, 400, draft.Gain, v => draft.Gain = v);
-            SliderRow(gyroCard, "平滑", 0, 95, draft.Smooth, v => draft.Smooth = v);
-            Toggle(gyroCard, "反转陀螺仪 Y 轴", draft.InvertGyro, v => draft.InvertGyro = v);
-            ButtonRow(gyroCard, "静置校准  ·  1.5 秒", async () =>
+            var gyroCard = SupportGroup(L.T("陀螺仪", "Gyro Aim"), "\uE809");
+            Choice(gyroCard, L.T("输出方式", "Output Mode"), [L.T("关闭", "Off"), L.T("按住 L2 → 右摇杆", "Hold L2 → R-Stick"), L.T("始终 → 右摇杆", "Always → R-Stick"), L.T("按住 L2 → 鼠标", "Hold L2 → Mouse"), L.T("始终 → 鼠标", "Always → Mouse")], draft.Gyro, v => draft.Gyro = v, 96);
+            SliderRow(gyroCard, L.T("灵敏度", "Sensitivity"), 1, 400, draft.Gain, v => draft.Gain = v);
+            SliderRow(gyroCard, L.T("平滑", "Smoothing"), 0, 95, draft.Smooth, v => draft.Smooth = v);
+            Toggle(gyroCard, L.T("反转陀螺仪 Y 轴", "Invert Gyro Y"), draft.InvertGyro, v => draft.InvertGyro = v);
+            ButtonRow(gyroCard, L.T("静置校准  ·  1.5 秒", "Calibrate Gyro  ·  1.5s"), async () =>
             {
                 if (app.engine?.Current.Raw is { Full: true })
                 {
                     app.engine.Calibrate = true;
-                    app.NotifyHud("开始静置校准", "请将手柄平放保持静止 1.5 秒");
+                    app.NotifyHud(L.T("开始静置校准", "Gyro Calibration Started"), L.T("请将手柄平放保持静止 1.5 秒", "Place controller flat and still for 1.5s"));
                 }
                 else
                 {
-                    await app.ShowMessageAsync(XamlRoot, RequestedTheme, "无法校准", "请连接支持完整报告的 DualSense 手柄。");
+                    await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("无法校准", "Cannot Calibrate"), L.T("请连接支持完整报告的 DualSense 手柄。", "Connect a DualSense controller with full HID reports."));
                 }
             });
 
-            var triggerCard = SupportGroup("自适应扳机", "\uE7FC");
+            var triggerCard = SupportGroup(L.T("自适应扳机", "Adaptive Triggers"), "\uE7FC");
             AdaptiveControls(triggerCard, draft);
         }
 
@@ -1075,23 +1098,23 @@ public sealed partial class Dashboard
 
     string FormatManagedState(Status s, string? currentLabel = null)
     {
-        if (!app.Manage) return "已关闭";
-        string cur = currentLabel ?? (app.Paused ? "已暂停" : !s.Connected ? "未连接" : s.Released ? "原生直连" :
-            s.Mode == OutputMode.Direct ? "转换未就绪" : s.Note);
-        return !s.Connected ? "等待连接"
-            : s.Released ? "已释放（" + cur + "）"
-            : s.Mode == OutputMode.Keyboard ? "键盘模式（无需隐藏）"
-            : s.Managed ? "已隐藏实体手柄"
-            : s.Raw == null ? s.Note
-            : s.Warning == "" ? "正在隐藏…"
-            : "未隐藏 · " + s.Warning;
+        if (!app.Manage) return L.T("已关闭", "Off");
+        string cur = currentLabel ?? (app.Paused ? L.T("已暂停", "Paused") : !s.Connected ? L.T("未连接", "Disconnected") : s.Released ? L.T("原生直连", "Direct") :
+            s.Mode == OutputMode.Direct ? L.T("转换未就绪", "Not ready") : s.DisplayNote);
+        return !s.Connected ? L.T("等待连接", "Waiting for controller")
+            : s.Released ? L.F("已释放（{0}）", "Released ({0})", cur)
+            : s.Mode == OutputMode.Keyboard ? L.T("键盘模式（无需隐藏）", "Keyboard mode (no cloaking needed)")
+            : s.Managed ? L.T("已隐藏实体手柄", "Physical controller hidden")
+            : s.Raw == null ? s.DisplayNote
+            : s.Warning == "" ? L.T("正在隐藏…", "Hiding…")
+            : L.T("未隐藏 · ", "Visible · ") + s.Warning;
     }
 
     void AddOverclockRow()
     {
         var primaryBtn = new Button
         {
-            Content = "开启 1000Hz",
+            Content = L.T("开启 1000Hz", "Enable 1000Hz"),
             Height = 28,
             Padding = new(10, 0, 10, 0),
             CornerRadius = new(4),
@@ -1100,7 +1123,7 @@ public sealed partial class Dashboard
         };
         var uninstallBtn = new Button
         {
-            Content = "卸载",
+            Content = L.T("卸载", "Uninstall"),
             Height = 28,
             Padding = new(8, 0, 8, 0),
             CornerRadius = new(4),
@@ -1114,7 +1137,7 @@ public sealed partial class Dashboard
             Children = { primaryBtn, uninstallBtn }
         };
 
-        SettingsRow(Page, "\uE945", "USB 1000Hz 超频", "正在检测…", actions, out var ocSubtitle, minHeight: 46);
+        SettingsRow(Page, "\uE945", L.T("USB 1000Hz 超频", "USB 1000Hz Overclock"), L.T("正在检测…", "Checking…"), actions, out var ocSubtitle, minHeight: 46);
         TextBlock detailText = ocSubtitle!;
 
         OverclockHealth? latest = null;
@@ -1122,7 +1145,7 @@ public sealed partial class Dashboard
         {
             if (App.Testing)
             {
-                detailText.Text = "标准 DualSense · 250 Hz · HVCI 兼容（免关内存完整性）";
+                detailText.Text = L.T("标准 DualSense · 250 Hz · HVCI 兼容（免关内存完整性）", "Standard DualSense · 250 Hz · HVCI compatible");
                 uninstallBtn.Visibility = Visibility.Collapsed;
                 return;
             }
@@ -1131,23 +1154,23 @@ public sealed partial class Dashboard
             {
                 latest = await Task.Run(Overclock.Inspect);
                 string baseState = latest.DualSenseEdgeFound && !latest.DualSenseUsbFound
-                    ? "DualSense Edge 原生 1000 Hz"
+                    ? L.T("DualSense Edge 原生 1000 Hz", "DualSense Edge native 1000 Hz")
                     : !latest.DualSenseUsbFound
-                        ? "未检测到 USB 标准 DualSense"
-                        : latest.FilterEnabled ? "已开启 1000 Hz" : "标准 DualSense · 250 Hz";
-                string hvci = latest.MemoryIntegrityOn ? "HVCI 兼容" : "HVCI 未开";
+                        ? L.T("未检测到 USB 标准 DualSense", "No USB DualSense detected")
+                        : latest.FilterEnabled ? L.T("已开启 1000 Hz", "1000 Hz active") : L.T("标准 DualSense · 250 Hz", "Standard DualSense · 250 Hz");
+                string hvci = latest.MemoryIntegrityOn ? L.T("HVCI 兼容", "HVCI OK") : L.T("HVCI 未开", "HVCI off");
                 detailText.Text = $"{baseState} · {hvci}";
 
                 bool canToggle = latest.DualSenseUsbFound || latest.FilterEnabled;
                 primaryBtn.Content = !VirtualSense.Elevated
-                    ? (latest.FilterEnabled ? "提权恢复 250Hz" : "提权开启 1000Hz")
-                    : (latest.FilterEnabled ? "恢复 250Hz" : "开启 1000Hz");
+                    ? (latest.FilterEnabled ? L.T("提权恢复 250Hz", "Elevate · 250Hz") : L.T("提权开启 1000Hz", "Elevate · 1000Hz"))
+                    : (latest.FilterEnabled ? L.T("恢复 250Hz", "Restore 250Hz") : L.T("开启 1000Hz", "Enable 1000Hz"));
                 primaryBtn.Style = (Style)Application.Current.Resources[latest.FilterEnabled ? "DefaultButtonStyle" : "AccentButtonStyle"];
                 primaryBtn.IsEnabled = canToggle;
                 uninstallBtn.Visibility = latest.ServiceInstalled || latest.DriverFileExists ? Visibility.Visible : Visibility.Collapsed;
                 uninstallBtn.IsEnabled = VirtualSense.Elevated && (latest.ServiceInstalled || latest.DriverFileExists);
             }
-            catch (Exception ex) { detailText.Text = "检测失败：" + ex.Message; }
+            catch (Exception ex) { detailText.Text = L.T("检测失败：", "Check failed: ") + ex.Message; }
         }
 
         primaryBtn.Click += async (_, _) => await Guard(async () =>
@@ -1155,41 +1178,41 @@ public sealed partial class Dashboard
             if (App.Testing) return;
             if (!VirtualSense.Elevated)
             {
-                if (!await Confirm("需要管理员权限", "配置 1000Hz 超频需要管理员权限，是否重启本程序？")) return;
+                if (!await Confirm(L.T("需要管理员权限", "Administrator Required"), L.T("配置 1000Hz 超频需要管理员权限，是否重启本程序？", "Configuring 1000Hz overclock requires Administrator privileges. Restart as admin?"))) return;
                 app.RequestAdmin(settings: true);
                 return;
             }
             bool turningOn = latest?.FilterEnabled != true;
-            if (turningOn && !await Confirm("开启 USB 1000Hz", "将部署微软签名 HIDUSBF NoPatch 并重启手柄 USB 约 1 秒。继续？"))
+            if (turningOn && !await Confirm(L.T("开启 USB 1000Hz", "Enable USB 1000Hz"), L.T("将部署微软签名 HIDUSBF NoPatch 并重启手柄 USB 约 1 秒。继续？", "Deploy Microsoft-signed HIDUSBF NoPatch and reconnect controller USB for ~1s. Continue?")))
                 return;
             primaryBtn.IsEnabled = uninstallBtn.IsEnabled = false;
-            detailText.Text = turningOn ? "正在开启 1000Hz…" : "正在恢复 250Hz…";
+            detailText.Text = turningOn ? L.T("正在开启 1000Hz…", "Enabling 1000Hz…") : L.T("正在恢复 250Hz…", "Restoring 250Hz…");
             try
             {
                 string msg = await Task.Run(() => turningOn
                     ? Overclock.Enable1000Hz(() => app.engine?.SuspendForRestart(1200))
                     : Overclock.RestoreDefault(() => app.engine?.SuspendForRestart(1200)));
-                app.NotifyHud(turningOn ? "USB 1000Hz 已开启" : "已恢复默认 250Hz", msg);
+                app.NotifyHud(turningOn ? L.T("USB 1000Hz 已开启", "USB 1000Hz Enabled") : L.T("已恢复默认 250Hz", "Restored Stock 250Hz"), msg);
                 RefreshComponents(false);
             }
-            catch (Exception ex) { detailText.Text = "操作未完成：" + ex.Message; }
+            catch (Exception ex) { detailText.Text = L.T("操作未完成：", "Failed: ") + ex.Message; }
             finally { await RefreshOc(); }
         });
 
         uninstallBtn.Click += async (_, _) => await Guard(async () =>
         {
             if (App.Testing) return;
-            if (!await Confirm("卸载超频驱动", "将恢复 250Hz；若无其他外设使用 hidusbf，同时卸载驱动服务。继续？"))
+            if (!await Confirm(L.T("卸载超频驱动", "Uninstall Overclock Driver"), L.T("将恢复 250Hz；若无其他外设使用 hidusbf，同时卸载驱动服务。继续？", "Restore 250Hz and remove hidusbf if no other USB devices use it. Continue?")))
                 return;
             primaryBtn.IsEnabled = uninstallBtn.IsEnabled = false;
-            detailText.Text = "正在卸载…";
+            detailText.Text = L.T("正在卸载…", "Uninstalling…");
             try
             {
                 string msg = await Task.Run(() => Overclock.UninstallDriver(() => app.engine?.SuspendForRestart(1200)));
-                app.NotifyHud("超频驱动已卸载", msg);
+                app.NotifyHud(L.T("超频驱动已卸载", "Overclock Driver Uninstalled"), msg);
                 RefreshComponents(false);
             }
-            catch (Exception ex) { detailText.Text = "卸载未完成：" + ex.Message; }
+            catch (Exception ex) { detailText.Text = L.T("卸载未完成：", "Uninstall failed: ") + ex.Message; }
             finally { await RefreshOc(); }
         });
 
@@ -1202,12 +1225,12 @@ public sealed partial class Dashboard
 
         CoreDriversSection();
 
-        SettingsSection(Page, "设备与接管");
+        SettingsSection(Page, L.T("设备与接管", "Hardware & Cloaking"));
         AddOverclockRow();
 
         var toggleHid = new Button
         {
-            Content = app.Manage ? "关闭" : "开启",
+            Content = app.Manage ? L.T("关闭", "Off") : L.T("开启", "On"),
             Height = 28,
             Padding = new(10, 0, 10, 0),
             CornerRadius = new(4),
@@ -1230,7 +1253,7 @@ public sealed partial class Dashboard
             Process.Start(new ProcessStartInfo(File.Exists(path) ? path : "https://github.com/nefarius/HidHide/releases/latest") { UseShellExecute = true });
         };
         string hidInit = FormatManagedState(cur);
-        SettingsRow(Page, "\uEA18", "隐藏实体手柄 (HidHide)", hidInit,
+        SettingsRow(Page, "\uEA18", L.T("隐藏实体手柄 (HidHide)", "Hide Physical (HidHide)"), hidInit,
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { toggleHid, openHid } },
             out managedState, minHeight: 46);
         if (!App.Testing)
@@ -1242,14 +1265,14 @@ public sealed partial class Dashboard
                     DispatcherQueue.TryEnqueue(() =>
                     {
                         if (capturedState != null && !capturedState.Text.Contains("Steam"))
-                            capturedState.Text += " · 检测到 Steam 在白名单";
+                            capturedState.Text += L.T(" · 检测到 Steam 在白名单", " · Steam allowlisted");
                     });
             });
         }
 
         var installDs5 = new Button
         {
-            Content = "安装驱动…",
+            Content = L.T("安装驱动…", "Install…"),
             Height = 28,
             Padding = new(10, 0, 10, 0),
             CornerRadius = new(4),
@@ -1258,13 +1281,13 @@ public sealed partial class Dashboard
         installDs5.Click += async (_, _) => await Guard(async () =>
         {
             if (App.Testing) return;
-            if (!await Confirm("安装驱动", "将请求管理员权限安装 HIDMaestro 虚拟手柄驱动？")) return;
+            if (!await Confirm(L.T("安装驱动", "Install Driver"), L.T("将请求管理员权限安装 HIDMaestro 虚拟手柄驱动？", "Request Administrator privileges to install the HIDMaestro virtual controller driver?"))) return;
             using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-sony") { UseShellExecute = true, Verb = "runas" });
         });
-        SettingsRow(Page, "\uE7FC", "虚拟 DS5 (HIDMaestro)", "仅 DualSense Edge 需虚拟为标准 DS5 时安装", installDs5, minHeight: 46);
+        SettingsRow(Page, "\uE7FC", L.T("虚拟 DS5 (HIDMaestro)", "Virtual DS5 (HIDMaestro)"), L.T("仅 DualSense Edge 需虚拟为标准 DS5 时安装", "Only needed to spoof DualSense Edge as standard DS5"), installDs5, minHeight: 46);
 
         if (!app.Manage)
-            SettingsToggleRow(Page, "\uE72E", "虚拟输出时独占实体手柄", "未开启 HidHide 时的备用防双输入方案", p.Exclusive,
+            SettingsToggleRow(Page, "\uE72E", L.T("虚拟输出时独占实体手柄", "Exclusive HID fallback"), L.T("未开启 HidHide 时的备用防双输入方案", "Fallback anti-double-input when HidHide is off"), p.Exclusive,
                 v => { p.Exclusive = v; app.RefreshInfo(); });
     }
 }

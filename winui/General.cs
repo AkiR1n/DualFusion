@@ -22,7 +22,16 @@ internal enum OverlayPosition
 
 internal static class OverlayPlacement
 {
-    internal static readonly string[] Labels = ["屏幕中央", "左上", "顶部居中", "右上", "左下", "底部居中", "右下"];
+    internal static string[] Labels =>
+    [
+        L.T("屏幕中央", "Center"),
+        L.T("左上", "Top Left"),
+        L.T("顶部居中", "Top Center"),
+        L.T("右上", "Top Right"),
+        L.T("左下", "Bottom Left"),
+        L.T("底部居中", "Bottom Center"),
+        L.T("右下", "Bottom Right")
+    ];
 
     internal static (int X, int Y) Compute(RectInt32 area, int width, int height, OverlayPosition position, int edgeMarginPx, int bottomLiftPx)
     {
@@ -56,7 +65,14 @@ internal static class OverlayPlacement
 internal readonly record struct Shortcut(uint Modifiers,uint Key)
 {
     internal const int Count=5;
-    internal static readonly string[] Labels=["暂停 / 恢复","打开主面板","软件设置","操作日志","轮盘浮窗"];
+    internal static string[] Labels =>
+    [
+        L.T("暂停 / 恢复", "Pause / Resume"),
+        L.T("打开主面板", "Open Panel"),
+        L.T("软件设置", "Settings"),
+        L.T("操作日志", "Input Log"),
+        L.T("轮盘浮窗", "Radial Menu")
+    ];
     internal static readonly uint[] Masks=[3,6,5,7,2,1,4];
     internal static readonly uint[] Keys=Enumerable.Range(112,12).Concat(Enumerable.Range(65,26))
         .Concat(Enumerable.Range(48,10)).Select(n=>(uint)n).ToArray();
@@ -65,7 +81,7 @@ internal readonly record struct Shortcut(uint Modifiers,uint Key)
         .Where((_,i)=>(mask & (i==0?2:i==1?1:4))!=0));
     internal bool Valid=>this==default || Masks.Contains(Modifiers) && Keys.Contains(Key)
         && !(Modifiers==4 && Key<112) && !(Modifiers==1 && Key==115);
-    public override string ToString()=>this==default?"未设置":ModifierName(Modifiers)+" + "+KeyName(Key);
+    public override string ToString()=>this==default?L.T("未设置","None"):ModifierName(Modifiers)+" + "+KeyName(Key);
 }
 
 internal sealed record GeneralOptions
@@ -74,6 +90,7 @@ internal sealed record GeneralOptions
     public bool HudEnabled {get;init;}=true;
     public bool TrayScroll {get;init;}=true;
     public bool LaunchAnimation {get;init;}=true;
+    public AppLanguage Language {get;init;}=AppLanguage.System;
     public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.MuteHold;
     public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
@@ -85,7 +102,7 @@ internal sealed record GeneralOptions
         if(bindings is not {Length:Shortcut.Count} || bindings.Any(k=>!k.Valid) ||
             bindings.Where(k=>k!=default).GroupBy(k=>k).Any(group=>group.Count()>1))
             throw new InvalidDataException();
-        if(!Enum.IsDefined(prefs.RadialTrigger) || !Enum.IsDefined(prefs.HudPosition) || !Enum.IsDefined(prefs.RadialPosition))
+        if(!Enum.IsDefined(prefs.Language) || !Enum.IsDefined(prefs.RadialTrigger) || !Enum.IsDefined(prefs.HudPosition) || !Enum.IsDefined(prefs.RadialPosition))
             throw new InvalidDataException();
         return prefs with{Bindings=bindings};
     }
@@ -106,6 +123,7 @@ public partial class App
     void LoadGeneral(){
         try{if(File.Exists(GeneralFile))General=GeneralOptions.Parse(File.ReadAllText(GeneralFile));}
         catch(Exception ex){Log.Write("通用设置："+ex.GetType().Name);}
+        L.Set(General.Language);
         if(!Installed)return;
         try{
             using var run=Registry.CurrentUser.OpenSubKey(RunKey);
@@ -114,27 +132,30 @@ public partial class App
     }
     internal void SetLogin(bool enable){
         if(!Testing){
-            if(!Installed)throw new InvalidOperationException("请先安装 DualFusion。");
+            if(!Installed)throw new InvalidOperationException(L.T("请先安装 DualFusion。","Please install DualFusion first."));
             using var run=Registry.CurrentUser.CreateSubKey(RunKey);
             string command=LoginCommand(Environment.ProcessPath!);
             if(run.GetValue(LoginName) is object existing && !string.Equals(existing as string,command,StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("同名启动项指向其他程序，未更改。");
+                throw new InvalidOperationException(L.T("同名启动项指向其他程序，未更改。","An existing login entry with the same name points to another app; unchanged."));
             if(enable)run.SetValue(LoginName,command,RegistryValueKind.String);
             else run.DeleteValue(LoginName,false);
         }
         StartAtLogin=enable;
     }
     internal void SaveGeneral(GeneralOptions next){
+        bool langChanged = next.Language != General.Language;
         if(!Testing){
             Directory.CreateDirectory(Settings.Folder);
             File.WriteAllText(GeneralFile+".tmp",JsonSerializer.Serialize(next));
             File.Move(GeneralFile+".tmp",GeneralFile,true);
         }
         General=next;
+        L.Set(next.Language);
         if(engine!=null)engine.RadialMode=next.RadialTrigger;
         shell?.SetTrayScrollEnabled(next.TrayScroll);
         hud?.SetPosition(next.HudPosition);
         radial?.SetPosition(next.RadialPosition);
+        if(langChanged)ApplyLanguage();
     }
     internal bool Bound(int slot)=>shell?.Bound(slot)==true;
     void RegisterShortcuts(){
@@ -147,16 +168,16 @@ public partial class App
         // Shortcut status is shown live inside Software Settings -> General.
     }
     internal string ChangeShortcut(int slot,Shortcut key){
-        if(!key.Valid)return "请选择其他组合，避免影响正常输入或关闭窗口。";
+        if(!key.Valid)return L.T("请选择其他组合，避免影响正常输入或关闭窗口。","Choose another key combination to avoid typing or window conflicts.");
         var bindings=(Shortcut[])General.Bindings.Clone();
         if(key==bindings[slot] && (key==default || Bound(slot)))return "";
         int duplicate=Array.IndexOf(bindings,key);
-        if(key!=default && duplicate>=0 && duplicate!=slot)return "该组合已用于「"+Shortcut.Labels[duplicate]+"」。";
+        if(key!=default && duplicate>=0 && duplicate!=slot)return L.F("该组合已用于「{0}」。","Already used by “{0}”.",Shortcut.Labels[duplicate]);
         bindings[slot]=key;
         try{
             if(!shell!.Assign(slot,key,()=>SaveGeneral(General with {Bindings=bindings})))
-                return "该快捷键已被占用或由系统保留，请换一组。";
-        }catch(Exception){return "保存失败，原快捷键未更改。";}
+                return L.T("该快捷键已被占用或由系统保留，请换一组。","This hotkey is already in use or reserved by Windows.");
+        }catch(Exception){return L.T("保存失败，原快捷键未更改。","Save failed; previous hotkey unchanged.");}
         RefreshShortcutHint();
         return "";
     }
@@ -165,6 +186,7 @@ public partial class App
 public sealed partial class Dashboard
 {
     internal ToggleSwitch? LoginToggle,SilentToggle,AdminToggle,HudToggle,TrayScrollToggle;
+    internal PageComboBox? LanguageChoice;
     internal Button[] BindingButtons=new Button[Shortcut.Count];
     ToggleSwitch GeneralSwitch(string label,bool enabled,Action<bool> apply,Panel? host=null,int labelWidth=200){
         var toggle=new ToggleSwitch{IsOn=enabled,OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
@@ -176,20 +198,20 @@ public sealed partial class Dashboard
             try{apply(toggle.IsOn);}
             catch(Exception ex){
                 rollback=true;toggle.IsOn=!toggle.IsOn;rollback=false;
-                await app.ShowMessageAsync(XamlRoot,RequestedTheme,"无法保存设置",ex.Message);
+                await app.ShowMessageAsync(XamlRoot,RequestedTheme,L.T("无法保存设置","Cannot Save Setting"),ex.Message);
             }
         };
         return toggle;
     }
     void GeneralPage(){
-        SettingsSection(Page,"启动与浮层");
-        LoginToggle=CreateBoundToggle("开机自启动",app.StartAtLogin,app.SetLogin);
+        SettingsSection(Page,L.T("启动与浮层","Startup & Overlays"));
+        LoginToggle=CreateBoundToggle(L.T("开机自启动","Run at login"),app.StartAtLogin,app.SetLogin);
         LoginToggle.IsEnabled=app.LoginAvailable;
-        SilentToggle=CreateBoundToggle("启动静默至托盘",app.General.Silent,v=>app.SaveGeneral(app.General with {Silent=v}));
-        TrayScrollToggle=CreateBoundToggle("托盘滚轮切模式",app.General.TrayScroll,v=>app.SaveGeneral(app.General with {TrayScroll=v}));
-        HudToggle=CreateBoundToggle("状态切换提示",app.General.HudEnabled,v=>app.SaveGeneral(app.General with {HudEnabled=v}));
+        SilentToggle=CreateBoundToggle(L.T("启动静默至托盘","Start in tray"),app.General.Silent,v=>app.SaveGeneral(app.General with {Silent=v}));
+        TrayScrollToggle=CreateBoundToggle(L.T("托盘滚轮切模式","Tray scroll"),app.General.TrayScroll,v=>app.SaveGeneral(app.General with {TrayScroll=v}));
+        HudToggle=CreateBoundToggle(L.T("状态切换提示","Status HUD"),app.General.HudEnabled,v=>app.SaveGeneral(app.General with {HudEnabled=v}));
 
-        var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=6};
+        var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=5};
         toggleGrid.ColumnDefinitions.Add(new());
         toggleGrid.ColumnDefinitions.Add(new());
         toggleGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
@@ -199,22 +221,37 @@ public sealed partial class Dashboard
             Grid.SetRow(cell,r);Grid.SetColumn(cell,c);
             toggleGrid.Children.Add(cell);
         }
-        AddToggleCell(0,0,"开机自启动",LoginToggle);
-        AddToggleCell(0,1,"静默收至托盘",SilentToggle);
-        AddToggleCell(1,0,"托盘滚轮切模式",TrayScrollToggle);
-        AddToggleCell(1,1,"状态切换提示",HudToggle);
-        Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,7,12,7)));
+        AddToggleCell(0,0,L.T("开机自启动","Run at login"),LoginToggle);
+        AddToggleCell(0,1,L.T("静默收至托盘","Start in tray"),SilentToggle);
+        AddToggleCell(1,0,L.T("托盘滚轮切模式","Tray scroll"),TrayScrollToggle);
+        AddToggleCell(1,1,L.T("状态切换提示","Status HUD"),HudToggle);
+        Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,6,12,6)));
 
-        SettingsSection(Page,"轮盘与权限");
+        SettingsSection(Page,L.T("语言、轮盘与权限","Language, Radial & Access"));
+        LanguageChoice=new PageComboBox{
+            ItemsSource=L.LanguageLabels,
+            SelectedIndex=(int)app.General.Language,
+            MinWidth=156,
+            HorizontalAlignment=HorizontalAlignment.Right
+        };
+        Describe(LanguageChoice,L.T("界面语言","Display language"));
+        LanguageChoice.SelectionChanged+=(_,_)=>{
+            if(LanguageChoice.SelectedIndex<0 || syncing)return;
+            var next=(AppLanguage)LanguageChoice.SelectedIndex;
+            if(next==app.General.Language)return;
+            app.SaveGeneral(app.General with{Language=next});
+        };
+        var langRow=MakeInlineRow("\uE774",L.T("界面语言","Language"),null,LanguageChoice);
+
         var radialChoice=new PageComboBox{
             ItemsSource=RadialTriggers.Labels,
             SelectedIndex=(int)app.General.RadialTrigger,
             MinWidth=164,
             HorizontalAlignment=HorizontalAlignment.Right
         };
-        Describe(radialChoice,"呼出轮盘组合键");
+        Describe(radialChoice,L.T("呼出轮盘组合键","Radial overlay trigger"));
         var radialSaveBtn=new Button{
-            Content="保存",
+            Content=L.T("保存","Save"),
             Height=28,
             Padding=new(9,0,9,0),
             CornerRadius=new(4),
@@ -237,15 +274,16 @@ public sealed partial class Dashboard
             app.SaveGeneral(app.General with{RadialTrigger=(RadialTrigger)radialChoice.SelectedIndex});
             radialSaveBtn.Visibility=Visibility.Collapsed;
         };
-        var radialRow=MakeInlineRow("\uE762","呼出轮盘",null,radialTrailing);
+        var radialRow=MakeInlineRow("\uE762",L.T("呼出轮盘","Radial trigger"),null,radialTrailing);
         var permRow=BuildPermissionInlineRow();
-        Page.Children.Add(SettingsGroupCard(radialRow,permRow));
+        Page.Children.Add(SettingsGroupCard(langRow,radialRow,permRow));
 
-        SettingsSection(Page,"全局快捷键");
-        var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=6};
+        SettingsSection(Page,L.T("全局快捷键","Global Hotkeys"));
+        var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=5};
         shortcutGrid.ColumnDefinitions.Add(new());
         shortcutGrid.ColumnDefinitions.Add(new());
         for(int r=0;r<3;r++)shortcutGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
+        var shortcutLabels=Shortcut.Labels;
         for(int i=0;i<Shortcut.Count;i++){
             int slot=i;
             var button=BindingButtons[i]=new Button{
@@ -259,9 +297,9 @@ public sealed partial class Dashboard
             };
             void Refresh(){
                 var key=app.General.Bindings[slot];
-                string name=key.ToString()+(key!=default && !app.Bound(slot)?"（占用）":"");
+                string name=key.ToString()+(key!=default && !app.Bound(slot)?L.T("（占用）"," (In use)"):"");
                 button.Content=name;
-                Describe(button,Shortcut.Labels[slot]+" · "+name);
+                Describe(button,shortcutLabels[slot]+" · "+name);
             }
             Refresh();
             button.Click+=async (_,_)=>await Guard(async ()=>{
@@ -272,7 +310,7 @@ public sealed partial class Dashboard
             cell.ColumnDefinitions.Add(new());
             cell.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
             cell.Children.Add(new TextBlock{
-                Text=Shortcut.Labels[i],
+                Text=shortcutLabels[i],
                 FontSize=12,
                 VerticalAlignment=VerticalAlignment.Center,
                 TextTrimming=TextTrimming.CharacterEllipsis
@@ -284,7 +322,7 @@ public sealed partial class Dashboard
             if(i==Shortcut.Count-1 && Shortcut.Count%2==1)Grid.SetColumnSpan(cell,2);
             shortcutGrid.Children.Add(cell);
         }
-        Page.Children.Add(SettingsCard(shortcutGrid,new Thickness(12,8,12,8)));
+        Page.Children.Add(SettingsCard(shortcutGrid,new Thickness(12,6,12,6)));
     }
     internal ContentDialog ShortcutDialog(int slot)=>
         HotkeyBox.CreateShortcutDialog(XamlRoot,RequestedTheme,Shortcut.Labels[slot],app.General.Bindings[slot],key=>app.ChangeShortcut(slot,key));

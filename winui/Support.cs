@@ -73,17 +73,17 @@ public sealed partial class Dashboard
         };
 
         var copyBtn=new Button{
-            Content="复制环境",
+            Content=L.T("复制环境","Copy Info"),
             Height=28,
             Padding=new(10,0,10,0),
             CornerRadius=new(4),
             FontSize=12,
             Style=(Style)Application.Current.Resources["AccentButtonStyle"]
         };
-        ToolTipService.SetToolTip(copyBtn,"复制脱敏环境与驱动摘要到剪贴板");
+        ToolTipService.SetToolTip(copyBtn,L.T("复制脱敏环境与驱动摘要到剪贴板","Copy redacted environment & driver summary"));
         copyBtn.Click+=async (_,_)=>await Guard(async ()=>{
             copyBtn.IsEnabled=false;
-            statusText.Text="读取中…";
+            statusText.Text=L.T("读取中…","Reading…");
             try{
                 var report=Snapshot(false,false);
                 var summary=await Task.Run(()=>report.Summary(Components.Read()));
@@ -91,44 +91,44 @@ public sealed partial class Dashboard
                 data.SetText(summary);
                 Clipboard.SetContent(data);
                 Clipboard.Flush();
-                statusText.Text="已复制";
-            }catch{statusText.Text="复制失败";}
+                statusText.Text=L.T("已复制","Copied");
+            }catch{statusText.Text=L.T("复制失败","Copy failed");}
             finally{copyBtn.IsEnabled=true;}
         });
 
         var exportBtn=DebugExport=new Button{
-            Content="导出调试包…",
+            Content=L.T("导出调试包…","Export ZIP…"),
             Height=28,
             Padding=new(10,0,10,0),
             CornerRadius=new(4),
             FontSize=12
         };
         exportBtn.Click+=async (_,_)=>await Guard(async ()=>{
-            var events=new CheckBox{Content="附带手柄按键记录",IsChecked=true};
-            var original=new CheckBox{Content="保留日志原文（含路径与设备标识）"};
+            var events=new CheckBox{Content=L.T("附带手柄按键记录","Include controller input log"),IsChecked=true};
+            var original=new CheckBox{Content=L.T("保留日志原文（含路径与设备标识）","Keep unredacted raw logs (paths & device IDs)")};
             var note=new TextBlock{TextWrapping=TextWrapping.Wrap,FontSize=12,Opacity=.76};
             void Privacy()=>note.Text=original.IsChecked==true
-                ?"原文含用户名与路径，请勿直接发到公开页面。"
-                :"默认遮盖常见路径与设备标识，仅保存到本机。";
+                ?L.T("原文含用户名与路径，请勿直接发到公开页面。","Raw logs include username and paths; do not post publicly.")
+                :L.T("默认遮盖常见路径与设备标识，仅保存到本机。","Common paths and device IDs are redacted locally before saving.");
             Privacy();original.Click+=(_,_)=>Privacy();
             var content=new StackPanel{Spacing=8,Children={events,original,note}};
             var dlg=new ContentDialog{
-                Title="导出调试包 (ZIP)",
+                Title=L.T("导出调试包 (ZIP)","Export Debug Bundle (ZIP)"),
                 XamlRoot=XamlRoot,
                 RequestedTheme=RequestedTheme,
                 Content=content,
-                PrimaryButtonText="选择目录并导出",
-                CloseButtonText="取消",
+                PrimaryButtonText=L.T("选择目录并导出","Choose Folder & Export"),
+                CloseButtonText=L.T("取消","Cancel"),
                 DefaultButton=ContentDialogButton.Primary
             };
             if(await dlg.ShowAsync()!=ContentDialogResult.Primary)return;
             var folder=await DebugFolder().PickSingleFolderAsync();
             if(string.IsNullOrEmpty(folder?.Path))return;
-            statusText.Text="打包中…";
+            statusText.Text=L.T("打包中…","Packaging…");
             try{
                 string savedPath=await ExportDebug(folder.Path,events.IsChecked==true,original.IsChecked==true);
-                statusText.Text="已导出 "+Path.GetFileName(savedPath);
-            }catch(Exception ex){statusText.Text="导出失败："+ex.Message;}
+                statusText.Text=L.T("已导出 ","Exported ")+Path.GetFileName(savedPath);
+            }catch(Exception ex){statusText.Text=L.T("导出失败：","Export failed: ")+ex.Message;}
         });
 
         var folderBtn=new Button{
@@ -138,9 +138,9 @@ public sealed partial class Dashboard
             FontSize=12,
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
                 new FontIcon{Glyph="\uE8B7",FontSize=12,VerticalAlignment=VerticalAlignment.Center},
-                new TextBlock{Text="目录",VerticalAlignment=VerticalAlignment.Center}}}
+                new TextBlock{Text=L.T("目录","Folder"),VerticalAlignment=VerticalAlignment.Center}}}
         };
-        ToolTipService.SetToolTip(folderBtn,"打开配置与日志目录");
+        ToolTipService.SetToolTip(folderBtn,L.T("打开配置与日志目录","Open config & logs folder"));
         folderBtn.Click+=(_,_)=>{
             Directory.CreateDirectory(Settings.Folder);
             Process.Start(new ProcessStartInfo(Settings.Folder){UseShellExecute=true});
@@ -177,7 +177,7 @@ public sealed partial class Dashboard
             FontSize=11.5,
             Opacity=.68,
             TextTrimming=TextTrimming.CharacterEllipsis,
-            Text=cur.Released?"原生直连 · 已停止采集":"等待手柄输入"
+            Text=cur.Released?L.T("原生直连 · 已停止采集","Direct · Capture paused"):L.T("等待手柄输入","Waiting for input")
         };
         var diagCard=SettingsCard(new StackPanel{Spacing=3,Children={diag,readings}},new Thickness(10,6,10,6));
 
@@ -197,12 +197,12 @@ public sealed partial class Dashboard
 
     string FormatDebugDiag(Status s){
         var parts=new System.Collections.Generic.List<string>(4);
-        if(!string.IsNullOrWhiteSpace(s.Note))parts.Add(s.Note);
-        string pname=!string.IsNullOrWhiteSpace(s.Name)?s.Name:Edited.Title;
-        if(!string.IsNullOrWhiteSpace(pname))parts.Add("方案 "+pname);
+        if(!string.IsNullOrWhiteSpace(s.DisplayNote))parts.Add(s.DisplayNote);
+        string pname=!string.IsNullOrWhiteSpace(s.Name)?L.ProfileName(s.Name):Edited.Title;
+        if(!string.IsNullOrWhiteSpace(pname))parts.Add(L.T("方案 ","Profile ")+pname);
         if(!string.IsNullOrWhiteSpace(app.Audio))parts.Add(app.Audio);
         if(!string.IsNullOrWhiteSpace(s.Warning))parts.Add(s.Warning);
-        return parts.Count>0?string.Join(" · ",parts):"等待连接";
+        return parts.Count>0?string.Join(" · ",parts):L.T("等待连接","Waiting");
     }
 
     // ---- Tab 5: 关于 (Brand Banner + Flat Update Rows + Compact Runtime Versions, Zero Scroll) ----
@@ -229,7 +229,7 @@ public sealed partial class Dashboard
 
         var titleCol=new StackPanel{Spacing=1,VerticalAlignment=VerticalAlignment.Center};
         titleCol.Children.Add(new TextBlock{Text="DualFusion",FontSize=15.5,FontWeight=FontWeights.SemiBold});
-        titleCol.Children.Add(new TextBlock{Text=$"v{DebugReport.Version} · DualSense 多协议融合助手",FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
+        titleCol.Children.Add(new TextBlock{Text=$"v{DebugReport.Version} · {L.T("DualSense 多协议融合助手","DualSense Multi-Protocol Companion")}",FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
         Grid.SetColumn(titleCol,1);
         brandGrid.Children.Add(titleCol);
 
@@ -237,7 +237,7 @@ public sealed partial class Dashboard
             Orientation=Orientation.Horizontal,
             Spacing=2,
             VerticalAlignment=VerticalAlignment.Center,
-            Children={ProjectLink("主页",Repository),ProjectLink("反馈",NewIssue)}
+            Children={ProjectLink(L.T("主页","GitHub"),Repository),ProjectLink(L.T("反馈","Issues"),NewIssue)}
         };
         Grid.SetColumn(links,2);
         brandGrid.Children.Add(links);

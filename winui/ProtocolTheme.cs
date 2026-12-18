@@ -235,22 +235,22 @@ internal static class ProtocolTheme
     internal static string OutputShortName(OutputMode mode) => mode switch
     {
         OutputMode.XInput => "Xbox",
-        OutputMode.Direct => "直连",
+        OutputMode.Direct => L.T("直连", "Direct"),
         OutputMode.DS4 => "DS4",
         OutputMode.DS5 => "DS5",
         OutputMode.DSE => "DSE",
-        OutputMode.Keyboard => "键盘",
+        OutputMode.Keyboard => L.T("键盘", "Keys"),
         _ => mode.ToString()
     };
 
     internal static string OutputFullName(OutputMode mode) => mode switch
     {
         OutputMode.XInput => "Xbox 360",
-        OutputMode.Direct => "原生直连",
+        OutputMode.Direct => L.T("原生直连", "Direct"),
         OutputMode.DS4 => "DualShock 4",
         OutputMode.DS5 => "DualSense",
         OutputMode.DSE => "DualSense Edge",
-        OutputMode.Keyboard => "键盘模式",
+        OutputMode.Keyboard => L.T("键盘模式", "Keyboard"),
         _ => mode.ToString()
     };
 

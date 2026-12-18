@@ -78,7 +78,7 @@ internal sealed class AxisPreview : StackPanel
                 Rule(graph,ink,7,101-j*24,147,101-j*24,j==0?.45:.13);
             }
             Rule(graph,ink,7,101,147,5,.4).StrokeDashArray=new(){3,3};
-            var response=new StackPanel{Spacing=3,Children={Label("响应曲线"),graph,Label("横轴输入 · 纵轴输出")}};
+            var response=new StackPanel{Spacing=3,Children={Label(L.T("响应曲线","Response Curve")),graph,Label(L.T("横轴输入 · 纵轴输出","X: Input · Y: Output"))}};
             Grid.SetColumn(response,2);charts.Children.Add(response);
             charts.SizeChanged+=(_,e)=>{
                 bool narrow=e.NewSize.Width<405;
@@ -94,7 +94,7 @@ internal sealed class AxisPreview : StackPanel
                 zones[i]=Circle(pad,colors[i],0,true,.25);
                 mapped[i]=Circle(pad,colors[i],7,true);
                 raw[i]=Circle(pad,ink,12,false,.9);
-                var name=Label(i==0?"左摇杆":"右摇杆");name.Foreground=colors[i];
+                var name=Label(i==0?L.T("左摇杆","Left Stick"):L.T("右摇杆","Right Stick"));name.Foreground=colors[i];
                 values[i]=Label("");
                 var stack=new StackPanel{Spacing=3,Children={name,pad,values[i]}};
                 Grid.SetColumn(stack,i);charts.Children.Add(stack);
@@ -189,7 +189,7 @@ internal sealed class AxisPreview : StackPanel
         bars[i].Width=width*result/255;
         ticks[i].Margin=new(Math.Max(0,width-2)*v/255,0,0,0);
         ticks[i].Visibility=current==null?Visibility.Collapsed:Visibility.Visible;
-        travel[i].Text=current==null?$"死区 {profile.Trigger}%":$"{v/255d:P0} → "+(keyboard?(result>0?"触发":"松开"):$"{result/255d:P0}");
+        travel[i].Text=current==null?L.F("死区 {0}%","Deadzone {0}%",profile.Trigger):$"{v/255d:P0} → "+(keyboard?(result>0?L.T("触发","Active"):L.T("松开","Idle")):$"{result/255d:P0}");
     }
     void Draw(){
         var f=current.GetValueOrDefault();
@@ -199,16 +199,16 @@ internal sealed class AxisPreview : StackPanel
         lastTrigger1=ActiveTrigger(1);
         bool hasResist=lastTrigger0!=null || lastTrigger1!=null;
         legend.Text=current==null
-            ?(hasResist?"暂无输入，色块为死区，紫/琥珀段为自适应阻力区。":"暂无输入，色块表示死区。")
+            ?(hasResist?L.T("暂无输入，色块为死区，紫/琥珀段为自适应阻力区。","No input yet. Shaded zone = deadzone; purple/amber = trigger resistance."):L.T("暂无输入，色块表示死区。","No input yet. Shaded zone = deadzone."))
             :keyboard
-                ?(hasResist?"竖线表示扳机行程，越过色块后触发；紫/琥珀段为阻力区。":"竖线表示扳机行程，越过色块后触发。")
-                :(hasResist?"色块为死区，紫/琥珀段为阻力区。空心点为输入，实心点为映射输出。":"色块为死区。空心点和竖线为输入，实心点和彩条为处理后的值。");
+                ?(hasResist?L.T("竖线表示扳机行程，越过色块后触发；紫/琥珀段为阻力区。","Tick = trigger pull (fires past shaded zone); purple/amber = resistance."):L.T("竖线表示扳机行程，越过色块后触发。","Tick = trigger pull (fires past shaded deadzone)."))
+                :(hasResist?L.T("色块为死区，紫/琥珀段为阻力区。空心点为输入，实心点为映射输出。","Shaded = deadzone; purple/amber = resistance. Ring = raw, dot = mapped."):L.T("色块为死区。空心点和竖线为输入，实心点和彩条为处理后的值。","Shaded = deadzone. Ring/tick = raw input; dot/bar = mapped output."));
         for(int i=0;i<2;i++){
             DrawTrigger(i,tracks[i].ActualWidth);
             if(keyboard)continue;
             int dead=i==0?profile.Left:profile.Right;
             mapped[i].Visibility=raw[i].Visibility=markers[i].Visibility=current==null?Visibility.Collapsed:Visibility.Visible;
-            if(current==null){values[i].Text=$"死区 {dead}%";continue;}
+            if(current==null){values[i].Text=L.F("死区 {0}%","DZ {0}%",dead);continue;}
             byte rx=i==0?f.LX:f.RX,ry=i==0?f.LY:f.RY;
             int src=profile.Swap?1-i:i;
             int srcDead=src==0?profile.Left:profile.Right;

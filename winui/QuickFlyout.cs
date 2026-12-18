@@ -98,17 +98,21 @@ internal sealed class QuickFlyout : UserControl
 
     // Frameless Mode-Adaptive Inline Settings: Virtual (Xbox / DS4 / DS5)
     readonly StackPanel virtualSection;
+    readonly TextBlock rumbleRowLabel;
     internal readonly PageSlider RumbleSlider;
     readonly TextBlock rumbleVal;
     readonly Button rumbleTestBtn;
+    readonly TextBlock virtualVolLabel;
     readonly PageSlider virtualSpeakerSlider;
     readonly TextBlock virtualSpeakerVal;
     readonly Button virtualMicBtn;
     readonly FontIcon virtualMicIcon;
     readonly TextBlock touchStatusText;
+    readonly Button touchEditBtn;
     internal readonly Button MappingPopoutBtn;
     readonly TextBlock mappingBtnText;
     internal readonly Button FeelPopoutBtn;
+    readonly TextBlock feelBtnText;
 
     // Frameless Mode-Adaptive Inline Settings: Direct Mode (2 compact rows)
     readonly StackPanel directSection;
@@ -121,7 +125,11 @@ internal sealed class QuickFlyout : UserControl
     readonly FontIcon directMicIcon;
     readonly Button directMoreBtn;
     readonly MenuFlyout directMoreMenu;
+    readonly MenuFlyoutItem directChimeMenuItem;
+    readonly MenuFlyoutItem directRefreshMenuItem;
+    readonly MenuFlyoutItem directSoundMenuItem;
     readonly ToggleMenuFlyoutItem directAutoMuteMenuItem;
+    readonly TextBlock directVolLabel;
     readonly PageSlider directSpeakerSlider;
     readonly TextBlock directSpeakerVal;
     readonly ToggleButton directFollowToggle;
@@ -137,6 +145,7 @@ internal sealed class QuickFlyout : UserControl
     internal readonly Button KbdMappingPopoutBtn;
     readonly TextBlock kbdMapBtnText;
     readonly Button kbdPreviewBtn;
+    readonly TextBlock kbdPreviewBtnText;
 
     // Consolidated Footer (Transient Save Indicator + Direct Icon Actions, Zero Overflow Menu)
     readonly Grid footer;
@@ -217,7 +226,7 @@ internal sealed class QuickFlyout : UserControl
         };
         profileNameText = new TextBlock
         {
-            Text = "全局默认",
+            Text = L.T("全局默认", "Global Default"),
             FontSize = 13,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -226,7 +235,7 @@ internal sealed class QuickFlyout : UserControl
         };
         profileAutoTag = new TextBlock
         {
-            Text = "自动",
+            Text = L.T("自动", "Auto"),
             FontSize = 10.5,
             Opacity = 0.62,
             VerticalAlignment = VerticalAlignment.Center
@@ -251,8 +260,8 @@ internal sealed class QuickFlyout : UserControl
                 }
             }
         };
-        AutomationProperties.SetName(profileButton, "打开游戏自动方案弹出面板");
-        ToolTipService.SetToolTip(profileButton, "游戏方案");
+        AutomationProperties.SetName(profileButton, L.T("打开游戏自动方案弹出面板", "Open game profiles panel"));
+        ToolTipService.SetToolTip(profileButton, L.T("游戏方案", "Game Profiles"));
         profileButton.Click += (_, _) =>
         {
             app.CancelModeCandidate();
@@ -267,8 +276,8 @@ internal sealed class QuickFlyout : UserControl
             CornerRadius = new CornerRadius(4),
             Content = new FontIcon { Glyph = "\uE718", FontFamily = IconFont, FontSize = 12 }
         };
-        AutomationProperties.SetName(PinButton, "固定并置顶");
-        ToolTipService.SetToolTip(PinButton, "置顶");
+        AutomationProperties.SetName(PinButton, L.T("固定并置顶", "Pin on top"));
+        ToolTipService.SetToolTip(PinButton, L.T("置顶", "Pin"));
         PinButton.Click += (_, _) => app.Coordinator.SetPinned(PinButton.IsChecked == true);
 
         pauseIcon = new FontIcon { Glyph = "\uE769", FontFamily = IconFont, FontSize = 12 };
@@ -281,8 +290,8 @@ internal sealed class QuickFlyout : UserControl
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = pauseIcon
         };
-        AutomationProperties.SetName(pauseButton, "暂停或恢复");
-        ToolTipService.SetToolTip(pauseButton, "暂停");
+        AutomationProperties.SetName(pauseButton, L.T("暂停或恢复", "Pause or resume"));
+        ToolTipService.SetToolTip(pauseButton, L.T("暂停", "Pause"));
         pauseButton.Click += (_, _) => app.TogglePause();
 
         hideButton = new Button
@@ -294,8 +303,8 @@ internal sealed class QuickFlyout : UserControl
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = new FontIcon { Glyph = "\uE8BB", FontFamily = IconFont, FontSize = 11 }
         };
-        AutomationProperties.SetName(hideButton, "收至托盘");
-        ToolTipService.SetToolTip(hideButton, "隐藏");
+        AutomationProperties.SetName(hideButton, L.T("收至托盘", "Minimize to tray"));
+        ToolTipService.SetToolTip(hideButton, L.T("隐藏", "Hide"));
         hideButton.Click += (_, _) => app.HideQuick();
 
         dragHeader = new Grid
@@ -365,8 +374,8 @@ internal sealed class QuickFlyout : UserControl
         AttachWindowDrag(heroCanvasRow);
 
         // ---- Mode Readout ----
-        readoutIn = new TextBlock { Text = "等待手柄", FontSize = 14, FontWeight = FontWeights.SemiBold };
-        readoutOut = new TextBlock { Text = "原生直连", FontSize = 14, FontWeight = FontWeights.SemiBold };
+        readoutIn = new TextBlock { Text = L.T("等待手柄", "No controller"), FontSize = 14, FontWeight = FontWeights.SemiBold };
+        readoutOut = new TextBlock { Text = L.T("原生直连", "Direct"), FontSize = 14, FontWeight = FontWeights.SemiBold };
         var readoutLine = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -389,7 +398,7 @@ internal sealed class QuickFlyout : UserControl
         };
         inlinePreviewBtn = new Button
         {
-            Content = "试玩",
+            Content = L.T("试玩", "Preview"),
             Padding = new Thickness(8, 2, 8, 2),
             MinHeight = 22,
             FontSize = 11,
@@ -428,7 +437,7 @@ internal sealed class QuickFlyout : UserControl
         };
         hwText = new TextBlock
         {
-            Text = "扫描 USB / 蓝牙…",
+            Text = L.T("扫描 USB / 蓝牙…", "Scanning USB / Bluetooth…"),
             FontSize = 12,
             Opacity = 0.82,
             VerticalAlignment = VerticalAlignment.Center,
@@ -460,7 +469,7 @@ internal sealed class QuickFlyout : UserControl
                 Children = { hwDot, hwOcActiveIcon, hwText, hwOcHintIcon }
             }
         };
-        AutomationProperties.SetName(hwRateBtn, "USB 回报率与 1000Hz 超频切换");
+        AutomationProperties.SetName(hwRateBtn, L.T("USB 回报率与 1000Hz 超频切换", "USB polling rate and 1000Hz overclock toggle"));
         hwRateBtn.Click += async (_, _) => await OnInlineOverclockClickedAsync();
 
         hwContainer = new Grid
@@ -472,7 +481,7 @@ internal sealed class QuickFlyout : UserControl
         };
 
         shieldGlyph = new FontIcon { Glyph = "\uEA18", FontFamily = IconFont, FontSize = 11.5 };
-        shieldText = new TextBlock { Text = "未隐藏", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+        shieldText = new TextBlock { Text = L.T("未隐藏", "Visible"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
         shieldPill = new Button
         {
             Padding = new Thickness(8, 3, 8, 3),
@@ -483,8 +492,8 @@ internal sealed class QuickFlyout : UserControl
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, Children = { shieldGlyph, shieldText } }
         };
-        AutomationProperties.SetName(shieldPill, "切换实体手柄隐藏（HidHide）");
-        ToolTipService.SetToolTip(shieldPill, "隐藏实体手柄");
+        AutomationProperties.SetName(shieldPill, L.T("切换实体手柄隐藏（HidHide）", "Toggle HidHide cloaking"));
+        ToolTipService.SetToolTip(shieldPill, L.T("隐藏实体手柄", "Hide physical controller"));
         shieldPill.Click += async (_, _) => await ToggleHidHideAsync();
 
         telemetryRow = new Grid { ColumnSpacing = 8, MinHeight = 26 };
@@ -508,7 +517,7 @@ internal sealed class QuickFlyout : UserControl
         };
         noticeActionBtn = new Button
         {
-            Content = "去处理",
+            Content = L.T("去处理", "Fix"),
             Height = 28,
             Padding = new Thickness(10, 0, 10, 0),
             CornerRadius = new CornerRadius(4),
@@ -540,7 +549,7 @@ internal sealed class QuickFlyout : UserControl
         };
         noticeBadgeLabel = new TextBlock
         {
-            Text = "提示",
+            Text = L.T("提示", "Notice"),
             FontSize = 11.5,
             MaxWidth = 148,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -564,12 +573,12 @@ internal sealed class QuickFlyout : UserControl
                 Children = { noticeBadgeIcon, noticeBadgeLabel }
             }
         };
-        AutomationProperties.SetName(noticeBadgeBtn, "查看状态提示");
-        ToolTipService.SetToolTip(noticeBadgeBtn, "查看详情");
+        AutomationProperties.SetName(noticeBadgeBtn, L.T("查看状态提示", "View status notice"));
+        ToolTipService.SetToolTip(noticeBadgeBtn, L.T("查看详情", "View details"));
 
         // ---- Frameless Section 1: Virtual Mode (Xbox / DS4 / DS5) ----
         RumbleSlider = new PageSlider { Minimum = 0, Maximum = 100, StepFrequency = 1, VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(RumbleSlider, "震动强度");
+        AutomationProperties.SetName(RumbleSlider, L.T("震动强度", "Rumble intensity"));
         rumbleVal = new TextBlock { Text = "80%", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
         rumbleTestBtn = new Button
         {
@@ -580,8 +589,8 @@ internal sealed class QuickFlyout : UserControl
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = new FontIcon { Glyph = "\uE877", FontFamily = IconFont, FontSize = 13.5 }
         };
-        AutomationProperties.SetName(rumbleTestBtn, "振动测试");
-        ToolTipService.SetToolTip(rumbleTestBtn, "振动测试");
+        AutomationProperties.SetName(rumbleTestBtn, L.T("振动测试", "Rumble test"));
+        ToolTipService.SetToolTip(rumbleTestBtn, L.T("振动测试", "Rumble test"));
         rumbleTestBtn.Click += (_, _) => TriggerVirtualRumbleTest();
         RumbleSlider.ValueChanged += (_, e) =>
         {
@@ -599,28 +608,30 @@ internal sealed class QuickFlyout : UserControl
                 }
             }
         };
-        var vRow1 = MakeSliderActionRow("震动", RumbleSlider, rumbleVal, rumbleTestBtn);
+        rumbleRowLabel = new TextBlock { Text = L.T("震动", "Rumble"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+        var vRow1 = MakeSliderActionRow(rumbleRowLabel, RumbleSlider, rumbleVal, rumbleTestBtn);
 
         virtualSpeakerSlider = new PageSlider { Minimum = -1, Maximum = 100, StepFrequency = 1, Value = -1, VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(virtualSpeakerSlider, "手柄音量");
-        virtualSpeakerVal = new TextBlock { Text = "跟随", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+        AutomationProperties.SetName(virtualSpeakerSlider, L.T("手柄音量", "Controller volume"));
+        virtualSpeakerVal = new TextBlock { Text = L.T("跟随", "Auto"), FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
         (virtualMicBtn, virtualMicIcon) = CreateMicIconButton();
         virtualSpeakerSlider.ValueChanged += (_, e) =>
         {
             int v = (int)e.NewValue;
-            virtualSpeakerVal.Text = v < 0 ? "跟随" : v + "%";
+            virtualSpeakerVal.Text = v < 0 ? L.T("跟随", "Auto") : v + "%";
             if (!syncing && Edited.Speaker != v)
             {
                 Edited.Speaker = v;
                 app.ChangeLive();
             }
         };
-        var vRow2 = MakeSliderActionRow("音量", virtualSpeakerSlider, virtualSpeakerVal, virtualMicBtn);
+        virtualVolLabel = new TextBlock { Text = L.T("音量", "Volume"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+        var vRow2 = MakeSliderActionRow(virtualVolLabel, virtualSpeakerSlider, virtualSpeakerVal, virtualMicBtn);
 
-        touchStatusText = new TextBlock { Text = "触控板鼠标 · 关", FontSize = 12, Opacity = 0.74, VerticalAlignment = VerticalAlignment.Center };
-        var touchEditBtn = new Button
+        touchStatusText = new TextBlock { Text = L.T("触控板鼠标 · 关", "Touchpad Mouse · Off"), FontSize = 12, Opacity = 0.74, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        touchEditBtn = new Button
         {
-            Content = "调整 ›",
+            Content = L.T("调整 ›", "Tune ›"),
             Padding = new Thickness(8, 3, 8, 3),
             MinHeight = 26,
             FontSize = 12,
@@ -635,7 +646,7 @@ internal sealed class QuickFlyout : UserControl
         Grid.SetColumn(touchEditBtn, 1);
         vRow3.Children.Add(touchEditBtn);
 
-        mappingBtnText = new TextBlock { Text = "按键与摇杆配置", FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        mappingBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         MappingPopoutBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -645,9 +656,10 @@ internal sealed class QuickFlyout : UserControl
             CornerRadius = new CornerRadius(4),
             Content = MakePopoutBtnContent("\uE765", mappingBtnText)
         };
-        AutomationProperties.SetName(MappingPopoutBtn, "打开按键与摇杆配置弹出菜单");
+        AutomationProperties.SetName(MappingPopoutBtn, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
         MappingPopoutBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
 
+        feelBtnText = new TextBlock { Text = L.T("高级手感", "Feel & Gyro"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         FeelPopoutBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -655,13 +667,13 @@ internal sealed class QuickFlyout : UserControl
             Padding = new Thickness(10, 6, 8, 6),
             MinHeight = 32,
             CornerRadius = new CornerRadius(4),
-            Content = MakePopoutBtnContent("\uE9E9", new TextBlock { Text = "高级手感", FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center })
+            Content = MakePopoutBtnContent("\uE9E9", feelBtnText)
         };
-        AutomationProperties.SetName(FeelPopoutBtn, "打开高级手感弹出菜单");
+        AutomationProperties.SetName(FeelPopoutBtn, L.T("打开高级手感弹出菜单", "Open feel, touchpad, and gyro settings"));
         FeelPopoutBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Feel); };
 
         var vRow4 = new Grid { ColumnSpacing = 8 };
-        vRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.6, GridUnitType.Star) });
+        vRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
         vRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
         vRow4.Children.Add(MappingPopoutBtn);
         Grid.SetColumn(FeelPopoutBtn, 1);
@@ -676,7 +688,7 @@ internal sealed class QuickFlyout : UserControl
 
         // ---- Frameless Section 2: Direct Mode (2 Compact Icon-Driven Rows) ----
         ch4Dot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), VerticalAlignment = VerticalAlignment.Center };
-        ch4Text = new TextBlock { Text = "正在检查声音…", FontSize = 12.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        ch4Text = new TextBlock { Text = L.T("正在检查声音…", "Checking audio…"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
 
         directPrimaryActionBtn = new Button
         {
@@ -688,29 +700,29 @@ internal sealed class QuickFlyout : UserControl
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = new FontIcon { Glyph = "\uE877", FontFamily = IconFont, FontSize = 13.5 }
         };
-        AutomationProperties.SetName(directPrimaryActionBtn, "振动测试");
-        ToolTipService.SetToolTip(directPrimaryActionBtn, "振动测试");
+        AutomationProperties.SetName(directPrimaryActionBtn, L.T("振动测试", "Rumble test"));
+        ToolTipService.SetToolTip(directPrimaryActionBtn, L.T("振动测试", "Rumble test"));
         directPrimaryActionBtn.Click += async (_, _) => await OnDirectPrimaryActionAsync();
 
         (directMicBtn, directMicIcon) = CreateMicIconButton();
 
         directMoreMenu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
-        var dChimeItem = new MenuFlyoutItem { Text = "试听扬声器", Icon = new FontIcon { Glyph = "\uE767" } };
-        dChimeItem.Click += async (_, _) => await RunSpeakerChimeAsync();
-        var dRefreshItem = new MenuFlyoutItem { Text = "重新检测", Icon = new FontIcon { Glyph = "\uE72C" } };
-        dRefreshItem.Click += (_, _) => { directTempStatusUntil = 0; nextAudioCheckTick = 0; RefreshAudioHealthAsync(force: true); };
-        var dSoundItem = new MenuFlyoutItem { Text = "Windows 声音设置", Icon = new FontIcon { Glyph = "\uE713" } };
-        dSoundItem.Click += (_, _) => OpenWindowsSound();
-        directAutoMuteMenuItem = new ToggleMenuFlyoutItem { Text = "直连时自动静音麦克风" };
+        directChimeMenuItem = new MenuFlyoutItem { Text = L.T("试听扬声器", "Test Speaker Chime"), Icon = new FontIcon { Glyph = "\uE767" } };
+        directChimeMenuItem.Click += async (_, _) => await RunSpeakerChimeAsync();
+        directRefreshMenuItem = new MenuFlyoutItem { Text = L.T("重新检测", "Re-check Audio"), Icon = new FontIcon { Glyph = "\uE72C" } };
+        directRefreshMenuItem.Click += (_, _) => { directTempStatusUntil = 0; nextAudioCheckTick = 0; RefreshAudioHealthAsync(force: true); };
+        directSoundMenuItem = new MenuFlyoutItem { Text = L.T("Windows 声音设置", "Windows Sound Settings"), Icon = new FontIcon { Glyph = "\uE713" } };
+        directSoundMenuItem.Click += (_, _) => OpenWindowsSound();
+        directAutoMuteMenuItem = new ToggleMenuFlyoutItem { Text = L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode") };
         directAutoMuteMenuItem.Click += (_, _) =>
         {
             Edited.MuteMic = directAutoMuteMenuItem.IsChecked;
             app.ChangeLive();
             Sync();
         };
-        directMoreMenu.Items.Add(dChimeItem);
-        directMoreMenu.Items.Add(dRefreshItem);
-        directMoreMenu.Items.Add(dSoundItem);
+        directMoreMenu.Items.Add(directChimeMenuItem);
+        directMoreMenu.Items.Add(directRefreshMenuItem);
+        directMoreMenu.Items.Add(directSoundMenuItem);
         directMoreMenu.Items.Add(new MenuFlyoutSeparator());
         directMoreMenu.Items.Add(directAutoMuteMenuItem);
 
@@ -724,8 +736,8 @@ internal sealed class QuickFlyout : UserControl
             Content = new FontIcon { Glyph = "\uE767", FontFamily = IconFont, FontSize = 13 },
             Flyout = directMoreMenu
         };
-        AutomationProperties.SetName(directMoreBtn, "更多声音选项");
-        ToolTipService.SetToolTip(directMoreBtn, "声音选项");
+        AutomationProperties.SetName(directMoreBtn, L.T("更多声音选项", "More audio options"));
+        ToolTipService.SetToolTip(directMoreBtn, L.T("声音选项", "Audio options"));
 
         var dRow1 = new Grid { ColumnSpacing = 4, MinHeight = 32 };
         dRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -744,7 +756,7 @@ internal sealed class QuickFlyout : UserControl
         dRow1.Children.Add(directMoreBtn);
 
         directSpeakerSlider = new PageSlider { Minimum = 0, Maximum = 100, StepFrequency = 1, Value = 100, VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(directSpeakerSlider, "手柄音量（同时影响扬声器和原生振动）");
+        AutomationProperties.SetName(directSpeakerSlider, L.T("手柄音量（同时影响扬声器和原生振动）", "Controller volume (speaker & native haptics)"));
         directSpeakerVal = new TextBlock { Text = "—", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
         directSpeakerSlider.ValueChanged += (_, e) =>
         {
@@ -760,14 +772,14 @@ internal sealed class QuickFlyout : UserControl
 
         directFollowToggle = new ToggleButton
         {
-            Content = "跟随系统",
+            Content = L.T("跟随系统", "Sync Sys"),
             Padding = new Thickness(9, 4, 9, 4),
             MinHeight = 28,
             FontSize = 11.5,
             CornerRadius = new CornerRadius(4)
         };
-        AutomationProperties.SetName(directFollowToggle, "切换音量跟随系统");
-        ToolTipService.SetToolTip(directFollowToggle, "跟随系统音量");
+        AutomationProperties.SetName(directFollowToggle, L.T("切换音量跟随系统", "Toggle follow system volume"));
+        ToolTipService.SetToolTip(directFollowToggle, L.T("跟随系统音量", "Follow system volume"));
         directFollowToggle.Click += (_, _) =>
         {
             bool follow = directFollowToggle.IsChecked == true;
@@ -792,7 +804,8 @@ internal sealed class QuickFlyout : UserControl
         dRow2.ColumnDefinitions.Add(new ColumnDefinition());
         dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        dRow2.Children.Add(new TextBlock { Text = "音量", FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center });
+        directVolLabel = new TextBlock { Text = L.T("音量", "Volume"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+        dRow2.Children.Add(directVolLabel);
         Grid.SetColumn(directSpeakerSlider, 1);
         Grid.SetColumn(directSpeakerVal, 2);
         Grid.SetColumn(directFollowToggle, 3);
@@ -803,7 +816,7 @@ internal sealed class QuickFlyout : UserControl
         directUsbPanel = new StackPanel { Spacing = 11, Children = { dRow1, dRow2 } };
         directBtOnlyText = new TextBlock
         {
-            Text = "使用 USB 连接可调节手柄声音与原生振动",
+            Text = L.T("使用 USB 连接可调节手柄声音与原生振动", "Connect via USB for speaker audio and native haptics"),
             FontSize = 12,
             Opacity = 0.72,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -820,18 +833,18 @@ internal sealed class QuickFlyout : UserControl
         };
 
         // ---- Frameless Section 3: Keyboard Mode ----
-        kbdTriggerInfo = new TextBlock { Text = "扳机触发死区 · 3%", FontSize = 12, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        kbdTriggerInfo = new TextBlock { Text = L.T("扳机触发死区 · 3%", "Trigger Deadzone · 3%"), FontSize = 12, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         kbdPresetBtn = new Button
         {
-            Content = "桌面预设",
+            Content = L.T("桌面预设", "Desktop Preset"),
             Height = 28,
             Padding = new Thickness(9, 0, 9, 0),
             CornerRadius = new CornerRadius(4),
             FontSize = 11.5,
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"]
         };
-        AutomationProperties.SetName(kbdPresetBtn, "一键应用桌面键鼠预设");
-        ToolTipService.SetToolTip(kbdPresetBtn, "桌面键鼠预设");
+        AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
+        ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));
         kbdPresetBtn.Click += (_, _) =>
         {
             app.CancelModeCandidate();
@@ -839,7 +852,7 @@ internal sealed class QuickFlyout : UserControl
             app.Draft.Bind(Edited);
             app.Change();
             Sync();
-            app.NotifyHud("已应用桌面键鼠预设", "左摇杆 iPod 转盘 · 右摇杆鼠标 · ×/R2 左键", 1800, modeOverride: OutputMode.Keyboard);
+            app.NotifyHud(L.T("已应用桌面键鼠预设", "Desktop Preset Applied"), L.T("左摇杆 iPod 转盘 · 右摇杆鼠标 · ×/R2 左键", "L-Stick iPod Dial · R-Stick Mouse · ×/R2 LMB"), 1800, modeOverride: OutputMode.Keyboard);
         };
         (kbdMicBtn, kbdMicIcon) = CreateMicIconButton();
         var kRow1 = new Grid { ColumnSpacing = 6, MinHeight = 30 };
@@ -852,7 +865,7 @@ internal sealed class QuickFlyout : UserControl
         kRow1.Children.Add(kbdPresetBtn);
         kRow1.Children.Add(kbdMicBtn);
 
-        kbdMapBtnText = new TextBlock { Text = "键盘映射配置", FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        kbdMapBtnText = new TextBlock { Text = L.T("键鼠映射配置", "Key & Mouse Map"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         KbdMappingPopoutBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -864,6 +877,7 @@ internal sealed class QuickFlyout : UserControl
         };
         KbdMappingPopoutBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.KeyboardMapping); };
 
+        kbdPreviewBtnText = new TextBlock { Text = L.T("扳机与预览", "Triggers"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         kbdPreviewBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -871,7 +885,7 @@ internal sealed class QuickFlyout : UserControl
             Padding = new Thickness(10, 6, 8, 6),
             MinHeight = 32,
             CornerRadius = new CornerRadius(4),
-            Content = MakePopoutBtnContent("\uE9D2", new TextBlock { Text = "扳机与预览", FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center })
+            Content = MakePopoutBtnContent("\uE9D2", kbdPreviewBtnText)
         };
         kbdPreviewBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Axes); };
 
@@ -900,7 +914,7 @@ internal sealed class QuickFlyout : UserControl
         };
         SavedStatus = new TextBlock
         {
-            Text = "已同步",
+            Text = L.T("已同步", "Synced"),
             FontSize = 11.5,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
@@ -916,17 +930,17 @@ internal sealed class QuickFlyout : UserControl
             Children = { savedIcon, SavedStatus }
         };
 
-        radialBtn = FooterGlyph("\uE762", "快捷轮盘", () => app.ToggleRadialOverlay(fromGamepad: false));
-        reconnectBtn = FooterGlyph("\uE72C", "重连手柄", () =>
+        radialBtn = FooterGlyph("\uE762", L.T("快捷轮盘", "Radial Menu"), () => app.ToggleRadialOverlay(fromGamepad: false));
+        reconnectBtn = FooterGlyph("\uE72C", L.T("重连手柄", "Reconnect controller"), () =>
         {
             if (app.engine != null) app.engine.Restart = true;
             nextOcCheckTick = 0;
             nextAudioCheckTick = 0;
             app.RefreshInfo();
-            ShowSaveFeedback(saving: false, error: false, customText: "已重新扫描");
+            ShowSaveFeedback(saving: false, error: false, customText: L.T("已重新扫描", "Rescanning"));
         });
-        SettingsBtn = FooterGlyph("\uE713", "软件设置", () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsGeneral); });
-        quitBtn = FooterGlyph("\uE7E8", "退出", () => app.Quit());
+        SettingsBtn = FooterGlyph("\uE713", L.T("软件设置", "Settings"), () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsGeneral); });
+        quitBtn = FooterGlyph("\uE7E8", L.T("退出", "Exit"), () => app.Quit());
 
         footer = new Grid { Height = 32, Margin = new Thickness(0, 2, 0, 0) };
         footer.Children.Add(savedBadge);
@@ -1029,6 +1043,69 @@ internal sealed class QuickFlyout : UserControl
         ApplyLook(dark, glassLevel, app.Accent);
     }
 
+    internal void ApplyLanguage()
+    {
+        AutomationProperties.SetName(profileButton, L.T("打开游戏自动方案弹出面板", "Open game profiles panel"));
+        ToolTipService.SetToolTip(profileButton, L.T("游戏方案", "Game Profiles"));
+        AutomationProperties.SetName(PinButton, L.T("固定并置顶", "Pin on top"));
+        ToolTipService.SetToolTip(PinButton, L.T("置顶", "Pin"));
+        AutomationProperties.SetName(pauseButton, L.T("暂停或恢复", "Pause or resume"));
+        AutomationProperties.SetName(hideButton, L.T("收至托盘", "Minimize to tray"));
+        ToolTipService.SetToolTip(hideButton, L.T("隐藏", "Hide"));
+        AutomationProperties.SetName(hwRateBtn, L.T("USB 回报率与 1000Hz 超频切换", "USB polling rate and 1000Hz overclock toggle"));
+        AutomationProperties.SetName(shieldPill, L.T("切换实体手柄隐藏（HidHide）", "Toggle HidHide cloaking"));
+        ToolTipService.SetToolTip(shieldPill, L.T("隐藏实体手柄", "Hide physical controller"));
+        AutomationProperties.SetName(noticeBadgeBtn, L.T("查看状态提示", "View status notice"));
+        ToolTipService.SetToolTip(noticeBadgeBtn, L.T("查看详情", "View details"));
+        AutomationProperties.SetName(RumbleSlider, L.T("震动强度", "Rumble intensity"));
+        AutomationProperties.SetName(rumbleTestBtn, L.T("振动测试", "Rumble test"));
+        ToolTipService.SetToolTip(rumbleTestBtn, L.T("振动测试", "Rumble test"));
+        rumbleRowLabel.Text = L.T("震动", "Rumble");
+        virtualVolLabel.Text = L.T("音量", "Volume");
+        AutomationProperties.SetName(virtualSpeakerSlider, L.T("手柄音量", "Controller volume"));
+        touchEditBtn.Content = L.T("调整 ›", "Tune ›");
+        AutomationProperties.SetName(MappingPopoutBtn, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
+        feelBtnText.Text = L.T("高级手感", "Feel & Gyro");
+        AutomationProperties.SetName(FeelPopoutBtn, L.T("打开高级手感弹出菜单", "Open feel, touchpad, and gyro settings"));
+        directChimeMenuItem.Text = L.T("试听扬声器", "Test Speaker Chime");
+        directRefreshMenuItem.Text = L.T("重新检测", "Re-check Audio");
+        directSoundMenuItem.Text = L.T("Windows 声音设置", "Windows Sound Settings");
+        directAutoMuteMenuItem.Text = L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode");
+        AutomationProperties.SetName(directMoreBtn, L.T("更多声音选项", "More audio options"));
+        ToolTipService.SetToolTip(directMoreBtn, L.T("声音选项", "Audio options"));
+        AutomationProperties.SetName(directSpeakerSlider, L.T("手柄音量（同时影响扬声器和原生振动）", "Controller volume (speaker & native haptics)"));
+        directFollowToggle.Content = L.T("跟随系统", "Sync Sys");
+        AutomationProperties.SetName(directFollowToggle, L.T("切换音量跟随系统", "Toggle follow system volume"));
+        ToolTipService.SetToolTip(directFollowToggle, L.T("跟随系统音量", "Follow system volume"));
+        directVolLabel.Text = L.T("音量", "Volume");
+        directBtOnlyText.Text = L.T("使用 USB 连接可调节手柄声音与原生振动", "Connect via USB for speaker audio and native haptics");
+        kbdPresetBtn.Content = L.T("桌面预设", "Desktop Preset");
+        AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
+        ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));
+        kbdPreviewBtnText.Text = L.T("扳机与预览", "Triggers");
+        AutomationProperties.SetName(radialBtn, L.T("快捷轮盘", "Radial Menu"));
+        ToolTipService.SetToolTip(radialBtn, L.T("快捷轮盘", "Radial Menu"));
+        AutomationProperties.SetName(reconnectBtn, L.T("重连手柄", "Reconnect controller"));
+        ToolTipService.SetToolTip(reconnectBtn, L.T("重连手柄", "Reconnect controller"));
+        AutomationProperties.SetName(SettingsBtn, L.T("软件设置", "Settings"));
+        ToolTipService.SetToolTip(SettingsBtn, L.T("软件设置", "Settings"));
+        AutomationProperties.SetName(quitBtn, L.T("退出", "Exit"));
+        ToolTipService.SetToolTip(quitBtn, L.T("退出", "Exit"));
+
+        for (int i = 0; i < activeModes.Length && i < railLabels.Length; i++)
+        {
+            railLabels[i].Text = ProtocolTheme.OutputShortName(activeModes[i]);
+            AutomationProperties.SetName(railButtons[i], $"{ProtocolTheme.OutputFullName(activeModes[i])} ({i + 1}/{activeModes.Length})");
+        }
+        lastVisualKey = default;
+        lastTelemetryKey = default;
+        lastStatusKey = default;
+        ApplyAudioHealth();
+        ApplyMicButtons();
+        Sync();
+        Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
+    }
+
     internal void ShowSaveFeedback(bool saving, bool error = false, string? customText = null)
     {
         savedFadeTimer.Stop();
@@ -1036,7 +1113,7 @@ internal sealed class QuickFlyout : UserControl
         {
             savedIcon.Glyph = "\uE7BA";
             savedIcon.Foreground = new SolidColorBrush(dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
-            SavedStatus.Text = customText ?? "未保存";
+            SavedStatus.Text = customText ?? L.T("未保存", "Unsaved");
             SavedStatus.Foreground = savedIcon.Foreground;
             savedBadge.Opacity = 0.92;
             return;
@@ -1045,14 +1122,14 @@ internal sealed class QuickFlyout : UserControl
         {
             savedIcon.Glyph = "\uE895";
             savedIcon.ClearValue(Control.ForegroundProperty);
-            SavedStatus.Text = customText ?? "保存中…";
+            SavedStatus.Text = customText ?? L.T("保存中…", "Saving…");
             SavedStatus.ClearValue(TextBlock.ForegroundProperty);
             savedBadge.Opacity = 0.68;
             return;
         }
         savedIcon.Glyph = "\uE73E";
         savedIcon.Foreground = new SolidColorBrush(dark ? ProtocolTheme.XInputHi : ProtocolTheme.XInputDarkText);
-        SavedStatus.Text = customText ?? "已同步";
+        SavedStatus.Text = customText ?? L.T("已同步", "Synced");
         SavedStatus.ClearValue(TextBlock.ForegroundProperty);
         savedBadge.Opacity = 0.78;
         if (!App.Testing) savedFadeTimer.Start();
@@ -1140,14 +1217,14 @@ internal sealed class QuickFlyout : UserControl
         };
     }
 
-    static Grid MakeSliderActionRow(string label, PageSlider slider, TextBlock valueText, FrameworkElement trailing)
+    static Grid MakeSliderActionRow(TextBlock label, PageSlider slider, TextBlock valueText, FrameworkElement trailing)
     {
         var row = new Grid { ColumnSpacing = 7, MinHeight = 30 };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
         row.ColumnDefinitions.Add(new ColumnDefinition());
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.Children.Add(new TextBlock { Text = label, FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(label);
         Grid.SetColumn(slider, 1);
         Grid.SetColumn(valueText, 2);
         Grid.SetColumn(trailing, 3);
@@ -1184,8 +1261,8 @@ internal sealed class QuickFlyout : UserControl
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = icon
         };
-        AutomationProperties.SetName(btn, "切换手柄麦克风静音");
-        ToolTipService.SetToolTip(btn, "静音麦克风");
+        AutomationProperties.SetName(btn, L.T("切换手柄麦克风静音", "Toggle controller microphone mute"));
+        ToolTipService.SetToolTip(btn, L.T("静音麦克风", "Mute mic"));
         btn.Click += async (_, _) => await ToggleRealMicAsync();
         return (btn, icon);
     }
@@ -1479,11 +1556,11 @@ internal sealed class QuickFlyout : UserControl
         try
         {
             AudioGuard.OpenSoundControlPanel();
-            SetDirectTempStatus("请在播放页选中手柄扬声器 → 配置 → 四声道", 6500);
+            SetDirectTempStatus(L.T("请在播放页选中手柄扬声器 → 配置 → 四声道", "Select DualSense Speaker → Configure → Quadraphonic"), 6500);
         }
         catch (Exception ex)
         {
-            SetDirectTempStatus("无法打开声音设置：" + ex.Message, 4000);
+            SetDirectTempStatus(L.T("无法打开声音设置：", "Cannot open Sound Settings: ") + ex.Message, 4000);
         }
     }
 
@@ -1496,7 +1573,7 @@ internal sealed class QuickFlyout : UserControl
         }
         if (lastAudio.RenderState == EndpointState.Ambiguous)
         {
-            SetDirectTempStatus("请只连接一只 DualSense 手柄后再测试", 4000);
+            SetDirectTempStatus(L.T("请只连接一只 DualSense 手柄后再测试", "Connect only one DualSense controller to test"), 4000);
             return;
         }
         if (lastAudio.InspectFailed)
@@ -1544,7 +1621,7 @@ internal sealed class QuickFlyout : UserControl
                 app.engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten);
                 lastAudio = lastAudio with { CaptureState = EndpointState.Unique, HasCapture = true, MicMuteValid = true, MicMuted = res.Muted };
                 app.NotifyHud(
-                    res.Muted ? "手柄麦克风已静音" : "手柄麦克风已开启",
+                    res.Muted ? L.T("手柄麦克风已静音", "Controller Mic Muted") : L.T("手柄麦克风已开启", "Controller Mic Unmuted"),
                     Edited.Title,
                     durationMs: 1400);
                 ApplyMicButtons();
@@ -1573,12 +1650,12 @@ internal sealed class QuickFlyout : UserControl
         {
             if (!Takeover.Available())
             {
-                await app.ShowMessageAsync(XamlRoot, RequestedTheme, "需要 HidHide 驱动",
-                    "请先在「软件设置 → 驱动」安装官方 HidHide。");
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("需要 HidHide 驱动", "HidHide Driver Required"),
+                    L.T("请先在「软件设置 → 驱动」安装官方 HidHide。", "Please install official HidHide in Settings → Drivers first."));
                 return;
             }
-            if (!await app.ConfirmAsync(XamlRoot, RequestedTheme, "开启实体手柄隐藏",
-                "允许 DualFusion 在虚拟输出时通过 HidHide 自动隐藏实体手柄，避免游戏双输入？"))
+            if (!await app.ConfirmAsync(XamlRoot, RequestedTheme, L.T("开启实体手柄隐藏", "Enable HidHide Cloaking"),
+                L.T("允许 DualFusion 在虚拟输出时通过 HidHide 自动隐藏实体手柄，避免游戏双输入？", "Allow DualFusion to automatically hide the physical controller via HidHide during virtual output to prevent double input?")))
                 return;
         }
         app.SetManage(!app.Manage);
@@ -1594,15 +1671,15 @@ internal sealed class QuickFlyout : UserControl
         }
         bool turningOn = lastOc?.FilterEnabled != true;
         if (!await app.ConfirmAsync(XamlRoot, RequestedTheme,
-            turningOn ? "开启 USB 1000Hz 超频" : "恢复默认 250Hz",
+            turningOn ? L.T("开启 USB 1000Hz 超频", "Enable USB 1000Hz Overclock") : L.T("恢复默认 250Hz", "Restore Stock 250Hz"),
             turningOn
-                ? "为标准 DualSense 开启微软签名 HIDUSBF NoPatch 1000Hz（免关内存完整性），手柄 USB 会短暂重连约 1 秒。继续？"
-                : "移除 DualSense 1000Hz 滤镜并恢复原生 250Hz？"))
+                ? L.T("为标准 DualSense 开启微软签名 HIDUSBF NoPatch 1000Hz（免关内存完整性），手柄 USB 会短暂重连约 1 秒。继续？", "Enable Microsoft-signed HIDUSBF NoPatch 1000Hz for standard DualSense (HVCI compatible). USB will briefly reconnect for ~1s. Continue?")
+                : L.T("移除 DualSense 1000Hz 滤镜并恢复原生 250Hz？", "Remove the DualSense 1000Hz filter and restore stock 250Hz?")))
             return;
 
         ocToggleBusy = true;
         hwRateBtn.IsEnabled = false;
-        hwText.Text = "USB · 切换中…";
+        hwText.Text = L.T("USB · 切换中…", "USB · Switching…");
         try
         {
             string msg = await Task.Run(() => turningOn
@@ -1610,11 +1687,11 @@ internal sealed class QuickFlyout : UserControl
                 : Overclock.RestoreDefault(() => app.engine?.SuspendForRestart(1200)));
             nextOcCheckTick = 0;
             RefreshOverclockHealthAsync();
-            app.NotifyHud(turningOn ? "USB 1000Hz 已开启" : "已恢复默认 250Hz", msg, durationMs: 2200);
+            app.NotifyHud(turningOn ? L.T("USB 1000Hz 已开启", "USB 1000Hz Enabled") : L.T("已恢复默认 250Hz", "Restored Stock 250Hz"), msg, durationMs: 2200);
         }
         catch (Exception ex)
         {
-            await app.ShowMessageAsync(XamlRoot, RequestedTheme, "操作未完成", ex.Message);
+            await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("操作未完成", "Action Failed"), ex.Message);
         }
         finally
         {
@@ -1635,7 +1712,7 @@ internal sealed class QuickFlyout : UserControl
             string msg = await Task.Run(AudioGuard.PlayQuadHapticsTest);
             SetDirectTempStatus(msg, 2400);
         }
-        catch (Exception ex) { SetDirectTempStatus("振动测试失败：" + ex.Message, 3800); }
+        catch (Exception ex) { SetDirectTempStatus(L.T("振动测试失败：", "Rumble test failed: ") + ex.Message, 3800); }
         finally
         {
             audioTestBusy = false;
@@ -1647,13 +1724,13 @@ internal sealed class QuickFlyout : UserControl
     {
         if (App.Testing || audioTestBusy) return;
         audioTestBusy = true;
-        SetDirectTempStatus("正在试听扬声器…", 2800);
+        SetDirectTempStatus(L.T("正在试听扬声器…", "Playing speaker chime…"), 2800);
         try
         {
             string msg = await Task.Run(AudioGuard.PlaySpeakerChime);
             SetDirectTempStatus(msg, 2800);
         }
-        catch (Exception ex) { SetDirectTempStatus("试听失败：" + ex.Message, 3500); }
+        catch (Exception ex) { SetDirectTempStatus(L.T("试听失败：", "Chime failed: ") + ex.Message, 3500); }
         finally { audioTestBusy = false; }
     }
 
@@ -1732,38 +1809,38 @@ internal sealed class QuickFlyout : UserControl
         if (lastAudio.InspectFailed)
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
-            ch4Text.Text = "无法读取声音设置";
-            SetDirectActionMode(iconOnly: false, "重试", "重新检测", accent: false);
+            ch4Text.Text = L.T("无法读取声音设置", "Cannot read audio settings");
+            SetDirectActionMode(iconOnly: false, L.T("重试", "Retry"), L.T("重新检测", "Re-check"), accent: false);
         }
         else if (lastAudio.RenderState == EndpointState.Ambiguous)
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
-            ch4Text.Text = "检测到多个手柄扬声器";
-            SetDirectActionMode(iconOnly: false, "请只连一只", "请只连一只", accent: false);
+            ch4Text.Text = L.T("检测到多个手柄扬声器", "Multiple controller speakers");
+            SetDirectActionMode(iconOnly: false, L.T("请只连一只", "Connect 1"), L.T("请只连一只", "Connect only one"), accent: false);
         }
         else if (lastAudio.RenderState != EndpointState.Unique)
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.MutedGray);
-            ch4Text.Text = "未找到手柄扬声器";
-            SetDirectActionMode(iconOnly: false, "声音设置", "声音设置", accent: false);
+            ch4Text.Text = L.T("未找到手柄扬声器", "Controller speaker not found");
+            SetDirectActionMode(iconOnly: false, L.T("声音设置", "Sound"), L.T("声音设置", "Sound settings"), accent: false);
         }
         else if (!lastAudio.Quadraphonic)
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
-            ch4Text.Text = lastAudio.Channels == 2 ? "当前为双声道" : $"当前 {lastAudio.Channels} 声道（需设四声道）";
-            SetDirectActionMode(iconOnly: false, "设四声道 ↗", "设四声道", accent: true);
+            ch4Text.Text = lastAudio.Channels == 2 ? L.T("当前为双声道", "Stereo (2ch)") : L.F("当前 {0} 声道（需设四声道）", "{0}ch (Set Quad 4ch)", lastAudio.Channels);
+            SetDirectActionMode(iconOnly: false, L.T("设四声道 ↗", "Set 4ch ↗"), L.T("设四声道", "Configure Quadraphonic"), accent: true);
         }
         else if (lastAudio.RenderMuted || (lastAudio.VolumeValid && lastAudio.VolumePercent == 0))
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
-            ch4Text.Text = lastAudio.RenderMuted ? "手柄扬声器已静音" : "手柄音量为 0%";
-            SetDirectActionMode(iconOnly: true, "\uE877", "振动测试", accent: false);
+            ch4Text.Text = lastAudio.RenderMuted ? L.T("手柄扬声器已静音", "Controller speaker muted") : L.T("手柄音量为 0%", "Controller volume is 0%");
+            SetDirectActionMode(iconOnly: true, "\uE877", L.T("振动测试", "Rumble test"), accent: false);
         }
         else
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.XInput);
-            ch4Text.Text = lastAudio.ChannelMask == 0u ? "检测到 4 声道" : "四声道已就绪";
-            SetDirectActionMode(iconOnly: true, "\uE877", "振动测试", accent: false);
+            ch4Text.Text = lastAudio.ChannelMask == 0u ? L.T("检测到 4 声道", "4ch detected") : L.T("四声道已就绪", "Quad haptics ready");
+            SetDirectActionMode(iconOnly: true, "\uE877", L.T("振动测试", "Rumble test"), accent: false);
         }
     }
 
@@ -1776,11 +1853,11 @@ internal sealed class QuickFlyout : UserControl
         bool muted = unique ? lastAudio.MicMuted : Edited.MuteMic;
 
         string glyph = unique && muted ? "\uF781" : "\uE720";
-        string tip = isBt && !unique ? "蓝牙不支持手柄麦"
-            : ambiguous ? "多个麦克风"
-            : !unique ? "未检测到麦克风"
-            : muted ? "取消静音"
-            : "静音麦克风";
+        string tip = isBt && !unique ? L.T("蓝牙不支持手柄麦", "Mic unavailable over Bluetooth")
+            : ambiguous ? L.T("多个麦克风", "Multiple mics detected")
+            : !unique ? L.T("未检测到麦克风", "Controller mic not found")
+            : muted ? L.T("取消静音", "Unmute mic")
+            : L.T("静音麦克风", "Mute mic");
 
         foreach (var (btn, icon) in new[] { (virtualMicBtn, virtualMicIcon), (directMicBtn, directMicIcon), (kbdMicBtn, kbdMicIcon) })
         {
@@ -1876,13 +1953,13 @@ internal sealed class QuickFlyout : UserControl
         if (mode != OutputMode.Direct) lastVirtualMode = mode;
 
         profileNameText.Text = p.Title;
-        profileAutoTag.Text = app.Config.Auto ? "自动" : "手动";
+        profileAutoTag.Text = app.Config.Auto ? L.T("自动", "Auto") : L.T("手动", "Manual");
 
         RumbleSlider.Value = p.Rumble;
         rumbleVal.Text = p.Rumble + "%";
 
         virtualSpeakerSlider.Value = p.Speaker;
-        virtualSpeakerVal.Text = p.Speaker < 0 ? "跟随" : p.Speaker + "%";
+        virtualSpeakerVal.Text = p.Speaker < 0 ? L.T("跟随", "Auto") : p.Speaker + "%";
 
         if (p.Speaker >= 0)
         {
@@ -1896,41 +1973,43 @@ internal sealed class QuickFlyout : UserControl
         }
         else
         {
-            directSpeakerVal.Text = "跟随";
+            directSpeakerVal.Text = L.T("跟随", "Auto");
         }
         UpdateDirectFollowStyle();
 
         string dialTag = p.TouchDial switch
         {
-            TouchDialMode.Full => " · 整块转盘",
-            TouchDialMode.Left => " · 左转盘",
-            TouchDialMode.Right => " · 右转盘",
+            TouchDialMode.Full => L.T(" · 整块转盘", " · Full Dial"),
+            TouchDialMode.Left => L.T(" · 左转盘", " · L-Dial"),
+            TouchDialMode.Right => L.T(" · 右转盘", " · R-Dial"),
             _ => ""
         };
-        touchStatusText.Text = p.TouchMouse ? $"触控板鼠标 · 开（{p.TouchSensitivity}%{dialTag}）" : "触控板鼠标 · 关";
+        touchStatusText.Text = p.TouchMouse
+            ? L.F("触控板鼠标 · 开（{0}%{1}）", "Touchpad · On ({0}%{1})", p.TouchSensitivity, dialTag)
+            : L.T("触控板鼠标 · 关", "Touchpad Mouse · Off");
 
         int modKeys = CountVirtualModifiedKeys(p);
-        mappingBtnText.Text = modKeys > 0 ? $"按键与摇杆 · {modKeys} 改" : "按键与摇杆配置";
+        mappingBtnText.Text = modKeys > 0 ? L.F("按键与摇杆 · {0} 改", "Mappings · {0}", modKeys) : L.T("按键与摇杆配置", "Buttons & Sticks");
 
         static string StickShort(StickKeyboardMode m) => m switch
         {
             StickKeyboardMode.Wasd => "WASD",
-            StickKeyboardMode.Arrows => "方向",
-            StickKeyboardMode.MouseMove => "鼠标",
-            StickKeyboardMode.MouseScroll => "滚轮",
-            StickKeyboardMode.WheelDial => "iPod转盘",
-            _ => "关"
+            StickKeyboardMode.Arrows => L.T("方向", "Arrows"),
+            StickKeyboardMode.MouseMove => L.T("鼠标", "Mouse"),
+            StickKeyboardMode.MouseScroll => L.T("滚轮", "Scroll"),
+            StickKeyboardMode.WheelDial => L.T("iPod转盘", "iPod Dial"),
+            _ => L.T("关", "Off")
         };
         if (p.KeyboardLeftStick != StickKeyboardMode.Off || p.KeyboardRightStick != StickKeyboardMode.Off)
-            kbdTriggerInfo.Text = $"左: {StickShort(p.KeyboardLeftStick)} · 右: {StickShort(p.KeyboardRightStick)}";
+            kbdTriggerInfo.Text = L.F("左: {0} · 右: {1}", "L: {0} · R: {1}", StickShort(p.KeyboardLeftStick), StickShort(p.KeyboardRightStick));
         else
-            kbdTriggerInfo.Text = $"扳机死区 · {p.Trigger}%";
+            kbdTriggerInfo.Text = L.F("扳机死区 · {0}%", "Trigger Deadzone · {0}%", p.Trigger);
         int boundKeys = CountKeyboardBoundKeys(p);
-        kbdMapBtnText.Text = boundKeys > 0 ? $"键鼠映射 · {boundKeys} 键" : "键鼠映射配置";
+        kbdMapBtnText.Text = boundKeys > 0 ? L.F("键鼠映射 · {0} 键", "Bindings · {0}", boundKeys) : L.T("键鼠映射配置", "Key & Mouse Map");
         kbdPresetBtn.Style = (Style)Application.Current.Resources[!p.HasAnyKeyboardControl ? "AccentButtonStyle" : "SubtleButtonStyle"];
 
         pauseIcon.Glyph = app.Paused ? "\uE768" : "\uE769";
-        ToolTipService.SetToolTip(pauseButton, app.Paused ? "继续" : "暂停");
+        ToolTipService.SetToolTip(pauseButton, app.Paused ? L.T("继续", "Resume") : L.T("暂停", "Pause"));
 
         bool isVirtual = mode is not (OutputMode.Direct or OutputMode.Keyboard);
         virtualSection.Visibility = isVirtual ? Visibility.Visible : Visibility.Collapsed;
@@ -1959,7 +2038,7 @@ internal sealed class QuickFlyout : UserControl
         bool isDirectOrb = !paused && connected && orbMode == OutputMode.Direct;
         string model = string.IsNullOrEmpty(s.Model) ? (connected ? "DualSense" : "") : s.Model;
 
-        OutputReady = !paused && connected && !s.Released && s.Raw != null && s.Mode != OutputMode.Direct && s.Note != "键盘 · 等待前台";
+        OutputReady = !paused && connected && !s.Released && s.Raw != null && s.Mode != OutputMode.Direct && !s.WaitingForeground;
 
         int bat = !paused && connected ? s.EffectiveBattery : -1;
         bool chg = !paused && connected && s.EffectiveCharging;
@@ -1998,25 +2077,25 @@ internal sealed class QuickFlyout : UserControl
         // ---- Unified Frameless USB Hz + 1000Hz Overclock Telemetry (dirty-gated to avoid 40ms UI churn) ----
         bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
         bool isEdge = ProtocolTheme.IsEdge(model);
-        string linkLabel = isBt ? "蓝牙" : "USB";
+        string linkLabel = isBt ? L.T("蓝牙", "BT") : "USB";
         string rateText;
         if (ocToggleBusy)
-            rateText = "USB · 切换中…";
+            rateText = L.T("USB · 切换中…", "USB · Switching…");
         else if (paused)
-            rateText = "已暂停";
+            rateText = L.T("已暂停", "Paused");
         else if (!connected)
-            rateText = "扫描 USB / 蓝牙…";
+            rateText = L.T("扫描 USB / 蓝牙…", "Scanning USB / Bluetooth…");
         else if (s.Raw != null)
-            rateText = s.Rate > 0 ? $"{linkLabel} · {s.Rate} Hz" : $"{linkLabel} · 测量中";
+            rateText = s.Rate > 0 ? $"{linkLabel} · {s.Rate} Hz" : L.F("{0} · 测量中", "{0} · Measuring", linkLabel);
         else if (s.Released)
         {
             if (s.PassiveFresh && s.Rate > 0) rateText = $"{linkLabel} · {s.Rate} Hz";
-            else if (s.PassiveMeasuring) rateText = $"{linkLabel} · 测量中";
-            else if (s.PassiveUnavailable) rateText = $"{linkLabel} · 速率不可用";
-            else rateText = $"{linkLabel} · 等待输入";
+            else if (s.PassiveMeasuring) rateText = L.F("{0} · 测量中", "{0} · Measuring", linkLabel);
+            else if (s.PassiveUnavailable) rateText = L.F("{0} · 速率不可用", "{0} · Rate N/A", linkLabel);
+            else rateText = L.F("{0} · 等待输入", "{0} · Idle", linkLabel);
         }
         else
-            rateText = $"{linkLabel} · 连接中";
+            rateText = L.F("{0} · 连接中", "{0} · Connecting", linkLabel);
 
         bool canInlineOc = !paused && connected && !isBt && !isEdge;
         bool ocOn = canInlineOc && (lastOc?.FilterEnabled == true || s.Rate >= 700);
@@ -2055,7 +2134,7 @@ internal sealed class QuickFlyout : UserControl
                     hwText.FontWeight = FontWeights.Normal;
                 }
 
-                ToolTipService.SetToolTip(hwRateBtn, ocOn ? "恢复 250Hz" : "开启 1000Hz");
+                ToolTipService.SetToolTip(hwRateBtn, ocOn ? L.T("恢复 250Hz", "Restore 250Hz") : L.T("开启 1000Hz", "Enable 1000Hz"));
                 ToolTipService.SetToolTip(hwContainer, null);
             }
             else
@@ -2082,12 +2161,12 @@ internal sealed class QuickFlyout : UserControl
             hwRateBtn.HorizontalAlignment = showHidHide ? HorizontalAlignment.Left : HorizontalAlignment.Center;
             if (showHidHide)
             {
-                shieldText.Text = s.Managed ? "已隐藏实体手柄" : app.Manage ? "正在隐藏…" : "未隐藏";
+                shieldText.Text = s.Managed ? L.T("已隐藏实体手柄", "Physical hidden") : app.Manage ? L.T("正在隐藏…", "Hiding…") : L.T("未隐藏", "Visible");
                 shieldPill.Style = (Style)Application.Current.Resources[s.Managed ? "AccentButtonStyle" : "SubtleButtonStyle"];
             }
 
-            readoutIn.Text = !connected ? "等待手柄" : model;
-            readoutOut.Text = paused ? "已暂停" : ProtocolTheme.OutputFullName(orbMode);
+            readoutIn.Text = !connected ? L.T("等待手柄", "No controller") : model;
+            readoutOut.Text = paused ? L.T("已暂停", "Paused") : ProtocolTheme.OutputFullName(orbMode);
             readoutOut.Foreground = new SolidColorBrush(ProtocolTheme.OutputTextColor(orbMode, model, paused, waiting, dark));
         }
 
@@ -2104,7 +2183,7 @@ internal sealed class QuickFlyout : UserControl
         bool needDs5Admin = committed is OutputMode.DS5 or OutputMode.DSE && !VirtualSense.Elevated;
         bool problem = warning != "" || needDs5Admin;
         string message = warning != "" ? warning
-            : needDs5Admin ? $"{ProtocolTheme.OutputFullName(committed)} 需要管理员权限与 HIDMaestro 驱动。"
+            : needDs5Admin ? L.F("{0} 需要管理员权限与 HIDMaestro 驱动。", "{0} requires Administrator privileges and the HIDMaestro driver.", ProtocolTheme.OutputFullName(committed))
             : "";
 
         var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, problem, btNoUsbAudio, canRumble);
@@ -2113,15 +2192,15 @@ internal sealed class QuickFlyout : UserControl
             lastStatusKey = statusKey;
             if (app.PreviewingProfile)
             {
-                previewStatusText.Text = $"正在试玩「{Edited.Title}」";
-                inlinePreviewBtn.Content = "停止";
+                previewStatusText.Text = L.F("正在试玩「{0}」", "Previewing “{0}”", Edited.Title);
+                inlinePreviewBtn.Content = L.T("停止", "Stop");
                 inlinePreviewBtn.Visibility = Visibility.Visible;
                 previewStatusLine.Visibility = Visibility.Visible;
             }
             else if (editingOther)
             {
-                previewStatusText.Text = $"编辑中 · 当前生效：{app.active!.Title}";
-                inlinePreviewBtn.Content = "试玩";
+                previewStatusText.Text = L.F("编辑中 · 当前生效：{0}", "Editing · Active: {0}", app.active!.Title);
+                inlinePreviewBtn.Content = L.T("试玩", "Preview");
                 inlinePreviewBtn.Visibility = Visibility.Visible;
                 previewStatusLine.Visibility = Visibility.Visible;
             }
@@ -2140,14 +2219,20 @@ internal sealed class QuickFlyout : UserControl
                 var warnBrush = new SolidColorBrush(dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
                 noticeBadgeIcon.Foreground = warnBrush;
                 noticeBadgeLabel.Foreground = warnBrush;
-                noticeBadgeLabel.Text = needDs5Admin ? "需管理员权限"
-                    : message.Contains("HidHide", StringComparison.OrdinalIgnoreCase) || message.Contains("驱动") ? "驱动提示"
-                    : message.Contains("保存") ? "保存失败"
-                    : "状态提示";
+                bool isDriverMsg = message.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("ViGEm", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("驱动")
+                    || message.Contains("driver", StringComparison.OrdinalIgnoreCase);
+                bool isSaveMsg = message.Contains("保存") || message.Contains("save", StringComparison.OrdinalIgnoreCase);
+                noticeBadgeLabel.Text = needDs5Admin ? L.T("需管理员权限", "Admin required")
+                    : isDriverMsg ? L.T("驱动提示", "Driver notice")
+                    : isSaveMsg ? L.T("保存失败", "Save failed")
+                    : L.T("状态提示", "Notice");
                 noticeFlyoutBody.Text = message;
-                if (needDs5Admin || message.Contains("HidHide", StringComparison.OrdinalIgnoreCase) || message.Contains("驱动") || message.Contains("ViGEm", StringComparison.OrdinalIgnoreCase))
+                if (needDs5Admin || isDriverMsg)
                 {
-                    noticeActionBtn.Content = "打开驱动设置";
+                    noticeActionBtn.Content = L.T("打开驱动设置", "Open Drivers");
                     noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false); };
                     noticeActionBtn.Visibility = Visibility.Visible;
                 }

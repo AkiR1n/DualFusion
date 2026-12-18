@@ -145,7 +145,8 @@ public partial class App
     internal UpdateOptions Updates {get;private set;}=new();
     internal bool Automatic=>Updates.Automatic;
     internal bool Updating {get;private set;}
-    internal string UpdateStatus {get;private set;}="尚未检查";
+    internal string UpdateStatus {get;private set;}="";
+    internal string DisplayUpdateStatus=>string.IsNullOrEmpty(UpdateStatus)?L.T("尚未检查","Not checked yet"):UpdateStatus;
     internal Release? Available {get;private set;}
     CancellationTokenSource? updateJob;
     UpdateRound? round;
@@ -177,8 +178,8 @@ public partial class App
         checkDue=NextCheck(Environment.TickCount64,value,false);
         if(channel){
             Available=null;round=null;
-            UpdateStatus="渠道已切换，点「检查更新」获取版本";
-        }else if(Available!=null)UpdateStatus="发现 "+Available.Version;
+            UpdateStatus=L.T("渠道已切换，点「检查更新」获取版本","Channel changed — click Check to refresh");
+        }else if(Available!=null)UpdateStatus=L.F("发现 {0}","Found {0}",Available.Version);
         updateJob?.Cancel();
     }
     internal static bool SafeToRestart(bool visible,bool busy,bool hasApp,bool connected,bool paused,bool direct)=>
@@ -202,20 +203,20 @@ public partial class App
         string? path=null;
         try{
             if(!install){
-                UpdateStatus="正在检查…";companion.RefreshUpdate();
+                UpdateStatus=L.T("正在检查…","Checking…");companion.RefreshUpdate();
                 Available=null;
                 round=new(Release.Client);
                 var latest=await Release.Check(round,Updates.Preview,job.Token);
                 job.Token.ThrowIfCancellationRequested();
                 Available=latest;
-                if(Available==null){UpdateStatus="已是最新版本";return;}
+                if(Available==null){UpdateStatus=L.T("已是最新版本","Up to date");return;}
                 pendingAuto=background && Automatic;
-                UpdateStatus="发现 "+Available.Version+(pendingAuto?"，等待空闲":"");
-                if(background)shell?.Notify(UpdateStatus+"。打开「关于」查看。");
+                UpdateStatus=L.F("发现 {0}{1}","Found {0}{1}",Available.Version,pendingAuto?L.T("，等待空闲"," (waiting until idle)"):"");
+                if(background)shell?.Notify(UpdateStatus+L.T("。打开「关于」查看。",". Open About to install."));
                 return;
             }
-            if(Available is not Release release || !Installed){UpdateStatus="请从发布页下载安装包";return;}
-            UpdateStatus="正在下载并校验…";companion.RefreshUpdate();
+            if(Available is not Release release || !Installed){UpdateStatus=L.T("请从发布页下载安装包","Download the installer from Releases");return;}
+            UpdateStatus=L.T("正在下载并校验…","Downloading & verifying…");companion.RefreshUpdate();
             var download=round??throw new InvalidOperationException();
             path=await release.Download(download,job.Token);
             using var guard=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
@@ -225,23 +226,23 @@ public partial class App
             if(quitting)return;
             if(background && (!Automatic || !Idle())){
                 Available=null;
-                UpdateStatus="已恢复使用，暂停安装。下次检查时再试。";return;
+                UpdateStatus=L.T("已恢复使用，暂停安装。下次检查时再试。","Controller active; auto-install deferred.");return;
             }
-            if(!background && Busy){Available=null;UpdateStatus="请先关闭对话框，再重新检查";return;}
+            if(!background && Busy){Available=null;UpdateStatus=L.T("请先关闭对话框，再重新检查","Close open dialogs and check again");return;}
             Available=null;autoHandoff=background;
-            UpdateStatus="正在安装…";companion.RefreshUpdate();
+            UpdateStatus=L.T("正在安装…","Installing…");companion.RefreshUpdate();
             using var setup=Process.Start(new ProcessStartInfo(path,"/S"){UseShellExecute=false,WorkingDirectory=Release.Cache})!;
             guard.Dispose();
             await setup.WaitForExitAsync();
-            UpdateStatus="本次安装未完成，请查看安装日志";
+            UpdateStatus=L.T("本次安装未完成，请查看安装日志","Install did not finish; check setup.log");
         }catch(Exception e){
             Available=null;round=null;
             checkDue=long.MaxValue;
             UpdateStatus=e switch{
-                InvalidDataException=>"更新包校验失败，未安装",
-                OperationCanceledException=>"更新请求已超时或取消，已停止。请手动重新检查。",
-                InvalidOperationException when e.Message=="request limit"=>"已达到 3 次请求上限，已停止。",
-                _=>"更新失败，请稍后重试或查看发布页"};
+                InvalidDataException=>L.T("更新包校验失败，未安装","Checksum verification failed"),
+                OperationCanceledException=>L.T("更新请求已超时或取消，已停止。请手动重新检查。","Update timed out or canceled. Try checking again."),
+                InvalidOperationException when e.Message=="request limit"=>L.T("已达到 3 次请求上限，已停止。","Request limit reached (3)."),
+                _=>L.T("更新失败，请稍后重试或查看发布页","Update failed; retry later or visit Releases")};
             if(!quitting)Log.Write("更新："+e.GetType().Name);
             if(!quitting && (background || e is OperationCanceledException))shell?.Notify(UpdateStatus);
         }finally{
@@ -263,30 +264,30 @@ public sealed partial class Dashboard
         CheckUpdate.IsEnabled=!app.Updating;
         InstallUpdate.Visibility=app.Available!=null?Visibility.Visible:Visibility.Collapsed;
         InstallUpdate.IsEnabled=!app.Updating;
-        updateText.Text=app.UpdateStatus;
+        updateText.Text=app.DisplayUpdateStatus;
     }
     void UpdateSettingsRows(){
-        SettingsSection(Page,"软件更新");
+        SettingsSection(Page,L.T("软件更新","Updates"));
 
-        CheckUpdate=new Button{Content="检查更新",Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12};
-        InstallUpdate=new Button{Content="更新并重启",Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12,Style=(Style)Application.Current.Resources["AccentButtonStyle"]};
+        CheckUpdate=new Button{Content=L.T("检查更新","Check"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12};
+        InstallUpdate=new Button{Content=L.T("更新并重启","Install & Restart"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12,Style=(Style)Application.Current.Resources["AccentButtonStyle"]};
         CheckUpdate.Click+=async (_,_)=>await app.RunUpdate(false);
         InstallUpdate.Click+=async (_,_)=>{
-            if(App.Testing || await app.ConfirmAsync(XamlRoot,RequestedTheme,"更新并重启","安装时会短暂断开手柄并重启到托盘，确定现在更新？"))
+            if(App.Testing || await app.ConfirmAsync(XamlRoot,RequestedTheme,L.T("更新并重启","Install & Restart"),L.T("安装时会短暂断开手柄并重启到托盘，确定现在更新？","Controller will briefly disconnect while updating and restarting to tray. Continue?")))
                 await app.RunUpdate(true);
         };
-        var row1Grid=MakeInlineRow("\uE895","检查更新",app.UpdateStatus,
-            new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={CheckUpdate,InstallUpdate,ProjectLink("发布",Release.Latest)}});
+        var row1Grid=MakeInlineRow("\uE895",L.T("检查更新","Check for updates"),app.DisplayUpdateStatus,
+            new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={CheckUpdate,InstallUpdate,ProjectLink(L.T("发布","Releases"),Release.Latest)}});
         updateText=(TextBlock)((StackPanel)row1Grid.Children[1]).Children[1];
 
-        var startupToggle=CreateBoundToggle("启动时自动检查",app.Updates.Startup,v=>app.SetUpdates(app.Updates with{Startup=v}));
-        var row2=MakeInlineRow("\uE777","启动时自动检查",null,startupToggle);
+        var startupToggle=CreateBoundToggle(L.T("启动时自动检查","Check on startup"),app.Updates.Startup,v=>app.SetUpdates(app.Updates with{Startup=v}));
+        var row2=MakeInlineRow("\uE777",L.T("启动时自动检查","Check on startup"),null,startupToggle);
 
-        AutoUpdate=CreateBoundToggle("空闲时自动安装",app.Automatic,v=>app.SetUpdates(app.Updates with{Automatic=v}));
-        var row3=MakeInlineRow("\uE896","空闲时自动安装","收起面板且直连或暂停时",AutoUpdate);
+        AutoUpdate=CreateBoundToggle(L.T("空闲时自动安装","Auto-install when idle"),app.Automatic,v=>app.SetUpdates(app.Updates with{Automatic=v}));
+        var row3=MakeInlineRow("\uE896",L.T("空闲时自动安装","Auto-install when idle"),L.T("收起面板且直连或暂停时","When hidden & Direct or paused"),AutoUpdate);
 
-        var channel=UpdateChannel=new PageComboBox{ItemsSource=new[]{"正式版","预览版"},SelectedIndex=app.Updates.Preview?1:0,Width=124};
-        var row4=MakeInlineRow("\uE74C","更新渠道",null,channel);
+        var channel=UpdateChannel=new PageComboBox{ItemsSource=new[]{L.T("正式版","Stable"),L.T("预览版","Preview")},SelectedIndex=app.Updates.Preview?1:0,Width=124};
+        var row4=MakeInlineRow("\uE74C",L.T("更新渠道","Update channel"),null,channel);
         bool restoring=false;
         channel.SelectionChanged+=(_,_)=>{
             if(restoring || channel.SelectedIndex<0 || Tab!=6)return;
@@ -295,7 +296,7 @@ public sealed partial class Dashboard
             try{app.SetUpdates(app.Updates with{Preview=preview});RefreshUpdate();}
             catch{
                 restoring=true;channel.SelectedIndex=app.Updates.Preview?1:0;restoring=false;
-                if(updateText!=null)updateText.Text="无法保存，请使用已安装的版本。";
+                if(updateText!=null)updateText.Text=L.T("无法保存，请使用已安装的版本。","Cannot save; requires installed version.");
             }
         };
         Page.Children.Add(SettingsGroupCard(row1Grid,row2,row3,row4));

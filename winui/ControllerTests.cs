@@ -18,7 +18,7 @@ public partial class App
         catch(Exception e){Log.Write("扳机设置："+e.Message);}
     }
     internal void SetTriggers(TriggerPair pair){
-        if(!pair.Valid)throw new InvalidDataException("扳机设置无效");
+        if(!pair.Valid)throw new InvalidDataException(L.T("扳机设置无效","Invalid trigger settings"));
         if(!Testing){
             Directory.CreateDirectory(Settings.Folder);
             File.WriteAllText(TriggerFile+".tmp",JsonSerializer.Serialize(pair));
@@ -57,16 +57,16 @@ public sealed partial class Dashboard
         controls.ColumnDefinitions.Add(new());controls.ColumnDefinitions.Add(new());
         controls.RowDefinitions.Add(new(){Height=GridLength.Auto});controls.RowDefinitions.Add(new(){Height=GridLength.Auto});
         var message=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.78,FontSize=12,
-            Text="每次震动 0.35 秒，强度取自当前方案；测试音从 USB 手柄播放。"};
-        var tests=new[]{("左侧震动",0x7500),("右侧震动",0x0075),("双侧震动",0x6565)};
+            Text=L.T("每次震动 0.35 秒，强度取自当前方案；测试音从 USB 手柄播放。","0.35s rumble pulse at profile strength; speaker chime requires USB.")};
+        var tests=new[]{(L.T("左侧震动","Left Rumble"),0x7500),(L.T("右侧震动","Right Rumble"),0x0075),(L.T("双侧震动","Both Motors"),0x6565)};
         for(int i=0;i<tests.Length;i++){
             var (name,mask)=tests[i];
             var test=new Button{Content=name,Height=30,HorizontalAlignment=HorizontalAlignment.Stretch};
             test.Click+=(_,_)=>{
                 if(app.engine is not {Current:{Virtual:true,Raw:not null}} engine || app.Paused || !engine.Desired.Virtual){
-                    message.Text="请连接手柄并启用虚拟输出（或点主面板「试玩」）后再测试震动。";return;
+                    message.Text=L.T("请连接手柄并启用虚拟输出（或点主面板「试玩」）后再测试震动。","Connect controller in a virtual mode (or click Preview) to test rumble.");return;
                 }
-                if(engine.Desired.Rumble==0){message.Text="当前生效方案的震动强度为零。";return;}
+                if(engine.Desired.Rumble==0){message.Text=L.T("当前生效方案的震动强度为零。","Rumble strength is set to 0% on the active profile.");return;}
                 engine.TestRumble(mask);
                 app.quickView.Orb.TriggerRumbleShake(320);
                 message.Text=name+" · "+engine.Desired.Rumble+"%";
@@ -74,12 +74,12 @@ public sealed partial class Dashboard
             Grid.SetRow(test,i/2);Grid.SetColumn(test,i%2);
             controls.Children.Add(test);
         }
-        var tone=new Button{Content="试听双音",Height=30,HorizontalAlignment=HorizontalAlignment.Stretch};
+        var tone=new Button{Content=L.T("试听双音","Speaker Chime"),Height=30,HorizontalAlignment=HorizontalAlignment.Stretch};
         tone.Click+=async (_,_)=>{
             if(testingSound || App.Testing)return;
-            testingSound=true;tone.IsEnabled=false;message.Text="正在播放…";
+            testingSound=true;tone.IsEnabled=false;message.Text=L.T("正在播放…","Playing…");
             try{message.Text=await Task.Run(AudioGuard.PlaySpeakerChime);}
-            catch(Exception ex){message.Text="试听失败 · "+ex.Message;}
+            catch(Exception ex){message.Text=L.T("试听失败 · ","Chime failed · ")+ex.Message;}
             finally{testingSound=false;tone.IsEnabled=true;}
         };
         Grid.SetRow(tone,1);Grid.SetColumn(tone,1);
@@ -90,34 +90,36 @@ public sealed partial class Dashboard
 
     // Instant 220ms debounced adaptive triggers (no manual Apply button required!).
     void AdaptiveControls(Panel container,Profile profile){
-        Header(container,"自适应扳机");
-        var scope=TriggerScope=new PageComboBox{ItemsSource=new[]{"当前方案","全局覆盖"},
+        Header(container,L.T("自适应扳机","Adaptive Triggers"));
+        var scope=TriggerScope=new PageComboBox{ItemsSource=new[]{L.T("当前方案","Current Profile"),L.T("全局覆盖","Global Override")},
             SelectedIndex=app.Triggers.Enabled?1:0,HorizontalAlignment=HorizontalAlignment.Stretch};
-        Row(container,"设置范围",130,scope);
+        Row(container,L.T("设置范围","Scope"),130,scope);
         var host=new StackPanel{Spacing=8};
         container.Children.Add(host);
         void Show(){
             host.Children.Clear();
             bool global=scope.SelectedIndex==1;
             var pair=global?app.Triggers:profile.TriggerEffects??TriggerPair.Default;
-            if(!global && app.Triggers.Enabled)Hint(host,"全局覆盖已开启，关闭后此方案的扳机设置才会生效。");
+            if(!global && app.Triggers.Enabled)Hint(host,L.T("全局覆盖已开启，关闭后此方案的扳机设置才会生效。","Global Override is on; turn it off to use per-profile trigger settings."));
             GlobalOverride=null;
             if(global){
                 GlobalOverride=new ToggleSwitch{IsOn=pair.Enabled,OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
-                Describe(GlobalOverride,"覆盖所有方案");
-                Row(host,"覆盖所有方案",180,GlobalOverride);
+                Describe(GlobalOverride,L.T("覆盖所有方案","Override all profiles"));
+                Row(host,L.T("覆盖所有方案","Override all profiles"),180,GlobalOverride);
             }
             Effects(host,profile,global,pair,GlobalOverride);
         }
         scope.SelectionChanged+=(_,_)=>Show();
         Show();
-        Hint(container,profile.Virtual?"调整后点击右下角「保存」写入当前方案（全局覆盖开关单独保存）。起点每档 10%，阻力分 8 级。":"切到虚拟手柄后，自适应扳机设置才会生效。");
+        Hint(container,profile.Virtual
+            ?L.T("调整后点击右下角「保存」写入当前方案（全局覆盖开关单独保存）。起点每档 10%，阻力分 8 级。","Click Save to write profile triggers (Global Override saves immediately). Start steps by 10%; 8 resistance levels.")
+            :L.T("切到虚拟手柄后，自适应扳机设置才会生效。","Switch to a virtual controller mode for adaptive trigger effects to apply."));
     }
 
     void Effects(StackPanel host,Profile profile,bool global,TriggerPair initial,ToggleSwitch? enabled){
         var options=new StackPanel{Spacing=8};
         host.Children.Add(options);
-        const string syncLabel="两侧同步自适应扳机";
+        string syncLabel=L.T("两侧同步自适应扳机","Sync L2 & R2 triggers");
         var sync=AdaptiveSwitch=new ToggleSwitch{IsOn=initial.Synchronized || (!global && !initial.Enabled),OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
         Describe(sync,syncLabel);
         Row(options,syncLabel,180,sync);
@@ -125,7 +127,7 @@ public sealed partial class Dashboard
         sides.ColumnDefinitions.Add(new());sides.ColumnDefinitions.Add(new());
         var sideHost=new ContentControl{Content=sides,HorizontalContentAlignment=HorizontalAlignment.Stretch};
         options.Children.Add(sideHost);
-        var state=new TextBlock{FontSize=12,Opacity=.76,Text=initial.Enabled?"即时同步已就绪":"已关闭"};
+        var state=new TextBlock{FontSize=12,Opacity=.76,Text=initial.Enabled?L.T("即时同步已就绪","Ready"):L.T("已关闭","Off")};
         options.Children.Add(state);
 
         bool legacy=!global && !initial.Enabled && profile.Resistance>0;
@@ -140,18 +142,18 @@ public sealed partial class Dashboard
             try{
                 if(global){
                     app.SetTriggers(pair);
-                    state.Text=pair.Enabled?"全局覆盖已保存":"已关闭";
+                    state.Text=pair.Enabled?L.T("全局覆盖已保存","Global override saved"):L.T("已关闭","Off");
                 }else{
                     profile.Resistance=0;
                     profile.TriggerEffects=pair;
                     MarkDraftDirty();
-                    state.Text=pair.Enabled?(app.Triggers.Enabled?"待保存（当前被全局覆盖）":"已修改，点击「保存」生效"):"已关闭（待保存）";
+                    state.Text=pair.Enabled?(app.Triggers.Enabled?L.T("待保存（当前被全局覆盖）","Unsaved (global override active)"):L.T("已修改，点击「保存」生效","Modified — click Save")):L.T("已关闭（待保存）","Off (unsaved)");
                 }
                 initial=pair;
                 AxisView?.Refresh();
             }catch(Exception e){
                 if(enabled!=null){restoring=true;enabled.IsOn=initial.Enabled;restoring=false;}
-                state.Text="保存失败";Log.Write(e.Message);
+                state.Text=L.T("保存失败","Save failed");Log.Write(e.Message);
             }
         }
 
@@ -160,7 +162,7 @@ public sealed partial class Dashboard
                 Commit(true);
                 return;
             }
-            state.Text="正在保存全局覆盖…";
+            state.Text=L.T("正在保存全局覆盖…","Saving global override…");
             pendingTriggerCommit=()=>Commit(enabled?.IsOn??true);
             triggerDebounce?.Stop();
             triggerDebounce=DispatcherQueue.CreateTimer();
@@ -184,24 +186,24 @@ public sealed partial class Dashboard
             var panel=new StackPanel{Spacing=4};
             Grid.SetColumn(panel,i);sides.Children.Add(panel);
             Header(panel,label);
-            var choice=EffectMode[i]=new PageComboBox{ItemsSource=new[]{"关闭","固定阻力","渐进阻力","脉冲振动"},
+            var choice=EffectMode[i]=new PageComboBox{ItemsSource=new[]{L.T("关闭","Off"),L.T("固定阻力","Constant"),L.T("渐进阻力","Progressive"),L.T("脉冲振动","Pulse")},
                 SelectedIndex=(int)values[i].Style,HorizontalAlignment=HorizontalAlignment.Stretch};
-            Describe(choice,label+"效果");panel.Children.Add(choice);
+            Describe(choice,label+L.T("效果"," effect"));panel.Children.Add(choice);
             var parameters=new StackPanel{Spacing=2};
             var parameterHost=new ContentControl{Content=parameters,HorizontalContentAlignment=HorizontalAlignment.Stretch};
             panel.Children.Add(parameterHost);
             Grid Range(string name,int min,int max,int step,int value,string unit,Action<int> change){
                 var slider=new PageSlider{Minimum=min,Maximum=max,StepFrequency=step,Value=value};
-                Describe(slider,label+name);
-                var row=Row(parameters,name,38,slider);
+                Describe(slider,label+" "+name);
+                var row=Row(parameters,name,L.IsEnglish?52:38,slider);
                 var number=new TextBlock{Text=value+unit,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
                 row.ColumnDefinitions.Add(new(){Width=new(44)});Grid.SetColumn(number,2);row.Children.Add(number);
                 slider.ValueChanged+=(_,e)=>{int n=(int)e.NewValue;number.Text=n+unit;change(n);ScheduleCommit();};
                 return row;
             }
-            Range("起点",0,90,10,values[i].Start,"%",n=>values[i]=values[i] with{Start=n});
-            Range("强度",1,100,1,values[i].Strength,"%",n=>values[i]=values[i] with{Strength=n});
-            var rate=Range("频率",1,40,1,values[i].Frequency," Hz",n=>values[i]=values[i] with{Frequency=n});
+            Range(L.T("起点","Start"),0,90,10,values[i].Start,"%",n=>values[i]=values[i] with{Start=n});
+            Range(L.T("强度","Force"),1,100,1,values[i].Strength,"%",n=>values[i]=values[i] with{Strength=n});
+            var rate=Range(L.T("频率","Freq"),1,40,1,values[i].Frequency," Hz",n=>values[i]=values[i] with{Frequency=n});
             void SyncSide(){
                 parameterHost.IsEnabled=choice.SelectedIndex>0;
                 rate.Visibility=choice.SelectedIndex==3?Visibility.Visible:Visibility.Collapsed;
@@ -213,11 +215,11 @@ public sealed partial class Dashboard
             };
             SyncSide();
         }
-        Side(0,"L2  左扳机");Side(1,"R2  右扳机");
+        Side(0,L.T("L2  左扳机","L2 Trigger"));Side(1,L.T("R2  右扳机","R2 Trigger"));
         void Layout(){
             var first=(StackPanel)sides.Children[0];
-            ((TextBlock)first.Children[0]).Text=sync.IsOn?"L2 + R2":"L2  左扳机";
-            Describe(EffectMode[0],sync.IsOn?"L2 和 R2 效果":"L2 左扳机效果");
+            ((TextBlock)first.Children[0]).Text=sync.IsOn?"L2 + R2":L.T("L2  左扳机","L2 Trigger");
+            Describe(EffectMode[0],sync.IsOn?L.T("L2 和 R2 效果","L2 & R2 effect"):L.T("L2 左扳机效果","L2 trigger effect"));
             Grid.SetColumnSpan(first,sync.IsOn?2:1);
             sides.Children[1].Visibility=sync.IsOn?Visibility.Collapsed:Visibility.Visible;
         }

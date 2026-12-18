@@ -7,9 +7,12 @@ namespace DualFusion;
 // One physical press produces one down/up pair, even with several sources per key.
 sealed class KeyboardOutput : IDisposable
 {
-    public static readonly Dictionary<int,string> Labels=Names();
-    static Dictionary<int,string> Names(){
-        var names=new Dictionary<int,string>{{0,"未绑定"},{1,"左键"},{2,"右键"},{4,"中键"},{32,"空格"},{13,"Enter"},{27,"Esc"},{9,"Tab"},{8,"退格"},
+    static readonly Dictionary<int,string> ZhLabels=Names(false);
+    static readonly Dictionary<int,string> EnLabels=Names(true);
+    public static Dictionary<int,string> Labels=>L.IsEnglish?EnLabels:ZhLabels;
+    public static string Label(int vk)=>Labels.TryGetValue(vk,out var s)?s:"";
+    static Dictionary<int,string> Names(bool en){
+        var names=new Dictionary<int,string>{{0,en?"Unbound":"未绑定"},{1,en?"LMB":"左键"},{2,en?"RMB":"右键"},{4,en?"MMB":"中键"},{32,en?"Space":"空格"},{13,"Enter"},{27,"Esc"},{9,"Tab"},{8,en?"Bksp":"退格"},
             {16,"Shift"},{17,"Ctrl"},{18,"Alt"},{37,"←"},{38,"↑"},{40,"↓"},{39,"→"},
             {36,"Home"},{35,"End"},{33,"PgUp"},{34,"PgDn"},{45,"Ins"},{46,"Del"}};
         for(int k='A';k<='Z';k++)names[k]=((char)k).ToString();
@@ -91,7 +94,7 @@ sealed class KeyboardOutput : IDisposable
     }
     public void Dispose(){
         for(int i=0;i<3;i++)if(Reset())return;
-        Log.Write("Windows 未接受键盘松开事件");
+        Log.Write(L.T("Windows 未接受键盘松开事件","Windows rejected keyboard key-up event"));
     }
 
     // Win64 INPUT contains an aligned union whose largest member is MOUSEINPUT.

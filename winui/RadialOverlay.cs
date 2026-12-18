@@ -175,7 +175,7 @@ internal sealed class RadialOverlay : IDisposable
     OverlayPosition position = OverlayPosition.Center;
     Color accentColor;
     string model = "";
-    string profileName = "全局默认";
+    string profileName = "";
     OutputMode currentMode = OutputMode.Direct;
     OutputMode previewMode = OutputMode.Direct;
     bool paused;
@@ -214,7 +214,7 @@ internal sealed class RadialOverlay : IDisposable
         this.level = level;
         this.accentColor = accent ?? ResolveDefaultAccent();
 
-        window = new Window { Title = "DualFusion · 快捷轮盘" };
+        window = new Window { Title = L.T("DualFusion · 快捷轮盘", "DualFusion · Radial Menu") };
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
 
         subclassProc = HandleWindowMessage;
@@ -274,8 +274,8 @@ internal sealed class RadialOverlay : IDisposable
             IsThumbToolTipEnabled = false,
             HorizontalAlignment = HorizontalAlignment.Center
         };
-        AutomationProperties.SetName(meterSlider, "音量 / 震动强度");
-        ToolTipService.SetToolTip(meterSlider, "拖动或滚轮调节震动 / 音量强度（左摇杆上下）");
+        AutomationProperties.SetName(meterSlider, L.T("音量 / 震动强度", "Volume / Rumble Intensity"));
+        ToolTipService.SetToolTip(meterSlider, L.T("拖动或滚轮调节震动 / 音量强度（左摇杆上下）", "Drag or scroll to adjust volume / rumble (Left Stick Up/Down)"));
         meterSlider.ValueChanged += OnMeterSliderValueChanged;
         meterSlider.PointerWheelChanged += (_, e) =>
         {
@@ -391,7 +391,7 @@ internal sealed class RadialOverlay : IDisposable
         };
         remapCaption = new TextBlock
         {
-            Text = "改键",
+            Text = L.T("改键", "Keys"),
             FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             Opacity = 0.88,
@@ -417,8 +417,8 @@ internal sealed class RadialOverlay : IDisposable
                 Children = { remapTag, remapCaption }
             }
         };
-        AutomationProperties.SetName(remapBtn, "按键映射配置 (R1)");
-        ToolTipService.SetToolTip(remapBtn, "按键映射配置 (R1)");
+        AutomationProperties.SetName(remapBtn, L.T("按键映射配置 (R1)", "Button Mappings (R1)"));
+        ToolTipService.SetToolTip(remapBtn, L.T("按键映射配置 (R1)", "Button Mappings (R1)"));
         remapBtn.Click += (_, _) =>
         {
             if (gamepadMode || currentMode == OutputMode.Direct) return;
@@ -435,13 +435,13 @@ internal sealed class RadialOverlay : IDisposable
             Children = { remapBtn }
         };
 
-        pauseAction = CreateFaceActionButton(PsSymbol.Triangle, "暂停", "暂停 / 恢复 (△)",
+        pauseAction = CreateFaceActionButton(PsSymbol.Triangle, L.T("暂停", "Pause"), L.T("暂停 / 恢复 (△)", "Pause / Resume (△)"),
             () => { if (!gamepadMode) PauseToggled?.Invoke(activeEpoch); });
-        hidHideAction = CreateFaceActionButton(PsSymbol.Square, "隐藏", "HidHide 隐藏实体手柄 (□)",
+        hidHideAction = CreateFaceActionButton(PsSymbol.Square, L.T("隐藏", "Hide"), L.T("HidHide 隐藏实体手柄 (□)", "Toggle HidHide cloaking (□)"),
             () => { if (!gamepadMode && !paused && !waiting && currentMode is not (OutputMode.Direct or OutputMode.Keyboard)) HidHideToggled?.Invoke(activeEpoch); });
-        exitAction = CreateFaceActionButton(PsSymbol.Circle, "退出", "关闭轮盘 (○)",
+        exitAction = CreateFaceActionButton(PsSymbol.Circle, L.T("退出", "Exit"), L.T("关闭轮盘 (○)", "Close Radial Menu (○)"),
             () => { if (!gamepadMode) Close(); });
-        saveGameAction = CreateFaceActionButton(PsSymbol.Cross, "方案", "为当前游戏保存当前方案 (×)",
+        saveGameAction = CreateFaceActionButton(PsSymbol.Cross, L.T("方案", "Save"), L.T("为当前游戏保存当前方案 (×)", "Save profile for current game (×)"),
             () => { if (!gamepadMode) SaveGameProfileRequested?.Invoke(activeEpoch, previewMode); });
 
         // Authentic PlayStation diamond geometry: 44x44 buttons inside 110x128 canvas (zero overlap, 7+ DIP breathing gap)
@@ -671,6 +671,29 @@ internal sealed class RadialOverlay : IDisposable
         RefreshVisuals();
     }
 
+    internal void ApplyLanguage()
+    {
+        if (disposed) return;
+        window.Title = L.T("DualFusion · 快捷轮盘", "DualFusion · Radial Menu");
+        AutomationProperties.SetName(meterSlider, L.T("音量 / 震动强度", "Volume / Rumble Intensity"));
+        ToolTipService.SetToolTip(meterSlider, L.T("拖动或滚轮调节震动 / 音量强度（左摇杆上下）", "Drag or scroll to adjust volume / rumble (Left Stick Up/Down)"));
+        remapCaption.Text = L.T("改键", "Keys");
+        AutomationProperties.SetName(remapBtn, L.T("按键映射配置 (R1)", "Button Mappings (R1)"));
+        ToolTipService.SetToolTip(remapBtn, L.T("按键映射配置 (R1)", "Button Mappings (R1)"));
+        AutomationProperties.SetName(pauseAction.Button, L.T("暂停 / 恢复 (△)", "Pause / Resume (△)"));
+        ToolTipService.SetToolTip(pauseAction.Button, L.T("暂停 / 恢复 (△)", "Pause / Resume (△)"));
+        hidHideAction.Caption.Text = L.T("隐藏", "Hide");
+        AutomationProperties.SetName(hidHideAction.Button, L.T("HidHide 隐藏实体手柄 (□)", "Toggle HidHide cloaking (□)"));
+        ToolTipService.SetToolTip(hidHideAction.Button, L.T("HidHide 隐藏实体手柄 (□)", "Toggle HidHide cloaking (□)"));
+        exitAction.Caption.Text = L.T("退出", "Exit");
+        AutomationProperties.SetName(exitAction.Button, L.T("关闭轮盘 (○)", "Close Radial Menu (○)"));
+        ToolTipService.SetToolTip(exitAction.Button, L.T("关闭轮盘 (○)", "Close Radial Menu (○)"));
+        saveGameAction.Caption.Text = L.T("方案", "Save");
+        AutomationProperties.SetName(saveGameAction.Button, L.T("为当前游戏保存当前方案 (×)", "Save profile for current game (×)"));
+        ToolTipService.SetToolTip(saveGameAction.Button, L.T("为当前游戏保存当前方案 (×)", "Save profile for current game (×)"));
+        RefreshVisuals();
+    }
+
     internal void SyncState(
         string? model,
         OutputMode currentMode,
@@ -681,7 +704,7 @@ internal sealed class RadialOverlay : IDisposable
         int intensity)
     {
         string nextModel = model ?? "";
-        string nextProfile = string.IsNullOrWhiteSpace(profileName) ? "全局默认" : profileName;
+        string nextProfile = string.IsNullOrWhiteSpace(profileName) ? "" : profileName;
         int nextIntensity = currentMode == OutputMode.Direct ? Math.Clamp(intensity, -1, 100) : Math.Clamp(intensity, 0, 100);
         OutputMode nextPreview = IsOpen ? previewMode : currentMode;
 
@@ -737,7 +760,7 @@ internal sealed class RadialOverlay : IDisposable
         this.model = model ?? "";
         this.currentMode = currentMode;
         this.previewMode = currentMode;
-        this.profileName = string.IsNullOrWhiteSpace(profileName) ? "全局默认" : profileName;
+        this.profileName = string.IsNullOrWhiteSpace(profileName) ? "" : profileName;
         this.paused = paused;
         this.waiting = waiting;
         this.managed = managed;
@@ -1212,10 +1235,10 @@ internal sealed class RadialOverlay : IDisposable
         coreModeName.Text = ProtocolTheme.OutputFullName(previewMode);
         coreModeName.Foreground = new SolidColorBrush(previewText);
         coreSubCaption.Text = gamepadMode && !stickArmed
-            ? "右摇杆回中选模式"
+            ? L.T("右摇杆回中选模式", "Center R-Stick first")
             : previewMode != currentMode
-                ? "松开右摇杆确认"
-                : profileName;
+                ? L.T("松开右摇杆确认", "Release R-Stick to apply")
+                : string.IsNullOrEmpty(profileName) ? L.T("全局默认", "Global Default") : L.ProfileName(profileName);
 
         // MD3E Expressive Fusion icon-only orbital nodes:
         // Active preview morphs from circle (27) to expressive squircle (17) with solid flat MD3E fill & deep AAA ink!
@@ -1280,13 +1303,13 @@ internal sealed class RadialOverlay : IDisposable
         meterSlider.Value = displayVal;
         syncingSlider = false;
 
-        meterReadout.Text = kbdMode ? "—" : intensity < 0 ? "保持" : intensity + "%";
+        meterReadout.Text = kbdMode ? "—" : intensity < 0 ? L.T("保持", "Keep") : intensity + "%";
     }
 
     void UpdateActionClusterVisuals()
     {
         // △ Pause / Resume
-        pauseAction.Caption.Text = paused ? "继续" : "暂停";
+        pauseAction.Caption.Text = paused ? L.T("继续", "Play") : L.T("暂停", "Pause");
         StyleFaceAction(pauseAction, active: paused, enabled: true,
             activeColor: ProtocolTheme.OutputColor(OutputMode.Keyboard, model, false, false, dark),
             restSymbolColor: dark ? Color.FromArgb(240, 0x7A, 0xD9, 0xA8) : Color.FromArgb(240, 0x1E, 0x8E, 0x5A));

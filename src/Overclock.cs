@@ -298,13 +298,13 @@ internal static class Overclock
 
         string summary;
         if (edgeFound && !dsFound)
-            summary = "DualSense Edge 有线原生即为 1000 Hz，无需超频。";
+            summary = L.T("DualSense Edge 有线原生即为 1000 Hz，无需超频。", "DualSense Edge runs natively at 1000 Hz over USB — no overclock needed.");
         else if (!dsFound)
-            summary = "未检测到 USB 连接的标准 DualSense（蓝牙模式原生支持高轮询率，仅 USB 有线需要 1000 Hz 超频）。";
+            summary = L.T("未检测到 USB 连接的标准 DualSense（蓝牙模式原生支持高轮询率，仅 USB 有线需要 1000 Hz 超频）。", "No USB DualSense detected (Bluetooth runs at high polling natively; only wired USB needs 1000 Hz overclock).");
         else if (filterOn && interval > 0 && interval <= TargetInterval1000Hz && svcInstalled)
-            summary = $"DualSense USB 1000 Hz 超频已开启（bInterval={interval} · HVCI 内存完整性{(hvci ? "已开启 · 兼容" : "未开启")}）";
+            summary = L.F("DualSense USB 1000 Hz 超频已开启（bInterval={0} · HVCI 内存完整性{1}）", "DualSense USB 1000 Hz active (bInterval={0} · HVCI {1})", interval, hvci ? L.T("已开启 · 兼容", "On · Compatible") : L.T("未开启", "Off"));
         else
-            summary = $"检测到标准 DualSense USB（默认 250 Hz · HVCI 内存完整性{(hvci ? "已开启 · 免关闭支持" : "未开启")}）";
+            summary = L.F("检测到标准 DualSense USB（默认 250 Hz · HVCI 内存完整性{0}）", "Standard DualSense USB detected (stock 250 Hz · HVCI {0})", hvci ? L.T("已开启 · 免关闭支持", "On · Supported without disabling") : L.T("未开启", "Off"));
 
         return new OverclockHealth(
             fileExists, isNoPatch, svcInstalled, svcRunning, hvci,
@@ -317,13 +317,13 @@ internal static class Overclock
     internal static string Enable1000Hz(Action? beforeRestart = null)
     {
         if (!VirtualSense.Elevated)
-            throw new InvalidOperationException("需要管理员权限以配置 HIDUSBF NoPatch 过滤驱动。");
+            throw new InvalidOperationException(L.T("需要管理员权限以配置 HIDUSBF NoPatch 过滤驱动。", "Administrator privileges are required to configure the HIDUSBF NoPatch filter."));
 
         EnsureNoPatchDriverInstalledAndVerified();
 
         nint set = SetupDiGetClassDevsW(0, "USB", 0, DigcfAllClasses | DigcfPresent);
         if (set == InvalidHandle)
-            throw new IOException("无法枚举 USB 设备列表。");
+            throw new IOException(L.T("无法枚举 USB 设备列表。", "Failed to enumerate USB devices."));
 
         var modified = new List<(SpDevInfoData Dev, string[] OldFilters, int OldInterval)>();
         try
@@ -339,19 +339,19 @@ internal static class Overclock
                 int oldInterval = ReadDriverDword(set, ref dev, "bInterval");
 
                 if (!WriteDriverDword(set, ref dev, "bInterval", TargetInterval1000Hz))
-                    throw new IOException($"无法写入设备驱动参数 bInterval（{id}）。");
+                    throw new IOException(L.F("无法写入设备驱动参数 bInterval（{0}）。", "Failed to write driver parameter bInterval ({0}).", id));
 
                 var nextFilters = AddFilter(oldFilters);
                 if (!SetMultiSzProperty(set, ref dev, SpdrpLowerFilters, nextFilters))
                 {
                     RestoreDeviceEntry(set, ref dev, oldFilters, oldInterval);
-                    throw new IOException($"无法为 {id} 绑定 hidusbf 过滤驱动。");
+                    throw new IOException(L.F("无法为 {0} 绑定 hidusbf 过滤驱动。", "Failed to attach hidusbf filter to {0}.", id));
                 }
                 modified.Add((dev, oldFilters, oldInterval));
             }
 
             if (modified.Count == 0)
-                throw new InvalidOperationException("未找到通过 USB 连接的标准 DualSense 手柄。请使用 USB 线连接后再试。");
+                throw new InvalidOperationException(L.T("未找到通过 USB 连接的标准 DualSense 手柄。请使用 USB 线连接后再试。", "No wired DualSense found. Connect via USB and try again."));
 
             // Release DualFusion HID handle cleanly before PnP restart
             beforeRestart?.Invoke();
@@ -377,11 +377,11 @@ internal static class Overclock
                         RestoreDeviceEntry(set, ref d, rb.OldFilters, rb.OldInterval);
                         RestartDevice(set, ref d);
                     }
-                    throw new IOException($"系统阻止了超频滤镜加载（设备问题码 {problem}），已自动回滚至默认 250 Hz 以保护手柄。");
+                    throw new IOException(L.F("系统阻止了超频滤镜加载（设备问题码 {0}），已自动回滚至默认 250 Hz 以保护手柄。", "Windows blocked the overclock filter (code {0}); automatically rolled back to stock 250 Hz.", problem));
                 }
             }
 
-            return $"已为 {modified.Count} 台 DualSense 开启 USB 1000 Hz 超频（HIDUSBF NoPatch · HVCI 兼容）。";
+            return L.F("已为 {0} 台 DualSense 开启 USB 1000 Hz 超频（HIDUSBF NoPatch · HVCI 兼容）。", "Enabled USB 1000 Hz overclock on {0} DualSense controller(s) (HIDUSBF NoPatch · HVCI compatible).", modified.Count);
         }
         finally { SetupDiDestroyDeviceInfoList(set); }
     }
@@ -391,7 +391,7 @@ internal static class Overclock
     internal static string RestoreDefault(Action? beforeRestart = null)
     {
         if (!VirtualSense.Elevated)
-            throw new InvalidOperationException("需要管理员权限以恢复默认 USB 轮询率。");
+            throw new InvalidOperationException(L.T("需要管理员权限以恢复默认 USB 轮询率。", "Administrator privileges are required to restore stock USB polling rate."));
 
         int cleaned = 0;
         var restartIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -446,8 +446,8 @@ internal static class Overclock
         }
 
         return cleaned > 0
-            ? $"已清除 {cleaned} 条 DualSense 滤镜记录并恢复原生 250 Hz。"
-            : "DualSense 当前已处于默认 250 Hz 状态。";
+            ? L.F("已清除 {0} 条 DualSense 滤镜记录并恢复原生 250 Hz。", "Removed {0} DualSense filter entry(s) and restored stock 250 Hz.", cleaned)
+            : L.T("DualSense 当前已处于默认 250 Hz 状态。", "DualSense is already at stock 250 Hz.");
     }
 
     // ---- Clean Uninstall (NEVER deletes service if another USB device like a mouse still uses hidusbf!) ----
@@ -455,12 +455,12 @@ internal static class Overclock
     internal static string UninstallDriver(Action? beforeRestart = null)
     {
         if (!VirtualSense.Elevated)
-            throw new InvalidOperationException("需要管理员权限以卸载超频驱动。");
+            throw new InvalidOperationException(L.T("需要管理员权限以卸载超频驱动。", "Administrator privileges are required to uninstall the overclock driver."));
 
         RestoreDefault(beforeRestart);
         var health = Inspect();
         if (health.OtherFilteredDeviceCount > 0)
-            return $"已恢复 DualSense 默认 250 Hz；检测到本机另有 {health.OtherFilteredDeviceCount} 台非手柄设备正在使用 hidusbf，已保留基础驱动服务以防影响其他外设。";
+            return L.F("已恢复 DualSense 默认 250 Hz；检测到本机另有 {0} 台非手柄设备正在使用 hidusbf，已保留基础驱动服务以防影响其他外设。", "Restored DualSense to 250 Hz. Kept base hidusbf service because {0} other non-controller device(s) use it.", health.OtherFilteredDeviceCount);
 
         nint scm = OpenSCManagerW(null, null, ScManagerAllAccess);
         if (scm != 0)
@@ -493,8 +493,8 @@ internal static class Overclock
         }
 
         return pendingReboot
-            ? "已彻底移除 DualSense 滤镜并注销 hidusbf 服务，驱动文件将在下次重启后自动清理。"
-            : "已彻底移除 DualSense 滤镜并卸载 hidusbf 超频驱动。";
+            ? L.T("已彻底移除 DualSense 滤镜并注销 hidusbf 服务，驱动文件将在下次重启后自动清理。", "Removed DualSense filter and hidusbf service. Driver file will be cleaned up on next reboot.")
+            : L.T("已彻底移除 DualSense 滤镜并卸载 hidusbf 超频驱动。", "Removed DualSense filter and uninstalled hidusbf overclock driver.");
     }
 
     // ---- Internal Driver Setup & Win32 Helpers ----
@@ -515,18 +515,18 @@ internal static class Overclock
         if (needCopy)
         {
             if (!File.Exists(BundledDriverPath))
-                throw new FileNotFoundException("缺少内置 HVCI 兼容驱动 drivers\\hidusbf.sys，请重新安装 DualFusion。");
+                throw new FileNotFoundException(L.T("缺少内置 HVCI 兼容驱动 drivers\\hidusbf.sys，请重新安装 DualFusion。", "Bundled HVCI-compatible driver drivers\\hidusbf.sys is missing. Please reinstall DualFusion."));
 
             string bundledHash = Sha256Of(BundledDriverPath);
             if (!string.Equals(bundledHash, NoPatchSha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("内置 hidusbf.sys 校验和异常，已中止安装。");
+                throw new InvalidDataException(L.T("内置 hidusbf.sys 校验和异常，已中止安装。", "Bundled hidusbf.sys checksum mismatch; installation aborted."));
 
             File.Copy(BundledDriverPath, SystemDriverPath, overwrite: true);
         }
 
         nint scm = OpenSCManagerW(null, null, ScManagerAllAccess);
         if (scm == 0)
-            throw new IOException($"无法打开服务管理器（错误码 {Marshal.GetLastWin32Error()}）。");
+            throw new IOException(L.F("无法打开服务管理器（错误码 {0}）。", "Failed to open Service Control Manager (code {0}).", Marshal.GetLastWin32Error()));
 
         try
         {
@@ -539,7 +539,7 @@ internal static class Overclock
                     @"\SystemRoot\system32\DRIVERS\hidusbf.sys",
                     null, 0, null, null, null);
                 if (svc == 0)
-                    throw new IOException($"无法创建 hidusbf 驱动服务（错误码 {Marshal.GetLastWin32Error()}）。");
+                    throw new IOException(L.F("无法创建 hidusbf 驱动服务（错误码 {0}）。", "Failed to create hidusbf driver service (code {0}).", Marshal.GetLastWin32Error()));
             }
 
             try
@@ -552,12 +552,12 @@ internal static class Overclock
                     {
                         string reason = err switch
                         {
-                            193 => "系统拦截了不兼容的驱动格式（错误 193），请确认已替换为 NoPatch 版。",
-                            577 => "Windows 未信任此驱动签名（错误 577）。",
-                            1275 => "驱动被系统安全策略或反作弊拦截（错误 1275）。",
-                            _ => $"测试加载 hidusbf 驱动失败（错误码 {err}）。"
+                            193 => L.T("系统拦截了不兼容的驱动格式（错误 193），请确认已替换为 NoPatch 版。", "Windows rejected an incompatible driver binary (error 193). Ensure NoPatch build is used."),
+                            577 => L.T("Windows 未信任此驱动签名（错误 577）。", "Windows rejected the driver signature (error 577)."),
+                            1275 => L.T("驱动被系统安全策略或反作弊拦截（错误 1275）。", "Driver blocked by security policy or anti-cheat (error 1275)."),
+                            _ => L.F("测试加载 hidusbf 驱动失败（错误码 {0}）。", "Test-loading hidusbf driver failed (code {0}).", err)
                         };
-                        throw new IOException(reason + " 未修改手柄注册表，手柄保持默认 250 Hz。");
+                        throw new IOException(reason + L.T(" 未修改手柄注册表，手柄保持默认 250 Hz。", " Controller registry untouched; staying at 250 Hz."));
                     }
                 }
             }

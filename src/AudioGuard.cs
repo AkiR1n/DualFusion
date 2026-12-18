@@ -319,14 +319,14 @@ internal sealed class AudioGuard : IDisposable
                     d.Dispose();
                     mic.Dispose();
                     cachedCaptureId = null;
-                    return (null, EndpointState.Ambiguous, "检测到多个 DualSense 麦克风，请只连接一只手柄。");
+                    return (null, EndpointState.Ambiguous, L.T("检测到多个 DualSense 麦克风，请只连接一只手柄。", "Multiple DualSense microphones detected. Connect only one controller."));
                 }
                 mic = d;
             }
             if (mic == null)
             {
                 cachedCaptureId = null;
-                return (null, EndpointState.Missing, "未找到 DualSense USB 麦克风。");
+                return (null, EndpointState.Missing, L.T("未找到 DualSense USB 麦克风。", "DualSense USB microphone not found."));
             }
             cachedCaptureId = mic.ID;
             return (mic, EndpointState.Unique, null);
@@ -350,25 +350,25 @@ internal sealed class AudioGuard : IDisposable
             {
                 var (dev, _, err) = FindUniqueCaptureEndpoint(allowCache: pass == 0);
                 mic = dev;
-                if (mic == null) return (false, false, err ?? "未找到手柄麦克风");
+                if (mic == null) return (false, false, err ?? L.T("未找到手柄麦克风", "Controller mic not found"));
                 var vol = mic.AudioEndpointVolume;
                 vol.Mute = mute;
                 bool actual = vol.Mute;
                 if (actual != mute)
-                    return (false, actual, "系统未接受麦克风状态修改。");
-                return (true, actual, actual ? "手柄麦克风已静音" : "手柄麦克风已开启");
+                    return (false, actual, L.T("系统未接受麦克风状态修改。", "Windows rejected the microphone mute change."));
+                return (true, actual, actual ? L.T("手柄麦克风已静音", "Controller mic muted") : L.T("手柄麦克风已开启", "Controller mic unmuted"));
             }
             catch (Exception ex)
             {
                 cachedCaptureId = null;
-                if (pass == 1) return (false, false, "无法修改麦克风状态：" + ex.Message);
+                if (pass == 1) return (false, false, L.T("无法修改麦克风状态：", "Failed to change mic state: ") + ex.Message);
             }
             finally
             {
                 mic?.Dispose();
             }
         }
-        return (false, false, "无法修改麦克风状态。");
+        return (false, false, L.T("无法修改麦克风状态。", "Failed to change mic state."));
     }
 
     // Single-shot physical Mute button toggle: reads current mute and flips it on the cached
@@ -382,26 +382,26 @@ internal sealed class AudioGuard : IDisposable
             {
                 var (dev, state, err) = FindUniqueCaptureEndpoint(allowCache: pass == 0);
                 mic = dev;
-                if (mic == null) return (false, false, state, err ?? "未找到手柄麦克风");
+                if (mic == null) return (false, false, state, err ?? L.T("未找到手柄麦克风", "Controller mic not found"));
                 var vol = mic.AudioEndpointVolume;
                 bool target = !vol.Mute;
                 vol.Mute = target;
                 bool actual = vol.Mute;
                 if (actual != target)
-                    return (false, actual, EndpointState.Unique, "系统未接受麦克风状态修改。");
-                return (true, actual, EndpointState.Unique, actual ? "手柄麦克风已静音" : "手柄麦克风已开启");
+                    return (false, actual, EndpointState.Unique, L.T("系统未接受麦克风状态修改。", "Windows rejected the microphone mute change."));
+                return (true, actual, EndpointState.Unique, actual ? L.T("手柄麦克风已静音", "Controller mic muted") : L.T("手柄麦克风已开启", "Controller mic unmuted"));
             }
             catch (Exception ex)
             {
                 cachedCaptureId = null;
-                if (pass == 1) return (false, false, EndpointState.Error, "无法修改麦克风状态：" + ex.Message);
+                if (pass == 1) return (false, false, EndpointState.Error, L.T("无法修改麦克风状态：", "Failed to change mic state: ") + ex.Message);
             }
             finally
             {
                 mic?.Dispose();
             }
         }
-        return (false, false, EndpointState.Error, "无法修改麦克风状态。");
+        return (false, false, EndpointState.Error, L.T("无法修改麦克风状态。", "Failed to change mic state."));
     }
 
     // Snappy simultaneous dual-channel haptic pulse on ch3 + ch4 (front ch1/ch2 strictly zero).
@@ -478,14 +478,14 @@ internal sealed class AudioGuard : IDisposable
                     d.Dispose();
                     speaker.Dispose();
                     cachedRenderId = null;
-                    return (null, "发现多个 DualSense 播放设备，请只连接一只手柄。");
+                    return (null, L.T("发现多个 DualSense 播放设备，请只连接一只手柄。", "Multiple DualSense playback devices detected. Connect only one controller."));
                 }
                 speaker = d;
             }
             if (speaker == null)
             {
                 cachedRenderId = null;
-                return (null, "未找到 DualSense 播放设备，请用 USB 连接并检查 Windows 音频设置。");
+                return (null, L.T("未找到 DualSense 播放设备，请用 USB 连接并检查 Windows 音频设置。", "DualSense playback device not found. Connect via USB and check Windows Sound settings."));
             }
             cachedRenderId = speaker.ID;
             return (speaker, null);
@@ -519,7 +519,7 @@ internal sealed class AudioGuard : IDisposable
             if (!done.Task.Wait(timeoutMs))
             {
                 output.Stop();
-                return new TimeoutException("触觉播放超时，请检查手柄音频设备。");
+                return new TimeoutException(L.T("触觉播放超时，请检查手柄音频设备。", "Haptics playback timed out; check the controller audio device."));
             }
             return done.Task.Result;
         }
@@ -547,11 +547,11 @@ internal sealed class AudioGuard : IDisposable
                 mask = ReadChannelMask(fmt);
             }
             if (!IsQuadraphonic(channels, mask))
-                return "当前为 " + channels + " 声道，无法驱动 3/4 声道原生触觉，请先配置为四声道。";
+                return L.F("当前为 {0} 声道，无法驱动 3/4 声道原生触觉，请先配置为四声道。", "Currently {0}-channel. Configure Quadraphonic (4ch) to drive native ch3/4 haptics.", channels);
 
             var vol = speaker.AudioEndpointVolume;
             if (vol.Mute || vol.MasterVolumeLevelScalar <= 0f)
-                return "手柄音频已静音或音量为零，请调高音量。";
+                return L.T("手柄音频已静音或音量为零，请调高音量。", "Controller audio is muted or at 0%. Increase volume first.");
 
             uint playMask = (mask == 0u || (mask & 0x33u) == 0x33u) ? 0x33u : 0x603u;
             var waveFormat = new QuadPcmWaveFormat(48000, 16, 4, playMask);
@@ -559,7 +559,7 @@ internal sealed class AudioGuard : IDisposable
             using var stream = new RawSourceWaveStream(memory, waveFormat);
             var error = PlayWasapiLowLatency(speaker, stream, 1500);
             if (error != null) cachedRenderId = null;
-            return error == null ? "已发送振动测试" : "振动测试出错 · " + error.Message;
+            return error == null ? L.T("已发送振动测试", "Rumble test sent") : L.T("振动测试出错 · ", "Rumble test failed · ") + error.Message;
         }
         finally
         {
@@ -578,7 +578,7 @@ internal sealed class AudioGuard : IDisposable
 
             var vol = speaker.AudioEndpointVolume;
             if (vol.Mute || vol.MasterVolumeLevelScalar <= 0f)
-                return "手柄音频已静音或音量为零。";
+                return L.T("手柄音频已静音或音量为零。", "Controller audio is muted or at 0%.");
 
             using var memory = new MemoryStream(BuildSpeakerChimePcm(48000));
             using var stream = new RawSourceWaveStream(memory, new WaveFormat(48000, 16, 2));
@@ -590,10 +590,10 @@ internal sealed class AudioGuard : IDisposable
             if (!done.Task.Wait(3000))
             {
                 output.Stop();
-                return "播放超时，请检查手柄音频设备。";
+                return L.T("播放超时，请检查手柄音频设备。", "Playback timed out; check the controller audio device.");
             }
             var error = done.Task.Result;
-            return error == null ? "测试音已播放。" : "播放出错 · " + error.Message;
+            return error == null ? L.T("测试音已播放。", "Test chime played.") : L.T("播放出错 · ", "Playback error · ") + error.Message;
         }
         finally
         {
@@ -628,11 +628,11 @@ internal sealed class AudioGuard : IDisposable
                         if (ch > 0) suffix = $" ({ch}ch)";
                     }
                     catch { }
-                    labels.Add("扬声器" + suffix);
+                    labels.Add(L.T("扬声器", "Speaker") + suffix);
                 }
                 else
                 {
-                    labels.Add("麦克风");
+                    labels.Add(L.T("麦克风", "Mic"));
                 }
             }
         }
@@ -737,15 +737,15 @@ internal sealed class AudioGuard : IDisposable
             }
 
             if (needRender && renderCount > 1)
-                throw new IOException("检测到多个 DualSense 扬声器，请只连接一只手柄");
+                throw new IOException(L.T("检测到多个 DualSense 扬声器，请只连接一只手柄", "Multiple DualSense speakers detected. Connect only one controller."));
             if (needCapture && captureCount > 1)
-                throw new IOException("检测到多个 DualSense 麦克风，请只连接一只手柄");
+                throw new IOException(L.T("检测到多个 DualSense 麦克风，请只连接一只手柄", "Multiple DualSense microphones detected. Connect only one controller."));
             if (needRender && renderCount == 0 && !needCapture)
-                throw new IOException("未找到 DualSense USB 音频设备");
+                throw new IOException(L.T("未找到 DualSense USB 音频设备", "DualSense USB audio device not found"));
             if (needCapture && captureCount == 0 && !needRender)
-                throw new IOException("未找到 DualSense USB 麦克风设备");
+                throw new IOException(L.T("未找到 DualSense USB 麦克风设备", "DualSense USB microphone not found"));
             if (needRender && needCapture && renderCount == 0 && captureCount == 0)
-                throw new IOException("未找到 DualSense USB 音频设备");
+                throw new IOException(L.T("未找到 DualSense USB 音频设备", "DualSense USB audio device not found"));
 
             if (needRender && foundRender != null)
             {

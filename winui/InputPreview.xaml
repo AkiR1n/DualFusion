@@ -6,7 +6,7 @@
    <Grid RowSpacing="6">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Grid>
-     <TextBlock Text="操作日志" FontSize="12.5" FontWeight="SemiBold" Opacity=".82" VerticalAlignment="Center"/>
+     <TextBlock x:Name="TitleLabel" Text="操作日志" FontSize="12.5" FontWeight="SemiBold" Opacity=".82" VerticalAlignment="Center"/>
      <StackPanel HorizontalAlignment="Right" Orientation="Horizontal" Spacing="6">
       <ToggleButton x:Name="Freeze" Content="暂停" Height="26" Padding="8,0" CornerRadius="4" FontSize="11.5"/>
       <Button x:Name="Clear" Content="清空" Height="26" Padding="8,0" CornerRadius="4" FontSize="11.5"/>
@@ -14,7 +14,7 @@
     </Grid>
     <Grid Grid.Row="1" Padding="4,2" Opacity=".65">
      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="24"/><ColumnDefinition/><ColumnDefinition Width="68"/></Grid.ColumnDefinitions>
-     <TextBlock Text="原始输入" FontSize="11.5"/><TextBlock Grid.Column="2" Text="实际输出" FontSize="11.5"/><TextBlock Grid.Column="3" Text="时间" FontSize="11.5"/>
+     <TextBlock x:Name="ColRaw" Text="原始输入" FontSize="11.5"/><TextBlock x:Name="ColOut" Grid.Column="2" Text="实际输出" FontSize="11.5"/><TextBlock x:Name="ColTime" Grid.Column="3" Text="时间" FontSize="11.5"/>
     </Grid>
     <ScrollViewer x:Name="History" Grid.Row="2" HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
      <StackPanel x:Name="Rows" Padding="4,0" Spacing="2"/>

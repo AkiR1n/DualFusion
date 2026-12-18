@@ -103,7 +103,15 @@ public partial class App : Application
         PreviewingProfile = !PreviewingProfile;
         Apply(true);
         RefreshViews();
-        if (PreviewingProfile) NotifyHud($"正在试玩「{Edited.Title}」", $"{ProtocolTheme.OutputFullName(Edited.Mode)} · 收起面板或切游戏自动恢复", modeOverride: Edited.Mode);
+        if (PreviewingProfile) NotifyHud(L.F("正在试玩「{0}」", "Previewing “{0}”", Edited.Title), L.F("{0} · 收起面板或切游戏自动恢复", "{0} · Restores when panel closes", ProtocolTheme.OutputFullName(Edited.Mode)), modeOverride: Edited.Mode);
+    }
+
+    internal void ApplyLanguage()
+    {
+        quickView?.ApplyLanguage();
+        companion?.ApplyLanguage();
+        radial?.ApplyLanguage();
+        if (shell != null) Tick();
     }
 
     internal void SetManage(bool value)
@@ -156,7 +164,7 @@ public partial class App : Application
             RequestedTheme = theme,
             Title = title,
             Content = message,
-            CloseButtonText = "知道了",
+            CloseButtonText = L.T("知道了", "OK"),
             DefaultButton = ContentDialogButton.Close
         };
         await dialog.ShowAsync();
@@ -172,8 +180,8 @@ public partial class App : Application
             RequestedTheme = theme,
             Title = heading,
             Content = message,
-            PrimaryButtonText = "确认",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L.T("确认", "Confirm"),
+            CloseButtonText = L.T("取消", "Cancel"),
             DefaultButton = ContentDialogButton.Close
         };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
@@ -181,16 +189,16 @@ public partial class App : Application
 
     internal enum ThreeWayChoice { Cancel = 0, Save = 1, Discard = 2 }
 
-    internal async Task<ThreeWayChoice> ConfirmThreeWayAsync(XamlRoot? xamlRoot, ElementTheme theme, string title, string message, string saveLabel = "保存并继续", string discardLabel = "放弃更改", string stayLabel = "留在这里")
+    internal async Task<ThreeWayChoice> ConfirmThreeWayAsync(XamlRoot? xamlRoot, ElementTheme theme, string title, string message, string? saveLabel = null, string? discardLabel = null, string? stayLabel = null)
     {
         if (Testing || xamlRoot == null) return ThreeWayChoice.Discard;
         var dialog = new ContentDialog
         {
             Title = title,
             Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, MaxWidth = 380 },
-            PrimaryButtonText = saveLabel,
-            SecondaryButtonText = discardLabel,
-            CloseButtonText = stayLabel,
+            PrimaryButtonText = saveLabel ?? L.T("保存并继续", "Save & Continue"),
+            SecondaryButtonText = discardLabel ?? L.T("放弃更改", "Discard"),
+            CloseButtonText = stayLabel ?? L.T("留在这里", "Stay"),
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = xamlRoot,
             RequestedTheme = theme
@@ -237,12 +245,12 @@ public partial class App : Application
         {
             if (mode == "--install-sony")
             {
-                if (!VirtualSense.Elevated) { Shell.MessageBox(0, "安装驱动需要管理员权限。", "DualFusion", 48); Exit(); return; }
-                if (Shell.MessageBox(0, "安装 HIDMaestro 2.4.2 的虚拟手柄驱动和本机受信任签名证书？此操作会更改 Windows 驱动和证书存储，仅虚拟 DS5 需要。", "确认安装驱动", 0x134) == 6)
+                if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装驱动需要管理员权限。", "Administrator privileges are required to install the driver."), "DualFusion", 48); Exit(); return; }
+                if (Shell.MessageBox(0, L.T("安装 HIDMaestro 2.4.2 的虚拟手柄驱动和本机受信任签名证书？此操作会更改 Windows 驱动和证书存储，仅虚拟 DS5 需要。", "Install the HIDMaestro 2.4.2 virtual controller driver and local signing certificate? Only needed for Virtual DS5."), L.T("确认安装驱动", "Install Driver"), 0x134) == 6)
                 {
                     using var ctx = new HIDMaestro.HMContext();
                     ctx.InstallDriver();
-                    Shell.MessageBox(0, "驱动已安装。使用虚拟 DS5 时，请在软件设置 → 通用中申请管理员权限。", "DualFusion", 64);
+                    Shell.MessageBox(0, L.T("驱动已安装。使用虚拟 DS5 时，请在软件设置 → 通用中申请管理员权限。", "Driver installed. Enable Run as Admin in Settings → General to use Virtual DS5."), "DualFusion", 64);
                 }
                 Exit(); return;
             }
@@ -258,7 +266,7 @@ public partial class App : Application
                 mutex = new Mutex(true, @"Local\DualFusion.Desktop", out bool owner);
                 if (!owner)
                 {
-                    if (!trayLaunch) Shell.MessageBox(0, "已有 DualFusion 在运行，请先从托盘退出旧版。", "DualFusion", 64);
+                    if (!trayLaunch) Shell.MessageBox(0, L.T("已有 DualFusion 在运行，请先从托盘退出旧版。", "DualFusion is already running. Exit the existing instance from the system tray first."), "DualFusion", 64);
                     Environment.ExitCode = 32; Exit(); return;
                 }
                 Paused = (trayLaunch || restart) && command.Contains("--paused");
@@ -268,7 +276,7 @@ public partial class App : Application
                 bool elevated = VirtualSense.Elevated;
                 permissionPending = setup && AlwaysAdmin == true && !elevated;
                 if (AutoRequest(AlwaysAdmin, elevated, setup) && RequestAdmin(trayLaunch)) return;
-                if (!Takeover.Recover()) throw new IOException("无法恢复手柄，请关闭 HidHide 配置器后重试。");
+                if (!Takeover.Recover()) throw new IOException(L.T("无法恢复手柄，请关闭 HidHide 配置器后重试。", "Failed to restore controller from HidHide. Close HidHide Client and retry."));
                 Manage = File.Exists(Takeover.Preference);
                 Config = Settings.Load(Settings.FileName);
                 LoadTriggers();
@@ -418,7 +426,7 @@ public partial class App : Application
 
     Window CreateCompanionWindow()
     {
-        var window = new Window { Title = "DualFusion · 配置" };
+        var window = new Window { Title = L.T("DualFusion · 配置", "DualFusion · Settings") };
         companion = new Dashboard(this, window);
         window.Content = companion;
         var appWin = window.AppWindow;
@@ -458,19 +466,19 @@ public partial class App : Application
                 engine?.NotifyManualMicToggle();
                 engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten);
                 quickView?.NotifyMicStateChanged(res.Muted);
-                NotifyHud(res.Muted ? "手柄麦克风已静音" : "手柄麦克风已开启", (active ?? Edited).Title, 1400);
+                NotifyHud(res.Muted ? L.T("手柄麦克风已静音", "Controller Mic Muted") : L.T("手柄麦克风已开启", "Controller Mic Unmuted"), (active ?? Edited).Title, 1400);
             }
             else if (res.State == EndpointState.Ambiguous)
             {
-                NotifyHud("检测到多个手柄麦克风", "请只连接一只 DualSense 手柄", 1800);
+                NotifyHud(L.T("检测到多个手柄麦克风", "Multiple Controller Mics"), L.T("请只连接一只 DualSense 手柄", "Connect only one DualSense controller"), 1800);
             }
             else if (res.State == EndpointState.Missing)
             {
-                NotifyHud("未找到 USB 手柄麦克风", "通过 USB 连接即可使用静音键开关麦克风", 1800);
+                NotifyHud(L.T("未找到 USB 手柄麦克风", "USB Controller Mic Not Found"), L.T("通过 USB 连接即可使用静音键开关麦克风", "Connect via USB to toggle mic with Mute button"), 1800);
             }
             else
             {
-                NotifyHud("麦克风状态修改失败", res.Message, 1800);
+                NotifyHud(L.T("麦克风状态修改失败", "Mic Toggle Failed"), res.Message, 1800);
             }
         }
         finally
@@ -516,7 +524,7 @@ public partial class App : Application
             if (companion.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
                 companion.BuildEditor();
             NotifyHud($"{target.Title} · {ProtocolTheme.OutputFullName(mode)}",
-                mode == OutputMode.Direct ? "已切换至原生直连" : (Manage ? "已生效 · 实体手柄已隐藏" : "切换已生效"),
+                mode == OutputMode.Direct ? L.T("已切换至原生直连", "Switched to Direct mode") : (Manage ? L.T("已生效 · 实体手柄已隐藏", "Active · Physical hidden") : L.T("切换已生效", "Mode active")),
                 modeOverride: mode);
         };
         r.IntensityChanged += (epoch, val) =>
@@ -533,13 +541,13 @@ public partial class App : Application
             if (Manage)
             {
                 SetManage(false);
-                NotifyHud("HidHide 全局接管已关闭", "已撤销实体手柄隐藏规则");
+                NotifyHud(L.T("HidHide 全局接管已关闭", "HidHide Cloaking Disabled"), L.T("已撤销实体手柄隐藏规则", "Physical controller is visible again"));
                 return;
             }
             r.Close();
             ShowQuick();
             OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
-            NotifyHud("请在「软件设置 → 驱动」中确认开启", "开启 HidHide 全局接管需要一次确认");
+            NotifyHud(L.T("请在「软件设置 → 驱动」中确认开启", "Confirm in Settings → Drivers"), L.T("开启 HidHide 全局接管需要一次确认", "Enabling HidHide cloaking requires one-time confirmation"));
         };
         r.SaveGameProfileRequested += (epoch, previewMode) =>
         {
@@ -547,7 +555,7 @@ public partial class App : Application
             string gameExe = ResolveForegroundGameExe(r.AnchorForegroundHwnd);
             if (string.IsNullOrEmpty(gameExe))
             {
-                NotifyHud("未检测到前台游戏", "请先切回游戏窗口后再保存方案", 1800);
+                NotifyHud(L.T("未检测到前台游戏", "No Foreground Game Detected"), L.T("请先切回游戏窗口后再保存方案", "Switch back to your game window before saving"), 1800);
                 return;
             }
             var source = radialTarget != null && Config.Profiles.Contains(radialTarget) ? radialTarget : active ?? Edited;
@@ -575,7 +583,7 @@ public partial class App : Application
             Reload(targetIdx);
             Change();
             NotifyHud(
-                created ? $"已为「{savedProfile.Title}」保存方案" : $"已更新「{savedProfile.Title}」方案",
+                created ? L.F("已为「{0}」保存方案", "Saved Profile for “{0}”", savedProfile.Title) : L.F("已更新「{0}」方案", "Updated Profile for “{0}”", savedProfile.Title),
                 ProtocolTheme.OutputFullName(savedProfile.Mode),
                 durationMs: 2000,
                 modeOverride: savedProfile.Mode);
@@ -754,7 +762,7 @@ public partial class App : Application
     {
         name = name.Trim();
         if (Edited.Name == name) return;
-        if (name.Length > Profile.MaxNameLength || name.Any(char.IsControl)) throw new ArgumentException("方案名称无效");
+        if (name.Length > Profile.MaxNameLength || name.Any(char.IsControl)) throw new ArgumentException(L.T("方案名称无效", "Invalid profile name"));
         Edited.Name = name;
         RefreshViews();
         QueueSave();
@@ -783,8 +791,8 @@ public partial class App : Application
         if (!silent)
         {
             var cur = active ?? Edited;
-            NotifyHud(Paused ? "已暂停所有方案" : $"已恢复 · {ProtocolTheme.OutputFullName(cur.Mode)}",
-                Paused ? "实体手柄已暂时释放" : cur.Title,
+            NotifyHud(Paused ? L.T("已暂停所有方案", "Output Paused") : L.F("已恢复 · {0}", "Resumed · {0}", ProtocolTheme.OutputFullName(cur.Mode)),
+                Paused ? L.T("实体手柄已暂时释放", "Physical controller released") : cur.Title,
                 modeOverride: cur.Mode);
         }
     }
@@ -802,7 +810,7 @@ public partial class App : Application
         if (kind == CandidateStepKind.RevertedToOrigin)
         {
             if (fromTray)
-                NotifyHud($"已取消 · 保持 {ProtocolTheme.OutputFullName(targetProfile.Mode)}", targetProfile.Title, 1200, modeOverride: targetProfile.Mode);
+                NotifyHud(L.F("已取消 · 保持 {0}", "Canceled · Keeping {0}", ProtocolTheme.OutputFullName(targetProfile.Mode)), targetProfile.Title, 1200, modeOverride: targetProfile.Mode);
             quickView.OnCandidateCanceled();
             return;
         }
@@ -816,7 +824,7 @@ public partial class App : Application
                 {
                     hud.Show(
                         $"{targetProfile.Title} → {ProtocolTheme.OutputFullName(nextMode)}",
-                        "1 秒后生效 · 滚回原模式可取消",
+                        L.T("1 秒后生效 · 滚回原模式可取消", "Applies in 1s · Scroll back to cancel"),
                         s.Model,
                         nextMode,
                         paused: false,
@@ -897,10 +905,10 @@ public partial class App : Application
         }
         quickView?.RefreshCandidateVisuals();
         string sub = chosen == OutputMode.Direct
-            ? "原生直连已生效"
+            ? L.T("原生直连已生效", "Native Direct active")
             : chosen == OutputMode.Keyboard
-                ? "键盘映射已生效"
-                : Manage ? "已生效 · 实体手柄已隐藏" : "切换已生效";
+                ? L.T("键鼠映射已生效", "Keyboard & Mouse active")
+                : Manage ? L.T("已生效 · 实体手柄已隐藏", "Active · Physical hidden") : L.T("切换已生效", "Mode active");
         NotifyHud($"{target.Title} · {ProtocolTheme.OutputFullName(chosen)}", sub, modeOverride: chosen);
     }
 
@@ -937,7 +945,7 @@ public partial class App : Application
         try { Draft.Working.Validate(); }
         catch (Exception e)
         {
-            saveError = "保存失败 · " + e.Message;
+            saveError = L.T("保存失败 · ", "Save failed · ") + e.Message;
             companion?.RefreshDraftFooter();
             return false;
         }
@@ -995,8 +1003,8 @@ public partial class App : Application
         }
         catch (Exception e)
         {
-            quickView.ShowSaveFeedback(saving: false, error: true, customText: "未保存");
-            saveError = "保存失败 · " + e.Message;
+            quickView.ShowSaveFeedback(saving: false, error: true, customText: L.T("未保存", "Unsaved"));
+            saveError = L.T("保存失败 · ", "Save failed · ") + e.Message;
             saveAt = Environment.TickCount64 + 3000;
             companion?.RefreshDraftFooter();
         }
@@ -1039,7 +1047,7 @@ public partial class App : Application
         {
             lastHudActive = p;
             NotifyHud($"{p.Title} · {ProtocolTheme.OutputFullName(p.Mode)}",
-                p.Mode == OutputMode.Direct ? "自动切换 · 原生直连" : "自动切换方案已生效",
+                p.Mode == OutputMode.Direct ? L.T("自动切换 · 原生直连", "Auto-switched · Direct") : L.T("自动切换方案已生效", "Auto-switched profile"),
                 modeOverride: p.Mode);
         }
     }
@@ -1117,13 +1125,13 @@ public partial class App : Application
             var (nextConflict, nextAudio) = await Task.Run(() =>
             {
                 int count = Native.Count();
-                string c = count > (xbox ? 1 : 0) ? "有其他 XInput 手柄，请留意玩家顺序。" :
-                    Running("DSX") || Running("DS4Windows") ? "其他映射软件正在运行，可能出现重复输入。" : "";
+                string c = count > (xbox ? 1 : 0) ? L.T("有其他 XInput 手柄，请留意玩家顺序。", "Another XInput controller is connected; check player order.") :
+                    Running("DSX") || Running("DS4Windows") ? L.T("其他映射软件正在运行，可能出现重复输入。", "Another controller remapper is running; double input may occur.") : "";
                 string? a = null;
                 if (needAudio)
                 {
-                    try { a = $"XInput 在线设备    {count} / 4\n手柄音频    {AudioGuard.Describe()}"; }
-                    catch { a = "无法读取音频设备"; }
+                    try { a = L.F("XInput 在线设备    {0} / 4\n手柄音频    {1}", "XInput active    {0} / 4\nController audio    {1}", count, AudioGuard.Describe()); }
+                    catch { a = L.T("无法读取音频设备", "Unable to read audio devices"); }
                 }
                 return (c, a);
             });
@@ -1260,7 +1268,7 @@ public partial class App : Application
                 if (!lowBatteryNotified)
                 {
                     lowBatteryNotified = true;
-                    NotifyHud($"{s.Model} 电量低 (约 {effBat}%)", "请连接 USB 充电");
+                    NotifyHud(L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat), L.T("请连接 USB 充电", "Connect USB to charge"));
                 }
             }
             else if (s.Connected && (effBat > 25 || effChg))
@@ -1274,12 +1282,12 @@ public partial class App : Application
 
         // Omit volatile live Hz jitter from the taskbar tooltip so Shell_NotifyIconW IPC only fires on real state transitions!
         string linkInfo = s.Connected
-            ? $"{(s.Raw is Frame tf ? (tf.BT ? "蓝牙" : "USB") : s.ProbedBluetooth ? "蓝牙" : "USB")}{(s.EffectiveBattery >= 0 ? $" · 约 {s.EffectiveBattery}%" : "")}"
-            : "等待连接";
+            ? $"{(s.Raw is Frame tf ? (tf.BT ? L.T("蓝牙", "BT") : "USB") : s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB")}{(s.EffectiveBattery >= 0 ? L.F(" · 约 {0}%", " · ~{0}%", s.EffectiveBattery) : "")}"
+            : L.T("等待连接", "Waiting");
         string topTip = !s.Connected
-            ? $"DualFusion · {(Paused ? "已暂停" : s.Note)}"
-            : $"{s.Model} ({linkInfo}) → {(Paused ? "已暂停" : ProtocolTheme.OutputShortName(s.Released ? OutputMode.Direct : s.Mode))}";
-        string botTip = $"方案：{(active ?? Edited).Title}{(s.Managed ? " · 实体手柄已隐藏" : "")}";
+            ? $"DualFusion · {(Paused ? L.T("已暂停", "Paused") : s.DisplayNote)}"
+            : $"{s.Model} ({linkInfo}) → {(Paused ? L.T("已暂停", "Paused") : ProtocolTheme.OutputShortName(s.Released ? OutputMode.Direct : s.Mode))}";
+        string botTip = L.F("方案：{0}{1}", "Profile: {0}{1}", (active ?? Edited).Title, s.Managed ? L.T(" · 实体手柄已隐藏", " · Physical hidden") : "");
         shell?.Tip(topTip + "\n" + botTip);
 
         UpdateLog(comp && companion.Route is CompanionRoute.Log or CompanionRoute.SettingsDebug);

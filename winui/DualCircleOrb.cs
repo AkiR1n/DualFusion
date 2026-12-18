@@ -2166,18 +2166,18 @@ internal sealed class DualCircleOrb : Grid
 
     void UpdateAccessibilityLabel(OrbState state)
     {
-        string inName = string.IsNullOrEmpty(model) ? "未连接手柄" : model;
+        string inName = string.IsNullOrEmpty(model) ? L.T("未连接手柄", "No controller") : model;
         string outName = state switch
         {
-            OrbState.Paused => "已暂停",
-            OrbState.Waiting => "等待连接",
-            OrbState.Direct => "原生直连",
+            OrbState.Paused => L.T("已暂停", "Paused"),
+            OrbState.Waiting => L.T("等待连接", "Waiting"),
+            OrbState.Direct => L.T("原生直连", "Direct"),
             _ => ProtocolTheme.OutputFullName(mode)
         };
         string extra = state is OrbState.Connected or OrbState.Direct && battery >= 0
-            ? $" · 约 {battery}%{(charging ? " 正在充电" : "")}"
+            ? L.F(" · 约 {0}%{1}", " · ~{0}%{1}", battery, charging ? L.T(" 正在充电", " charging") : "")
             : "";
-        if (state == OrbState.Connected && managed) extra += " · 实体手柄已隐藏";
+        if (state == OrbState.Connected && managed) extra += L.T(" · 实体手柄已隐藏", " · Physical hidden");
         AutomationProperties.SetName(this, $"{inName} → {outName}{extra}");
     }
 
@@ -2276,8 +2276,8 @@ internal sealed class DualCircleOrb : Grid
     string BuildInputTooltip()
     {
         string head = string.IsNullOrEmpty(model)
-            ? "等待手柄接入"
-            : $"{model}{(battery >= 0 ? $" · 电量 {battery}%{(charging ? "（充电中）" : "")}" : "")}";
+            ? L.T("等待手柄接入", "Waiting for controller")
+            : $"{model}{(battery >= 0 ? L.F(" · 电量 {0}%{1}", " · Battery {0}%{1}", battery, charging ? L.T("（充电中）", " (Charging)") : "") : "")}";
         return string.IsNullOrEmpty(InputTooltip) ? head : $"{head}\n{InputTooltip}";
     }
 

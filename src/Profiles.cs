@@ -15,7 +15,15 @@ enum TouchDialMode { Off = 0, Full = 1, Left = 2, Right = 3 }
 
 static class RadialTriggers
 {
-    public static readonly string[] Labels = ["关闭", "PS + 选项", "PS + 创建", "触板按压 + 选项", "L1 + R1 + 选项", "长按静音键（推荐）"];
+    public static string[] Labels =>
+    [
+        L.T("关闭", "Off"),
+        L.T("PS + 选项", "PS + Options"),
+        L.T("PS + 创建", "PS + Create"),
+        L.T("触板按压 + 选项", "Touchpad Click + Options"),
+        L.T("L1 + R1 + 选项", "L1 + R1 + Options"),
+        L.T("长按静音键（推荐）", "Hold Mute (Recommended)")
+    ];
 
     public static bool UsesPs(RadialTrigger trigger) =>
         trigger is RadialTrigger.PsOptions or RadialTrigger.PsCreate;
@@ -124,7 +132,7 @@ sealed record TriggerPair(bool Enabled,TriggerSetting Left,TriggerSetting Right)
     public static readonly TriggerPair Default=new(false,new(),new());
     public bool Valid=>Left is {Valid:true} && Right is {Valid:true} && (!Synchronized || Left==Right);
     public static TriggerPair Parse(string value)=>JsonSerializer.Deserialize<TriggerPair>(value) is {Valid:true} pair?
-        pair:throw new InvalidDataException("扳机设置无效");
+        pair:throw new InvalidDataException(L.T("扳机设置无效","Invalid trigger settings"));
 }
 
 sealed record Profile
@@ -154,7 +162,7 @@ sealed record Profile
     public bool? LegacyXbox { get=>null; set { if(value is bool x)Xbox=x; } }
     public OutputMode Mode { get; set; }
     public bool Virtual => Mode is not (OutputMode.Direct or OutputMode.Keyboard);
-    public string ModeName => Mode switch {OutputMode.Direct=>"直连",OutputMode.Keyboard=>"键盘",_=>Mode.ToString()};
+    public string ModeName => Mode switch {OutputMode.Direct=>L.T("直连","Direct"),OutputMode.Keyboard=>L.T("键盘","Keyboard"),_=>Mode.ToString()};
     public int[] KeyboardKeys { get; set; } = new int[Sources.Length];
     public bool? WhileRunning { get; set; }
     public GuideMethod Guide { get; set; } = GuideMethod.Auto;
@@ -189,8 +197,8 @@ sealed record Profile
     public bool MuteMic { get; set; }
     public const int MaxNameLength=32;
     public string Name {get;set;}="";
-    public string DefaultTitle=>Exe==""?"全局默认":Path.GetFileName(Exe);
-    public string Title=>Name.Length==0?DefaultTitle:Name;
+    public string DefaultTitle=>Exe==""?L.T("全局默认","Global Default"):Path.GetFileName(Exe);
+    public string Title=>Name.Length==0?DefaultTitle:L.ProfileName(Name);
     public Profile Copy() => this with { KeyboardKeys=(int[])KeyboardKeys.Clone(), Keys = (int[])Keys.Clone(), Alternate=(int[])Alternate.Clone(), Hold=(int[])Hold.Clone() };
 
     public bool SameMappingAs(Profile? other) =>
@@ -280,17 +288,21 @@ sealed record Profile
     public static Profile FromSingleJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json) || json.Length > 1_000_000)
-            throw new InvalidDataException("方案内容无效");
-        var p = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidDataException("方案内容无效");
+            throw new InvalidDataException(L.T("方案内容无效","Invalid profile content"));
+        var p = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidDataException(L.T("方案内容无效","Invalid profile content"));
         p.Exe = "";
         p.Validate();
         return p.Copy();
     }
-    public static readonly string[] Sources = ["□ 方块","× 叉","○ 圆圈","△ 三角","↑ 上","↓ 下","← 左","→ 右","创建","选项","L1","R1","L3","R3","L2","R2","PS","触板按下","静音键","Fn 左","Fn 右","左背键","右背键","触板左按","触板右按"];
-    public static readonly string[] Targets = ["不输出","A","B","X","Y","↑","↓","←","→","Back","Start","LB","RB","LS","RS","LT","RT","Guide"];
+    public static string[] Sources => L.IsEnglish
+        ? ["□ Square","× Cross","○ Circle","△ Triangle","↑ Up","↓ Down","← Left","→ Right","Create","Options","L1","R1","L3","R3","L2","R2","PS","Touchpad","Mute","Fn L","Fn R","L Paddle","R Paddle","Pad Left","Pad Right"]
+        : ["□ 方块","× 叉","○ 圆圈","△ 三角","↑ 上","↓ 下","← 左","→ 右","创建","选项","L1","R1","L3","R3","L2","R2","PS","触板按下","静音键","Fn 左","Fn 右","左背键","右背键","触板左按","触板右按"];
+    public static string[] Targets => L.IsEnglish
+        ? ["None","A","B","X","Y","↑","↓","←","→","Back","Start","LB","RB","LS","RS","LT","RT","Guide"]
+        : ["不输出","A","B","X","Y","↑","↓","←","→","Back","Start","LB","RB","LS","RS","LT","RT","Guide"];
     public void Validate()
     {
-        if (Name==null || Name.Length>MaxNameLength || Name.Any(char.IsControl))throw new InvalidDataException("方案名称无效");
+        if (Name==null || Name.Length>MaxNameLength || Name.Any(char.IsControl))throw new InvalidDataException(L.T("方案名称无效","Invalid profile name"));
         Name=Name.Trim();
         if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
             || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick)
@@ -302,7 +314,7 @@ sealed record Profile
             || Left is <0 or >50 || Right is <0 or >50 || Trigger is <0 or >90 || Curve is <50 or >250
             || TouchInertia is <0 or >100 || TouchSensitivity is <20 or >250 || KeyboardMouseSpeed is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
             || TriggerEffects is {Valid:false} || Light is <0 or >5 || Resistance is <0 or >3 || Speaker is <-1 or >100)
-            throw new InvalidDataException("配置内容无效或版本不匹配");
+            throw new InvalidDataException(L.T("配置内容无效或版本不匹配","Invalid configuration or version mismatch"));
     }
 }
 sealed class Settings
@@ -351,11 +363,11 @@ sealed class Settings
     {
         // A fresh installation defaults to Direct mode (native DualSense passthrough).
         if (!File.Exists(file)) return new(){Profiles=[new(){Mode=OutputMode.Direct}]};
-        if (new FileInfo(file).Length > 4_000_000) throw new InvalidDataException("配置文件过大");
+        if (new FileInfo(file).Length > 4_000_000) throw new InvalidDataException(L.T("配置文件过大","Configuration file is too large"));
         var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(file)) ?? throw new InvalidDataException();
         if(s.Profiles is not { Count: >0 } || s.Profiles[0].Exe!="" ||
            s.Profiles.Select(p=>p.Exe).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=s.Profiles.Count)
-            throw new InvalidDataException("缺少默认方案或重复绑定");
+            throw new InvalidDataException(L.T("缺少默认方案或重复绑定","Missing default profile or duplicate game binding"));
         foreach(var p in s.Profiles) p.Validate();
         return s;
     }

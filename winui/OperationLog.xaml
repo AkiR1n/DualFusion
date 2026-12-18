@@ -3,9 +3,9 @@
  <Grid ColumnSpacing="5" RowSpacing="5">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/><ColumnDefinition Width="58"/></Grid.ColumnDefinitions>
-  <TextBlock Text="原始输入" FontWeight="SemiBold" FontSize="13"/>
-  <TextBlock Text="实际输出" Grid.Column="2" FontWeight="SemiBold" FontSize="13"/>
-  <TextBlock Text="输出时间" Grid.Column="3" FontWeight="SemiBold" FontSize="13"/>
+  <TextBlock x:Name="ColRaw" Text="原始输入" FontWeight="SemiBold" FontSize="13"/>
+  <TextBlock x:Name="ColOut" Text="实际输出" Grid.Column="2" FontWeight="SemiBold" FontSize="13"/>
+  <TextBlock x:Name="ColTime" Text="输出时间" Grid.Column="3" FontWeight="SemiBold" FontSize="13"/>
   <StackPanel x:Name="Times" Grid.Column="3" Grid.Row="1"/>
   <StackPanel x:Name="Arrows" Grid.Column="1" Grid.Row="1"/>
   <StackPanel x:Name="LeftRows" Grid.Row="1"/>

@@ -49,6 +49,8 @@ public partial class App
 
     async Task Smoke()
     {
+        // Pin deterministic zh-CN for baseline Chinese smoke checks, then explicitly test en-US live switching below.
+        SaveGeneral(General with { Language = AppLanguage.ZhCn });
         using var log = new StreamWriter(FileInApp("smoke-results.txt")) { AutoFlush = true };
         void Check(bool ok, string label)
         {
@@ -159,16 +161,18 @@ public partial class App
             HudEnabled = false,
             TrayScroll = false,
             LaunchAnimation = false,
+            Language = AppLanguage.EnUs,
             RadialTrigger = RadialTrigger.TouchOptions,
             HudPosition = OverlayPosition.TopRight,
             RadialPosition = OverlayPosition.BottomRight
         }));
         Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && !roundTrip.LaunchAnimation &&
+              roundTrip.Language == AppLanguage.EnUs &&
               roundTrip.RadialTrigger == RadialTrigger.TouchOptions &&
               roundTrip.HudPosition == OverlayPosition.TopRight &&
               roundTrip.RadialPosition == OverlayPosition.BottomRight &&
               roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R",
-              "persist general options, launch animation, overlay positions, tray scroll, and 5 shortcuts");
+              "persist general options, language, launch animation, overlay positions, tray scroll, and 5 shortcuts");
         // Verify OverlayPlacement geometry across all 7 screen anchors
         {
             var area = new Windows.Graphics.RectInt32(0, 0, 1920, 1040);
@@ -184,7 +188,7 @@ public partial class App
                   "overlay placement computes all anchors accurately");
         }
         var legacy4 = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
-        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll, "legacy 4-slot general.json migration");
+        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
         var appParsed = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":0}");
         Check(appParsed.Layout == PanelLayout.Standard && !appParsed.PointerLight && appParsed.Glass == GlassLevel.Ultra, "appearance legacy Layout & PointerLight retirement");
         Check(ChangeShortcut(4, default) == "" && !Bound(4), "unbind shortcut");
@@ -437,6 +441,73 @@ public partial class App
         var reportSnap = companion.Snapshot(true, false);
         string bundle = await Task.Run(() => reportSnap.Export(fixture, fixture, false));
         Check(File.Exists(bundle), "debug report export");
+
+        // ---- Live English (en-US) i18n Switch, Zero-Scroll Settings & Visual Captures ----
+        SetTheme(true, false);
+        SaveGeneral(General with { Language = AppLanguage.EnUs });
+        await Task.Delay(120);
+        Check(L.IsEnglish && ProtocolTheme.OutputFullName(OutputMode.Direct) == "Direct" && Profile.Targets[0] == "None", "live switch to English (en-US)");
+        Check(Profile.Targets.Count(key => new KeyVisual(key).SystemGlyph != null) == 16, "English Windows controller glyphs");
+        Check(Profile.Sources.Concat(Profile.Targets).All(key => new KeyVisual(key).Icon().Children.Count > 0), "English controller keys all render icons");
+
+        Mode(OutputMode.XInput); Save();
+        var enDemoInput = Demo with
+        {
+            Mode = OutputMode.XInput,
+            Xbox = true,
+            Managed = true,
+            Note = "XInput · Connected",
+            Raw = Demo.Raw!.Value with { LX = 39, LY = 60, RX = 222, RY = 158, LT = 87, RT = 198, Battery = 78 }
+        };
+        ShowQuick();
+        quickView.SetRailRevealForTesting(false);
+        quickView.Render(enDemoInput, "");
+        await Capture(quickView, "tray-primary-en-dark");
+
+        Mode(OutputMode.Direct); Save();
+        quickView.Render(new Status("DualSense", "Direct", Rate: 250)
+        {
+            Released = true,
+            ProbedConnected = true,
+            PassiveFresh = true,
+            PassiveFull = true,
+            PassiveBattery = 78
+        }, "");
+        await Capture(quickView, "tray-direct-en-dark");
+
+        Mode(OutputMode.Keyboard); Save();
+        Edited.ApplyDesktopKeyboardPreset();
+        quickView.Sync();
+        quickView.Render(enDemoInput with { Mode = OutputMode.Keyboard, Xbox = false, Note = "Keyboard" }, "");
+        await Capture(quickView, "tray-keyboard-en-dark");
+
+        radial!.Open("DualSense", OutputMode.XInput, "Aurora", false, false, true, 80, fromGamepad: false, epoch: 30);
+        await Capture(radial.VisualRoot, "radial-wheel-en-dark");
+        radial.Close();
+
+        OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+        await Task.Delay(80);
+        Check(companion.LanguageChoice?.SelectedIndex == (int)AppLanguage.EnUs, "Language picker shows English");
+        Check(companion.SettingsScrollableHeight <= 1.0, $"English General settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+        await Capture(companion, "companion-settings-general-en-dark");
+
+        OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
+        await Task.Delay(80);
+        Check(companion.SettingsScrollableHeight <= 1.0, $"English Appearance settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+        await Capture(companion, "companion-settings-appearance-en-dark");
+
+        OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+        await Task.Delay(80);
+        Check(companion.SettingsScrollableHeight <= 1.0, $"English Drivers settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+        await Capture(companion, "companion-settings-drivers-en-dark");
+
+        OpenCompanion(CompanionRoute.SettingsAbout, toggleIfSame: false);
+        await Task.Delay(80);
+        Check(companion.SettingsScrollableHeight <= 1.0, $"English About settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+        await Capture(companion, "companion-settings-about-en-dark");
+
+        Coordinator.CloseCompanion();
+        SaveGeneral(General with { Language = AppLanguage.System });
 
         log.WriteLine("PASS smoke complete");
     }

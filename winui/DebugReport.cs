@@ -32,15 +32,26 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             return $"{name} {key?.GetValue("DisplayVersion")} ({version.Build}.{key?.GetValue("UBR")})";
         }catch{return $"{name} ({version})";}
     }
-    static string Flag(bool? v)=>v==null?"未知":v.Value?"开":"关";
-    string Link=>!Status.Connected?"未连接":(Status.Raw is Frame f?f.BT:Status.ProbedBluetooth)?"蓝牙":"USB";
-    string Actual=>Paused?"已暂停":Status.Released?"直连":Status.Raw==null?"未连接":
-        Status.Mode==OutputMode.Direct?"输出未就绪":Status.Mode.ToString();
+    static string Flag(bool? v)=>v==null?L.T("未知","Unknown"):v.Value?L.T("开","On"):L.T("关","Off");
+    string Link=>!Status.Connected?L.T("未连接","Disconnected"):(Status.Raw is Frame f?f.BT:Status.ProbedBluetooth)?L.T("蓝牙","Bluetooth"):"USB";
+    string Actual=>Paused?L.T("已暂停","Paused"):Status.Released?L.T("直连","Direct"):Status.Raw==null?L.T("未连接","Disconnected"):
+        Status.Mode==OutputMode.Direct?L.T("输出未就绪","Not ready"):Status.Mode.ToString();
     internal string Summary(string[] components){
         var raw=Status.Raw;
-        var pad=raw==null?(Status.Connected?$"{Status.Model} / {Link} / 直连{(Status.Rate>0?$" / {Status.Rate} Hz":"")}":Link):$"{Status.Model} / {Link} / {(raw.Value.Full?"完整报告":"基础报告")} / {Status.Rate} Hz";
-        string Driver(int i)=>Components.Names[i].Name+" "+components[i];
-        return string.Join("\n",new[]{
+        var pad=raw==null?(Status.Connected?$"{Status.Model} / {Link} / {L.T("直连","Direct")}{(Status.Rate>0?$" / {Status.Rate} Hz":"")}":Link):$"{Status.Model} / {Link} / {(raw.Value.Full?L.T("完整报告","Full Report"):L.T("基础报告","Basic Report"))} / {Status.Rate} Hz";
+        var names=Components.Names;
+        string Driver(int i)=>names[i].Name+" "+components[i];
+        return string.Join("\n",L.IsEnglish?new[]{
+            $"### DualFusion {Version}",
+            $"- System: {WindowsBuild()} / {RuntimeInformation.OSArchitecture} / {CultureInfo.CurrentUICulture.Name} / Scale {Scale:P0}",
+            $"- Runtime: .NET {Environment.Version} / WinUI {components[8]} / {(VirtualSense.Elevated?"Admin":"Standard")}",
+            $"- Controller: {pad}",
+            $"- Output: {Active.ModeName} → {Actual} / {(ActiveIndex>0?"Game Profile":"Global Profile")} / Auto-switch {Flag(Auto)}",
+            $"- Cloaking: Global {Flag(Manage)} / Active {Flag(Status.Managed)} / Exclusive {Flag(Active.Exclusive)}",
+            $"- Drivers: {Driver(0)} / {Driver(1)} / {Driver(2)}",
+            $"- Mapping: DZ L {Active.Left}% R {Active.Right}% Trig {Active.Trigger}% / Curve {Active.Curve}% / TouchMouse {Flag(Active.TouchMouse)} / Gyro {Flag(Active.Gyro!=0)}",
+            $"- Adaptive Triggers: {(Triggers.Enabled?"Global Override":Active.TriggerEffects?.Enabled==true?"Profile":Active.Resistance>0?"Constant":"Off")} / Game Bar {Flag(GameBar)} / Warning {Flag(Status.Warning.Length!=0)}"
+        }:new[]{
             $"### DualFusion {Version}",
             $"- 系统　{WindowsBuild()} / {RuntimeInformation.OSArchitecture} / {CultureInfo.CurrentUICulture.Name} / 缩放 {Scale:P0}",
             $"- 运行环境　.NET {Environment.Version} / WinUI {components[8]} / {(VirtualSense.Elevated?"管理员":"标准权限")}",
@@ -98,9 +109,10 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
         @"(?i)(?:[A-Z]:[\\/]|\\\\|(?:HID|USB|BTHENUM|BTHLEDEVICE)[\\#]|file:///)[^\r\n]*|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|\b[\w.-]+@[\w.-]+\.\w+\b|\b(?:\d{1,3}\.){3}\d{1,3}\b",
         RegexOptions.CultureInvariant|RegexOptions.NonBacktracking,TimeSpan.FromSeconds(2));
     internal static string Mask(string text){
-        string masked=Sensitive.Replace(text,"[已隐藏]");
+        string tag=L.T("[已隐藏]","[REDACTED]");
+        string masked=Sensitive.Replace(text,tag);
         foreach(string token in new[]{Environment.UserName,Environment.MachineName})
-            if(token.Length>1)masked=masked.Replace(token,"[已隐藏]",StringComparison.OrdinalIgnoreCase);
+            if(token.Length>1)masked=masked.Replace(token,tag,StringComparison.OrdinalIgnoreCase);
         return masked;
     }
     internal string Export(string folder,string? source,bool original){
@@ -148,11 +160,17 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 }
                 Data("manifest.json",new{Format=1,Version,Created=stamp,OriginalLogs=original,Logs=logs,
                     OperationCount=Operations?.Length,Discarded=Operations==null?(long?)null:Dropped});
-                Add("README.txt","请先检查内容再分享。environment.md 可直接粘贴到 GitHub Issue。\n"+
-                    "settings.json 按序号列出方案，0 为全局。已移除方案名称、应用及背景路径。status.json 记录当前生效和编辑中的方案编号。\n"+
-                    "manifest.json 列出日志、缺失项和已淘汰条数。helper 为程序日志，setup 为安装日志，.old 为上一轮。\n"+
-                    "operations.log 每行一条 JSON。At 为记录时间，Received 为读到报告的时间，Submitted 为输出提交时间，无输出时为空。ISO 8601 带时区。连续移动为采样记录。软件无法确认游戏何时收到输入。\n"+
-                    (original?"含未遮盖的原始日志，可能泄露个人信息，请勿直接公开。":"日志已尝试遮盖常见路径、设备标识及用户名，上传前仍需人工检查。"));
+                Add("README.txt",L.IsEnglish
+                    ? "Please review the contents before sharing. environment.md can be pasted directly into a GitHub Issue.\n"
+                      +"settings.json lists profiles by index (0 = Global). Profile names, app paths, and wallpaper paths are removed. status.json records active and editing indices.\n"
+                      +"manifest.json lists included/missing logs and discarded event counts.\n"
+                      +"operations.log contains one JSON object per line (ISO 8601 timestamps).\n"
+                      +(original?"WARNING: Contains unredacted raw logs with personal paths/identifiers. Do not share publicly.":"Common paths, device IDs, and usernames have been redacted; please still review before uploading.")
+                    : "请先检查内容再分享。environment.md 可直接粘贴到 GitHub Issue。\n"+
+                      "settings.json 按序号列出方案，0 为全局。已移除方案名称、应用及背景路径。status.json 记录当前生效和编辑中的方案编号。\n"+
+                      "manifest.json 列出日志、缺失项和已淘汰条数。helper 为程序日志，setup 为安装日志，.old 为上一轮。\n"+
+                      "operations.log 每行一条 JSON。At 为记录时间，Received 为读到报告的时间，Submitted 为输出提交时间，无输出时为空。ISO 8601 带时区。连续移动为采样记录。软件无法确认游戏何时收到输入。\n"+
+                      (original?"含未遮盖的原始日志，可能泄露个人信息，请勿直接公开。":"日志已尝试遮盖常见路径、设备标识及用户名，上传前仍需人工检查。"));
             }catch{stream.Dispose();File.Delete(temp);throw;}
         }
         try{File.Move(temp,file);return file;}

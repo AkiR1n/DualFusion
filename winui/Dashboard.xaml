@@ -75,19 +75,19 @@
      <!-- Row 1: Optional Compact Sub-Route Selector -->
      <Grid x:Name="SelectorRow" Grid.Row="1" Visibility="Collapsed">
       <SelectorBar x:Name="MappingTabs" x:FieldModifier="internal" AutomationProperties.Name="配置分类" Visibility="Collapsed">
-       <SelectorBarItem Text="按键映射"/>
-       <SelectorBarItem Text="摇杆与曲线"/>
+       <SelectorBarItem x:Name="TabMapButtons" Text="按键映射"/>
+       <SelectorBarItem x:Name="TabMapAxes" Text="摇杆与曲线"/>
       </SelectorBar>
       <SelectorBar x:Name="KeyboardTabs" x:FieldModifier="internal" AutomationProperties.Name="键盘配置分类" Visibility="Collapsed">
-       <SelectorBarItem Text="键盘映射"/>
-       <SelectorBarItem Text="扳机预览"/>
+       <SelectorBarItem x:Name="TabKbdMap" Text="键盘映射"/>
+       <SelectorBarItem x:Name="TabKbdTrig" Text="扳机预览"/>
       </SelectorBar>
       <SelectorBar x:Name="SettingsTabs" x:FieldModifier="internal" AutomationProperties.Name="软件设置" Visibility="Collapsed">
-       <SelectorBarItem Text="通用"/>
-       <SelectorBarItem Text="外观"/>
-       <SelectorBarItem Text="驱动"/>
-       <SelectorBarItem Text="调试"/>
-       <SelectorBarItem Text="关于"/>
+       <SelectorBarItem x:Name="TabSetGeneral" Text="通用"/>
+       <SelectorBarItem x:Name="TabSetAppearance" Text="外观"/>
+       <SelectorBarItem x:Name="TabSetDrivers" Text="驱动"/>
+       <SelectorBarItem x:Name="TabSetDebug" Text="调试"/>
+       <SelectorBarItem x:Name="TabSetAbout" Text="关于"/>
       </SelectorBar>
      </Grid>
 
@@ -119,7 +119,7 @@
                Style="{StaticResource AccentButtonStyle}" Visibility="Collapsed">
         <StackPanel Orientation="Horizontal" Spacing="5">
          <FontIcon Glyph="&#xE710;" FontSize="11" VerticalAlignment="Center"/>
-         <TextBlock Text="绑定新游戏" VerticalAlignment="Center"/>
+         <TextBlock x:Name="BindText" Text="绑定新游戏" VerticalAlignment="Center"/>
         </StackPanel>
        </Button>
       </StackPanel>

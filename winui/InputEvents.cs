@@ -60,17 +60,18 @@ internal sealed class InputEvents
             string? text=null;
             var prev=last.GetValueOrDefault();
             int diff=f.Bits^prev.Bits;
+            var sources=Profile.Sources;
             for(int i=0;diff!=0 && i<down.Length;i++,diff>>=1){
                 if((diff&1)==0)continue;
-                string key=xbox && i<Xbox.Length?Xbox[i]:i==17?"触控板":Profile.Sources[i];
+                string key=xbox && i<Xbox.Length?Xbox[i]:i==17?L.T("触控板","Touchpad"):sources[i];
                 if(f.Held(i)){
                     down[i]=tick;
-                    Append(ref text,key+" 按下");
-                }else Append(ref text,key+" 松开 "+(tick-down[i])+" ms");
+                    Append(ref text,key+L.T(" 按下"," down"));
+                }else Append(ref text,key+L.T(" 松开 "," up ")+(tick-down[i])+" ms");
             }
             void Touch(int id,int x,int y,Frame? other,bool start){
                 if(id<0 || id==other?.Finger || id==other?.Finger2)return;
-                Append(ref text,$"触点 {id} {(start?"触摸":"抬起")} ({x}, {y})");
+                Append(ref text,L.F("触点 {0} {1} ({2}, {3})","Touch {0} {1} ({2}, {3})",id,start?L.T("触摸","down"):L.T("抬起","up"),x,y));
             }
             if(last!=null){
                 Touch(prev.Finger,prev.TouchX,prev.TouchY,f,false);
@@ -82,18 +83,18 @@ internal sealed class InputEvents
             bool changed=false;
             if(mouse && last!=null){
                 if(f.Finger>=0 && f.Finger==prev.Finger && (f.TouchX!=prev.TouchX || f.TouchY!=prev.TouchY))
-                    Append(ref text,$"触点 {f.Finger} 移动 ({f.TouchX}, {f.TouchY})");
+                    Append(ref text,L.F("触点 {0} 移动 ({1}, {2})","Touch {0} move ({1}, {2})",f.Finger,f.TouchX,f.TouchY));
                 else if(f.Finger2>=0 && f.Finger2==prev.Finger2 && (f.TouchX2!=prev.TouchX2 || f.TouchY2!=prev.TouchY2))
-                    Append(ref text,$"触点 {f.Finger2} 移动 ({f.TouchX2}, {f.TouchY2})");
+                    Append(ref text,L.F("触点 {0} 移动 ({1}, {2})","Touch {0} move ({1}, {2})",f.Finger2,f.TouchX2,f.TouchY2));
                 else if(Math.Abs((int)f.Pitch)>=12 || Math.Abs((int)f.Yaw)>=12)
-                    Append(ref text,$"陀螺仪 ({f.Pitch}, {f.Yaw})");
+                    Append(ref text,L.F("陀螺仪 ({0}, {1})","Gyro ({0}, {1})",f.Pitch,f.Yaw));
             }
             void Stick(string name,int x,int y,ref int a,ref int b,int sx,int sy){
                 int d=(x-128)*(x-128)+(y-128)*(y-128);
                 bool idle=a==128 && b==128;
                 if(idle && d<16*16)return;
                 if(!idle && d<=8*8){
-                    a=b=128;Append(ref text,name+" 回中");
+                    a=b=128;Append(ref text,name+L.T(" 回中"," centered"));
                 }else if(idle || sample && Math.Abs(a-x)+Math.Abs(b-y)>=12){
                     a=x;b=y;Append(ref text,xbox?$"{name} ({sx}, {sy})":$"{name} ({x}, {y})");changed=true;
                 }
@@ -102,11 +103,14 @@ internal sealed class InputEvents
                 if(value==0){old=0;return;}
                 if(old==0 || value==255 && old!=255 || sample && Math.Abs(value-old)>=12){
                     if(old!=0)Append(ref text,$"{name} {value*100/255}%");
-                    else text=text?.Replace(name+" 按下",name+" 按下 "+value*100/255+"%");
+                    else {
+                        string downTag=L.T(" 按下"," down");
+                        text=text?.Replace(name+downTag,name+downTag+" "+value*100/255+"%");
+                    }
                     old=value;changed=true;
                 }
             }
-            Stick("左摇杆",f.LX,f.LY,ref lx,ref ly,sent.LX,sent.LY);Stick("右摇杆",f.RX,f.RY,ref rx,ref ry,sent.RX,sent.RY);
+            Stick(L.T("左摇杆","L-Stick"),f.LX,f.LY,ref lx,ref ly,sent.LX,sent.LY);Stick(L.T("右摇杆","R-Stick"),f.RX,f.RY,ref rx,ref ry,sent.RX,sent.RY);
             Trigger(xbox?"LT":"L2",f.LT,ref lt);Trigger(xbox?"RT":"R2",f.RT,ref rt);
             if(changed)lastAxis=tick;
             last=f;return text;
@@ -127,13 +131,13 @@ internal sealed class InputEvents
             submitted=op.Submitted==default?timestamp:op.Submitted;
             if(op.Raw is not Frame f){
                 if(op.Keys!=null){Add("—",op.Keys,op.Mode,true);return;}
-                if(mode!=null)Add("采集结束","—",mode.Value);
+                if(mode!=null)Add(L.T("采集结束","Capture ended"),"—",mode.Value);
                 mode=null;return;
             }
             if(mode!=op.Mode){
                 if(mode==null)raw.Reset();
                 mapped.Reset();mode=op.Mode;mouseAt=tick-80;
-                Add(f.BT?"蓝牙":"USB",op.Mode==OutputMode.Direct?"输出未就绪":op.Mode==OutputMode.Keyboard?"键盘":op.Mode.ToString(),op.Mode);
+                Add(f.BT?L.T("蓝牙","Bluetooth"):"USB",op.Mode==OutputMode.Direct?L.T("输出未就绪","Not ready"):op.Mode==OutputMode.Keyboard?L.T("键盘","Keyboard"):op.Mode.ToString(),op.Mode);
             }
             bool moving=op.Sent.DX!=0 || op.Sent.DY!=0;
             bool sampleMouse=moving && tick-mouseAt>=80;
@@ -144,15 +148,17 @@ internal sealed class InputEvents
                 OutputMode.Keyboard=>op.Keys,
                 _=>mapped.Read(Project(f,op),tick,op.Mode==OutputMode.XInput,op.Sent)
             };
-            if(op.Shortcut)Append(ref right,"请求打开 Game Bar");
+            if(op.Shortcut)Append(ref right,L.T("请求打开 Game Bar","Open Game Bar"));
             if(sampleMouse || moving && (left!=null || right!=null)){
-                Append(ref right,$"鼠标 Δ({op.Sent.DX}, {op.Sent.DY})");mouseAt=tick;
+                Append(ref right,L.F("鼠标 Δ({0}, {1})","Mouse Δ({0}, {1})",op.Sent.DX,op.Sent.DY));mouseAt=tick;
             }
             if(left==null && right==null)return;
-            if(right!=null && op.HoldStarted!=0)
-                for(int i=0;i<Profile.Sources.Length;i++)
-                    if((op.HoldStarted&(1<<i))!=0)Append(ref left,Profile.Sources[i]+" 长按");
-            Add(left??"—",right??(op.Waiting?"等待前台":op.Mode==OutputMode.Direct?"输出未就绪":"—"),op.Mode,right!=null);
+            if(right!=null && op.HoldStarted!=0){
+                var sources=Profile.Sources;
+                for(int i=0;i<sources.Length;i++)
+                    if((op.HoldStarted&(1<<i))!=0)Append(ref left,sources[i]+L.T(" 长按"," hold"));
+            }
+            Add(left??"—",right??(op.Waiting?L.T("等待前台","Waiting for focus"):op.Mode==OutputMode.Direct?L.T("输出未就绪","Not ready"):"—"),op.Mode,right!=null);
         }
     }
     // The UI owns the history. Only swap pending rows under the input thread's lock.

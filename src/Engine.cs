@@ -7,9 +7,11 @@ using HidSharp;
 
 namespace DualFusion;
 
-sealed record Status(string Model="",string Note="正在扫描 USB 与蓝牙…",Frame? Raw=null,Output Mapped=default,
+sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mapped=default,
                      int Rate=0,bool Xbox=false,string Name="",string Warning="",OutputMode Mode=OutputMode.Direct,bool Managed=false,bool TouchClick=false)
 {
+    public string DisplayNote => string.IsNullOrEmpty(Note) ? L.T("正在扫描 USB 与蓝牙…", "Scanning USB & Bluetooth…") : Note;
+    public bool WaitingForeground {get;init;}
     public bool Virtual=>Mode is not (OutputMode.Direct or OutputMode.Keyboard);
     public bool Released {get;init;}
     public bool OverlayInput {get;init;}
@@ -445,7 +447,7 @@ sealed class Engine : IDisposable
                             return;
                         }
                         try{directAudio.Apply(prof);directWarning="";}
-                        catch(Exception e){directWarning="音频："+e.Message;Log.Write(e.Message);}
+                        catch(Exception e){directWarning=L.T("音频：","Audio: ")+e.Message;Log.Write(e.Message);}
                     }
                     if (probe.Path != lastSelectedPath)
                     {
@@ -558,7 +560,7 @@ sealed class Engine : IDisposable
 
                     Status BuildDirectStatus(Profile prof) => new(
                         Model: probe.Model,
-                        Note: probe.Connected ? "直连" : "等待 DualSense 接入",
+                        Note: probe.Connected ? L.T("直连", "Direct") : L.T("等待 DualSense 接入", "Waiting for DualSense"),
                         Rate: rateMeter.Fresh ? rateMeter.RateHz : 0,
                         Name: prof.Title,
                         Warning: directWarning,
@@ -731,7 +733,7 @@ sealed class Engine : IDisposable
                 if(initial.Virtual && initial.Managed){
                     try{
                         if(!filter.Active)filter.Start(d.DevicePath, cycleHandle: true);
-                        if(filter.SteamAllowlisted)preFilterWarning="HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。";
+                        if(filter.SteamAllowlisted)preFilterWarning=L.T("HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。","Steam is allowlisted in HidHide. Remove Steam in HidHide Client to prevent double input.");
                         // Re-acquire HidDevice after HID devnode hot-reload so InputStream binds to the fresh interface.
                         // Generous 1200 ms window covers slower Bluetooth HID re-enumeration as well as USB.
                         HidDevice? refreshed = null;
@@ -742,7 +744,7 @@ sealed class Engine : IDisposable
                         if(refreshed!=null)d=refreshed;
                     }catch(Exception ex){
                         filter.Release(cycleOnRelease: false);
-                        preFilterWarning="未接管 · "+ex.Message;
+                        preFilterWarning=L.T("未接管 · ","Not cloaked · ")+ex.Message;
                     }
                 }
                 string activePath = Reports.NormalizeDevicePath(d.DevicePath);
@@ -799,13 +801,13 @@ sealed class Engine : IDisposable
         if (!bt && p.MuteMic)
         {
             try { audio.Apply(-1, true); }
-            catch (Exception e) { audioWarning = "音频：" + e.Message; Log.Write(e.Message); }
+            catch (Exception e) { audioWarning = L.T("音频：", "Audio: ") + e.Message; Log.Write(e.Message); }
         }
         string? changes=null;
         keys.Accepted=(key,down)=>{
             if(ObserveInput==null)return;
-            var label="键盘 "+KeyboardOutput.Labels[key]+(down?" 按下":" 松开");
-            changes=changes==null?label:changes+"、"+label;
+            var label=L.T("键盘 ","Key ")+KeyboardOutput.Label(key)+(down?L.T(" 按下"," down"):L.T(" 松开"," up"));
+            changes=changes==null?label:changes+L.T("、",", ")+label;
         };
         void Report(Frame? input,bool waiting=false,DateTimeOffset received=default){
             if(input!=null || changes!=null)ObserveInput?.Invoke(new(input,OutputMode.Keyboard,Keys:changes,Waiting:waiting,
@@ -826,7 +828,7 @@ sealed class Engine : IDisposable
             if(radialSuppressed){
                 if(!wasRadialSuppressed){
                     wasRadialSuppressed=true;
-                    if(!keys.Reset())throw new IOException("键盘松开失败");
+                    if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                     mouse.Reset();
                     stickMouse.Reset();
                     Report(null);
@@ -834,21 +836,21 @@ sealed class Engine : IDisposable
                 count++;
                 if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
                 if(now-ui>=32){
-                    Current=new(model,"键盘 · 轮盘菜单",frame,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
+                    Current=new(model,L.T("键盘 · 轮盘菜单","Keyboard · Radial Menu"),frame,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
                     ui=now;
                 }
                 return;
             }
             if(wasRadialSuppressed){
                 wasRadialSuppressed=false;
-                if(!keys.Reset())throw new IOException("键盘松开失败");
+                if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
                 stickMouse.Reset();
                 touchMapper=new Mapper();
             }
             int foreground=Native.ForegroundPid();
             if(pid!=foreground){
-                if(!keys.Reset())throw new IOException("键盘松开失败");
+                if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
                 stickMouse.Reset();
                 pid=foreground;
@@ -866,11 +868,11 @@ sealed class Engine : IDisposable
                 stickMouse.Reset();
             }
             Report(guarded,!allowed,received);
-            if(!ok)throw new IOException("Windows 未接受键盘输入，请检查目标程序");
+            if(!ok)throw new IOException(L.T("Windows 未接受键盘输入，请检查目标程序","Windows rejected keyboard input; check the target window"));
             count++;
             if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
             if(now-ui>=32){
-                Current=new(model,allowed?"键盘":"键盘 · 等待前台",guarded,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath};
+                Current=new(model,allowed?L.T("键盘","Keyboard"):L.T("键盘 · 等待前台","Keyboard · Waiting for focus"),guarded,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){WaitingForeground=!allowed,DeviceGeneration=devGen,DevicePath=devPath};
                 ui=now;
             }
         }
@@ -910,7 +912,7 @@ sealed class Engine : IDisposable
                     if (!bt)
                     {
                         try { audio.Apply(-1, desired.MuteMic); audioWarning = ""; }
-                        catch (Exception e) { audioWarning = "音频：" + e.Message; Log.Write(e.Message); }
+                        catch (Exception e) { audioWarning = L.T("音频：", "Audio: ") + e.Message; Log.Write(e.Message); }
                     }
                 }
                 p = desired;
@@ -935,7 +937,7 @@ sealed class Engine : IDisposable
                 }else{
                     if(devChanged || tick-lastPresentCheck>=400){
                         lastPresentCheck=tick;
-                        if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                        if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                     }
                     // If Raw Input is blocked (e.g., standard-user UIPI behind an elevated window), probe HidStream back.
                     if(tick-lastRawRxTick>=650){
@@ -950,7 +952,7 @@ sealed class Engine : IDisposable
             try{len=stream.Read(raw,bt?120:80);}
             catch(TimeoutException){
                 long tick=Environment.TickCount64;
-                if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                 // Windows 11 GameInput / foreground HID arbitration suspends background HidStream reads when
                 // DualFusion's window hides; seamlessly fail over to RIDEV_INPUTSINK Raw Input without disconnecting!
                 if(rawReceiver.Start()){
@@ -966,10 +968,10 @@ sealed class Engine : IDisposable
                 continue;
             }
             var rxAt=ObserveInput==null?default:DateTimeOffset.UtcNow;
-            if(len==0)throw new IOException("连接已断开");
+            if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
             if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
             if(!Frame.Parse(raw.AsSpan(0,len),out var frame)){
-                if(!keys.Reset())throw new IOException("键盘松开失败");
+                if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
                 stickMouse.Reset();
                 Report(null);continue;
@@ -1019,16 +1021,17 @@ sealed class Engine : IDisposable
         var clock=Stopwatch.StartNew();
         long start=0,ui=-100,feedback=-100,calEnd=0,prev=0;
         string warning="";
-        bool lit=false,resist=false;
+        bool lit=false,resist=false,feedbackError=false;
         void Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false)
         {
             try{
                 var bytes=Reports.Make(bt,seq++,p,next,led,triggers,vib,micLed,micMuted);
                 stream.Write(bytes);
-                motors=next;lit=p.Light!=0;resist=p.HasResistance;
+                motors=next;lit=p.Light!=0;resist=p.HasResistance;feedbackError=false;
             }catch(Exception e){
-                if(!warning.StartsWith("手柄反馈"))Log.Write(e.Message);
-                warning="手柄反馈写入失败："+e.Message;
+                if(!feedbackError)Log.Write(e.Message);
+                feedbackError=true;
+                warning=L.T("手柄反馈写入失败：","Controller feedback write failed: ")+e.Message;
             }
         }
         void Reset()
@@ -1065,7 +1068,7 @@ sealed class Engine : IDisposable
                         if(!rawForHidStall && !GameBarFocused)continue;
                         if(tickRaw-lastPresentCheck>=400){
                             lastPresentCheck=tickRaw;
-                            if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                            if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                         }
                         if(rawForHidStall && !GameBarFocused && tickRaw-lastRawRxTick>=650){
                             rawReceiver.Stop();
@@ -1075,7 +1078,7 @@ sealed class Engine : IDisposable
                         }
                         if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                             ui=clock.ElapsedMilliseconds;
-                            string idleNote=GameBarFocused?effective.ModeName+" · Game Bar":effective.ModeName+" · 已连接";
+                            string idleNote=GameBarFocused?effective.ModeName+" · Game Bar":effective.ModeName+L.T(" · 已连接"," · Connected");
                             Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,filterWarning!=""?filterWarning:warning,effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
                         }
                         continue;
@@ -1083,7 +1086,7 @@ sealed class Engine : IDisposable
                     try{len=stream.Read(raw,xbox?(bt?96:48):(bt?140:96));}
                     catch(TimeoutException){
                         long tick=Environment.TickCount64;
-                        if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                        if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                         if(quietSince<0){
                             quietSince=tick;
                             zeroedOnQuiet=false;
@@ -1101,7 +1104,7 @@ sealed class Engine : IDisposable
                             }
                             if(tick-lastPresentCheck>=400){
                                 lastPresentCheck=tick;
-                                if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                                if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                             }
                             if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                                 ui=clock.ElapsedMilliseconds;
@@ -1129,7 +1132,7 @@ sealed class Engine : IDisposable
                         }
                         if(tick-quietSince>=400 && tick-lastPresentCheck>=350){
                             lastPresentCheck=tick;
-                            if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException("连接已断开");
+                            if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                         }
                         if(tick-quietSince>=1500)throw;
                         continue;
@@ -1141,10 +1144,10 @@ sealed class Engine : IDisposable
                 var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
                 if(!Desired.Virtual || Restart || stop.WaitOne(0))break;
                 if(fromOverlay && !rawForHidStall && !GameBarFocused)continue;
-                if(len==0)throw new IOException("连接已断开");
+                if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
                 if(!Frame.Parse(raw.AsSpan(0,len),out var f)){
                     if(++invalid>=3)target?.Submit(default);
-                    if(invalid>45)throw new IOException("无法解析手柄报告");
+                    if(invalid>45)throw new IOException(L.T("无法解析手柄报告","Unable to parse controller report"));
                     continue;
                 }
                 lastFrame=f;
@@ -1187,7 +1190,7 @@ sealed class Engine : IDisposable
                         if (!bt && (effective.Speaker != last.Speaker || effective.MuteMic != last.MuteMic))
                         {
                             try { audio.Apply(effective); }
-                            catch (Exception e) { warning = "音频：" + e.Message; Log.Write(e.Message); }
+                            catch (Exception e) { warning = L.T("音频：", "Audio: ") + e.Message; Log.Write(e.Message); }
                         }
                         if (effective.Rumble != last.Rumble || effective.Light != last.Light)
                             pendingFeedback = true;
@@ -1195,7 +1198,8 @@ sealed class Engine : IDisposable
                     }
                     else
                     {
-                        warning=request && !stream.Locked?"独占失败，已使用共享读取。其他程序可能正在使用手柄。":"";
+                        warning=request && !stream.Locked?L.T("独占失败，已使用共享读取。其他程序可能正在使用手柄。","Exclusive access failed; using shared mode. Another app may hold the controller."):"";
+                        feedbackError=false;
                         bool keepXbox=desired.Xbox && target is Xbox;
                         if(!keepXbox && (last?.Mode!=desired.Mode || (target is Xbox && !desired.Managed)))Reset();
                         effective=desired;
@@ -1213,8 +1217,8 @@ sealed class Engine : IDisposable
                                     Log.Write(desired.ModeName+" 回退 XInput："+e.Message);
                                     target=new Xbox();
                                 }else{
-                                    warning=e is IOException?e.Message:desired.ModeName+" 启动失败，请检查 "+
-                                        (desired.Mode is OutputMode.DS4 or OutputMode.XInput?"ViGEmBus":"HIDMaestro")+" · "+e.GetType().Name;
+                                    warning=e is IOException?e.Message:L.F("{0} 启动失败，请检查 {1} · {2}","{0} failed to start; check {1} · {2}",
+                                        desired.ModeName, desired.Mode is OutputMode.DS4 or OutputMode.XInput?"ViGEmBus":"HIDMaestro", e.GetType().Name);
                                     Log.Write(e.ToString());
                                     if(stream.Locked){failedExclusive=desired;return;}
                                 }
@@ -1222,7 +1226,7 @@ sealed class Engine : IDisposable
                         }
                         if(target is Xbox && !desired.Xbox){
                             effective=desired with{Mode=OutputMode.XInput};
-                            warning=desired.ModeName+" 不可用，已切至 XInput。请检查驱动与管理员权限。";
+                            warning=L.F("{0} 不可用，已切至 XInput。请检查驱动与管理员权限。","{0} unavailable; fell back to XInput. Check drivers and admin privileges.", desired.ModeName);
                         }
                         if(!desired.Managed || target==null){
                             filter.Release();
@@ -1230,7 +1234,7 @@ sealed class Engine : IDisposable
                         }
                         if(!bt && (last==null || effective.Speaker!=last.Speaker || effective.MuteMic!=last.MuteMic)){
                             if (last != null && effective.MuteMic != last.MuteMic) audio.ClearManualMicOverride();
-                            try{audio.Apply(effective);}catch(Exception e){warning+=" 音频："+e.Message;Log.Write(e.Message);}
+                            try{audio.Apply(effective);}catch(Exception e){warning+=L.T(" 音频："," Audio: ")+e.Message;Log.Write(e.Message);}
                         }
                         mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
                         mouse.Reset();
@@ -1276,7 +1280,7 @@ sealed class Engine : IDisposable
                     count++;
                     if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                     if(now-ui>=32){
-                        string note=target==null?"转换未就绪":p.ModeName+" · 轮盘菜单";
+                        string note=target==null?L.T("转换未就绪","Output not ready"):p.ModeName+L.T(" · 轮盘菜单"," · Radial Menu");
                         Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,filterWarning!=""?filterWarning:warning,target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath};
                         ui=now;
                     }
@@ -1329,15 +1333,15 @@ sealed class Engine : IDisposable
                         checkFilter=now+3000;
                         try{
                             if(!filter.Active)filter.Start(d.DevicePath, cycleHandle: false);
-                            if(!filter.Valid())throw new IOException("HidHide 规则发生变化，请重新连接。");
+                            if(!filter.Valid())throw new IOException(L.T("HidHide 规则发生变化，请重新连接。","HidHide rules changed; please reconnect."));
                             filterWarning=filter.SteamAllowlisted
-                                ? "HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。"
+                                ? L.T("HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。", "Steam is allowlisted in HidHide. Remove Steam in HidHide Client to prevent double input.")
                                 : "";
                         }catch(System.ComponentModel.Win32Exception e) when(filter.Active && e.NativeErrorCode==32){
-                            filterWarning="HidHide 正忙，等待重新核验。";
+                            filterWarning=L.T("HidHide 正忙，等待重新核验。","HidHide is busy; re-verifying soon.");
                         }catch(Exception e){
                             filter.Release(cycleOnRelease: false);
-                            filterWarning="未接管 · "+e.Message;
+                            filterWarning=L.T("未接管 · ","Not cloaked · ")+e.Message;
                         }
                     }
                     if(open)GuideSwitch.Open();
@@ -1356,7 +1360,7 @@ sealed class Engine : IDisposable
                         bool vib=motors!=next || (next!=0 && (fbChange || now-feedback>200));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
                         bool sendMicLed = !bt && pendingMicLed && desiredLed >= 0;
-                        if((led || triggers || vib || sendMicLed) && (!warning.StartsWith("手柄反馈") || now-feedback>1000)){
+                        if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
                             Write(p,next,led,triggers,vib,sendMicLed,desiredLed==1);
                             feedback=now;
                             pendingFeedback=false;
@@ -1369,8 +1373,8 @@ sealed class Engine : IDisposable
                 count++;
                 if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                 if(now-ui>=32){
-                    string note=target==null?"转换未就绪":
-                        calEnd>0?"正在校准，请保持静止":p.ModeName+(bar?" · Game Bar":filter.Active?" · 全局接管":!f.Full?" · 基础报告":stream.Locked?" · 独占":" · 已连接");
+                    string note=target==null?L.T("转换未就绪","Output not ready"):
+                        calEnd>0?L.T("正在校准，请保持静止","Calibrating — hold still"):p.ModeName+(bar?" · Game Bar":filter.Active?L.T(" · 全局接管"," · Cloaked"):!f.Full?L.T(" · 基础报告"," · Basic Report"):stream.Locked?L.T(" · 独占"," · Exclusive"):L.T(" · 已连接"," · Connected"));
                     Current=new(model,note,guarded,mapped,rate,target!=null && p.Xbox,p.Title,filterWarning!=""?filterWarning:warning,target==null?OutputMode.Direct:p.Mode,filter.Active,touch){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath};
                     ui=now;
                 }

@@ -41,7 +41,7 @@ sealed class HideDriver : IDisposable
     }
     string[] List(uint offset){
         var size=Io(offset,null,null);
-        if(size<0 || size>4_000_000 || size%2!=0)throw new InvalidDataException("HidHide 列表大小异常");
+        if(size<0 || size>4_000_000 || size%2!=0)throw new InvalidDataException(L.T("HidHide 列表大小异常","Invalid HidHide list size"));
         if(size==0)return [];
         var data=new byte[size];
         int actual=Io(offset,null,data);
@@ -50,7 +50,7 @@ sealed class HideDriver : IDisposable
     static byte[] Pack(string[] list)=>Encoding.Unicode.GetBytes(string.Join('\0',list)+"\0\0");
     bool Flag(uint offset){
         var one=new byte[1];
-        if(Io(offset,null,one)!=1)throw new InvalidDataException("无法读取 HidHide 状态");
+        if(Io(offset,null,one)!=1)throw new InvalidDataException(L.T("无法读取 HidHide 状态","Cannot read HidHide state"));
         return one[0]!=0;
     }
     public string[] Apps {get=>List(0);set=>Io(1,Pack(value),null);}
@@ -63,9 +63,9 @@ sealed record HideChange(string Device,string Image,bool AddApp,bool Activate,in
 {
     static readonly StringComparer Names=StringComparer.OrdinalIgnoreCase;
     public static HideChange Plan(string id,string image,string[] apps,string[] devices,bool active,bool inverse){
-        if(inverse)throw new IOException("HidHide 正在使用反向名单，请先检查设置。");
-        if(!active && devices.Length>0)throw new IOException("HidHide 有停用的设备规则，请先手动检查。");
-        if(devices.Any(x=>Names.Equals(id,x.Split('!')[0])))throw new IOException("此手柄已有 HidHide 规则，请先手动检查。");
+        if(inverse)throw new IOException(L.T("HidHide 正在使用反向名单，请先检查设置。","HidHide is in inverse-cloak mode; check HidHide settings."));
+        if(!active && devices.Length>0)throw new IOException(L.T("HidHide 有停用的设备规则，请先手动检查。","HidHide has inactive device rules; check HidHide Client."));
+        if(devices.Any(x=>Names.Equals(id,x.Split('!')[0])))throw new IOException(L.T("此手柄已有 HidHide 规则，请先手动检查。","This controller already has a HidHide rule; check HidHide Client."));
         return new(id,image,!apps.Contains(image,Names),!active,Environment.ProcessId);
     }
     public string[] Remove(string[] list,string entry)=>list.Where(x=>!Names.Equals(x,entry)).ToArray();
@@ -101,7 +101,7 @@ sealed class Takeover : IDisposable
     }
     public static string DeviceId(string path){
         var parts=path.Split('#');
-        if(parts.Length<4 || !parts[0].EndsWith(@"\hid",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("无效的手柄路径");
+        if(parts.Length<4 || !parts[0].EndsWith(@"\hid",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException(L.T("无效的手柄路径","Invalid controller path"));
         return (@"HID\"+parts[1]+@"\"+parts[2]).ToUpperInvariant();
     }
     public static bool Available(){
@@ -120,7 +120,7 @@ sealed class Takeover : IDisposable
         watcher?.Dispose();
         using var ready=new EventWaitHandle(false,EventResetMode.ManualReset,Signal(Environment.ProcessId));
         watcher=Process.Start(new ProcessStartInfo(Environment.ProcessPath!,"--filter-guard "+Environment.ProcessId){UseShellExecute=false});
-        if(watcher==null || !ready.WaitOne(5000) || watcher.HasExited)throw new IOException("无法启动手柄恢复进程");
+        if(watcher==null || !ready.WaitOne(5000) || watcher.HasExited)throw new IOException(L.T("无法启动手柄恢复进程","Failed to start HidHide recovery guard"));
     }
     public static bool Recover(int owner=0){
         if(!File.Exists(Journal))return true;
@@ -144,9 +144,9 @@ sealed class Takeover : IDisposable
     public void Start(string path, bool cycleHandle = false){
         if(Active)return;
         string id=DeviceId(path);
-        if(!Reports.IsPhysical(path) || !Reports.FilterAttached(id))throw new IOException("HidHide 未加载，请安装后重新插拔手柄。");
+        if(!Reports.IsPhysical(path) || !Reports.FilterAttached(id))throw new IOException(L.T("HidHide 未加载，请安装后重新插拔手柄。","HidHide filter is not attached. Install HidHide and replug the controller."));
         Protect();
-        if(!Recover())throw new IOException("请先在 HidHide 中恢复手柄");
+        if(!Recover())throw new IOException(L.T("请先在 HidHide 中恢复手柄","Unhide the controller in HidHide first"));
         Directory.CreateDirectory(Settings.Folder);
         using(var h=new HideDriver()){
             var apps=h.Apps;
@@ -163,7 +163,7 @@ sealed class Takeover : IDisposable
                 if(plan.AddApp)h.Apps=[..apps,plan.Image];
                 h.Devices=[..devices,id];
                 if(plan.Activate)h.Active=true;
-                if(!plan.Ready(h))throw new IOException("HidHide 规则校验失败");
+                if(!plan.Ready(h))throw new IOException(L.T("HidHide 规则校验失败","HidHide rule verification failed"));
                 lease=plan;
                 Log.Write("HidHide 接管已验证 "+id+(SteamAllowlisted?"（警告：白名单含 Steam）":""));
             }catch{
@@ -190,7 +190,7 @@ sealed class Takeover : IDisposable
             if(cycleOnRelease && VirtualSense.Elevated && !string.IsNullOrEmpty(devId))
                 Reports.CycleHidDevice(devId);
         }
-        else throw new IOException("恢复失败，请关闭 HidHide 配置器后重连");
+        else throw new IOException(L.T("恢复失败，请关闭 HidHide 配置器后重连","Restore failed; close HidHide Client and reconnect"));
     }
     public void Dispose(){
         try{Release();}finally{watcher?.Dispose();}

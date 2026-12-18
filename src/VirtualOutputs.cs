@@ -97,15 +97,15 @@ sealed class VirtualSense : ITarget
     public static HMProfile Persona(HMContext context,bool edge){
         var profile=context.GetProfile(edge?"dualsense-edge":"dualsense");
         if(profile==null || profile.VendorId!=0x054c || profile.ProductId!=(edge?0x0df2:0x0ce6))
-            throw new IOException("HIDMaestro 设备描述不匹配");
+            throw new IOException(L.T("HIDMaestro 设备描述不匹配","HIDMaestro device profile mismatch"));
         return profile;
     }
     public VirtualSense(bool edge){
-        if(!Elevated)throw new IOException("DS5 / DSE 需要管理员权限，首次使用请在设备诊断安装驱动。");
+        if(!Elevated)throw new IOException(L.T("DS5 / DSE 需要管理员权限，首次使用请在驱动页安装驱动。","DS5 / DSE requires Administrator privileges. Install HIDMaestro in Settings → Drivers first."));
         this.edge=edge;
         context=new();
         try{
-            if(!context.IsDriverInstalled)throw new IOException("请在设备诊断中安装 HIDMaestro 驱动。");
+            if(!context.IsDriverInstalled)throw new IOException(L.T("请在驱动页安装 HIDMaestro 驱动。","Please install the HIDMaestro driver in Settings → Drivers."));
             context.LoadDefaultProfiles();
             pad=context.CreateController(Persona(context,edge));
             pad.OutputReceived+=(_,packet)=>{

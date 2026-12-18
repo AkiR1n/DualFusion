@@ -116,7 +116,7 @@ internal sealed class Shell : IDisposable
         hook=Process;
         mouseHookProc=MouseWheelHook;
         dispatch=action;
-        if(!SetWindowSubclass(hwnd,hook,1,0))throw new InvalidOperationException("托盘窗口初始化失败");
+        if(!SetWindowSubclass(hwnd,hook,1,0))throw new InvalidOperationException(L.T("托盘窗口初始化失败","Failed to initialize tray window"));
         int pixels=(int)Math.Round(16*GetDpiForWindow(hwnd)/96d);
         data=new(){size=Marshal.SizeOf<Notice>(),hwnd=hwnd,id=1,flags=7,message=0x8041,
             icon=LoadImage(0,Icon,1,pixels,pixels,0x10),tip="DualFusion",info="",title=""};
@@ -197,7 +197,7 @@ internal sealed class Shell : IDisposable
     public void Notify(string text){
         if(!HasTray || App.Testing)return;
         var notice=data;
-        notice.flags=0x10;notice.title="DualFusion · 更新";notice.info=text;notice.infoFlags=1;
+        notice.flags=0x10;notice.title=L.T("DualFusion · 更新","DualFusion · Update");notice.info=text;notice.infoFlags=1;
         Shell_NotifyIcon(1,ref notice);
     }
     string? trayState;
@@ -265,12 +265,12 @@ internal sealed class Shell : IDisposable
             if(l==0x205){
                 var menu=CreatePopupMenu();
                 try{
-                    AppendMenu(menu,0,1,"打开主面板");
-                    AppendMenu(menu,0,6,"轮盘浮窗");
-                    AppendMenu(menu,0,2,"软件设置");
-                    AppendMenu(menu,0,3,"暂停 / 恢复");
+                    AppendMenu(menu,0,1,L.T("打开主面板","Open Panel"));
+                    AppendMenu(menu,0,6,L.T("轮盘浮窗","Radial Menu"));
+                    AppendMenu(menu,0,2,L.T("软件设置","Settings"));
+                    AppendMenu(menu,0,3,L.T("暂停 / 恢复","Pause / Resume"));
                     AppendMenu(menu,0x800,0,"");
-                    AppendMenu(menu,0,4,"退出");
+                    AppendMenu(menu,0,4,L.T("退出","Exit"));
                     GetCursorPos(out var point);
                     SetForegroundWindow(h);
                     var command=TrackPopupMenu(menu,0x102,point.X,point.Y,0,h,0);

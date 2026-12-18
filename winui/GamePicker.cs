@@ -23,14 +23,14 @@ internal sealed class GamePicker : ContentDialog
     internal sealed record Entry(string Exe,string Title,bool Windowed,bool Bound){
         public bool Launcher=>IsLauncher(Exe);
         public string Caption=>Title.Length==0?Path.GetFileName(Exe):Path.GetFileName(Exe)+"  ·  "+Title;
-        public string Status=>Bound?"已绑定":Launcher?"启动器":Windowed?"":"后台";
-        public string Details=>Caption+Environment.NewLine+Exe+(Launcher && !Bound?Environment.NewLine+"提示：这是启动器，建议选游戏本体":"");
+        public string Status=>Bound?L.T("已绑定","Bound"):Launcher?L.T("启动器","Launcher"):Windowed?"":L.T("后台","Background");
+        public string Details=>Caption+Environment.NewLine+Exe+(Launcher && !Bound?Environment.NewLine+L.T("提示：这是启动器，建议选游戏本体","Tip: this looks like a launcher; prefer the actual game .exe"):"");
     }
     readonly HashSet<string> bound;
     Entry[] entries=[];
 
-    internal readonly TextBox Query=new(){PlaceholderText="搜索进程名、标题或路径",MinWidth=0,MinHeight=36,HorizontalAlignment=HorizontalAlignment.Stretch};
-    internal readonly CheckBox BackgroundApps=new(){Content="显示后台进程",MinWidth=0};
+    internal readonly TextBox Query=new(){PlaceholderText=L.T("搜索进程名、标题或路径","Search process name, window title, or path"),MinWidth=0,MinHeight=36,HorizontalAlignment=HorizontalAlignment.Stretch};
+    internal readonly CheckBox BackgroundApps=new(){Content=L.T("显示后台进程","Show background apps"),MinWidth=0};
     internal readonly Button RefreshButton=new(){
         HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,
         HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center,
@@ -46,7 +46,7 @@ internal sealed class GamePicker : ContentDialog
         progress.Visibility=reading?Visibility.Visible:Visibility.Collapsed;
         progress.IsActive=reading;
     }
-    internal readonly TextBlock CountLabel=new(){Text="读取中…",VerticalAlignment=VerticalAlignment.Center,FontSize=12,Opacity=.75,TextTrimming=TextTrimming.CharacterEllipsis};
+    internal readonly TextBlock CountLabel=new(){Text=L.T("读取中…","Scanning…"),VerticalAlignment=VerticalAlignment.Center,FontSize=12,Opacity=.75,TextTrimming=TextTrimming.CharacterEllipsis};
     internal readonly ListView Rows=new(){Height=218,SelectionMode=ListViewSelectionMode.Single};
     internal string? SelectedPath= null;
     bool closed,busy;
@@ -54,11 +54,11 @@ internal sealed class GamePicker : ContentDialog
     internal GamePicker(Settings config,string recent=""){
         this.recent=recent;
         bound=new(config.Profiles.Select(p=>p.Exe),StringComparer.OrdinalIgnoreCase);
-        Title="绑定应用";PrimaryButtonText="绑定";SecondaryButtonText="浏览文件";CloseButtonText="取消";IsPrimaryButtonEnabled=false;
+        Title=L.T("绑定应用","Bind Game / App");PrimaryButtonText=L.T("绑定","Bind");SecondaryButtonText=L.T("浏览文件","Browse…");CloseButtonText=L.T("取消","Cancel");IsPrimaryButtonEnabled=false;
         DefaultButton=ContentDialogButton.Primary;
         RefreshButton.Content=new Grid{Children={refreshIcon,progress}};
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RefreshButton,"刷新进程列表");
-        ToolTipService.SetToolTip(RefreshButton,"刷新进程列表 (F5)");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RefreshButton,L.T("刷新进程列表","Refresh process list"));
+        ToolTipService.SetToolTip(RefreshButton,L.T("刷新进程列表 (F5)","Refresh process list (F5)"));
         // Keep the entire TextBox row free for its focus border and built-in clear button.
         var options=new Grid{ColumnSpacing=8};
         options.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
@@ -77,7 +77,7 @@ internal sealed class GamePicker : ContentDialog
         Rows.SelectionChanged+=(_,_)=>{
             var item=(Rows.SelectedItem as ListViewItem)?.Tag as Entry;
             SelectedPath=item?.Exe;IsPrimaryButtonEnabled=item!=null;
-            PrimaryButtonText=item?.Bound==true?"选择方案":"绑定";
+            PrimaryButtonText=item?.Bound==true?L.T("选择方案","Select Profile"):L.T("绑定","Bind");
         };
         KeyDown+=async (_,e)=>{if(e.Key==VirtualKey.F5){e.Handled=true;await Refresh();}};
         Opened+=async (_,_)=>{Query.Focus(FocusState.Programmatic);if(!App.Testing)await Refresh();};
@@ -109,11 +109,11 @@ internal sealed class GamePicker : ContentDialog
 
     async Task Refresh(){
         if(busy || closed)return;
-        RefreshState(true);CountLabel.Text="读取中…";
+        RefreshState(true);CountLabel.Text=L.T("读取中…","Scanning…");
         try{
             var result=await Task.Run(Scan);
             if(!closed){entries=result;Filter();}
-        }catch(Exception){CountLabel.Text="请从文件选择";}
+        }catch(Exception){CountLabel.Text=L.T("请从文件选择","Use Browse to pick an .exe");}
         finally{RefreshState(false);}
     }
     internal void Populate(Entry[] data){entries=data;Filter();}
@@ -127,7 +127,7 @@ internal sealed class GamePicker : ContentDialog
             .DistinctBy(i=>i.Exe,StringComparer.OrdinalIgnoreCase)
             .OrderByDescending(Recent).ThenByDescending(i=>i.Windowed).ThenBy(i=>i.Caption,StringComparer.CurrentCultureIgnoreCase).ToArray();
         Rows.Items.Clear();
-        CountLabel.Text=items.Length>0?$"{items.Length} 个程序":"无匹配程序";
+        CountLabel.Text=items.Length>0?L.F("{0} 个程序","{0} app(s)",items.Length):L.T("无匹配程序","No matching apps");
         foreach(var entry in items){
             var rowGrid=new Grid{ColumnSpacing=10};
             rowGrid.ColumnDefinitions.Add(new(){Width=new(20)});
@@ -139,10 +139,10 @@ internal sealed class GamePicker : ContentDialog
             rowGrid.Children.Add(icon);
 
             var text=new StackPanel{Spacing=2,Margin=new(0,4,0,4)};
-            string label=Recent(entry)?"最近前台":entry.Status;
+            string label=Recent(entry)?L.T("最近前台","Recent"):entry.Status;
             text.Children.Add(new TextBlock{Text=(label==""?"":"["+label+"]  ")+entry.Caption,
                 FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis});
-            string subtitle=entry.Launcher && !entry.Bound?entry.Exe+" · 建议选游戏本体":entry.Exe;
+            string subtitle=entry.Launcher && !entry.Bound?entry.Exe+L.T(" · 建议选游戏本体"," · Prefer game .exe"):entry.Exe;
             text.Children.Add(new TextBlock{Text=subtitle,FontSize=11,Opacity=.75,TextTrimming=TextTrimming.CharacterEllipsis});
             Grid.SetColumn(text,1);
             rowGrid.Children.Add(text);

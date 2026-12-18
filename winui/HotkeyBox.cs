@@ -61,11 +61,11 @@ internal static class HotkeyBox
         {
             ItemsSource = Shortcut.Keys.Select(Shortcut.KeyName).ToArray(),
             SelectedIndex = Array.IndexOf(Shortcut.Keys, current.Key),
-            PlaceholderText = "选择按键",
+            PlaceholderText = L.T("选择按键", "Key"),
             Width = 112
         };
-        AutomationProperties.SetName(masks, "修饰键");
-        AutomationProperties.SetName(keys, "按键");
+        AutomationProperties.SetName(masks, L.T("修饰键", "Modifiers"));
+        AutomationProperties.SetName(keys, L.T("按键", "Key"));
 
         var recorderPrimary = new TextBlock
         {
@@ -98,7 +98,7 @@ internal static class HotkeyBox
             CornerRadius = new CornerRadius(10),
             BorderThickness = new Thickness(1.5)
         };
-        AutomationProperties.SetName(recorder, "按键盘录制快捷键");
+        AutomationProperties.SetName(recorder, L.T("按键盘录制快捷键", "Press keyboard to record hotkey"));
 
         var message = new TextBlock
         {
@@ -118,8 +118,8 @@ internal static class HotkeyBox
             var chosen = SelectedShortcut();
             if (recording)
             {
-                recorderPrimary.Text = liveText ?? "请直接按下组合键…";
-                recorderHint.Text = "需包含 Ctrl / Alt / Shift（按 Esc 退出录制）";
+                recorderPrimary.Text = liveText ?? L.T("请直接按下组合键…", "Press key combination…");
+                recorderHint.Text = L.T("需包含 Ctrl / Alt / Shift（按 Esc 退出录制）", "Include Ctrl / Alt / Shift (Esc to cancel)");
                 recorder.BorderBrush = new SolidColorBrush(ProtocolTheme.DS5);
                 recorder.Background = new SolidColorBrush(
                     ProtocolTheme.WithAlpha(ProtocolTheme.DS5, dark ? (byte)36 : (byte)22));
@@ -127,14 +127,14 @@ internal static class HotkeyBox
             else if (chosen != default)
             {
                 recorderPrimary.Text = chosen.ToString();
-                recorderHint.Text = "点击此处重新按键盘录入";
+                recorderHint.Text = L.T("点击此处重新按键盘录入", "Click here to record a new hotkey");
                 recorder.ClearValue(Control.BorderBrushProperty);
                 recorder.ClearValue(Control.BackgroundProperty);
             }
             else
             {
-                recorderPrimary.Text = "点击此处后直接按下组合键（如 Ctrl + Alt + F12）";
-                recorderHint.Text = "或在下方下拉框手动选择修饰键与按键";
+                recorderPrimary.Text = L.T("点击此处后直接按下组合键（如 Ctrl + Alt + F12）", "Click here, then press a hotkey (e.g. Ctrl + Alt + F12)");
+                recorderHint.Text = L.T("或在下方下拉框手动选择修饰键与按键", "Or choose modifiers and key below");
                 recorder.ClearValue(Control.BorderBrushProperty);
                 recorder.ClearValue(Control.BackgroundProperty);
             }
@@ -159,9 +159,9 @@ internal static class HotkeyBox
             XamlRoot = xamlRoot,
             RequestedTheme = theme,
             Title = title,
-            PrimaryButtonText = "保存",
-            SecondaryButtonText = "清除",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L.T("保存", "Save"),
+            SecondaryButtonText = L.T("清除", "Clear"),
+            CloseButtonText = L.T("取消", "Cancel"),
             IsSecondaryButtonEnabled = current != default,
             IsPrimaryButtonEnabled = keys.SelectedIndex >= 0,
             Content = body
@@ -189,7 +189,7 @@ internal static class HotkeyBox
             if (IsModifierKey(e.Key))
             {
                 uint held = CurrentModifierMask();
-                RefreshRecorder(held != 0 ? Shortcut.ModifierName(held) + " + …" : "请直接按下组合键…");
+                RefreshRecorder(held != 0 ? Shortcut.ModifierName(held) + " + …" : L.T("请直接按下组合键…", "Press key combination…"));
                 e.Handled = true;
                 return;
             }
@@ -209,26 +209,26 @@ internal static class HotkeyBox
             int keyIndex = Array.IndexOf(Shortcut.Keys, vk);
             if (keyIndex < 0)
             {
-                message.Text = "仅支持 A–Z、0–9 与 F1–F12 作为主键。";
+                message.Text = L.T("仅支持 A–Z、0–9 与 F1–F12 作为主键。", "Only A–Z, 0–9, and F1–F12 are supported as primary keys.");
                 return;
             }
             if (mods == 0)
             {
-                message.Text = "请配合 Ctrl、Alt 或 Shift 修饰键使用。";
+                message.Text = L.T("请配合 Ctrl、Alt 或 Shift 修饰键使用。", "Combine with Ctrl, Alt, or Shift.");
                 return;
             }
 
             var candidate = new Shortcut(mods, vk);
             if (!candidate.Valid)
             {
-                message.Text = "请选择其他组合，避免影响正常输入或关闭窗口。";
+                message.Text = L.T("请选择其他组合，避免影响正常输入或关闭窗口。", "Choose another combination to avoid typing or window conflicts.");
                 return;
             }
 
             int maskIndex = Array.IndexOf(Shortcut.Masks, mods);
             if (maskIndex < 0)
             {
-                message.Text = "不支持该修饰键组合。";
+                message.Text = L.T("不支持该修饰键组合。", "This modifier combination is not supported.");
                 return;
             }
 
@@ -293,7 +293,7 @@ internal static class HotkeyBox
         };
         var label = new TextBlock
         {
-            Text = "按键盘直接录入…",
+            Text = L.T("按键盘直接录入…", "Press a key to bind…"),
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
@@ -316,20 +316,20 @@ internal static class HotkeyBox
             CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1.2)
         };
-        AutomationProperties.SetName(button, "按键盘直接录入");
+        AutomationProperties.SetName(button, L.T("按键盘直接录入", "Capture key from keyboard"));
 
         void SetCapturing(bool active, string? hint = null)
         {
             capturing = active;
             if (active)
             {
-                label.Text = hint ?? "请按下任意支持的键盘按键…";
+                label.Text = hint ?? L.T("请按下任意支持的键盘按键…", "Press any supported key…");
                 button.BorderBrush = new SolidColorBrush(ProtocolTheme.Keyboard);
                 button.Background = new SolidColorBrush(ProtocolTheme.WithAlpha(ProtocolTheme.Keyboard, 34));
             }
             else
             {
-                label.Text = "按键盘直接录入…";
+                label.Text = L.T("按键盘直接录入…", "Press a key to bind…");
                 button.ClearValue(Control.BorderBrushProperty);
                 button.ClearValue(Control.BackgroundProperty);
             }
@@ -364,7 +364,7 @@ internal static class HotkeyBox
             }
             else
             {
-                SetCapturing(true, "暂不支持该按键，请按其他键…");
+                SetCapturing(true, L.T("暂不支持该按键，请按其他键…", "Key not supported; press another…"));
             }
         };
 

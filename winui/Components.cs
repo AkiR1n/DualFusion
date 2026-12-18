@@ -18,49 +18,51 @@ internal static class Components
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool QueryServiceStatus(nint service,out ServiceStatus status);
     [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(nint handle);
     internal static string State(uint state)=>state switch{
-        4=>"运行中",1=>"已安装 · 未运行",2=>"正在启动",3=>"正在停止",7=>"已暂停",_=>"状态变化中"};
+        4=>L.T("运行中","Running"),1=>L.T("已安装 · 未运行","Installed · Stopped"),2=>L.T("正在启动","Starting"),3=>L.T("正在停止","Stopping"),7=>L.T("已暂停","Paused"),_=>L.T("状态变化中","Pending")};
     static string Driver(string name){
         var manager=OpenSCManager(null,null,1);
-        if(manager==0)return "无法查询";
+        if(manager==0)return L.T("无法查询","Unavailable");
         try{
             var driver=OpenService(manager,name,4);
-            if(driver==0)return Marshal.GetLastWin32Error()==1060?"未安装":"无法查询";
-            try{return QueryServiceStatus(driver,out var status)?State(status.State):"已安装 · 状态未知";}
+            if(driver==0)return Marshal.GetLastWin32Error()==1060?L.T("未安装","Not installed"):L.T("无法查询","Unavailable");
+            try{return QueryServiceStatus(driver,out var status)?State(status.State):L.T("已安装 · 状态未知","Installed · Unknown");}
             finally{CloseServiceHandle(driver);}
         }finally{CloseServiceHandle(manager);}
     }
     static volatile string? cachedSony;
+    static volatile bool cachedSonyEn;
     static string Sony(bool force=false){
-        if(!force && cachedSony is {Length:>0} cached)return cached;
+        if(!force && cachedSony is {Length:>0} cached && cachedSonyEn==L.IsEnglish)return cached;
         try{
             using var ctx=new HIDMaestro.HMContext();
-            string status=!ctx.IsDriverInstalled?"未检测到驱动":
-                VirtualSense.Elevated?"已安装":"已安装 · 需管理员权限";
+            string status=!ctx.IsDriverInstalled?L.T("未检测到驱动","Not installed"):
+                VirtualSense.Elevated?L.T("已安装","Installed"):L.T("已安装 · 需管理员权限","Installed · Admin required");
             cachedSony=status;
+            cachedSonyEn=L.IsEnglish;
             return status;
-        }catch{return "无法查询";}
+        }catch{return L.T("无法查询","Unavailable");}
     }
     static string FileVersion(string name){
         string path=App.FileInApp(name);
-        if(!File.Exists(path))return "缺失";
-        try{return FileVersionInfo.GetVersionInfo(path).FileVersion??"已包含";}catch{return "已包含";}
+        if(!File.Exists(path))return L.T("缺失","Missing");
+        try{return FileVersionInfo.GetVersionInfo(path).FileVersion??L.T("已包含","Bundled");}catch{return L.T("已包含","Bundled");}
     }
-    static readonly Lazy<string[]> StaticVersions=new(()=>[
+    static string[] StaticVersions()=>[
         FileVersion("HIDMaestro.Core.dll"),FileVersion("Nefarius.ViGEm.Client.dll"),
-        FileVersion("HidSharp.dll"),FileVersion("NAudio.Wasapi.dll"),Environment.Version.ToString(),FileVersion("Microsoft.WinUI.dll")]);
+        FileVersion("HidSharp.dll"),FileVersion("NAudio.Wasapi.dll"),Environment.Version.ToString(),FileVersion("Microsoft.WinUI.dll")];
     static string HidUsbfStatus(){
         var h=Overclock.Inspect();
-        if(!h.ServiceInstalled && !h.DriverFileExists)return "未安装";
-        if(h.FilterEnabled)return h.DriverIsNoPatch?"已启用 · 1000Hz":"已启用 · 非 NoPatch";
-        if(h.ServiceRunning)return h.DriverIsNoPatch?"运行中 · NoPatch":"运行中 · 非 NoPatch";
-        return h.DriverIsNoPatch?"已安装 · NoPatch":"已安装 · 非 NoPatch";
+        if(!h.ServiceInstalled && !h.DriverFileExists)return L.T("未安装","Not installed");
+        if(h.FilterEnabled)return h.DriverIsNoPatch?L.T("已启用 · 1000Hz","Active · 1000Hz"):L.T("已启用 · 非 NoPatch","Active · Non-NoPatch");
+        if(h.ServiceRunning)return h.DriverIsNoPatch?L.T("运行中 · NoPatch","Running · NoPatch"):L.T("运行中 · 非 NoPatch","Running · Non-NoPatch");
+        return h.DriverIsNoPatch?L.T("已安装 · NoPatch","Installed · NoPatch"):L.T("已安装 · 非 NoPatch","Installed · Non-NoPatch");
     }
-    internal static readonly (string Name,string Feature)[] Names=[
-        ("ViGEmBus","Xbox / DS4"),("HidHide","隐藏实体手柄"),("HIDUSBF","USB 1000Hz"),("HIDMaestro","虚拟 DS5"),
-        ("HIDMaestro.Core","虚拟手柄组件"),("ViGEm Client","Xbox / DS4 组件"),
-        ("HidSharp","手柄读取"),("NAudio","音频控制"),(".NET","运行时"),("WinUI 3","界面运行库")];
+    internal static (string Name,string Feature)[] Names=>[
+        ("ViGEmBus","Xbox / DS4"),("HidHide",L.T("隐藏实体手柄","Hide physical")),("HIDUSBF","USB 1000Hz"),("HIDMaestro",L.T("虚拟 DS5","Virtual DS5")),
+        ("HIDMaestro.Core",L.T("虚拟手柄组件","Virtual controller")),("ViGEm Client",L.T("Xbox / DS4 组件","Xbox / DS4 client")),
+        ("HidSharp",L.T("手柄读取","HID transport")),("NAudio",L.T("音频控制","Audio control")),(".NET",L.T("运行时","Runtime")),("WinUI 3",L.T("界面运行库","UI framework"))];
     internal static string[] Read(bool forceSony=false){
-        var versions=StaticVersions.Value;
+        var versions=StaticVersions();
         return [Driver("ViGEmBus"),Driver("HidHide"),HidUsbfStatus(),Sony(forceSony),
             versions[0],versions[1],versions[2],versions[3],versions[4],versions[5]];
     }
@@ -79,9 +81,13 @@ public sealed partial class Dashboard
             if(row==null)continue;
             row.Text=result[i];
             if(i<4){
-                if(result[i]=="运行中" || result[i].StartsWith("已启用 · 1000Hz") || result[i].StartsWith("运行中 · NoPatch"))
+                string text=result[i];
+                bool ok=text is "运行中" or "Running" || text.StartsWith("已启用 · 1000Hz") || text.StartsWith("Active · 1000Hz") || text.StartsWith("运行中 · NoPatch") || text.StartsWith("Running · NoPatch");
+                bool warn=text.Contains("未") || text.Contains("无法") || text=="缺失" || text.Contains("非 NoPatch")
+                    || text.Contains("Not ") || text.Contains("Unavailable") || text=="Missing" || text.Contains("Non-NoPatch") || text.Contains("Stopped");
+                if(ok)
                     row.Foreground=new SolidColorBrush(isDark?ProtocolTheme.XInput:ProtocolTheme.XInputDarkText);
-                else if(result[i].Contains("未") || result[i].Contains("无法") || result[i]=="缺失" || result[i].Contains("非 NoPatch"))
+                else if(warn)
                     row.Foreground=new SolidColorBrush(isDark?ProtocolTheme.Keyboard:ProtocolTheme.KeyboardDarkText);
                 else
                     row.ClearValue(TextBlock.ForegroundProperty);
@@ -94,39 +100,41 @@ public sealed partial class Dashboard
             Style=(Style)Application.Current.Resources["SubtleButtonStyle"],
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
                 new FontIcon{Glyph="\uE72C",FontSize=11,VerticalAlignment=VerticalAlignment.Center},
-                new TextBlock{Text="刷新",VerticalAlignment=VerticalAlignment.Center}}}
+                new TextBlock{Text=L.T("刷新","Refresh"),VerticalAlignment=VerticalAlignment.Center}}}
         };
         refresh.Click+=(_,_)=>RefreshComponents(true);
-        SettingsSection(Page,"驱动状态",refresh);
+        SettingsSection(Page,L.T("驱动状态","Driver Status"),refresh);
 
         var panel=new Grid{RowSpacing=7,ColumnSpacing=8};
         panel.ColumnDefinitions.Add(new(){Width=new(94)});
         panel.ColumnDefinitions.Add(new());
         panel.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        componentRows=new TextBlock?[Components.Names.Length];
+        var names=Components.Names;
+        componentRows=new TextBlock?[names.Length];
         for(int i=0;i<4;i++){
             panel.RowDefinitions.Add(new(){Height=GridLength.Auto});
-            var item=Components.Names[i];
+            var item=names[i];
             void Cell(TextBlock t,int col){Grid.SetRow(t,i);Grid.SetColumn(t,col);panel.Children.Add(t);}
             Cell(new(){Text=item.Name,FontSize=12.5,FontWeight=Microsoft.UI.Text.FontWeights.Medium},0);
             Cell(new(){Text=item.Feature,FontSize=12,Opacity=.66,TextTrimming=TextTrimming.CharacterEllipsis},1);
-            Cell(componentRows[i]=new(){Text="检测中…",FontSize=12,HorizontalAlignment=HorizontalAlignment.Right},2);
+            Cell(componentRows[i]=new(){Text=L.T("检测中…","Checking…"),FontSize=12,HorizontalAlignment=HorizontalAlignment.Right},2);
         }
         Page.Children.Add(SettingsCard(panel,new Thickness(12,9,12,9)));
         if(lastComponents!=null)ApplyComponents(componentRows,lastComponents);
         RefreshComponents();
     }
     void RuntimeLibrariesSection(){
-        SettingsSection(Page,"运行库");
+        SettingsSection(Page,L.T("运行库","Runtime Libraries"));
         var libGrid=new Grid{RowSpacing=5,ColumnSpacing=14};
         libGrid.ColumnDefinitions.Add(new());
         libGrid.ColumnDefinitions.Add(new());
-        componentRows=new TextBlock?[Components.Names.Length];
-        for(int idx=4;idx<Components.Names.Length;idx++){
+        var names=Components.Names;
+        componentRows=new TextBlock?[names.Length];
+        for(int idx=4;idx<names.Length;idx++){
             int k=idx-4;
             int r=k/2, c=k%2;
             if(c==0)libGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
-            var item=Components.Names[idx];
+            var item=names[idx];
             var cell=new Grid{ColumnSpacing=6};
             cell.ColumnDefinitions.Add(new());
             cell.ColumnDefinitions.Add(new(){Width=GridLength.Auto});

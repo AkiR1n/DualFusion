@@ -124,19 +124,19 @@ public sealed partial class Dashboard
     }
     void PaletteSettingsRow(){
         var look=app.Look;
-        var choice=new PageComboBox{ItemsSource=new[]{"跟随系统","桌面壁纸","背景图取色","自选颜色"},SelectedIndex=look.Palette,Width=120};
+        var choice=new PageComboBox{ItemsSource=new[]{L.T("跟随系统","System"),L.T("桌面壁纸","Wallpaper"),L.T("背景图取色","Background"),L.T("自选颜色","Custom")},SelectedIndex=look.Palette,Width=126};
         swatch=new Border{Width=22,Height=16,CornerRadius=new(3),Background=new SolidColorBrush(app.Accent)};
         var custom=new Button{Content=swatch,Height=32,Padding=new(6,0,6,0),CornerRadius=new(4)};
-        ToolTipService.SetToolTip(custom,"选择自定义主题色");
+        ToolTipService.SetToolTip(custom,L.T("选择自定义主题色","Pick custom accent color"));
         var trailing=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={choice,custom}};
-        SettingsRow(Page,"\uE2B1","主题色",null,trailing,minHeight:42);
+        SettingsRow(Page,"\uE2B1",L.T("主题色","Accent color"),null,trailing,minHeight:42);
         choice.SelectionChanged+=async (_,_)=>{
             if(choice.SelectedIndex<0)return;
             look.Palette=choice.SelectedIndex;app.ApplyAppearance();await app.RefreshPalette();
         };
         custom.Click+=async (_,_)=>await Guard(async ()=>{
             var picker=new ColorPicker{Color=app.Accent,IsAlphaEnabled=false,IsAlphaSliderVisible=false,IsAlphaTextInputVisible=false};
-            var dialog=new ContentDialog{Title="选择主题色",XamlRoot=XamlRoot,RequestedTheme=RequestedTheme,Content=picker,PrimaryButtonText="应用",CloseButtonText="取消"};
+            var dialog=new ContentDialog{Title=L.T("选择主题色","Pick Accent Color"),XamlRoot=XamlRoot,RequestedTheme=RequestedTheme,Content=picker,PrimaryButtonText=L.T("应用","Apply"),CloseButtonText=L.T("取消","Cancel")};
             if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return;
             var c=picker.Color;look.Custom=(uint)(c.R<<16|c.G<<8|c.B);
             look.Palette=3;choice.SelectedIndex=3;app.ApplyAppearance();

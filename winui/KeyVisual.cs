@@ -38,7 +38,7 @@ public sealed class KeyVisual
     public KeyVisual(string name){
         Name=name;
         const string circle="M10,2 A8,8 0 1 1 10,18 A8,8 0 1 1 10,2 Z";
-        path=(name.StartsWith("Fn ")?name:name.Split(' ')[0]) switch {
+        path=(name.StartsWith("Fn ") || name.StartsWith("Pad ") || name is "No Hold" or "Layer Off" ? name : name.Split(' ')[0]) switch {
             "□"=>"M3,3 H17 V17 H3 Z",
             "×"=>"M3,3 L17,17 M17,3 L3,17",
             "○"=>circle,
@@ -47,15 +47,15 @@ public sealed class KeyVisual
             "↓"=>"M4,3 V12 L10,18 L16,12 V3 Z M7.5,9 L10,11.5 L12.5,9",
             "←"=>"M17,4 H8 L2,10 L8,16 H17 Z M11,7.5 L8.5,10 L11,12.5",
             "→"=>"M3,4 H12 L18,10 L12,16 H3 Z M9,7.5 L11.5,10 L9,12.5",
-            "静音键"=>"M4,9 Q4,16 10,16 H12 M10,16 V19 M7,6 V5 A3,3 0 0 1 13,5 V9 M2,2 L18,18",
-            "触板左按"=>"M1,4 H19 L17,16 H3 Z M6,7 V13",
-            "触板右按"=>"M1,4 H19 L17,16 H3 Z M14,7 V13",
-            "触板按下"=>"M1,4 H19 L17,16 H3 Z M8,10 H12",
-            "创建"=>"M10,2 V11 M2,6 L6,12 M18,6 L14,12",
-            "选项"=>"M3,5 H17 M3,10 H17 M3,15 H17",
-            "无长按"=>"M5,5 A7,7 0 1 0 16,6 M10,1 V3 M10,7 V11 L13,13 M2,2 L18,18",
-            "关闭组合层"=>"M2,7 L10,2 L18,7 L10,12 Z M2,12 L10,17 L18,12 M2,2 L18,18",
-            "沿用普通"=>"M3,9 H13 A4,4 0 0 1 13,17 H9 M8,4 L3,9 L8,14",
+            "静音键" or "Mute"=>"M4,9 Q4,16 10,16 H12 M10,16 V19 M7,6 V5 A3,3 0 0 1 13,5 V9 M2,2 L18,18",
+            "触板左按" or "Pad Left"=>"M1,4 H19 L17,16 H3 Z M6,7 V13",
+            "触板右按" or "Pad Right"=>"M1,4 H19 L17,16 H3 Z M14,7 V13",
+            "触板按下" or "Touchpad"=>"M1,4 H19 L17,16 H3 Z M8,10 H12",
+            "创建" or "Create"=>"M10,2 V11 M2,6 L6,12 M18,6 L14,12",
+            "选项" or "Options"=>"M3,5 H17 M3,10 H17 M3,15 H17",
+            "无长按" or "No Hold"=>"M5,5 A7,7 0 1 0 16,6 M10,1 V3 M10,7 V11 L13,13 M2,2 L18,18",
+            "关闭组合层" or "Layer Off"=>"M2,7 L10,2 L18,7 L10,12 Z M2,12 L10,17 L18,12 M2,2 L18,18",
+            "沿用普通" or "Inherit"=>"M3,9 H13 A4,4 0 0 1 13,17 H9 M8,4 L3,9 L8,14",
             _=>circle+" M5,15 L15,5"
         };
 
@@ -95,17 +95,19 @@ public sealed class KeyVisual
         }
         string? marking=Name switch{
             "L1" or "L2" or "R1" or "R2" or "L3" or "R3" or "PS"=>Name,
-            "Share"=>"SHARE","Options"=>"OPTIONS","Guide"=>"XB","Fn 左" or "Fn 右"=>"Fn",
-            "左背键"=>"L背","右背键"=>"R背",_=>null
+            "Share"=>"SHARE","Options"=>"OPTIONS","Guide"=>"XB","Fn 左" or "Fn 右" or "Fn L" or "Fn R"=>"Fn",
+            "左背键"=>"L背","右背键"=>"R背","L Paddle"=>"LP","R Paddle"=>"RP",_=>null
         };
         if(marking!=null){
-            bool paddle=Name is "左背键" or "右背键";
+            bool paddle=Name is "左背键" or "右背键" or "L Paddle" or "R Paddle";
+            bool leftPaddle=Name is "左背键" or "L Paddle";
+            bool rightPaddle=Name is "右背键" or "R Paddle";
             var text=new TextBlock{Text=marking,FontFamily=new FontFamily(paddle?"Segoe UI, Microsoft YaHei UI":"Segoe UI"),
                 FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,
                 FontSize=marking=="OPTIONS"?6.5:marking=="SHARE"?8:paddle?9:10,TextAlignment=TextAlignment.Center,
                 VerticalAlignment=VerticalAlignment.Center,IsTextScaleFactorEnabled=false};
             var cap=new Border{Child=text,Width=marking is "SHARE" or "OPTIONS"?34:paddle?24:22,Height=Name.EndsWith("3") || Name=="Guide"?22:17,
-                CornerRadius=Name.EndsWith("3") || Name=="Guide"?new(11):Name.EndsWith("2")?new(8,8,4,4):Name=="左背键"?new(7,4,4,9):Name=="右背键"?new(4,7,9,4):new(5),
+                CornerRadius=Name.EndsWith("3") || Name=="Guide"?new(11):Name.EndsWith("2")?new(8,8,4,4):leftPaddle?new(7,4,4,9):rightPaddle?new(4,7,9,4):new(5),
                 BorderThickness=new(1.35),Margin=new(0)};
             void Tint()=>cap.BorderBrush=new SolidColorBrush(canvas.ActualTheme==ElementTheme.Dark?Microsoft.UI.Colors.White:Microsoft.UI.Colors.Black);
             canvas.ActualThemeChanged+=(_,_)=>Tint();Tint();
@@ -114,7 +116,7 @@ public sealed class KeyVisual
             if(Name.StartsWith("Fn ")){
                 var indicator=new Border{Width=8,Height=2,CornerRadius=new(1),Background=cap.BorderBrush};
                 canvas.ActualThemeChanged+=(_,_)=>indicator.Background=cap.BorderBrush;
-                Canvas.SetLeft(indicator,Name.EndsWith("左")?1:13);Canvas.SetTop(indicator,21);
+                Canvas.SetLeft(indicator,(Name.EndsWith("左") || Name.EndsWith(" L"))?1:13);Canvas.SetTop(indicator,21);
                 canvas.Children.Add(indicator);
             }
             return canvas;

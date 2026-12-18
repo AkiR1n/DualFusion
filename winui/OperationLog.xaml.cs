@@ -13,7 +13,12 @@ public sealed partial class OperationLog : UserControl
     int newest;
     internal string LatestArrow=>((TextBlock)Arrows.Children[newest]).Text;
     internal string Latest(bool output)=>((TextBlock)(output?RightRows:LeftRows).Children[newest]).Text;
-    public OperationLog(){InitializeComponent();}
+    public OperationLog(){InitializeComponent();ApplyLanguage();}
+    internal void ApplyLanguage(){
+        ColRaw.Text=L.T("原始输入","Raw Input");
+        ColOut.Text=L.T("实际输出","Output");
+        ColTime.Text=L.T("输出时间","Time");
+    }
     internal void Setup(){
         foreach(var panel in new[]{LeftRows,Arrows,RightRows,Times})
             for(int i=0;i<6;i++)
@@ -32,7 +37,7 @@ public sealed partial class OperationLog : UserControl
         Refresh(events);
     }
     internal void Render(InputEvents events,Status status){
-        if(events.Entries.Count==0)Empty.Text=!status.Connected?"等待连接手柄":status.Released?"原生直连（未记录按键）":status.Raw==null?"等待手柄连接":"等待手柄输入";
+        if(events.Entries.Count==0)Empty.Text=!status.Connected?L.T("等待连接手柄","Waiting for controller"):status.Released?L.T("原生直连（未记录按键）","Direct (not capturing)"):status.Raw==null?L.T("等待手柄连接","Connecting…"):L.T("等待手柄输入","Waiting for input");
         Refresh(events);
     }
     void Refresh(InputEvents events){
@@ -50,8 +55,11 @@ public sealed partial class OperationLog : UserControl
             void Set(StackPanel panel,string? value){
                 var cell=(TextBlock)panel.Children[i];
                 // Keep the full key labels in the detailed log and exported data.
-                cell.Text=value?.Contains(" 松开 ")==true?value.Replace("× 叉","×").Replace("○ 圆圈","○")
-                    .Replace("□ 方块","□").Replace("△ 三角","△").Replace("触控板","触板").Replace(" ms","ms"):value??"";
+                cell.Text=value?.Contains(" 松开 ")==true || value?.Contains(" up ")==true
+                    ? value.Replace("× 叉","×").Replace("○ 圆圈","○").Replace("□ 方块","□").Replace("△ 三角","△")
+                           .Replace("× Cross","×").Replace("○ Circle","○").Replace("□ Square","□").Replace("△ Triangle","△")
+                           .Replace("触控板","触板").Replace("Touchpad","Pad").Replace(" ms","ms")
+                    : value??"";
                 cell.Opacity=value=="—"?.46:index==entries.Count-1?1:.81;
             }
             Set(LeftRows,entry?.Raw);Set(Arrows,entry==null?"":"→");Set(RightRows,entry?.Mapped);Set(Times,entry?.Time);
