@@ -33,14 +33,80 @@ internal readonly record struct BuildId(Version Core,int Preview=0):IComparable<
     }
 }
 
+internal enum MirrorMode
+{
+    Default = 0,
+    Direct = 1,
+    Custom = 2
+}
+
+internal static class MirrorUrl
+{
+    internal const string DefaultPrimary = "https://gh-proxy.org/";
+    internal const string DefaultSecondary = "https://hk.gh-proxy.org/";
+
+    internal static string? Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string s = raw.Trim();
+        if (s.Any(char.IsWhiteSpace)) return null;
+        if (!s.Contains("://", StringComparison.Ordinal)) s = "https://" + s;
+        bool hasTemplate = s.Contains("{url}", StringComparison.Ordinal);
+        string probe = hasTemplate ? s.Replace("{url}", "https://github.com/a/b", StringComparison.Ordinal) : s;
+        if (!Uri.TryCreate(probe, UriKind.Absolute, out var uri) ||
+            !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+            return null;
+        if (!hasTemplate && !s.EndsWith('/')) s += "/";
+        return s;
+    }
+
+    internal static string HostOf(string? mirror)
+    {
+        string? norm = Normalize(mirror);
+        if (norm == null) return "";
+        string probe = norm.Replace("{url}", "https://github.com/", StringComparison.Ordinal);
+        return Uri.TryCreate(probe, UriKind.Absolute, out var u) ? u.Host : "";
+    }
+
+    internal static (Uri Url, string? MirrorHost, string Label) Apply(string mirror, Uri target)
+    {
+        string norm = Normalize(mirror) ?? throw new InvalidDataException("Invalid mirror URL");
+        string full = norm.Contains("{url}", StringComparison.Ordinal)
+            ? norm.Replace("{url}", target.AbsoluteUri, StringComparison.Ordinal)
+            : norm + target.AbsoluteUri;
+        var built = new Uri(full);
+        string host = HostOf(norm);
+        return (built, host, host);
+    }
+
+    internal static (Uri Url, string? MirrorHost, string Label)[] CheckRoutes(UpdateOptions opts, Uri apiUri) => opts.Mirror switch
+    {
+        MirrorMode.Direct => [(apiUri, null, "GitHub")],
+        MirrorMode.Custom when Normalize(opts.CustomMirror) is string custom => [Apply(custom, apiUri), (apiUri, null, "GitHub")],
+        _ => [Apply(DefaultPrimary, apiUri), (apiUri, null, "GitHub")]
+    };
+
+    internal static (Uri Url, string? MirrorHost, string Label)[] DownloadRoutes(UpdateOptions opts, Uri assetUri) => opts.Mirror switch
+    {
+        MirrorMode.Direct => [(assetUri, null, "GitHub")],
+        MirrorMode.Custom when Normalize(opts.CustomMirror) is string custom => [Apply(custom, assetUri), (assetUri, null, "GitHub")],
+        _ => [Apply(DefaultPrimary, assetUri), Apply(DefaultSecondary, assetUri), (assetUri, null, "GitHub")]
+    };
+}
+
 // Shared by metadata, asset download and each explicitly followed redirect.
-internal sealed class UpdateRound(HttpClient client, int maxRequests = 8)
+internal sealed class UpdateRound(HttpClient client, int maxRequests = 8, string? extraAllowedHost = null)
 {
     internal int Requests {get;private set;}
-    internal static bool IsAllowedHost(string host)=>
+    internal static bool IsAllowedHost(string host, string? extraAllowedHost = null)=>
         host.Equals("github.com",StringComparison.OrdinalIgnoreCase) ||
         host.Equals("api.github.com",StringComparison.OrdinalIgnoreCase) ||
-        host.EndsWith(".githubusercontent.com",StringComparison.OrdinalIgnoreCase);
+        host.EndsWith(".githubusercontent.com",StringComparison.OrdinalIgnoreCase) ||
+        (!string.IsNullOrEmpty(extraAllowedHost) &&
+            (host.Equals(extraAllowedHost,StringComparison.OrdinalIgnoreCase) ||
+             host.EndsWith("."+extraAllowedHost,StringComparison.OrdinalIgnoreCase)));
     internal async Task<HttpResponseMessage> Get(Uri url,CancellationToken token){
         token.ThrowIfCancellationRequested();
         if(Requests>=maxRequests)throw new InvalidOperationException("request limit");
@@ -57,7 +123,7 @@ internal sealed class UpdateRound(HttpClient client, int maxRequests = 8)
                 var loc=response.Headers.Location;
                 if(loc==null)throw new HttpRequestException("Missing redirect location",null,response.StatusCode);
                 var next=loc.IsAbsoluteUri?loc:new Uri(url,loc);
-                if(next.Scheme!="https" || !next.IsDefaultPort || !string.IsNullOrEmpty(next.UserInfo) || !IsAllowedHost(next.Host))
+                if(next.Scheme!="https" || !next.IsDefaultPort || !string.IsNullOrEmpty(next.UserInfo) || !IsAllowedHost(next.Host,extraAllowedHost))
                     throw new HttpRequestException($"Disallowed redirect host: {next.Host}",null,response.StatusCode);
                 url=next;
             }
@@ -105,8 +171,9 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
             throw new InvalidDataException();
         return new(highest,new Uri(url),size,hash[7..]);
     }
-    internal static async Task<Release?> Check(UpdateRound round,bool preview,CancellationToken token){
-        using var response=await round.Get(new Uri(Api+(preview?"?per_page=100":"/latest")),token).ConfigureAwait(false);
+    internal static async Task<Release?> Check(UpdateRound round,bool preview,CancellationToken token,Uri? apiOverride=null){
+        var target=apiOverride??new Uri(Api+(preview?"?per_page=100":"/latest"));
+        using var response=await round.Open(target,token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         await response.Content.LoadIntoBufferAsync(8388608,token).ConfigureAwait(false);
         return Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false),BuildId.Current,preview);
@@ -134,8 +201,8 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
         if(received!=Size || !Convert.ToHexString(sha.GetHashAndReset()).Equals(Hash,StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException();
     }
-    internal async Task<string> Download(UpdateRound round,CancellationToken token,Action<long,long>? onProgress=null){
-        using var response=await round.Open(Url,token).ConfigureAwait(false);
+    internal async Task<string> Download(UpdateRound round,CancellationToken token,Action<long,long>? onProgress=null,Uri? urlOverride=null){
+        using var response=await round.Open(urlOverride??Url,token).ConfigureAwait(false);
         using var source=await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
         Directory.CreateDirectory(Cache);
         string file=Path.Combine(Cache,Guid.NewGuid().ToString("N")+".exe");
@@ -159,9 +226,14 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
     }
 }
 
-internal sealed record UpdateOptions(bool Startup=true,bool Automatic=false,bool Preview=false)
+internal sealed record UpdateOptions(bool Startup=true,bool Automatic=false,bool Preview=false,MirrorMode Mirror=MirrorMode.Default,string CustomMirror="")
 {
-    internal static UpdateOptions Parse(string json)=>JsonSerializer.Deserialize<UpdateOptions>(json)??new();
+    internal static UpdateOptions Parse(string json){
+        var parsed=JsonSerializer.Deserialize<UpdateOptions>(json)??new();
+        var mirror=Enum.IsDefined(parsed.Mirror)?parsed.Mirror:MirrorMode.Default;
+        string custom=MirrorUrl.Normalize(parsed.CustomMirror)??"";
+        return parsed with{Mirror=mirror,CustomMirror=custom};
+    }
 }
 
 public partial class App
@@ -246,8 +318,27 @@ public partial class App
             if(!install){
                 UpdateStatus=L.T("正在检查…","Checking…");companion.RefreshUpdate();
                 Available=null;
-                var checkRound=new UpdateRound(Release.Client);
-                var latest=await Release.Check(checkRound,Updates.Preview,job.Token);
+                var apiUri=new Uri(Release.Api+(Updates.Preview?"?per_page=100":"/latest"));
+                var routes=MirrorUrl.CheckRoutes(Updates,apiUri);
+                Release? latest=null;
+                Exception? lastErr=null;
+                for(int r=0;r<routes.Length;r++){
+                    var (routeUrl,mirrorHost,label)=routes[r];
+                    try{
+                        using var routeCts=CancellationTokenSource.CreateLinkedTokenSource(job.Token);
+                        if(r<routes.Length-1)routeCts.CancelAfter(TimeSpan.FromSeconds(10));
+                        var checkRound=new UpdateRound(Release.Client,extraAllowedHost:mirrorHost);
+                        latest=await Release.Check(checkRound,Updates.Preview,routeCts.Token,routeUrl);
+                        lastErr=null;
+                        break;
+                    }catch(Exception ex) when (!updateUserCanceled && !job.IsCancellationRequested && r<routes.Length-1){
+                        lastErr=ex;
+                        Log.Write($"检查更新经由 {label} 失败，自动回退下一线路：{ex.GetType().Name} {ex.Message}");
+                        UpdateStatus=L.F("镜像检查失败，正在尝试 {0}…","Mirror failed, trying {0}…",routes[r+1].Label);
+                        companion.RefreshUpdate();
+                    }
+                }
+                if(lastErr!=null)throw lastErr;
                 job.Token.ThrowIfCancellationRequested();
                 Available=latest;
                 if(Available==null){UpdateStatus=L.T("已是最新版本","Up to date");return;}
@@ -257,31 +348,37 @@ public partial class App
                 return;
             }
             if(Available is not Release release || !Installed){UpdateStatus=L.T("请从发布页下载安装包","Download the installer from Releases");return;}
-            UpdateStatus=L.F("正在连接下载 {0}…","Connecting to download {0}…",release.Version);companion.RefreshUpdate();
-            void ReportProgress(long got,long total){
-                if(quitting || total<=0)return;
-                double mbGot=got/1048576.0,mbTotal=total/1048576.0;
-                int pct=(int)Math.Clamp(got*100L/total,0,100);
-                string status=L.F("正在下载 {0:0.0} / {1:0.0} MB ({2}%)…","Downloading {0:0.0} / {1:0.0} MB ({2}%)…",mbGot,mbTotal,pct);
-                companion.DispatcherQueue.TryEnqueue(()=>{
-                    if(!Updating || UpdateInstalling || quitting)return;
-                    UpdateStatus=status;
-                    companion.RefreshUpdate();
-                });
-            }
-            for(int attempt=0;;attempt++){
+            var dlRoutes=MirrorUrl.DownloadRoutes(Updates,release.Url);
+            Exception? dlErr=null;
+            for(int r=0;r<dlRoutes.Length;r++){
+                var (routeUrl,mirrorHost,label)=dlRoutes[r];
+                UpdateStatus=L.F("正在通过 {0} 下载 {1}…","Downloading {1} via {0}…",label,release.Version);companion.RefreshUpdate();
+                void ReportProgress(long got,long total){
+                    if(quitting || total<=0)return;
+                    double mbGot=got/1048576.0,mbTotal=total/1048576.0;
+                    int pct=(int)Math.Clamp(got*100L/total,0,100);
+                    string status=L.F("正在下载 {0:0.0} / {1:0.0} MB ({2}%) · {3}","Downloading {0:0.0} / {1:0.0} MB ({2}%) · {3}",mbGot,mbTotal,pct,label);
+                    companion.DispatcherQueue.TryEnqueue(()=>{
+                        if(!Updating || UpdateInstalling || quitting)return;
+                        UpdateStatus=status;
+                        companion.RefreshUpdate();
+                    });
+                }
                 try{
-                    var dlRound=new UpdateRound(Release.Client);
-                    path=await release.Download(dlRound,job.Token,ReportProgress);
+                    var dlRound=new UpdateRound(Release.Client,extraAllowedHost:mirrorHost);
+                    path=await release.Download(dlRound,job.Token,ReportProgress,routeUrl);
+                    dlErr=null;
                     break;
-                }catch(Exception ex) when (attempt==0 && !updateUserCanceled && !job.IsCancellationRequested &&
-                    (ex is HttpRequestException || ex is IOException || ex is OperationCanceledException)){
-                    Log.Write($"更新下载第 1 次失败，准备重试：{ex.GetType().Name} {ex.Message}");
-                    UpdateStatus=L.T("连接波动，正在自动重试下载…","Connection interrupted, retrying download…");
+                }catch(Exception ex) when (!updateUserCanceled && !job.IsCancellationRequested && r<dlRoutes.Length-1 &&
+                    (ex is HttpRequestException || ex is IOException || ex is InvalidDataException || ex is OperationCanceledException)){
+                    dlErr=ex;
+                    Log.Write($"更新下载经由 {label} 失败，自动切换 {dlRoutes[r+1].Label}：{ex.GetType().Name} {ex.Message}");
+                    UpdateStatus=L.F("{0} 下载失败，正在切换 {1}…","{0} failed, switching to {1}…",label,dlRoutes[r+1].Label);
                     companion.RefreshUpdate();
-                    await Task.Delay(1200,job.Token);
+                    await Task.Delay(500,job.Token);
                 }
             }
+            if(dlErr!=null || path==null)throw dlErr??new HttpRequestException("Download failed");
             UpdateStatus=L.T("正在校验安装包…","Verifying installer checksum…");companion.RefreshUpdate();
             using var guard=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
             var digest=await SHA256.HashDataAsync(guard,job.Token);
@@ -330,10 +427,10 @@ public partial class App
 
 public sealed partial class Dashboard
 {
-    internal Button? CheckUpdate,InstallUpdate,CancelUpdateBtn;
+    internal Button? CheckUpdate,InstallUpdate,CancelUpdateBtn,EditMirrorBtn;
     internal ToggleSwitch? AutoUpdate;
-    internal PageComboBox? UpdateChannel;
-    TextBlock? updateText;
+    internal PageComboBox? UpdateChannel,UpdateMirror;
+    TextBlock? updateText,mirrorSubText;
     internal void RefreshUpdate(){
         if(CheckUpdate==null || updateText==null || InstallUpdate==null)return;
         CheckUpdate.IsEnabled=!app.Updating;
@@ -342,6 +439,64 @@ public sealed partial class Dashboard
         InstallUpdate.Visibility=app.Available!=null && !app.Updating?Visibility.Visible:Visibility.Collapsed;
         InstallUpdate.IsEnabled=!app.Updating;
         updateText.Text=app.DisplayUpdateStatus;
+        RefreshMirrorSummary();
+    }
+    void RefreshMirrorSummary(){
+        if(mirrorSubText==null)return;
+        string host=MirrorUrl.HostOf(app.Updates.CustomMirror);
+        mirrorSubText.Text=app.Updates.Mirror switch{
+            MirrorMode.Direct=>L.T("直连 GitHub 官方源","Direct official GitHub"),
+            MirrorMode.Custom when !string.IsNullOrEmpty(host)=>L.F("{0}（失败自动回退直连）","{0} (auto-fallback)",host),
+            MirrorMode.Custom=>L.T("未填写地址，将使用默认镜像","Not set — using default mirror"),
+            _=>L.T("gh-proxy.org（失败自动回退直连）","gh-proxy.org (auto-fallback)")
+        };
+        if(EditMirrorBtn!=null)EditMirrorBtn.Visibility=app.Updates.Mirror==MirrorMode.Custom?Visibility.Visible:Visibility.Collapsed;
+    }
+    async Task<bool> EditCustomMirrorAsync(){
+        var box=new TextBox{
+            Text=string.IsNullOrEmpty(app.Updates.CustomMirror)?MirrorUrl.DefaultPrimary:app.Updates.CustomMirror,
+            PlaceholderText=MirrorUrl.DefaultPrimary,
+            FontSize=12.5
+        };
+        var err=new TextBlock{
+            FontSize=11.5,
+            Foreground=new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255,240,104,104)),
+            TextWrapping=TextWrapping.Wrap,
+            Visibility=Visibility.Collapsed
+        };
+        var hint=new TextBlock{
+            Text=L.T(
+                "输入 HTTPS 镜像前缀（如 https://gh-proxy.org/）或包含 {url} 的模板；下载安装包会强制校验官方 SHA-256，失败自动回退直连。",
+                "Enter an HTTPS mirror prefix (e.g. https://gh-proxy.org/) or a template with {url}. All downloads verify official SHA-256 and fall back to direct GitHub."),
+            FontSize=11.5,
+            Opacity=0.72,
+            TextWrapping=TextWrapping.Wrap
+        };
+        var body=new StackPanel{Spacing=8,Children={box,err,hint}};
+        var dialog=new ContentDialog{
+            Title=L.T("自定义 GitHub 镜像","Custom GitHub Mirror"),
+            Content=body,
+            PrimaryButtonText=L.T("保存","Save"),
+            CloseButtonText=L.T("取消","Cancel"),
+            DefaultButton=ContentDialogButton.Primary,
+            XamlRoot=XamlRoot,
+            RequestedTheme=RequestedTheme
+        };
+        string? validated=null;
+        dialog.PrimaryButtonClick+=(_,e)=>{
+            string? norm=MirrorUrl.Normalize(box.Text);
+            if(norm==null){
+                e.Cancel=true;
+                err.Text=L.T("请输入有效的 HTTPS 镜像地址（例如 https://gh-proxy.org/）。","Enter a valid HTTPS mirror URL (e.g. https://gh-proxy.org/).");
+                err.Visibility=Visibility.Visible;
+                return;
+            }
+            validated=norm;
+        };
+        if(await dialog.ShowAsync()!=ContentDialogResult.Primary || validated==null)return false;
+        app.SetUpdates(app.Updates with{Mirror=MirrorMode.Custom,CustomMirror=validated});
+        RefreshUpdate();
+        return true;
     }
     void UpdateSettingsRows(){
         SettingsSection(Page,L.T("软件更新","Updates"));
@@ -356,17 +511,17 @@ public sealed partial class Dashboard
                 await app.RunUpdate(true);
         };
         var row1Grid=MakeInlineRow("\uE895",L.T("检查更新","Check for updates"),app.DisplayUpdateStatus,
-            new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={CheckUpdate,CancelUpdateBtn,InstallUpdate,ProjectLink(L.T("发布","Releases"),Release.Latest)}});
+            new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={CheckUpdate,CancelUpdateBtn,InstallUpdate,ProjectLink(L.T("发布","Releases"),Release.Latest)}},compact:true);
         updateText=(TextBlock)((StackPanel)row1Grid.Children[1]).Children[1];
 
         var startupToggle=CreateBoundToggle(L.T("启动时自动检查","Check on startup"),app.Updates.Startup,v=>app.SetUpdates(app.Updates with{Startup=v}));
-        var row2=MakeInlineRow("\uE777",L.T("启动时自动检查","Check on startup"),null,startupToggle);
+        var row2=MakeInlineRow("\uE777",L.T("启动时自动检查","Check on startup"),null,startupToggle,compact:true);
 
         AutoUpdate=CreateBoundToggle(L.T("空闲时自动安装","Auto-install when idle"),app.Automatic,v=>app.SetUpdates(app.Updates with{Automatic=v}));
-        var row3=MakeInlineRow("\uE896",L.T("空闲时自动安装","Auto-install when idle"),L.T("收起面板且直连或暂停时","When hidden & Direct or paused"),AutoUpdate);
+        var row3=MakeInlineRow("\uE896",L.T("空闲时自动安装","Auto-install when idle"),L.T("收起面板且直连或暂停时","When hidden & Direct or paused"),AutoUpdate,compact:true);
 
-        var channel=UpdateChannel=new PageComboBox{ItemsSource=new[]{L.T("正式版","Stable"),L.T("预览版","Preview")},SelectedIndex=app.Updates.Preview?1:0,Width=124};
-        var row4=MakeInlineRow("\uE74C",L.T("更新渠道","Update channel"),null,channel);
+        var channel=UpdateChannel=new PageComboBox{ItemsSource=new[]{L.T("正式版","Stable"),L.T("预览版","Preview")},SelectedIndex=app.Updates.Preview?1:0,Width=116};
+        var row4=MakeInlineRow("\uE74C",L.T("更新渠道","Update channel"),null,channel,compact:true);
         bool restoring=false;
         channel.SelectionChanged+=(_,_)=>{
             if(restoring || channel.SelectedIndex<0 || Tab!=6)return;
@@ -378,7 +533,49 @@ public sealed partial class Dashboard
                 if(updateText!=null)updateText.Text=L.T("无法保存，请使用已安装的版本。","Cannot save; requires installed version.");
             }
         };
-        Page.Children.Add(SettingsGroupCard(row1Grid,row2,row3,row4));
+
+        var mirror=UpdateMirror=new PageComboBox{
+            ItemsSource=new[]{L.T("默认镜像","Default"),L.T("直连 GitHub","Direct"),L.T("自定义","Custom")},
+            SelectedIndex=(int)app.Updates.Mirror,
+            Width=116
+        };
+        EditMirrorBtn=new Button{
+            Content=L.T("地址…","URL…"),
+            Height=28,
+            Padding=new(8,0,8,0),
+            CornerRadius=new(4),
+            FontSize=12,
+            Visibility=app.Updates.Mirror==MirrorMode.Custom?Visibility.Visible:Visibility.Collapsed
+        };
+        EditMirrorBtn.Click+=async (_,_)=>await Guard(async ()=>{ await EditCustomMirrorAsync(); });
+        var row5=MakeInlineRow("\uE774",L.T("GitHub 镜像","GitHub mirror")," ",
+            new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={EditMirrorBtn,mirror}},compact:true);
+        mirrorSubText=(TextBlock)((StackPanel)row5.Children[1]).Children[1];
+        bool restoringMirror=false;
+        mirror.SelectionChanged+=async (_,_)=>{
+            if(restoringMirror || mirror.SelectedIndex<0 || Tab!=6)return;
+            var next=(MirrorMode)mirror.SelectedIndex;
+            if(next==app.Updates.Mirror)return;
+            if(next==MirrorMode.Custom && string.IsNullOrEmpty(app.Updates.CustomMirror)){
+                try{
+                    bool saved=await EditCustomMirrorAsync();
+                    if(!saved){
+                        restoringMirror=true;mirror.SelectedIndex=(int)app.Updates.Mirror;restoringMirror=false;
+                    }
+                }catch{
+                    restoringMirror=true;mirror.SelectedIndex=(int)app.Updates.Mirror;restoringMirror=false;
+                    if(updateText!=null)updateText.Text=L.T("无法保存，请使用已安装的版本。","Cannot save; requires installed version.");
+                }
+                return;
+            }
+            try{app.SetUpdates(app.Updates with{Mirror=next});RefreshUpdate();}
+            catch{
+                restoringMirror=true;mirror.SelectedIndex=(int)app.Updates.Mirror;restoringMirror=false;
+                if(updateText!=null)updateText.Text=L.T("无法保存，请使用已安装的版本。","Cannot save; requires installed version.");
+            }
+        };
+
+        Page.Children.Add(SettingsGroupCardCompact(row1Grid,row2,row3,row4,row5));
         RefreshUpdate();
     }
 }

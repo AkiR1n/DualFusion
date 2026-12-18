@@ -441,7 +441,16 @@ public partial class App
               UpdateRound.IsAllowedHost("github.com") &&
               UpdateRound.IsAllowedHost("release-assets.githubusercontent.com") &&
               UpdateRound.IsAllowedHost("github-releases.githubusercontent.com") &&
-              !UpdateRound.IsAllowedHost("example.com"), "update client timeout and redirect host allowlist");
+              UpdateRound.IsAllowedHost("cdn.gh-proxy.org", "gh-proxy.org") &&
+              !UpdateRound.IsAllowedHost("example.com", "gh-proxy.org"), "update client timeout and redirect host allowlist");
+        Check(MirrorUrl.Normalize("gh-proxy.org") == "https://gh-proxy.org/" &&
+              MirrorUrl.Normalize("https://my.proxy.dev/gh") == "https://my.proxy.dev/gh/" &&
+              MirrorUrl.Normalize("https://my.proxy.dev/?u={url}") == "https://my.proxy.dev/?u={url}" &&
+              MirrorUrl.Normalize("http://insecure.example.com/") == null &&
+              MirrorUrl.DownloadRoutes(new UpdateOptions(), rel.Url).Length == 3 &&
+              MirrorUrl.DownloadRoutes(new UpdateOptions(Mirror: MirrorMode.Direct), rel.Url).Length == 1 &&
+              MirrorUrl.DownloadRoutes(new UpdateOptions(Mirror: MirrorMode.Custom, CustomMirror: "https://my.proxy.dev/"), rel.Url)[0].Url.Host == "my.proxy.dev",
+              "github mirror normalization and fallback routes");
         long lastProg = -1;
         using (var srcMs = new MemoryStream(bytes))
         using (var dstMs = new MemoryStream())
