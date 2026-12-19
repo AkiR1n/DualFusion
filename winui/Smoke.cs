@@ -552,18 +552,18 @@ public partial class App
                 engine.Telemetry.Reset();
                 long q = System.Diagnostics.Stopwatch.GetTimestamp();
                 uint ts = 300_000;
-                for (int k = 0; k < 64; k++)
+                for (int k = 0; k < 128; k++)
                 {
-                    double a = k * (Math.PI * 2.0 / 64.0);
+                    double a = (k + 0.5) * (Math.PI * 2.0 / 128.0);
                     byte lx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 124), 0, 255);
                     byte ly = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 124), 0, 255);
                     byte rx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 127), 0, 255);
                     byte ry = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 127), 0, 255);
                     q += System.Diagnostics.Stopwatch.Frequency / 1000;
                     ts += 3000;
-                    engine.Telemetry.Record(new Frame(lx, ly, rx, ry, (byte)(k * 4), (byte)(255 - k * 4),
-                        k == 63 ? (1 << 1) | (1 << 10) : 0, 12, -8, 85, false, true, false,
-                        TouchX: 400 + k * 14, TouchY: 320 + (k % 12) * 20, Finger: 1,
+                    engine.Telemetry.Record(new Frame(lx, ly, rx, ry, (byte)(k * 2), (byte)(255 - k * 2),
+                        k == 127 ? (1 << 1) | (1 << 10) : 0, 12, -8, 85, false, true, false,
+                        TouchX: 300 + k * 10, TouchY: 320 + (k % 16) * 20, Finger: 1,
                         SensorTimestamp: ts, Roll: 5, AccelX: 120, AccelY: -64, AccelZ: 8192), q, 36.0);
                 }
             }

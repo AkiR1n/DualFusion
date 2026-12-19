@@ -865,16 +865,16 @@ static class Tests
                     const double fakeFreq = 1_000_000.0; // 1 tick = 1 us
                     long qpc = 10_000;
                     uint ts = 30_000;
-                    // Simulate 64-sector unit circle + 1 dropped frame every 20 frames (nominal 1000us = 3000 ticks @ 3MHz)
-                    for (int k = 0; k < 80; k++)
+                    // Simulate 128-point full unit-circle sweep + 2 dropped frames (nominal 1000us = 3000 ticks @ 3MHz)
+                    for (int k = 0; k < 128; k++)
                     {
-                        double ang = k * (Math.PI * 2.0 / 64.0);
+                        double ang = (k + 0.5) * (Math.PI * 2.0 / 128.0);
                         byte lx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(ang) * 127.5), 0, 255);
                         byte ly = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(ang) * 127.5), 0, 255);
-                        int step = (k == 40 || k == 60) ? 2 : 1; // 2 dropped frames
+                        int step = (k == 40 || k == 80) ? 2 : 1; // 2 dropped frames
                         qpc += 1000 * step;
                         ts += (uint)(3000 * step);
-                        var rf = new Frame(lx, ly, 128, 128, (byte)(k * 3 % 256), (byte)(k * 2 % 256), 0,
+                        var rf = new Frame(lx, ly, 128, 128, (byte)(k * 2 % 256), (byte)(k * 2 % 256), 0,
                             (short)(k % 5), (short)(-(k % 5)), 80, false, true, false,
                             SensorTimestamp: ts, Roll: (short)(k % 3), AccelX: 100, AccelY: -100, AccelZ: 8192);
                         col.Record(rf, qpc, pipelineUs: 42.0, tickFrequency: fakeFreq);
