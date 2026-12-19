@@ -14,7 +14,9 @@
     <Product>DualFusion</Product>
     <Title>DualFusion</Title>
     <Version>0.3.1</Version>
+    <StorePackage Condition="'$(StorePackage)' == ''">false</StorePackage>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <DefineConstants Condition="'$(StorePackage)' == 'true'">$(DefineConstants);DUALFUSION_STORE</DefineConstants>
     <DisableWindowsAppSDKMLAutoInitialize>true</DisableWindowsAppSDKMLAutoInitialize>
     <ApplicationIcon>../src/controller.ico</ApplicationIcon>
     <ApplicationManifest>../src/app.manifest</ApplicationManifest>
@@ -30,8 +32,8 @@
     <Content Include="../vendor/opus/LICENSE.txt" Link="drivers/LICENSE-opus.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../src/controller.png" Link="controller.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../src/controller.ico" Link="controller.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
-    <Content Include="../vendor/hidusbf/hidusbf.sys" Link="drivers/hidusbf.sys" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
-    <Content Include="../vendor/hidusbf/NOTICE.txt" Link="drivers/NOTICE-hidusbf.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="../vendor/hidusbf/hidusbf.sys" Link="drivers/hidusbf.sys" Condition="'$(StorePackage)' != 'true'" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="../vendor/hidusbf/NOTICE.txt" Link="drivers/NOTICE-hidusbf.txt" Condition="'$(StorePackage)' != 'true'" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../src/tray/circles/*.ico" Link="tray/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />

@@ -260,7 +260,7 @@ public partial class App
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","DualFusion","DualFusion.exe"),
         StringComparison.OrdinalIgnoreCase);
     void StartUpdates(){
-        if(!Installed)return;
+        if(StoreEnv.IsStoreBuild || !Installed)return;
         Release.Cleanup();
         try{if(File.Exists(OptionsFile))Updates=UpdateOptions.Parse(File.ReadAllText(OptionsFile));}
         catch(Exception e){Updates=new(false);Log.Write("更新偏好："+e.GetType().Name);}
@@ -292,7 +292,7 @@ public partial class App
         radial?.IsOpen==true,Busy || dirty || Draft.IsDirty || ModeCandidate.Active || quitting || permissionPending,
         active?.Exe!="",engine?.Current.Connected==true,Paused,engine?.Current.Released==true);
     void ScheduleUpdates(long now){
-        if(Updating || quitting)return;
+        if(StoreEnv.IsStoreBuild || Updating || quitting)return;
         if(now>=checkDue){_=RunUpdate(false,true);return;}
         if(!Automatic || !pendingAuto)return;
         if(!Idle()){quietSince=0;return;}
@@ -309,7 +309,7 @@ public partial class App
         _=>L.F("本次安装未完成 (代码 {0})，请查看 setup.log","Install did not finish (code {0}); check setup.log",code)
     };
     internal async Task RunUpdate(bool install,bool background=false){
-        if(Testing || Updating || quitting || (background && install && !Automatic))return;
+        if(StoreEnv.IsStoreBuild || Testing || Updating || quitting || (background && install && !Automatic))return;
         Updating=true;UpdateInstalling=false;updateUserCanceled=false;pendingAuto=false;quietSince=0;
         using var job=updateJob=new CancellationTokenSource(install?TimeSpan.FromMinutes(15):TimeSpan.FromSeconds(20));
         checkDue=NextCheck(Environment.TickCount64,Updates,false);
@@ -500,6 +500,23 @@ public sealed partial class Dashboard
     }
     void UpdateSettingsRows(){
         SettingsSection(Page,L.T("软件更新","Updates"));
+        if(StoreEnv.IsStoreBuild){
+            var storeBtn=new Button{
+                Content=L.T("打开微软商店 ↗","Open Store ↗"),
+                Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12
+            };
+            storeBtn.Click+=(_,_)=>StoreEnv.OpenUrl(StoreEnv.StoreUpdatesUri);
+            var storeRow=MakeInlineRow("\uE895",
+                L.T("Microsoft Store 自动更新","Managed by Microsoft Store"),
+                L.T("新版本将通过微软商店自动静默推送与校验","Updates are verified and delivered automatically via Microsoft Store"),
+                storeBtn,compact:true);
+            var privacyRow=MakeInlineRow("\uE72E",
+                L.T("隐私政策","Privacy Policy"),
+                L.T("零遥测、零云端上传，所有配置与音频流仅在本机处理","Zero telemetry or cloud uploads; all data stays on your PC"),
+                ProjectLink(L.T("查看","View"),StoreEnv.PrivacyPolicyUrl),compact:true);
+            Page.Children.Add(SettingsGroupCardCompact(storeRow,privacyRow));
+            return;
+        }
 
         CheckUpdate=new Button{Content=L.T("检查更新","Check"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12};
         CancelUpdateBtn=new Button{Content=L.T("取消","Cancel"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12,Visibility=Visibility.Collapsed};

@@ -20,3 +20,8 @@ appearance.json
 *.zip
 *.user
 .vs/
+dist/
+*.msix
+*.msixupload
+*.appxsym
+*.cer

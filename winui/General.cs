@@ -112,7 +112,7 @@ public partial class App
 {
     internal GeneralOptions General {get;private set;}=new();
     internal bool StartAtLogin {get;private set;}
-    internal bool LoginAvailable=>Installed || Testing;
+    internal bool LoginAvailable=>StoreEnv.IsPackaged || Installed || Testing;
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
     const string LoginName="DualFusion";
     internal static string LoginCommand(string path)=>"\""+path+"\" --login";
@@ -124,6 +124,11 @@ public partial class App
         try{if(File.Exists(GeneralFile))General=GeneralOptions.Parse(File.ReadAllText(GeneralFile));}
         catch(Exception ex){Log.Write("通用设置："+ex.GetType().Name);}
         L.Set(General.Language);
+        if(StoreEnv.IsPackaged){
+            try{StartAtLogin=System.Threading.Tasks.Task.Run(StoreEnv.IsStartupTaskEnabledAsync).GetAwaiter().GetResult();}
+            catch(Exception ex){Log.Write("登录启动："+ex.GetType().Name);}
+            return;
+        }
         if(!Installed)return;
         try{
             using var run=Registry.CurrentUser.OpenSubKey(RunKey);
@@ -132,6 +137,10 @@ public partial class App
     }
     internal void SetLogin(bool enable){
         if(!Testing){
+            if(StoreEnv.IsPackaged){
+                StartAtLogin=System.Threading.Tasks.Task.Run(()=>StoreEnv.SetStartupTaskAsync(enable)).GetAwaiter().GetResult();
+                return;
+            }
             if(!Installed)throw new InvalidOperationException(L.T("请先安装 DualFusion。","Please install DualFusion first."));
             using var run=Registry.CurrentUser.CreateSubKey(RunKey);
             string command=LoginCommand(Environment.ProcessPath!);

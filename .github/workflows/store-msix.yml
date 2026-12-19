@@ -1,0 +1,58 @@
+name: Build Microsoft Store MSIX
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: 'Partner Center Identity Name (optional; falls back to secret STORE_PACKAGE_NAME or StoreIdentity.json)'
+        required: false
+        default: ''
+      publisher:
+        description: 'Partner Center Publisher CN=... (optional; falls back to secret STORE_PUBLISHER or StoreIdentity.json)'
+        required: false
+        default: ''
+      publisher_display_name:
+        description: 'Partner Center Publisher Display Name (optional)'
+        required: false
+        default: ''
+
+jobs:
+  build-msix:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore NuGet packages
+        run: dotnet restore winui/DualFusion.csproj --locked-mode
+
+      - name: Build Store MSIX & MSIXUpload
+        shell: pwsh
+        env:
+          INPUT_PKG: ${{ inputs.package_name }}
+          INPUT_PUB: ${{ inputs.publisher }}
+          INPUT_PUB_DISPLAY: ${{ inputs.publisher_display_name }}
+          SECRET_PKG: ${{ secrets.STORE_PACKAGE_NAME }}
+          SECRET_PUB: ${{ secrets.STORE_PUBLISHER }}
+          SECRET_PUB_DISPLAY: ${{ secrets.STORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $argsList = @('-SkipRestore')
+          $pkg = if ($env:INPUT_PKG) { $env:INPUT_PKG } elseif ($env:SECRET_PKG) { $env:SECRET_PKG } else { '' }
+          $pub = if ($env:INPUT_PUB) { $env:INPUT_PUB } elseif ($env:SECRET_PUB) { $env:SECRET_PUB } else { '' }
+          $pubDisp = if ($env:INPUT_PUB_DISPLAY) { $env:INPUT_PUB_DISPLAY } elseif ($env:SECRET_PUB_DISPLAY) { $env:SECRET_PUB_DISPLAY } else { '' }
+          if ($pkg) { $argsList += @('-PackageName', $pkg) }
+          if ($pub) { $argsList += @('-Publisher', $pub) }
+          if ($pubDisp) { $argsList += @('-PublisherDisplayName', $pubDisp) }
+          & .\store\Build-Msix.ps1 @argsList
+
+      - name: Upload Store MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualFusion-Store-MSIX
+          path: dist/store/*.msix*
+          if-no-files-found: error

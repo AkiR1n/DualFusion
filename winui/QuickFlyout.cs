@@ -1768,7 +1768,7 @@ internal sealed class QuickFlyout : UserControl
     async Task OnInlineOverclockClickedAsync()
     {
         if (ocToggleBusy || app.Busy || App.Testing) return;
-        if (!VirtualSense.Elevated)
+        if (StoreEnv.IsStoreBuild || !VirtualSense.Elevated)
         {
             app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
             return;

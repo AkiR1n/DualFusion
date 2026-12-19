@@ -1519,6 +1519,32 @@ public sealed partial class Dashboard
 
     void AddOverclockRow()
     {
+        if (StoreEnv.IsStoreBuild)
+        {
+            var guideBtn = new Button
+            {
+                Content = "HIDUSBF ↗",
+                Height = 28,
+                Padding = new(9, 0, 9, 0),
+                CornerRadius = new(4),
+                FontSize = 12
+            };
+            guideBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.HidUsbfUrl);
+            SettingsRow(Page, "\uE945", L.T("USB 1000Hz 超频", "USB 1000Hz Overclock"), L.T("正在检测…", "Checking…"), guideBtn, out var storeOcSub, minHeight: 46);
+            _ = Task.Run(Overclock.Inspect).ContinueWith(t =>
+            {
+                if (t.Status != TaskStatus.RanToCompletion) return;
+                var h = t.Result;
+                string txt = h.DualSenseEdgeFound && !h.DualSenseUsbFound
+                    ? L.T("DualSense Edge 原生 1000 Hz", "DualSense Edge native 1000 Hz")
+                    : h.FilterEnabled
+                        ? L.T("已检测到 1000 Hz · HVCI 兼容", "1000 Hz active · HVCI OK")
+                        : L.T("可选外部签名驱动（标准 DualSense 250→1000Hz）", "Optional signed driver (Standard DS5 250→1000Hz)");
+                DispatcherQueue.TryEnqueue(() => { if (storeOcSub != null) storeOcSub.Text = txt; });
+            });
+            return;
+        }
+
         var primaryBtn = new Button
         {
             Content = L.T("开启 1000Hz", "Enable 1000Hz"),
@@ -1537,6 +1563,7 @@ public sealed partial class Dashboard
             FontSize = 12,
             Visibility = Visibility.Collapsed
         };
+
         var actions = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -1677,39 +1704,66 @@ public sealed partial class Dashboard
             });
         }
 
-        var installDs5 = new Button
+        if (StoreEnv.IsStoreBuild)
         {
-            Content = L.T("基础驱动", "Base"),
-            Height = 28,
-            Padding = new(9, 0, 9, 0),
-            CornerRadius = new(4),
-            FontSize = 12
-        };
-        installDs5.Click += async (_, _) => await Guard(async () =>
+            var vigemBtn = new Button
+            {
+                Content = "ViGEmBus ↗",
+                Height = 28,
+                Padding = new(9, 0, 9, 0),
+                CornerRadius = new(4),
+                FontSize = 12
+            };
+            vigemBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.ViGEmBusUrl);
+            var usbipBtn = new Button
+            {
+                Content = "USB/IP ↗",
+                Height = 28,
+                Padding = new(9, 0, 9, 0),
+                CornerRadius = new(4),
+                FontSize = 12
+            };
+            usbipBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.UsbipDriverUrl);
+            SettingsRow(Page, "\uE7FC", L.T("虚拟手柄可选驱动", "Optional Virtual Drivers"),
+                L.T("Xbox/DS4 需 ViGEmBus；蓝牙全功能需微软签名 USB/IP", "ViGEmBus for Xbox/DS4; Microsoft-signed USB/IP for BT full features"),
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { vigemBtn, usbipBtn } }, minHeight: 46);
+        }
+        else
         {
-            if (App.Testing) return;
-            if (!await Confirm(L.T("安装驱动", "Install Driver"), L.T("将请求管理员权限安装 HIDMaestro 虚拟手柄驱动？", "Request Administrator privileges to install the HIDMaestro virtual controller driver?"))) return;
-            using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-sony") { UseShellExecute = true, Verb = "runas" });
-        });
-        var installUsbip = new Button
-        {
-            Content = L.T("蓝牙全功能…", "BT Full…"),
-            Height = 28,
-            Padding = new(9, 0, 9, 0),
-            CornerRadius = new(4),
-            FontSize = 12
-        };
-        installUsbip.Click += async (_, _) => await Guard(async () =>
-        {
-            if (App.Testing) return;
-            if (!await Confirm(L.T("安装蓝牙全功能驱动 (USB/IP)", "Install BT Full Features Driver (USB/IP)"),
-                L.T("将请求管理员权限安装微软签名的 USB/IP 复合设备驱动，用于在蓝牙下启用高清触觉、自适应扳机、扬声器/耳机与无线麦？",
-                    "Request Administrator privileges to install the Microsoft-signed USB/IP composite driver for wireless HD haptics, adaptive triggers, audio & mic?"))) return;
-            using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-usbip") { UseShellExecute = true, Verb = "runas" });
-        });
-        SettingsRow(Page, "\uE7FC", L.T("虚拟 DS5 (HIDMaestro)", "Virtual DS5 (HIDMaestro)"),
-            L.T("Edge 降级与蓝牙全功能（触觉 / 扳机 / 音频）", "Edge spoof & wireless full features (haptics/triggers/audio)"),
-            new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { installDs5, installUsbip } }, minHeight: 46);
+            var installDs5 = new Button
+            {
+                Content = L.T("基础驱动", "Base"),
+                Height = 28,
+                Padding = new(9, 0, 9, 0),
+                CornerRadius = new(4),
+                FontSize = 12
+            };
+            installDs5.Click += async (_, _) => await Guard(async () =>
+            {
+                if (App.Testing) return;
+                if (!await Confirm(L.T("安装驱动", "Install Driver"), L.T("将请求管理员权限安装 HIDMaestro 虚拟手柄驱动？", "Request Administrator privileges to install the HIDMaestro virtual controller driver?"))) return;
+                using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-sony") { UseShellExecute = true, Verb = "runas" });
+            });
+            var installUsbip = new Button
+            {
+                Content = L.T("蓝牙全功能…", "BT Full…"),
+                Height = 28,
+                Padding = new(9, 0, 9, 0),
+                CornerRadius = new(4),
+                FontSize = 12
+            };
+            installUsbip.Click += async (_, _) => await Guard(async () =>
+            {
+                if (App.Testing) return;
+                if (!await Confirm(L.T("安装蓝牙全功能驱动 (USB/IP)", "Install BT Full Features Driver (USB/IP)"),
+                    L.T("将请求管理员权限安装微软签名的 USB/IP 复合设备驱动，用于在蓝牙下启用高清触觉、自适应扳机、扬声器/耳机与无线麦？",
+                        "Request Administrator privileges to install the Microsoft-signed USB/IP composite driver for wireless HD haptics, adaptive triggers, audio & mic?"))) return;
+                using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-usbip") { UseShellExecute = true, Verb = "runas" });
+            });
+            SettingsRow(Page, "\uE7FC", L.T("虚拟 DS5 (HIDMaestro)", "Virtual DS5 (HIDMaestro)"),
+                L.T("Edge 降级与蓝牙全功能（触觉 / 扳机 / 音频）", "Edge spoof & wireless full features (haptics/triggers/audio)"),
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { installDs5, installUsbip } }, minHeight: 46);
+        }
 
         if (!app.Manage)
             SettingsToggleRow(Page, "\uE72E", L.T("虚拟输出时独占实体手柄", "Exclusive HID fallback"), L.T("未开启 HidHide 时的备用防双输入方案", "Fallback anti-double-input when HidHide is off"), p.Exclusive,

@@ -239,12 +239,23 @@ public partial class App : Application
     {
         var command = Environment.GetCommandLineArgs();
         string mode = command.Skip(1).FirstOrDefault() ?? "";
+        if (string.IsNullOrEmpty(mode) && StoreEnv.IsPackaged)
+        {
+            try
+            {
+                var act = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
+                if (act.Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.StartupTask)
+                    mode = "--login";
+            }
+            catch { }
+        }
         bool restart = mode == "--restart-admin";
         trayLaunch = mode == "--tray" || (restart && command.Contains("--tray"));
         try
         {
             if (mode == "--install-sony")
             {
+                if (StoreEnv.IsStoreBuild) { Exit(); return; }
                 if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装驱动需要管理员权限。", "Administrator privileges are required to install the driver."), "DualFusion", 48); Exit(); return; }
                 if (Shell.MessageBox(0, L.T("安装 HIDMaestro 2.4.2 的虚拟手柄驱动和本机受信任签名证书？此操作会更改 Windows 驱动和证书存储，仅虚拟 DS5 需要。", "Install the HIDMaestro 2.4.2 virtual controller driver and local signing certificate? Only needed for Virtual DS5."), L.T("确认安装驱动", "Install Driver"), 0x134) == 6)
                 {
@@ -256,6 +267,7 @@ public partial class App : Application
             }
             if (mode == "--install-usbip")
             {
+                if (StoreEnv.IsStoreBuild) { Exit(); return; }
                 if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Administrator privileges are required to install the USB/IP wireless haptics driver."), "DualFusion", 48); Exit(); return; }
                 if (Shell.MessageBox(0, L.T("安装微软签名的 USB/IP 复合设备驱动（用于蓝牙完整声学触觉、自适应扳机与手柄音频）？", "Install the Microsoft-signed USB/IP composite driver for Bluetooth HD haptics, adaptive triggers, and audio?"), L.T("确认安装无线触觉驱动", "Install Wireless Haptics Driver"), 0x134) == 6)
                 {

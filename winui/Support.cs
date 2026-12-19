@@ -261,7 +261,7 @@ public sealed partial class Dashboard
             Orientation=Orientation.Horizontal,
             Spacing=2,
             VerticalAlignment=VerticalAlignment.Center,
-            Children={ProjectLink(L.T("主页","GitHub"),Repository),ProjectLink(L.T("反馈","Issues"),NewIssue)}
+            Children={ProjectLink(L.T("主页","GitHub"),Repository),ProjectLink(L.T("反馈","Issues"),NewIssue),ProjectLink(L.T("隐私","Privacy"),StoreEnv.PrivacyPolicyUrl)}
         };
         Grid.SetColumn(links,2);
         brandGrid.Children.Add(links);
