@@ -1002,12 +1002,12 @@ static class Tests
                           System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pt31.AsSpan(74)) == Reports.Crc(0xa2, pt31.AsSpan(0, 74)),
                           "M3a 47-byte 0x02 -> 78-byte BT 0x31 passthrough preserves triggers/RGB and valid CRC32");
 
-                    // M3b: Voice-coil init packet keeps classic rumble OFF (bits 0..1 = 0), sets audio flags + power reduction=0 + CRC32
+                    // M3b: Voice-coil init packet keeps classic rumble OFF (bits 0..1 = 0), sets audio flags + mic route + power reduction=0 + CRC32
                     var vcInit = Reports.MakeBtVoiceCoilInit(3, BtAudioRoute.Speaker, 80, micMuted: false);
                     Check(vcInit.Length == 78 && vcInit[0] == 0x31 && (vcInit[3] & 0x03) == 0 && (vcInit[3] & 0xF0) == 0xF0 &&
-                          (vcInit[4] & 0xC3) == 0xC3 && vcInit[8] >= 0x3D && vcInit[10] == 0x30 &&
+                          (vcInit[4] & 0xC3) == 0xC3 && vcInit[8] >= 0x3D && vcInit[9] == 0x40 && vcInit[10] == 0x39 && vcInit[12] == 0x00 &&
                           System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(vcInit.AsSpan(74)) == Reports.Crc(0xa2, vcInit.AsSpan(0, 74)),
-                          "M3b BT voice-coil init packet configures DSP audio/haptics and CRC32");
+                          "M3b BT voice-coil init packet configures DSP audio/haptics/mic and CRC32");
 
                     // M3b: 48 kHz 512-frame stereo haptics -> Butterworth LPF + 16:1 decimation -> 32 stereo frames (64B) -> 0x32 padded to 547B
                     var pcm512 = new short[BluetoothPacer.TickInputFrames * 2];
@@ -1045,13 +1045,18 @@ static class Tests
                           Reports.Crc(0xa2, pkt36.AsSpan(0, BluetoothPacer.Report36LogicalLen - 4)),
                           $"M3c native libopus 160kbps CBR produced {encBytes}B frame + 0x36 duplex packet (0x91/depth/0x92/0x93) + CRC32");
 
-                    // M3d: 0xD4 wireless mic uplink packet stripped cleanly before Frame.Parse while standard 0x31 gamepad frame passes untouched
+                    // M3d: 0xD4 wireless mic Opus uplink packet (TOC at offset 3) stripped cleanly before Frame.Parse,
+                    // while a normal BT 0x31 gamepad frame (even with LY == 0xD4!) passes untouched.
                     var micIn = new byte[78];
-                    micIn[0] = 0x31; micIn[1] = BluetoothPacer.MicSubpacketTag; micIn[2] = 0xAA; micIn[3] = 0x55;
-                    Check(BluetoothPacer.TryExtractBtMicPacket(micIn, out var micSpan) && micSpan.Length == 72 && micSpan[0] == 0xAA,
-                          "M3d 0xD4 BT mic uplink packet extracted cleanly before Frame.Parse");
-                    Check(!BluetoothPacer.TryExtractBtMicPacket(bt, out _),
-                          "M3d normal BT 0x31 gamepad input packet not misclassified as mic");
+                    micIn[0] = 0x31; micIn[1] = 0x10; micIn[2] = 0x47; micIn[3] = BluetoothPacer.MicSubpacketTag; micIn[4] = 0xFF; micIn[5] = 0xFE;
+                    Check(BluetoothPacer.TryExtractBtMicPacket(micIn, out var micSpan) && micSpan.Length == 71 && micSpan[0] == BluetoothPacer.MicSubpacketTag,
+                          "M3d 0xD4 BT mic Opus uplink packet extracted cleanly at offset 3 before Frame.Parse");
+                    var gpWithLyD4 = (byte[])bt.Clone();
+                    gpWithLyD4[1] = 0x01; gpWithLyD4[3] = BluetoothPacer.MicSubpacketTag; gpWithLyD4[4] = 0x80; gpWithLyD4[5] = 0x80;
+                    Check(!BluetoothPacer.TryExtractBtMicPacket(bt, out _) && !BluetoothPacer.TryExtractBtMicPacket(gpWithLyD4, out _),
+                          "M3d normal BT 0x31 gamepad input packet (including LY==0xD4) not misclassified as mic");
+                    using var opusDec = new NativeOpusDecoder();
+                    Check(opusDec.IsAvailable, "M3d native libopus 48 kHz mono decoder initializes cleanly");
                 }
             }
             if(mode=="--overclock-test"){

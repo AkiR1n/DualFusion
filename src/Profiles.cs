@@ -203,7 +203,7 @@ sealed record Profile
     public int Speaker { get; set; } = -1;
     public bool MuteMic { get; set; }
     public BtAudioRoute BtAudio { get; set; } = BtAudioRoute.Speaker;
-    public bool AllowBtMic { get; set; }
+    public bool AllowBtMic { get; set; } = true;
     public const int MaxNameLength=32;
     public string Name {get;set;}="";
     public string DefaultTitle=>Exe==""?L.T("全局默认","Global Default"):Path.GetFileName(Exe);

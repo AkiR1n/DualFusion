@@ -68,7 +68,7 @@ static class Reports
 
     // M3a: Full 47-byte USB 0x02 game output passthrough -> 78-byte Bluetooth 0x31 report.
     // Preserves native adaptive triggers, RGB lightbar, player LEDs, and audio/mute control bits.
-    public static byte[] MakePassthrough(int seq, ReadOnlySpan<byte> usbBody47, int rumblePct)
+    public static byte[] MakePassthrough(int seq, ReadOnlySpan<byte> usbBody47, int rumblePct, bool preserveMic = false)
     {
         var data = new byte[78];
         data[0] = 0x31;
@@ -83,6 +83,9 @@ static class Reports
             data[5] = (byte)(data[5] * scale / 100);
             data[6] = (byte)(data[6] * scale / 100);
         }
+        // When BT wireless mic duplex is active & unmuted, never let a game's power_save_control mute the mic DSP.
+        if (preserveMic && (data[4] & 0x02) != 0)
+            data[12] = (byte)(data[12] & ~0x10);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
         return data;
     }
@@ -106,10 +109,11 @@ static class Reports
         // DualSense internal speaker responds cleanly in 0x3D..0x64
         b[5] = route == BtAudioRoute.Speaker && vol > 0 ? (byte)(0x3D + (0x64 - 0x3D) * vol / 100) : (byte)0;
         b[6] = micMuted ? (byte)0 : (byte)0x40;
-        // audio_control: bits 4..5 path = 0x30 (internal speaker) or 0x00 (3.5mm stereo headphones)
-        b[7] = route == BtAudioRoute.Speaker ? (byte)0x30 : (byte)0x00;
+        // audio_control: bits 4..5 output path (0x30 speaker / 0x00 3.5mm), bit 3 noise cancel (0x08),
+        // bit 0 force internal mic (0x01) in speaker mode or 0x00 (auto TRRS/internal) in 3.5mm mode.
+        b[7] = route == BtAudioRoute.Speaker ? (byte)0x39 : (byte)0x08;
         b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
-        b[9] = 0x00;                     // power_save_control: 0 = keep haptics & audio DSP powered ON
+        b[9] = micMuted ? (byte)0x10 : (byte)0x00; // power_save_control: clear bit 4 (0x10) so mic DSP stays awake
         b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil amplitude
         b[37] = 0x02;                    // audio_control2: speaker preamp +6 dB
         b[38] = 0x02;                    // valid_flag2: enable internal haptics low-pass filter

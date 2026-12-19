@@ -1179,14 +1179,16 @@ sealed class Engine : IDisposable
                 if(!Desired.Virtual || Restart || stop.WaitOne(0))break;
                 if(fromOverlay && !rawForHidStall && !GameBarFocused)continue;
                 if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
-                // M3d: Strip 0xD4 wireless microphone uplink frames BEFORE Frame.Parse so sticks/buttons are never corrupted.
+                // M3d: Strip 0xD4 wireless microphone Opus uplink frames BEFORE Frame.Parse so sticks/buttons are never corrupted.
                 if(bt && BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out var micPayload)){
-                    btPacer?.FeedMicPayload(micPayload);
+                    btPacer?.FeedMicPayload(micPayload, raw.AsSpan(0,len));
                     continue;
                 }
                 // Silently drop other non-gamepad BT 0x31 DSP/audio sub-frames (low nibble != 0x00/0x01) without counting as parse errors!
-                if(bt && len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01))
+                if(bt && len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01)){
+                    btPacer?.ObserveNonGamepad31(raw.AsSpan(0,len));
                     continue;
+                }
                 if(!Frame.Parse(raw.AsSpan(0,len),out var f)){
                     if(++invalid>=3)target?.Submit(default);
                     if(invalid>45)throw new IOException(L.T("无法解析手柄报告","Unable to parse controller report"));

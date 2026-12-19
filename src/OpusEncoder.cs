@@ -12,6 +12,13 @@ internal interface IOpusFrameEncoder : IDisposable
     int Encode48kStereo10ms(ReadOnlySpan<short> pcm480Stereo, Span<byte> out200);
 }
 
+// Thin abstraction over Opus 48 kHz mono 10 ms decoding (DualSense BT 0xD4 wireless microphone uplink).
+internal interface IOpusFrameDecoder : IDisposable
+{
+    bool IsAvailable { get; }
+    int Decode48kMono10ms(ReadOnlySpan<byte> opusPacket, Span<short> out480Mono);
+}
+
 // Native libopus (opus.dll, BSD-3-Clause) P/Invoke encoder: ~0.1 ms per 10 ms frame with SIMD/AVX2, zero managed GC.
 internal sealed class NativeOpusEncoder : IOpusFrameEncoder
 {
@@ -114,6 +121,64 @@ internal sealed class NativeOpusEncoder : IOpusFrameEncoder
         if (handle != 0)
         {
             try { opus_encoder_destroy(handle); } catch { }
+            handle = 0;
+        }
+    }
+}
+
+// Native libopus (opus.dll) 48 kHz mono decoder for DualSense BT 0xD4 microphone uplink packets.
+internal sealed class NativeOpusDecoder : IOpusFrameDecoder
+{
+    const int SampleRate = 48000;
+    const int Channels = 1;
+    const int FrameSamples = 480; // 10.0 ms @ 48 kHz
+
+    [DllImport("opus", CallingConvention = CallingConvention.Cdecl)]
+    static extern nint opus_decoder_create(int fs, int channels, out int error);
+
+    [DllImport("opus", CallingConvention = CallingConvention.Cdecl)]
+    static extern void opus_decoder_destroy(nint st);
+
+    [DllImport("opus", CallingConvention = CallingConvention.Cdecl)]
+    static extern int opus_decode(nint st, ref byte data, int len, ref short pcm, int frameSize, int decodeFec);
+
+    nint handle;
+    bool disposed;
+
+    public bool IsAvailable => handle != 0 && !disposed;
+
+    public NativeOpusDecoder()
+    {
+        if (!NativeOpusEncoder.EnsureLoaded()) return;
+        try
+        {
+            handle = opus_decoder_create(SampleRate, Channels, out int err);
+            if (handle == 0 || err != 0)
+            {
+                if (handle != 0) { opus_decoder_destroy(handle); handle = 0; }
+            }
+        }
+        catch
+        {
+            if (handle != 0) { try { opus_decoder_destroy(handle); } catch { } handle = 0; }
+        }
+    }
+
+    public int Decode48kMono10ms(ReadOnlySpan<byte> opusPacket, Span<short> out480Mono)
+    {
+        if (handle == 0 || disposed || opusPacket.IsEmpty || out480Mono.Length < FrameSamples) return 0;
+        int decoded = opus_decode(handle, ref MemoryMarshal.GetReference(opusPacket), opusPacket.Length,
+            ref MemoryMarshal.GetReference(out480Mono), FrameSamples, 0);
+        return decoded > 0 ? decoded : 0;
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        if (handle != 0)
+        {
+            try { opus_decoder_destroy(handle); } catch { }
             handle = 0;
         }
     }

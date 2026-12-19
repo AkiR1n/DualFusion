@@ -15,12 +15,18 @@ readonly record struct BtDebugSnapshot(
     bool VoiceCoilActive,
     bool AudioStreaming,
     bool MicDuplexActive,
+    bool AllowBtMic,
+    bool MicStreaming,
     long Hid02Count,
     string LastHid02,
     long AudioChunks,
     int AudioChannels,
     int HapticPeakPct,
     int AudioPeakPct,
+    long MicPackets,
+    long MicDecoded,
+    int MicPeakPct,
+    string MicInfo,
     long Packets31,
     long Packets32,
     long Packets36,
@@ -48,9 +54,13 @@ internal sealed class BluetoothPacer : IDisposable
     readonly InputStream stream;
     readonly HMUsbAudio? usbAudio;
     readonly IOpusFrameEncoder encoder;
+    readonly IOpusFrameDecoder decoder;
     readonly bool ownsEncoder;
+    readonly bool ownsDecoder;
     readonly int btWriteLen;
     readonly byte[] txBuf;
+    readonly short[] micMono480 = new short[OpusInputFrames];
+    readonly byte[] micPcmBuf = new byte[OpusInputFrames * 2 * 2]; // up to 480 stereo 16-bit LE frames (1920 bytes)
     readonly Thread pacerThread;
     readonly ManualResetEventSlim stop = new(false);
 
@@ -84,11 +94,12 @@ internal sealed class BluetoothPacer : IDisposable
     BiquadState lpfL, lpfR;
 
     // Live diagnostics counters
-    long hid02Count, audioChunks, packets31, packets32, packets36, writeErrors;
-    volatile int lastAudioChannels, hapticPeakPct, audioPeakPct;
+    long hid02Count, audioChunks, packets31, packets32, packets36, writeErrors, micPackets, micDecoded;
+    volatile int lastAudioChannels, hapticPeakPct, audioPeakPct, micPeakPct;
     volatile string lastHid02 = "--";
     volatile string lastWriteError = "";
-    int loggedFirstHidOut, loggedFirstAudioOut, loggedFirstWriteErr;
+    volatile string micInfo = "--";
+    int loggedFirstHidOut, loggedFirstAudioOut, loggedFirstWriteErr, loggedFirstMicIn, loggedFirstOther31;
     int seq31, seqAudio;
     int silentTicks;
     bool disposed;
@@ -100,12 +111,14 @@ internal sealed class BluetoothPacer : IDisposable
     public long Packets32Sent => Interlocked.Read(ref packets32);
     public long Packets36Sent => Interlocked.Read(ref packets36);
 
-    public BluetoothPacer(InputStream outputStream, HMUsbAudio? audio, IOpusFrameEncoder? customEncoder = null)
+    public BluetoothPacer(InputStream outputStream, HMUsbAudio? audio, IOpusFrameEncoder? customEncoder = null, IOpusFrameDecoder? customDecoder = null)
     {
         stream = outputStream;
         usbAudio = audio;
         encoder = customEncoder ?? new NativeOpusEncoder(160000, complexity: 5);
         ownsEncoder = customEncoder == null;
+        decoder = customDecoder ?? new NativeOpusDecoder();
+        ownsDecoder = customDecoder == null;
         btWriteLen = Math.Max(WindowsBtOutputPadLen, stream.MaxOutputReportLength);
         txBuf = new byte[btWriteLen];
 
@@ -143,12 +156,18 @@ internal sealed class BluetoothPacer : IDisposable
         VoiceCoilActive: voiceCoilActive,
         AudioStreaming: audioStreaming,
         MicDuplexActive: IsMicDuplexActive,
+        AllowBtMic: cfgAllowBtMic,
+        MicStreaming: micStreaming,
         Hid02Count: Interlocked.Read(ref hid02Count),
         LastHid02: lastHid02,
         AudioChunks: Interlocked.Read(ref audioChunks),
         AudioChannels: lastAudioChannels,
         HapticPeakPct: hapticPeakPct,
         AudioPeakPct: audioPeakPct,
+        MicPackets: Interlocked.Read(ref micPackets),
+        MicDecoded: Interlocked.Read(ref micDecoded),
+        MicPeakPct: micPeakPct,
+        MicInfo: micInfo,
         Packets31: Interlocked.Read(ref packets31),
         Packets32: Interlocked.Read(ref packets32),
         Packets36: Interlocked.Read(ref packets36),
@@ -175,14 +194,14 @@ internal sealed class BluetoothPacer : IDisposable
 
     public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted)
     {
-        bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted;
+        bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted || cfgAllowBtMic != p.AllowBtMic;
         cfgRumblePct = Math.Clamp(p.Rumble, 0, 100);
         cfgSpeakerVol = p.Speaker;
         cfgAudioRoute = (int)p.BtAudio;
         cfgMicMuted = micMuted;
         cfgAllowBtMic = p.AllowBtMic;
         cfgHidHideActive = hidHideActive;
-        if (routeOrVolChanged && voiceCoilActive)
+        if (routeOrVolChanged && (voiceCoilActive || IsMicDuplexActive))
             needVoiceCoilInit = true;
     }
 
@@ -195,7 +214,8 @@ internal sealed class BluetoothPacer : IDisposable
             Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 ({lastHid02})");
         if ((usbBody47[0] & 0x03) != 0 && (usbBody47[2] != 0 || usbBody47[3] != 0))
             voiceCoilActive = false;
-        var pkt = Reports.MakePassthrough(Interlocked.Increment(ref seq31) & 0x0F, usbBody47, cfgRumblePct);
+        var pkt = Reports.MakePassthrough(Interlocked.Increment(ref seq31) & 0x0F, usbBody47, cfgRumblePct,
+            preserveMic: IsMicDuplexActive && !cfgMicMuted);
         Interlocked.Exchange(ref pendingState31, pkt);
     }
 
@@ -214,6 +234,15 @@ internal sealed class BluetoothPacer : IDisposable
     void OnMicStreamingChanged(HMMicrophoneInput sender, bool streaming)
     {
         micStreaming = streaming;
+        if (streaming)
+        {
+            needVoiceCoilInit = true;
+            Log.Write($"蓝牙复合 DS5 虚拟麦克风开始录音 ({sender.Channels}ch {sender.SampleRateHz}Hz, AllowBtMic={cfgAllowBtMic}, HidHide={cfgHidHideActive})");
+        }
+        else
+        {
+            micPeakPct = 0;
+        }
     }
 
     void OnAudioControlChanged(object? sender, HMAudioControlChangedEventArgs e)
@@ -569,25 +598,94 @@ internal sealed class BluetoothPacer : IDisposable
             Reports.Crc(0xa2, buf[..(Report36LogicalLen - 4)]));
     }
 
-    // M3d: Pre-Frame.Parse filter for 0xD4 wireless microphone uplink frames on Bluetooth 0x31 channel.
-    public static bool TryExtractBtMicPacket(ReadOnlySpan<byte> rawBtInput, out ReadOnlySpan<byte> micPayload)
+    // M3d: Pre-Frame.Parse filter for 0xD4 wireless microphone Opus uplink frames on Bluetooth 0x31 channel.
+    // Verified DualSense BT layout (LinuxAudio4Dualsense5):
+    //   [0]=0x31, [1]=bt hdr (low nibble != 0x01 for audio sub-frames), [2]=sub hdr, [3]=0xD4 (48 kHz mono Opus TOC),
+    //   [3..len-4)=Opus packet (~71 bytes), [len-4..len)=CRC32.
+    public static bool TryExtractBtMicPacket(ReadOnlySpan<byte> rawBtInput, out ReadOnlySpan<byte> opusPacket)
     {
-        micPayload = default;
-        if (rawBtInput.Length < 10) return false;
-        if (rawBtInput[0] == 0x31 && rawBtInput[1] == MicSubpacketTag)
+        opusPacket = default;
+        if (rawBtInput.Length < 16 || rawBtInput[0] != 0x31) return false;
+        // Guard against real gamepad reports where LY (raw[3]) equals 0xD4 (212):
+        // real gamepad 0x31 frames have (raw[1] & 0x0F) == 0x01 (and random non-Opus bytes at [4..5]).
+        if (rawBtInput[3] == MicSubpacketTag &&
+            ((rawBtInput[1] & 0x0F) != 0x01 || (rawBtInput[4] == 0xFF && rawBtInput[5] == 0xFE)))
         {
-            int payloadLen = Math.Max(0, rawBtInput.Length - 6);
-            micPayload = payloadLen > 0 ? rawBtInput.Slice(2, payloadLen) : default;
-            return true;
+            int payloadLen = rawBtInput.Length - 3 - 4;
+            if (payloadLen > 0)
+            {
+                opusPacket = rawBtInput.Slice(3, payloadLen);
+                return true;
+            }
         }
         return false;
     }
 
-    public void FeedMicPayload(ReadOnlySpan<byte> micPayload)
+    public void ObserveNonGamepad31(ReadOnlySpan<byte> rawBtInput)
     {
-        if (!IsMicDuplexActive || usbAudio?.Microphone == null || micPayload.IsEmpty) return;
-        try { usbAudio.Microphone.Submit(micPayload); }
-        catch { }
+        if (rawBtInput.Length < 6) return;
+        if (Interlocked.Exchange(ref loggedFirstOther31, 1) == 0)
+        {
+            string hdr = $"{rawBtInput[0]:X2} {rawBtInput[1]:X2} {rawBtInput[2]:X2} {rawBtInput[3]:X2} {rawBtInput[4]:X2} {rawBtInput[5]:X2} (len={rawBtInput.Length})";
+            micInfo = "other31: " + hdr;
+            Log.Write("蓝牙收到非手柄 0x31 帧：" + hdr);
+        }
+    }
+
+    public void FeedMicPayload(ReadOnlySpan<byte> opusPacket, ReadOnlySpan<byte> rawHeader = default)
+    {
+        Interlocked.Increment(ref micPackets);
+        if (Interlocked.Exchange(ref loggedFirstMicIn, 1) == 0)
+        {
+            string hdr = rawHeader.Length >= 6
+                ? $"{rawHeader[0]:X2} {rawHeader[1]:X2} {rawHeader[2]:X2} {rawHeader[3]:X2} {rawHeader[4]:X2} {rawHeader[5]:X2}"
+                : $"len={opusPacket.Length}";
+            Log.Write($"蓝牙复合 DS5 收到首帧 0xD4 无线麦 Opus 包 ({hdr}, opus={opusPacket.Length}B, dec={(decoder.IsAvailable ? "ON" : "OFF")})");
+        }
+        if (!IsMicDuplexActive || usbAudio?.Microphone == null || opusPacket.IsEmpty || !decoder.IsAvailable) return;
+        try
+        {
+            int decoded = decoder.Decode48kMono10ms(opusPacket, micMono480);
+            if (decoded <= 0)
+            {
+                micInfo = $"opus_decode=0 (in={opusPacket.Length}B)";
+                return;
+            }
+            Interlocked.Increment(ref micDecoded);
+            int peak = 0;
+            int outCh = Math.Clamp(usbAudio.Microphone.Channels, 1, 2);
+            int byteCount = decoded * outCh * 2;
+            var dst = micPcmBuf.AsSpan(0, byteCount);
+            if (outCh == 2)
+            {
+                for (int i = 0; i < decoded; i++)
+                {
+                    short s = cfgMicMuted ? (short)0 : micMono480[i];
+                    int a = Math.Abs((int)s);
+                    if (a > peak) peak = a;
+                    int off = i * 4;
+                    BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(off, 2), s);
+                    BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(off + 2, 2), s);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < decoded; i++)
+                {
+                    short s = cfgMicMuted ? (short)0 : micMono480[i];
+                    int a = Math.Abs((int)s);
+                    if (a > peak) peak = a;
+                    BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), s);
+                }
+            }
+            micPeakPct = Math.Clamp(peak * 100 / 32767, 0, 100);
+            micInfo = $"{outCh}ch {usbAudio.Microphone.SampleRateHz}Hz · {decoded}f";
+            usbAudio.Microphone.Submit(dst);
+        }
+        catch (Exception ex)
+        {
+            micInfo = $"ERR: {ex.GetType().Name}: {ex.Message}";
+        }
     }
 
     public void Dispose()
@@ -610,6 +708,7 @@ internal sealed class BluetoothPacer : IDisposable
         }
         pacerThread.Join(500);
         if (ownsEncoder) encoder.Dispose();
+        if (ownsDecoder) decoder.Dispose();
         stop.Dispose();
     }
 }
