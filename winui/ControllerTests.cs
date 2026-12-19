@@ -36,7 +36,6 @@ static class SpeakerCheck
 
 public sealed partial class Dashboard
 {
-    bool testingSound;
     internal ToggleSwitch? AdaptiveSwitch,GlobalOverride;
     internal PageComboBox? TriggerScope;
     internal PageComboBox[] EffectMode=new PageComboBox[2];
@@ -49,59 +48,6 @@ public sealed partial class Dashboard
         var commit = pendingTriggerCommit;
         pendingTriggerCommit = null;
         commit();
-    }
-
-    // Inline controller rumble & speaker test bar embedded inside Lighting & Diagnostics.
-    void AddInlineTestBar(Panel host){
-        var controls=new Grid{ColumnSpacing=6,RowSpacing=6};
-        controls.ColumnDefinitions.Add(new());controls.ColumnDefinitions.Add(new());
-        controls.RowDefinitions.Add(new(){Height=GridLength.Auto});controls.RowDefinitions.Add(new(){Height=GridLength.Auto});
-        var message=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.66,FontSize=11.5,
-            Text=L.T("点按触发 0.35s 震动（按当前强度）或播放 USB 手柄提示音","Trigger a 0.35s rumble pulse or USB speaker chime")};
-        var tests=new[]{(L.T("左侧震动","Left Rumble"),0x7500),(L.T("右侧震动","Right Rumble"),0x0075),(L.T("双侧震动","Both Motors"),0x6565)};
-        for(int i=0;i<tests.Length;i++){
-            var (name,mask)=tests[i];
-            var test=new Button{
-                Content=name,
-                MinHeight=34,
-                Padding=new Thickness(8,5,8,5),
-                CornerRadius=new CornerRadius(4),
-                FontSize=12.5,
-                HorizontalAlignment=HorizontalAlignment.Stretch,
-                VerticalContentAlignment=VerticalAlignment.Center
-            };
-            test.Click+=(_,_)=>{
-                if(app.engine is not {Current:{Virtual:true,Raw:not null}} engine || app.Paused || !engine.Desired.Virtual){
-                    message.Text=L.T("请先连接手柄并切到虚拟输出后再测试震动。","Connect a controller in a virtual mode to test rumble.");return;
-                }
-                if(engine.Desired.Rumble==0){message.Text=L.T("当前震动强度为 0%，请先在主面板调高震动。","Rumble strength is 0%; raise it on the main panel first.");return;}
-                engine.TestRumble(mask);
-                app.quickView.Orb.TriggerRumbleShake(320);
-                message.Text=name+" · "+engine.Desired.Rumble+"%";
-            };
-            Grid.SetRow(test,i/2);Grid.SetColumn(test,i%2);
-            controls.Children.Add(test);
-        }
-        var tone=new Button{
-            Content=L.T("试听双音","Speaker Chime"),
-            MinHeight=34,
-            Padding=new Thickness(8,5,8,5),
-            CornerRadius=new CornerRadius(4),
-            FontSize=12.5,
-            HorizontalAlignment=HorizontalAlignment.Stretch,
-            VerticalContentAlignment=VerticalAlignment.Center
-        };
-        tone.Click+=async (_,_)=>{
-            if(testingSound || App.Testing)return;
-            testingSound=true;tone.IsEnabled=false;message.Text=L.T("正在播放…","Playing…");
-            try{message.Text=await Task.Run(AudioGuard.PlaySpeakerChime);}
-            catch(Exception ex){message.Text=L.T("试听失败 · ","Chime failed · ")+ex.Message;}
-            finally{testingSound=false;tone.IsEnabled=true;}
-        };
-        Grid.SetRow(tone,1);Grid.SetColumn(tone,1);
-        controls.Children.Add(tone);
-        host.Children.Add(controls);
-        host.Children.Add(message);
     }
 
     // Instant 220ms debounced adaptive triggers rendered inside a single flat Win11 card.

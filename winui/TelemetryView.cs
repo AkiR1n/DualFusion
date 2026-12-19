@@ -64,6 +64,8 @@ internal sealed class TelemetryView
     TextBlock? touchCoordText;
     TextBlock? gyroNoiseText, accelNoiseText, imuLiveText;
     Button? loadTestBtn, calibrateBtn;
+    string tempFooterText = "";
+    long tempFooterUntil;
 
     internal int ActiveTab => activeTab;
     internal TelemetrySnapshot LatestSnapshot => snap;
@@ -533,12 +535,73 @@ internal sealed class TelemetryView
         page.Children.Add(bottomGrid);
 
         footerText.Text = L.T("陀螺仪偏置：默认", "Gyro bias: Default");
-        loadTestBtn = FooterButton(L.T("带载扳机测试", "Trigger Load"), () => app.engine?.TestTriggerLoad(2000));
+        var outTestMenu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.TopEdgeAlignedRight };
+        void ShowTempFooter(string text, int ms = 2200)
+        {
+            tempFooterText = text;
+            tempFooterUntil = Environment.TickCount64 + ms;
+            footerText.Text = text;
+        }
+        void AddRumbleItem(string label, int mask)
+        {
+            var mi = new MenuFlyoutItem { Text = label, Icon = new FontIcon { Glyph = "\uE877" } };
+            mi.Click += (_, _) =>
+            {
+                if (app.engine is { Current: { Virtual: true, Raw: not null } } eng && !app.Paused && eng.Desired.Virtual)
+                {
+                    if (eng.Desired.Rumble == 0)
+                    {
+                        ShowTempFooter(L.T("震动强度为 0%，请先在主面板调高", "Rumble is 0%; raise on main flyout"));
+                        return;
+                    }
+                    eng.TestRumble(mask);
+                    app.quickView.Orb.TriggerRumbleShake(320);
+                    ShowTempFooter($"{label} · {eng.Desired.Rumble}%");
+                }
+                else if (app.engine is { Current: { Released: true, ProbedConnected: true, ProbedBluetooth: false } } && !App.Testing)
+                {
+                    ShowTempFooter(L.T("正在触发直连触觉测试…", "Testing direct USB haptics…"));
+                    _ = System.Threading.Tasks.Task.Run(AudioGuard.PlayQuadHapticPulse);
+                }
+                else
+                {
+                    ShowTempFooter(L.T("请先连接手柄后测试震动", "Connect a controller to test rumble"));
+                }
+            };
+            outTestMenu.Items.Add(mi);
+        }
+        AddRumbleItem(L.T("左侧震动", "Left Rumble"), 0x7500);
+        AddRumbleItem(L.T("右侧震动", "Right Rumble"), 0x0075);
+        AddRumbleItem(L.T("双侧震动", "Both Motors"), 0x6565);
+        outTestMenu.Items.Add(new MenuFlyoutSeparator());
+        var chimeItem = new MenuFlyoutItem { Text = L.T("扬声器试听", "Speaker Chime"), Icon = new FontIcon { Glyph = "\uE767" } };
+        chimeItem.Click += async (_, _) =>
+        {
+            if (App.Testing) return;
+            ShowTempFooter(L.T("正在播放提示音…", "Playing speaker chime…"), 3000);
+            try { ShowTempFooter(await System.Threading.Tasks.Task.Run(AudioGuard.PlaySpeakerChime)); }
+            catch (Exception ex) { ShowTempFooter(L.T("试听失败：", "Chime failed: ") + ex.Message); }
+        };
+        outTestMenu.Items.Add(chimeItem);
+
+        var outTestBtn = new Button
+        {
+            Content = L.T("震动 ▾", "Rumble ▾"),
+            Height = 30,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 12,
+            Flyout = outTestMenu
+        };
+        ToolTipService.SetToolTip(outTestBtn, L.T("左右马达震动与扬声器试听测试", "Left/Right/Dual motor rumble & speaker chime tests"));
+
+        loadTestBtn = FooterButton(L.T("带载扳机", "Trigger Load"), () => app.engine?.TestTriggerLoad(2000));
         calibrateBtn = FooterButton(L.T("静置校准", "Calibrate"), () =>
         {
             if (app.engine != null) app.engine.Calibrate = true;
         }, accent: true);
         footerActions.Children.Add(ResetIconButton());
+        footerActions.Children.Add(outTestBtn);
         footerActions.Children.Add(loadTestBtn);
         footerActions.Children.Add(calibrateBtn);
     }
@@ -794,6 +857,11 @@ internal sealed class TelemetryView
             imuLiveText.Text = L.T("完整报告模式下可用", "Requires full report");
         }
 
+        if (Environment.TickCount64 < tempFooterUntil && tempFooterText.Length > 0)
+        {
+            footerText.Text = tempFooterText;
+            return;
+        }
         bool cal = app.engine?.GyroCalibrating == true;
         bool calDone = app.engine?.GyroCalibrated == true;
         footerText.Text = cal

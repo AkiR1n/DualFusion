@@ -1340,8 +1340,8 @@ public sealed partial class Dashboard
         }
         else if (Route == CompanionRoute.Feel)
         {
-            // Section 1: Lighting & Diagnostics (flat Win11 card; Rumble & Volume sliders stay exclusively on Main Flyout)
-            SettingsSection(Page, L.T("灯效与硬件测试", "Lighting & Diagnostics"));
+            // Section 1: Lighting & Mic (flat Win11 card; Rumble/Volume stay on Main Flyout, hardware tests live in Hardware Test)
+            SettingsSection(Page, L.T("灯效与麦克风", "Lighting & Mic"));
             var lightChoice = new PageComboBox
             {
                 ItemsSource = new[] { L.T("不接管", "Default"), L.T("蓝色", "Blue"), L.T("青绿", "Teal"), L.T("紫色", "Purple"), L.T("橙色", "Orange"), L.T("熄灭", "Off") },
@@ -1365,9 +1365,7 @@ public sealed partial class Dashboard
             };
             var muteRow = MakeInlineRow("\uE720", L.T("切入自动静音麦克风", "Auto-mute mic"), L.T("方案激活时生效", "While profile is active"), autoMuteSwitch, compact: true);
 
-            var testHost = new StackPanel { Spacing = 6, Margin = new Thickness(0, 2, 0, 0) };
-            AddInlineTestBar(testHost);
-            Page.Children.Add(SettingsGroupCard(lightRow, muteRow, testHost));
+            Page.Children.Add(SettingsGroupCard(lightRow, muteRow));
 
             // Section 2: Touchpad Mouse (single flat Win11 card, progressive disclosure)
             SettingsSection(Page, L.T("触控板鼠标", "Touchpad Mouse"));
