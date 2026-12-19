@@ -25,7 +25,7 @@ namespace DualFusion;
 internal sealed class RadialOverlay : IDisposable
 {
     const int WindowWidthDip = 528;
-    const int WindowHeightDip = 364;
+    const int WindowHeightDip = 386;
     const double WheelSize = 328;
     const double WheelCenter = 164;
     const double OrbitRadius = 112;
@@ -164,6 +164,14 @@ internal sealed class RadialOverlay : IDisposable
     readonly TextBlock remapTag, remapCaption;
     readonly FaceActionButton pauseAction, hidHideAction, exitAction, saveGameAction;
 
+    // Bottom status pill: battery level & charging indicator
+    readonly Border batteryPill;
+    readonly FontIcon batteryIcon;
+    readonly Border batteryTrack;
+    readonly Border batteryFill;
+    readonly ScaleTransform batteryScale;
+    readonly TextBlock batteryText;
+
     // Local test reducer (used by --smoke synthetic feed)
     readonly RadialReducer testReducer = new();
     readonly List<RadialAction> drainBuffer = new(16);
@@ -183,6 +191,8 @@ internal sealed class RadialOverlay : IDisposable
     bool waiting;
     bool managed;
     int intensity = 80; // -1 allowed in Direct mode ("保持")
+    int battery = -1;
+    bool charging;
     bool gamepadMode;
     bool stickArmed = true;
     long activeEpoch;
@@ -481,12 +491,65 @@ internal sealed class RadialOverlay : IDisposable
         mainColumns.Children.Add(wheelCanvas);
         mainColumns.Children.Add(rightColumn);
 
+        // Bottom centered battery readout pill (hidden cleanly when battery is unknown)
+        batteryIcon = new FontIcon
+        {
+            FontFamily = IconFont,
+            Glyph = "\uEBA8",
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        batteryScale = new ScaleTransform { ScaleX = 0, ScaleY = 1 };
+        batteryFill = new Border
+        {
+            Height = 5,
+            CornerRadius = new CornerRadius(2.5),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            RenderTransformOrigin = new Point(0, 0.5),
+            RenderTransform = batteryScale
+        };
+        batteryTrack = new Border
+        {
+            Width = 46,
+            Height = 5,
+            CornerRadius = new CornerRadius(2.5),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = batteryFill
+        };
+        batteryText = new TextBlock
+        {
+            Text = "",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        batteryPill = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(10, 3, 10, 3),
+            Margin = new Thickness(0, 4, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                Children = { batteryIcon, batteryTrack, batteryText }
+            }
+        };
+
         rootGrid = new Grid
         {
-            Padding = new Thickness(12, 14, 12, 14),
-            IsTabStop = true,
-            Children = { mainColumns }
+            Padding = new Thickness(12, 12, 12, 10),
+            IsTabStop = true
         };
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(mainColumns, 0);
+        Grid.SetRow(batteryPill, 1);
+        rootGrid.Children.Add(mainColumns);
+        rootGrid.Children.Add(batteryPill);
 
         rootGrid.PreviewKeyDown += OnKeyDown;
 
@@ -702,11 +765,14 @@ internal sealed class RadialOverlay : IDisposable
         bool paused,
         bool waiting,
         bool managed,
-        int intensity)
+        int intensity,
+        int battery = -1,
+        bool charging = false)
     {
         string nextModel = model ?? "";
         string nextProfile = string.IsNullOrWhiteSpace(profileName) ? "" : profileName;
         int nextIntensity = currentMode == OutputMode.Direct ? Math.Clamp(intensity, -1, 100) : Math.Clamp(intensity, 0, 100);
+        int nextBattery = battery < 0 ? -1 : Math.Clamp(battery, 0, 100);
         OutputMode nextPreview = IsOpen ? previewMode : currentMode;
 
         if (this.model == nextModel &&
@@ -716,7 +782,9 @@ internal sealed class RadialOverlay : IDisposable
             this.paused == paused &&
             this.waiting == waiting &&
             this.managed == managed &&
-            this.intensity == nextIntensity)
+            this.intensity == nextIntensity &&
+            this.battery == nextBattery &&
+            this.charging == charging)
         {
             return;
         }
@@ -729,6 +797,8 @@ internal sealed class RadialOverlay : IDisposable
         this.waiting = waiting;
         this.managed = managed;
         this.intensity = nextIntensity;
+        this.battery = nextBattery;
+        this.charging = charging;
 
         boundReducer?.SyncIntensity(nextIntensity < 0 ? 100 : nextIntensity, currentMode != OutputMode.Keyboard);
         RefreshVisuals();
@@ -746,7 +816,9 @@ internal sealed class RadialOverlay : IDisposable
         long epoch = 0,
         RadialReducer? reducer = null,
         nint foregroundHwnd = 0,
-        bool bluetooth = false)
+        bool bluetooth = false,
+        int battery = -1,
+        bool charging = false)
     {
         if (disposed) return;
 
@@ -768,6 +840,8 @@ internal sealed class RadialOverlay : IDisposable
         this.waiting = waiting;
         this.managed = managed;
         this.intensity = currentMode == OutputMode.Direct ? Math.Clamp(intensity, -1, 100) : Math.Clamp(intensity, 0, 100);
+        this.battery = battery < 0 ? -1 : Math.Clamp(battery, 0, 100);
+        this.charging = charging;
 
         if (reducer == null)
         {
@@ -1242,6 +1316,36 @@ internal sealed class RadialOverlay : IDisposable
             : previewMode != currentMode
                 ? L.T("松开右摇杆确认", "Release R-Stick to apply")
                 : string.IsNullOrEmpty(profileName) ? L.T("全局默认", "Global Default") : L.ProfileName(profileName);
+
+        // Bottom battery pill
+        if (battery >= 0 && !waiting)
+        {
+            int pct = Math.Clamp(battery, 0, 100);
+            int step = Math.Clamp((pct + 5) / 10, 0, 10);
+            batteryIcon.Glyph = ((char)((charging ? 0xEBAB : 0xEBA0) + step)).ToString();
+            Color batColor = pct <= 20 && !charging
+                ? (dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText)
+                : charging
+                    ? (dark ? ProtocolTheme.XInput : ProtocolTheme.XInputDarkText)
+                    : (dark ? Color.FromArgb(255, 118, 212, 160) : Color.FromArgb(255, 16, 134, 74));
+            var batBrush = new SolidColorBrush(batColor);
+            batteryIcon.Foreground = batBrush;
+            batteryFill.Background = batBrush;
+            batteryScale.ScaleX = pct / 100.0;
+            batteryTrack.Background = new SolidColorBrush(dark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
+            batteryPill.Background = new SolidColorBrush(dark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0));
+            batteryText.Foreground = new SolidColorBrush(pct <= 20 && !charging
+                ? batColor
+                : (dark ? Color.FromArgb(225, 240, 242, 246) : Color.FromArgb(225, 24, 28, 34)));
+            batteryText.Text = charging
+                ? L.F("{0}% · 充电中", "{0}% · Charging", pct)
+                : $"{pct}%";
+            batteryPill.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            batteryPill.Visibility = Visibility.Collapsed;
+        }
 
         // MD3E Expressive Fusion icon-only orbital nodes:
         // Active preview morphs from circle (27) to expressive squircle (17) with solid flat MD3E fill & deep AAA ink!

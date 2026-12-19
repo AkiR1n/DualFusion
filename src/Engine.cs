@@ -544,12 +544,16 @@ sealed class Engine : IDisposable
                                 HandleRadialFrame(item.Frame, frameWall, out radialSup, out _, out _, out _);
                             if (wantMute && muteTap.Update(item.Frame, RadialMode, !radialSup && !radialOpen && !radialOpening, frameWall))
                                 PhysicalMicTapRequested?.Invoke();
-                            if (wantTelem && probe.Path.Length > 0 &&
-                                item.DevicePath.Equals(probe.Path, StringComparison.OrdinalIgnoreCase))
+                            bool pathMatch = probe.Path.Length > 0 &&
+                                item.DevicePath.Equals(probe.Path, StringComparison.OrdinalIgnoreCase);
+                            if (pathMatch && (wantTelem || wantRadial))
                             {
-                                matchedCount++;
-                                if (DiagnosticsRequested)
-                                    Telemetry.Record(item.Frame, Stopwatch.GetTimestamp(), 0);
+                                if (wantTelem)
+                                {
+                                    matchedCount++;
+                                    if (DiagnosticsRequested)
+                                        Telemetry.Record(item.Frame, Stopwatch.GetTimestamp(), 0);
+                                }
                                 if (item.Frame.Full)
                                 {
                                     passiveBat = item.Frame.Battery;
@@ -593,10 +597,10 @@ sealed class Engine : IDisposable
                         ProbedConnected = probe.Connected,
                         ProbedBluetooth = probe.Bluetooth,
                         PassiveRadialReady = WantRadial() && (rawReceiver.IsActive || passiveHid.IsActive),
-                        PassiveBattery = passiveFull && rateMeter.Fresh ? passiveBat : -1,
-                        PassiveCharging = passiveFull && rateMeter.Fresh && passiveChg,
-                        PassiveFull = passiveFull && rateMeter.Fresh,
-                        PassiveFresh = rateMeter.Fresh,
+                        PassiveBattery = passiveFull && (rateMeter.Fresh || radialOpen || radialOpening) ? passiveBat : -1,
+                        PassiveCharging = passiveFull && (rateMeter.Fresh || radialOpen || radialOpening) && passiveChg,
+                        PassiveFull = passiveFull && (rateMeter.Fresh || radialOpen || radialOpening),
+                        PassiveFresh = rateMeter.Fresh || radialOpen || radialOpening,
                         PassiveMeasuring = probe.Connected && (rawReceiver.IsActive || passiveHid.IsActive) && rateMeter.Measuring,
                         PassiveUnavailable = probe.Connected && passiveUnavailable && !passiveHid.IsActive,
                         DeviceGeneration = devGen,

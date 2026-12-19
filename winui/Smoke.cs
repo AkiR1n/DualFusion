@@ -358,7 +358,7 @@ public partial class App
             await Capture(quickView, "tray-direct" + (isDark ? "-dark" : ""));
 
             // Scheme B: Radial Wheel Overlay capture (dark & light)
-            radial!.Open(demoInput.Model, OutputMode.XInput, "极光远征", false, false, true, 80, fromGamepad: false, epoch: 20);
+            radial!.Open(demoInput.Model, OutputMode.XInput, "极光远征", false, false, true, 80, fromGamepad: false, epoch: 20, battery: 78, charging: false);
             await Capture(radial.VisualRoot, "radial-wheel" + (isDark ? "-dark" : ""));
             radial.Close();
 

@@ -690,7 +690,8 @@ public partial class App : Application
         }
 
         radial.Open(s.Model, target.Mode, target.Title, Paused, waiting, Manage, intensity,
-            fromGamepad: true, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fgHwnd, bluetooth: isBt);
+            fromGamepad: true, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fgHwnd, bluetooth: isBt,
+            battery: s.EffectiveBattery, charging: s.EffectiveCharging);
     }
 
     internal void ToggleRadialOverlay(bool fromGamepad)
@@ -712,7 +713,8 @@ public partial class App : Application
             intensity < 0 ? 100 : intensity, target.Mode != OutputMode.Keyboard) ?? 1;
         radialEpoch = epoch;
         radial.Open(s.Model, target.Mode, target.Title, Paused, waiting, Manage, intensity,
-            fromGamepad: fromGamepad, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fromGamepad ? GetForegroundWindow() : 0, bluetooth: isBt);
+            fromGamepad: fromGamepad, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fromGamepad ? GetForegroundWindow() : 0, bluetooth: isBt,
+            battery: s.EffectiveBattery, charging: s.EffectiveCharging);
     }
 
     void TrayAction(int id)
@@ -1376,7 +1378,8 @@ public partial class App : Application
             var target = radialTarget ?? active ?? Edited;
             bool waiting = !Paused && !s.Connected;
             int intensity = target.Mode == OutputMode.Direct ? target.Speaker : target.Rumble;
-            radial.SyncState(s.Model, target.Mode, target.Title, Paused, waiting, s.Managed, intensity);
+            radial.SyncState(s.Model, target.Mode, target.Title, Paused, waiting, s.Managed, intensity,
+                s.EffectiveBattery, s.EffectiveCharging);
         }
     }
 }
