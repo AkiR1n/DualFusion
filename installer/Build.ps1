@@ -31,7 +31,7 @@ try {
     $sdkHome = Split-Path ($sdk.Split('[')[1].TrimEnd(']')) -Parent
     & $Dotnet publish $project -c Release -o $payload --no-restore
     if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
-    foreach ($name in 'DualFusion.exe','HIDMaestro.Core.dll','DualFusion.pri','Dashboard.xbf','InputPreview.xbf','OperationLog.xbf','controller.png','controller.ico','App.xbf','Microsoft.WinUI.dll','coreclr.dll') {
+    foreach ($name in 'DualFusion.exe','HIDMaestro.Core.dll','opus.dll','DualFusion.pri','Dashboard.xbf','InputPreview.xbf','OperationLog.xbf','controller.png','controller.ico','App.xbf','Microsoft.WinUI.dll','coreclr.dll') {
         if (!(Test-Path (Join-Path $payload $name))) { throw "Missing $name" }
     }
     Copy-Item 'docs\GUIDE.zh-CN.md' -Destination "$payload\README.md"

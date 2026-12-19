@@ -8,6 +8,11 @@ https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.2
 See HIDMaestro-LICENSE.txt and HIDMaestro-NOTICES.txt in the installer payload.
 Source distribution: vendor/HIDMaestro/LICENSE and THIRD-PARTY-NOTICES.txt.
 
+libopus 1.6.1 (BSD-3-Clause), Copyright 2001-2026 Xiph.Org, Skype Limited, Octasic,
+Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo
+https://opus-codec.org/ (prebuilt x64 binary extracted from OpusSharp.Natives 1.6.1.4)
+See drivers/LICENSE-opus.txt in the installer payload (source: vendor/opus/LICENSE.txt).
+
 Nefarius.ViGEm.Client 1.21.256 / ViGEmClient
 Copyright (c) Nefarius Software Solutions e.U. 2017-2023
 Copyright (c) Benjamin Höglinger-Stelzer
