@@ -56,7 +56,9 @@ internal sealed class TelemetryView
     // Tab 2 elements
     readonly Dictionary<int, Border> btnCapsules = new();
     readonly Dictionary<int, TextBlock> btnLabels = new();
+    bool builtForEdge;
     TextBlock? pulseSummaryText;
+    Border? padOutline, padLeftFill, padRightFill;
     Polyline? trail1Line, trail2Line;
     Ellipse? finger1Dot, finger2Dot;
     TextBlock? touchCoordText;
@@ -387,37 +389,48 @@ internal sealed class TelemetryView
     }
 
     // ==================== TAB 2: BUTTONS & TOUCH (Target <= 360 DIP) ====================
-    static readonly (int Bit, string Zh, string En)[] ButtonDefs =
+    // Standard DualSense buttons (18) — touchpad click & left/right pad are merged into the Touchpad visual below.
+    static readonly (int Bit, string Zh, string En)[] StandardButtonDefs =
     [
         (0, "□", "□"), (1, "×", "×"), (2, "○", "○"), (3, "△", "△"),
         (4, "↑", "↑"), (5, "↓", "↓"), (6, "←", "←"), (7, "→", "→"),
         (10, "L1", "L1"), (11, "R1", "R1"), (14, "L2", "L2"), (15, "R2", "R2"),
         (12, "L3", "L3"), (13, "R3", "R3"), (8, "创建", "Cre"), (9, "选项", "Opt"),
-        (16, "PS", "PS"), (17, "触板", "Pad"), (18, "静音", "Mute"), (19, "FnL", "FnL"),
-        (20, "FnR", "FnR"), (21, "左背", "LBk"), (22, "右背", "RBk"), (23, "板左", "PL")
+        (16, "PS", "PS"), (18, "静音", "Mute")
+    ];
+
+    // DualSense Edge adds FnL, FnR, Left Paddle, Right Paddle (22 total).
+    static readonly (int Bit, string Zh, string En)[] EdgeExtraButtonDefs =
+    [
+        (19, "FnL", "FnL"), (20, "FnR", "FnR"), (21, "左背", "LBk"), (22, "右背", "RBk")
     ];
 
     void BuildInputsTab(StackPanel page, TextBlock footerText, StackPanel footerActions)
     {
-        // Top Card: Flat 8x3 Button Capsule Matrix + Chatter Status
+        bool isEdge = ProtocolTheme.IsEdge(app.CurrentStatusSnapshot.Model);
+        builtForEdge = isEdge;
+        var defs = isEdge ? [.. StandardButtonDefs, .. EdgeExtraButtonDefs] : StandardButtonDefs;
+        int cols = isEdge ? 8 : 6;
+        int rows = (defs.Length + cols - 1) / cols;
+
+        // Top Card: Device-Aware Button Matrix + Chatter Status
         var btnStack = new StackPanel { Spacing = 6 };
         var btnHead = new Grid();
         btnHead.ColumnDefinitions.Add(new());
         btnHead.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        btnHead.Children.Add(new TextBlock { Text = L.T("按键响应与防抖监测", "Button Matrix & Chatter"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.84 });
+        btnHead.Children.Add(new TextBlock { Text = L.T("按键", "Buttons"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.84 });
         pulseSummaryText = new TextBlock { Text = L.T("最短脉宽 -- · 0 项连击", "Min pulse -- · 0 chatter"), FontSize = 11.5, Opacity = 0.72, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(pulseSummaryText, 1);
         btnHead.Children.Add(pulseSummaryText);
         btnStack.Children.Add(btnHead);
 
         var matrix = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
-        const int cols = 8;
         for (int c = 0; c < cols; c++) matrix.ColumnDefinitions.Add(new());
-        for (int r = 0; r < 3; r++) matrix.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        for (int r = 0; r < rows; r++) matrix.RowDefinitions.Add(new() { Height = GridLength.Auto });
 
-        for (int i = 0; i < ButtonDefs.Length; i++)
+        for (int i = 0; i < defs.Length; i++)
         {
-            var def = ButtonDefs[i];
+            var def = defs[i];
             var lbl = new TextBlock
             {
                 Text = L.IsEnglish ? def.En : def.Zh,
@@ -444,19 +457,36 @@ internal sealed class TelemetryView
         btnStack.Children.Add(matrix);
         page.Children.Add(Card(btnStack, new Thickness(10, 8, 10, 8)));
 
-        // Bottom 2-Column Row: Touchpad 52:23 Trace + 6-Axis IMU Noise
+        // Bottom 2-Column Row: Touchpad (merged press + left/right zone + 2-finger trace) + Gyro
         var bottomGrid = new Grid { ColumnSpacing = 8 };
         bottomGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1.22, GridUnitType.Star) });
         bottomGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1.0, GridUnitType.Star) });
 
-        // Left: 52:23 Touchpad (208x92)
+        // Left: 52:23 Touchpad (208x92) with integrated Left/Right click highlight zones
         var touchCanvas = new Canvas { Width = 208, Height = 92, HorizontalAlignment = HorizontalAlignment.Center };
-        var padOutline = new Border
+        padOutline = new Border
         {
             Width = 208, Height = 92, CornerRadius = new CornerRadius(7),
             Background = normalBgBrush, BorderBrush = mutedBrush, BorderThickness = new Thickness(1)
         };
         touchCanvas.Children.Add(padOutline);
+
+        padLeftFill = new Border
+        {
+            Width = 103, Height = 90, CornerRadius = new CornerRadius(6, 0, 0, 6),
+            Background = leftFillBrush, Opacity = 0
+        };
+        Canvas.SetLeft(padLeftFill, 1); Canvas.SetTop(padLeftFill, 1);
+        touchCanvas.Children.Add(padLeftFill);
+
+        padRightFill = new Border
+        {
+            Width = 103, Height = 90, CornerRadius = new CornerRadius(0, 6, 6, 0),
+            Background = rightFillBrush, Opacity = 0
+        };
+        Canvas.SetLeft(padRightFill, 104); Canvas.SetTop(padRightFill, 1);
+        touchCanvas.Children.Add(padRightFill);
+
         touchCanvas.Children.Add(new Line { X1 = 104, Y1 = 4, X2 = 104, Y2 = 88, Stroke = mutedBrush, StrokeThickness = 1, StrokeDashArray = new() { 2, 3 } });
 
         trail1Line = new Polyline { Stroke = leftBrush, StrokeThickness = 1.8, Opacity = 0.72, StrokeLineJoin = PenLineJoin.Round };
@@ -468,13 +498,13 @@ internal sealed class TelemetryView
         touchCanvas.Children.Add(finger1Dot);
         touchCanvas.Children.Add(finger2Dot);
 
-        touchCoordText = new TextBlock { Text = L.T("双指触控板待机", "Touchpad idle"), FontSize = 11, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center };
+        touchCoordText = new TextBlock { Text = L.T("触控板待机", "Touchpad idle"), FontSize = 11, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center };
         var touchCard = Card(new StackPanel
         {
             Spacing = 5,
             Children =
             {
-                new TextBlock { Text = L.T("触控板双指轨迹", "Touchpad 2-Finger"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.84 },
+                new TextBlock { Text = L.T("触控板", "Touchpad"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.84 },
                 touchCanvas,
                 touchCoordText
             }
@@ -482,7 +512,7 @@ internal sealed class TelemetryView
         Grid.SetColumn(touchCard, 0);
         bottomGrid.Children.Add(touchCard);
 
-        // Right: 6-Axis IMU Resting Noise
+        // Right: 6-Axis IMU / Gyro
         gyroNoiseText = new TextBlock { Text = L.T("陀螺仪底噪：--", "Gyro RMS: --"), FontSize = 11.5 };
         accelNoiseText = new TextBlock { Text = L.T("加速度底噪：--", "Accel RMS: --"), FontSize = 11.5 };
         imuLiveText = new TextBlock { Text = "G (0, 0, 0)\nA (0, 0, 0)", FontSize = 11, Opacity = 0.68, LineHeight = 17 };
@@ -491,7 +521,7 @@ internal sealed class TelemetryView
             Spacing = 6,
             Children =
             {
-                new TextBlock { Text = L.T("6 轴静置底噪", "6-Axis IMU Noise"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.84 },
+                new TextBlock { Text = L.T("陀螺仪", "Gyro"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.84 },
                 gyroNoiseText,
                 accelNoiseText,
                 imuLiveText
@@ -523,7 +553,14 @@ internal sealed class TelemetryView
         {
             case 0: RenderSticksTab(footerText); break;
             case 1: RenderLinkTab(s, footerText); break;
-            default: RenderInputsTab(footerText); break;
+            default:
+                if (ProtocolTheme.IsEdge(s.Model) != builtForEdge)
+                {
+                    host.SelectTelemetryTab(2);
+                    return;
+                }
+                RenderInputsTab(footerText);
+                break;
         }
     }
 
@@ -711,13 +748,37 @@ internal sealed class TelemetryView
         }
         else finger2Dot.Visibility = Visibility.Collapsed;
 
+        // Merged touchpad press + Left/Right half highlight directly inside the 52:23 Touchpad canvas
+        bool padClick = (liveBits & (1 << 17)) != 0;
+        bool padLeftClick = (liveBits & (1 << 23)) != 0;
+        bool padRightClick = (liveBits & (1 << 24)) != 0;
+        if (padOutline != null)
+        {
+            padOutline.BorderBrush = padClick ? pressedBgBrush : mutedBrush;
+            padOutline.BorderThickness = new Thickness(padClick ? 1.8 : 1.0);
+        }
+        if (padLeftFill != null)
+            padLeftFill.Opacity = padLeftClick ? 0.95 : (padClick && !padRightClick ? 0.45 : 0.0);
+        if (padRightFill != null)
+            padRightFill.Opacity = padRightClick ? 0.95 : (padClick && !padLeftClick ? 0.45 : 0.0);
+
+        string pressPrefix = padLeftClick ? L.T("左按 · ", "L-Click · ")
+            : padRightClick ? L.T("右按 · ", "R-Click · ")
+            : padClick ? L.T("按下 · ", "Click · ")
+            : "";
         if (snap.HasFrame && snap.Latest.Contacts > 0)
         {
-            touchCoordText.Text = snap.Latest.Contacts == 2
+            touchCoordText.Text = pressPrefix + (snap.Latest.Contacts == 2
                 ? $"1({snap.Latest.TouchX},{snap.Latest.TouchY}) · 2({snap.Latest.TouchX2},{snap.Latest.TouchY2})"
-                : $"({snap.Latest.TouchX}, {snap.Latest.TouchY})";
+                : $"({snap.Latest.TouchX}, {snap.Latest.TouchY})");
         }
-        else touchCoordText.Text = L.T("双指触控板待机", "Touchpad idle");
+        else if (padClick)
+        {
+            touchCoordText.Text = padLeftClick ? L.T("触控板左区按下", "Left Pad Clicked")
+                : padRightClick ? L.T("触控板右区按下", "Right Pad Clicked")
+                : L.T("触控板按下", "Touchpad Clicked");
+        }
+        else touchCoordText.Text = L.T("触控板待机", "Touchpad idle");
 
         // 6-Axis IMU
         if (snap.ImuSampleCount >= 8)

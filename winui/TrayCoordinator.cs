@@ -89,12 +89,14 @@ internal sealed class TrayCoordinator : IDisposable
     int primaryWidthDip = PrimaryWidthDip;
     int primaryHeightDip = PrimaryBaseHeightDip;
     CompanionRoute currentRoute = CompanionRoute.None;
+    CompanionRoute? backRoute;
 
     internal bool IsPinned => pinned;
     internal bool IsPrimaryVisible => primary.AppWindow.IsVisible;
     internal bool IsCompanionVisible => companion.AppWindow.IsVisible;
     internal bool IsAnyVisible => IsPrimaryVisible || IsCompanionVisible;
     internal CompanionRoute CurrentRoute => currentRoute;
+    internal bool CanGoBack => backRoute.HasValue;
     internal long LastDismissedTick => lastDismissedTick;
 
     internal Func<bool>? IsModalBusy;
@@ -242,7 +244,7 @@ internal sealed class TrayCoordinator : IDisposable
         catch { }
     }
 
-    internal void OpenRoute(CompanionRoute route, bool toggleIfSame = true)
+    internal void OpenRoute(CompanionRoute route, bool toggleIfSame = true, CompanionRoute? returnTo = null)
     {
         if (route == CompanionRoute.None)
         {
@@ -266,6 +268,7 @@ internal sealed class TrayCoordinator : IDisposable
 
         EnsureOwnerLink();
         companionWarmed = true;
+        backRoute = returnTo;
         currentRoute = route;
         RouteChanged?.Invoke(route);
 
@@ -279,10 +282,19 @@ internal sealed class TrayCoordinator : IDisposable
         }
     }
 
+    internal bool GoBack()
+    {
+        if (backRoute is not CompanionRoute target) return false;
+        backRoute = null;
+        OpenRoute(target, toggleIfSame: false, returnTo: null);
+        return true;
+    }
+
     internal void CloseCompanion(bool restorePrimaryFocus = true)
     {
         if (!IsCompanionVisible && currentRoute == CompanionRoute.None) return;
         using var _ = BeginTransfer();
+        backRoute = null;
         currentRoute = CompanionRoute.None;
         try { companion.AppWindow.Hide(); } catch { }
         RouteChanged?.Invoke(CompanionRoute.None);
@@ -302,6 +314,7 @@ internal sealed class TrayCoordinator : IDisposable
         userDragged = false;
         if (recordDismissTime) lastDismissedTick = Environment.TickCount64;
         GroupDismissing?.Invoke();
+        backRoute = null;
         currentRoute = CompanionRoute.None;
         try { companion.AppWindow.Hide(); } catch { }
         try { primary.AppWindow.Hide(); } catch { }

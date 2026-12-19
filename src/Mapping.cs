@@ -63,6 +63,7 @@ sealed class Mapper
     readonly bool[] rtActive=new bool[2];
     readonly byte[] rtPeak=new byte[2];
     readonly byte[] rtTrough=new byte[2];
+    bool gyroToggleOn,gyroKeyWasDown;
     int lastId=-1,lastX,lastY;
     double vx,vy,carryX,carryY,still;
     double moveCarryX,moveCarryY;
@@ -428,7 +429,24 @@ sealed class Mapper
             else if(target==16)rt=Math.Max(rt,v);
             else if(v>=128)btn|=Masks[target];
         }
-        if(f.Full && p.Gyro>0 && (p.Gyro%2==0 || f.LT>60))
+        bool gyroActive=false;
+        if(f.Full && p.Gyro>0){
+            var gMode=p.EffectiveGyroMode;
+            bool gPressed=gMode!=GyroTriggerMode.Always && p.IsGyroTriggerPressed(f);
+            if(gMode==GyroTriggerMode.Toggle && gPressed && !gyroKeyWasDown)gyroToggleOn=!gyroToggleOn;
+            gyroKeyWasDown=gPressed;
+            gyroActive=gMode switch {
+                GyroTriggerMode.Always=>true,
+                GyroTriggerMode.Hold=>gPressed,
+                GyroTriggerMode.Suppress=>!gPressed,
+                GyroTriggerMode.Toggle=>gyroToggleOn,
+                _=>false
+            };
+        }else{
+            gyroToggleOn=false;
+            gyroKeyWasDown=false;
+        }
+        if(gyroActive)
         {
             double Clean(double n)=>Math.Abs(n)<12?0:n/16.4*p.Gain*.01;
             dt=Math.Clamp(dt,.0001,.03);

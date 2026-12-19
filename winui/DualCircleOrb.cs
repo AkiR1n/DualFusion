@@ -1940,6 +1940,8 @@ internal sealed class DualCircleOrb : Grid
         bool wasOut = hoveredZone == HitZone.Output;
         if (hoveredZone == HitZone.Input) AnimateHoverGlint(inGlintPath, false);
         else if (hoveredZone == HitZone.Output) AnimateHoverGlint(outGlintPath, false);
+        AnimateOrbScale(inOrbGroup, ix, iy, 1.0f, 120);
+        AnimateOrbScale(outOrbGroup, ox, oy, 1.0f, 120);
         hoveredZone = HitZone.None;
         pressedZone = HitZone.None;
         wheelRemainder = 0;
@@ -2234,6 +2236,25 @@ internal sealed class DualCircleOrb : Grid
         v.StartAnimation("Opacity", a);
     }
 
+    void AnimateOrbScale(Canvas group, double cx, double cy, float targetScale, int durationMs = 150)
+    {
+        if (size != OrbSize.Hero || App.Testing) return;
+        var v = ElementCompositionPreview.GetElementVisual(group);
+        v.CenterPoint = new Vector3((float)cx, (float)cy, 0f);
+        if (!MotionAllowed)
+        {
+            v.StopAnimation("Scale");
+            v.Scale = new Vector3(targetScale, targetScale, 1f);
+            return;
+        }
+        var c = v.Compositor;
+        var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+        var a = c.CreateVector3KeyFrameAnimation();
+        a.InsertKeyFrame(1.0f, new Vector3(targetScale, targetScale, 1f), ease);
+        a.Duration = TimeSpan.FromMilliseconds(durationMs);
+        v.StartAnimation("Scale", a);
+    }
+
     void StopAllMotion()
     {
         if (size != OrbSize.Hero || App.Testing) return;
@@ -2241,6 +2262,12 @@ internal sealed class DualCircleOrb : Grid
         SetCompositionOpacity(outGlintPath, 0.85f);
         SetCompositionOpacity(inGlintPulsePath, 0.0f);
         SetCompositionOpacity(outGlintPulsePath, 0.0f);
+        var iv = ElementCompositionPreview.GetElementVisual(inOrbGroup);
+        iv.StopAnimation("Scale");
+        iv.Scale = Vector3.One;
+        var ov = ElementCompositionPreview.GetElementVisual(outOrbGroup);
+        ov.StopAnimation("Scale");
+        ov.Scale = Vector3.One;
     }
 
     static void SetCompositionOpacity(UIElement? el, float opacity)
@@ -2299,17 +2326,27 @@ internal sealed class DualCircleOrb : Grid
             _ => null
         });
 
-        if (prev == HitZone.Input) AnimateHoverGlint(inGlintPath, false);
+        if (prev == HitZone.Input)
+        {
+            AnimateHoverGlint(inGlintPath, false);
+            AnimateOrbScale(inOrbGroup, ix, iy, 1.0f, 150);
+        }
         else if (prev == HitZone.Output)
         {
             AnimateHoverGlint(outGlintPath, false);
+            AnimateOrbScale(outOrbGroup, ox, oy, 1.0f, 150);
             OutputHoverChanged?.Invoke(false);
         }
 
-        if (zone == HitZone.Input) AnimateHoverGlint(inGlintPath, true);
+        if (zone == HitZone.Input)
+        {
+            AnimateHoverGlint(inGlintPath, true);
+            AnimateOrbScale(inOrbGroup, ix, iy, pressedZone == HitZone.Input ? 0.92f : 0.955f, 140);
+        }
         else if (zone == HitZone.Output)
         {
             AnimateHoverGlint(outGlintPath, true);
+            AnimateOrbScale(outOrbGroup, ox, oy, pressedZone == HitZone.Output ? 0.92f : 0.955f, 140);
             OutputHoverChanged?.Invoke(true);
         }
     }
@@ -2318,8 +2355,16 @@ internal sealed class DualCircleOrb : Grid
     {
         if (hitOverlay == null) return;
         bool wasOut = hoveredZone == HitZone.Output;
-        if (hoveredZone == HitZone.Input) AnimateHoverGlint(inGlintPath, false);
-        else if (hoveredZone == HitZone.Output) AnimateHoverGlint(outGlintPath, false);
+        if (hoveredZone == HitZone.Input)
+        {
+            AnimateHoverGlint(inGlintPath, false);
+            AnimateOrbScale(inOrbGroup, ix, iy, 1.0f, 150);
+        }
+        else if (hoveredZone == HitZone.Output)
+        {
+            AnimateHoverGlint(outGlintPath, false);
+            AnimateOrbScale(outOrbGroup, ox, oy, 1.0f, 150);
+        }
         hoveredZone = HitZone.None;
         wheelRemainder = 0;
         hitOverlay.SetHandCursor(false);
@@ -2337,6 +2382,8 @@ internal sealed class DualCircleOrb : Grid
         {
             if (introActive) CancelFusionIntro();
             pressedZone = zone;
+            if (zone == HitZone.Input) AnimateOrbScale(inOrbGroup, ix, iy, 0.92f, 90);
+            else if (zone == HitZone.Output) AnimateOrbScale(outOrbGroup, ox, oy, 0.92f, 90);
             hitOverlay.CapturePointer(e.Pointer);
             e.Handled = true;
         }
@@ -2350,6 +2397,8 @@ internal sealed class DualCircleOrb : Grid
         hitOverlay.ReleasePointerCapture(e.Pointer);
 
         var zone = HitTest(e.GetCurrentPoint(hitOverlay).Position);
+        if (started == HitZone.Input) AnimateOrbScale(inOrbGroup, ix, iy, zone == HitZone.Input ? 0.955f : 1.0f, 130);
+        else if (started == HitZone.Output) AnimateOrbScale(outOrbGroup, ox, oy, zone == HitZone.Output ? 0.955f : 1.0f, 130);
         if (zone != started) return;
 
         e.Handled = true;

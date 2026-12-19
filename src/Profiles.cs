@@ -13,6 +13,7 @@ enum RadialTrigger { Disabled = 0, PsOptions = 1, PsCreate = 2, TouchOptions = 3
 enum StickKeyboardMode { Off = 0, Wasd = 1, Arrows = 2, MouseMove = 3, MouseScroll = 4, WheelDial = 5 }
 enum TouchDialMode { Off = 0, Full = 1, Left = 2, Right = 3 }
 enum BtAudioRoute { Speaker = 0, Headphone = 1 }
+enum GyroTriggerMode { Hold = 0, Suppress = 1, Toggle = 2, Always = 3 }
 
 static class RadialTriggers
 {
@@ -145,13 +146,20 @@ sealed record Profile
     [System.Text.Json.Serialization.JsonIgnore]
     public TriggerPair? Adaptive {get;init;}
     public TriggerPair? TriggerEffects {get;set;}
+    public bool OverrideNativeTriggers { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool SupportsNativeTriggers => Mode is OutputMode.DS5 or OutputMode.DSE;
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasResistance=>Adaptive is {Enabled:true} pair?
         pair.Left.Style!=TriggerStyle.Off || pair.Right.Style!=TriggerStyle.Off:Resistance!=0;
     public Profile Effective(bool manage,bool paused,TriggerPair? adaptive=null){
         if(paused)return new();
+        bool allowManualTriggers = Virtual && (!SupportsNativeTriggers || OverrideNativeTriggers);
         var pair=adaptive is {Enabled:true,Valid:true}?adaptive:TriggerEffects;
-        var output=Copy() with{Adaptive=Virtual && pair is {Enabled:true,Valid:true}?pair:null};
+        var output=Copy() with{
+            Adaptive=allowManualTriggers && pair is {Enabled:true,Valid:true}?pair:null,
+            Resistance=allowManualTriggers?Resistance:0
+        };
         if(!Virtual)return output with{Managed=false,Exclusive=false};
         return manage?output with{Managed=true,Exclusive=false}:output;
     }
@@ -193,7 +201,31 @@ sealed record Profile
     public StickKeyboardMode KeyboardLeftStick { get; set; } = StickKeyboardMode.Off;
     public StickKeyboardMode KeyboardRightStick { get; set; } = StickKeyboardMode.Off;
     public int KeyboardMouseSpeed { get; set; } = 100;
+    public const int GyroKeyTouchAny = 25;
+    public const int GyroKeyTouchLeft = 26;
+    public const int GyroKeyTouchRight = 27;
     public int Gyro { get; set; }
+    public int GyroKey { get; set; } = 14; // 0..24 = Sources (14=L2 default), 25=Touch Any, 26=Touch Left, 27=Touch Right
+    public GyroTriggerMode GyroMode { get; set; } = GyroTriggerMode.Hold;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public GyroTriggerMode EffectiveGyroMode => Gyro is 2 or 4 ? GyroTriggerMode.Always : GyroMode;
+    public bool IsGyroTriggerPressed(Frame f) => GyroKey switch
+    {
+        GyroKeyTouchAny => f.Contacts > 0,
+        GyroKeyTouchLeft => (f.Finger >= 0 && f.TouchX < 960) || (f.Finger2 >= 0 && f.TouchX2 < 960),
+        GyroKeyTouchRight => (f.Finger >= 0 && f.TouchX >= 960) || (f.Finger2 >= 0 && f.TouchX2 >= 960),
+        14 => f.LT > 60,
+        15 => f.RT > 60,
+        >= 0 and < 25 => f.Held(GyroKey),
+        _ => false
+    };
+    public static string[] GyroKeyLabels =>
+    [
+        .. Sources,
+        L.T("触控板触摸（整块）", "Touchpad Touch (Any)"),
+        L.T("触控板左半触摸", "Touchpad Touch (Left)"),
+        L.T("触控板右半触摸", "Touchpad Touch (Right)")
+    ];
     public int Gain { get; set; } = 100;
     public bool InvertGyro { get; set; }
     public int Smooth { get; set; } = 20;
@@ -232,7 +264,9 @@ sealed record Profile
         && TouchTwoFingerScroll == other.TouchTwoFingerScroll && TouchDial == other.TouchDial
         && KeyboardLeftStick == other.KeyboardLeftStick && KeyboardRightStick == other.KeyboardRightStick
         && KeyboardMouseSpeed == other.KeyboardMouseSpeed
-        && Gyro == other.Gyro && Gain == other.Gain && InvertGyro == other.InvertGyro && Smooth == other.Smooth
+        && Gyro == other.Gyro && GyroKey == other.GyroKey && GyroMode == other.GyroMode
+        && Gain == other.Gain && InvertGyro == other.InvertGyro && Smooth == other.Smooth
+        && OverrideNativeTriggers == other.OverrideNativeTriggers
         && Resistance == other.Resistance && Equals(TriggerEffects, other.TriggerEffects) && Equals(Adaptive, other.Adaptive)
         && Keys.SequenceEqual(other.Keys)
         && (HybridKeys ?? new int[Sources.Length]).SequenceEqual(other.HybridKeys ?? new int[Sources.Length])
@@ -330,6 +364,7 @@ sealed record Profile
         HybridKeys ??= new int[Sources.Length];
         if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
             || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick) || !Enum.IsDefined(BtAudio)
+            || !Enum.IsDefined(GyroMode) || GyroKey is < 0 or > GyroKeyTouchRight
             || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
             || KeyboardKeys==null || KeyboardKeys.Length!=Sources.Length || KeyboardKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
             || HybridKeys.Length!=Sources.Length || HybridKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))

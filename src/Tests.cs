@@ -1092,6 +1092,37 @@ static class Tests
                           System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pkt36State.AsSpan(BluetoothPacer.Report36LogicalLen - 4, 4)) ==
                           Reports.Crc(0xa2, pkt36State.AsSpan(0, BluetoothPacer.Report36LogicalLen - 4)),
                           "M3e Report 0x36 multiplexes 0x90 0x3F state + 0x92 haptics + 0x93 Opus with valid CRC32");
+
+                    // Custom Gyro activation key (buttons + touchpad touch/click) & modes (Hold/Suppress/Toggle/Always) + DS5 native trigger passthrough
+                    {
+                        var gm = new Mapper();
+                        var pHoldTouch = new Profile { Mode = OutputMode.XInput, Gyro = 3, GyroMode = GyroTriggerMode.Hold, GyroKey = Profile.GyroKeyTouchLeft, Gain = 150, Smooth = 0 };
+                        var fIdle = new Frame(128, 128, 128, 128, 0, 0, 0, 400, -400, 80, false, true, false);
+                        var fLeftTouch = fIdle with { TouchX = 320, TouchY = 400, Finger = 1 };
+                        var fRightTouch = fIdle with { TouchX = 1500, TouchY = 400, Finger = 1 };
+                        Check(gm.Apply(fIdle, pHoldTouch, 0.01).DX == 0 && gm.Apply(fRightTouch, pHoldTouch, 0.01).DX == 0 &&
+                              gm.Apply(fLeftTouch, pHoldTouch, 0.01).DX != 0,
+                              "Gyro Hold mode activates exclusively on Touchpad Left touch");
+
+                        var pSup = pHoldTouch with { GyroMode = GyroTriggerMode.Suppress, GyroKey = 17 }; // Touchpad Click suppresses gyro
+                        Check(gm.Apply(fIdle, pSup, 0.01).DX != 0 && gm.Apply(fIdle with { Bits = 1 << 17 }, pSup, 0.01).DX == 0,
+                              "Gyro Suppress mode pauses while Touchpad Click is held");
+
+                        var gmTog = new Mapper();
+                        var pTog = pHoldTouch with { GyroMode = GyroTriggerMode.Toggle, GyroKey = 11 }; // R1 toggles gyro
+                        Check(gmTog.Apply(fIdle, pTog, 0.01).DX == 0 &&
+                              gmTog.Apply(fIdle with { Bits = 1 << 11 }, pTog, 0.01).DX != 0 &&
+                              gmTog.Apply(fIdle, pTog, 0.01).DX != 0 &&
+                              gmTog.Apply(fIdle with { Bits = 1 << 11 }, pTog, 0.01).DX == 0,
+                              "Gyro Toggle mode latches on rising edge of custom key (R1)");
+
+                        var trigPair = new TriggerPair(true, new TriggerSetting(TriggerStyle.Constant, 10, 80), new TriggerSetting(TriggerStyle.Constant, 10, 80));
+                        var ds5Native = new Profile { Mode = OutputMode.DS5, TriggerEffects = trigPair, OverrideNativeTriggers = false }.Effective(true, false, trigPair);
+                        var ds5Over = new Profile { Mode = OutputMode.DS5, TriggerEffects = trigPair, OverrideNativeTriggers = true }.Effective(true, false, trigPair);
+                        var xboxManual = new Profile { Mode = OutputMode.XInput, TriggerEffects = trigPair }.Effective(true, false, trigPair);
+                        Check(ds5Native.Adaptive == null && ds5Over.Adaptive != null && xboxManual.Adaptive != null,
+                              "DS5 defaults to native game trigger passthrough unless OverrideNativeTriggers is enabled");
+                    }
                 }
             }
             if(mode=="--overclock-test"){

@@ -1392,23 +1392,59 @@ public sealed partial class Dashboard
             var touchStack = new StackPanel { Spacing = 8, Children = { touchHeaderRow, touchDetails } };
             Page.Children.Add(SettingsCard(touchStack, new Thickness(12, 8, 12, 8)));
 
-            // Section 3: Gyro Aim (single flat Win11 card, progressive disclosure when enabled)
+            // Section 3: Gyro Aim (single flat Win11 card, custom trigger key + mode, progressive disclosure when enabled)
             SettingsSection(Page, L.T("陀螺仪", "Gyro Aim"));
             var gyroDetails = new StackPanel { Spacing = 6, Visibility = draft.Gyro != 0 ? Visibility.Visible : Visibility.Collapsed };
+            int gyroTargetIdx = draft.Gyro == 0 ? 0 : (draft.Gyro <= 2 ? 1 : 2);
+            var gyroTargetBox = new PageComboBox
+            {
+                ItemsSource = new[] { L.T("关闭", "Off"), L.T("右摇杆", "Right Stick"), L.T("鼠标", "Mouse") },
+                SelectedIndex = gyroTargetIdx,
+                Width = 140
+            };
             var gyroModeBox = new PageComboBox
             {
-                ItemsSource = new[] { L.T("关闭", "Off"), L.T("按住 L2 → 右摇杆", "Hold L2 → R-Stick"), L.T("始终 → 右摇杆", "Always → R-Stick"), L.T("按住 L2 → 鼠标", "Hold L2 → Mouse"), L.T("始终 → 鼠标", "Always → Mouse") },
-                SelectedIndex = draft.Gyro,
-                Width = 160
+                ItemsSource = new[] { L.T("按住开启", "Hold"), L.T("按住暂停", "Suppress"), L.T("点按切换", "Toggle"), L.T("始终开启", "Always") },
+                SelectedIndex = (int)draft.EffectiveGyroMode,
+                Width = 140
             };
-            gyroModeBox.SelectionChanged += (_, _) =>
+            var gyroKeyBox = new PageComboBox
             {
-                if (gyroModeBox.SelectedIndex < 0 || syncing) return;
-                draft.Gyro = gyroModeBox.SelectedIndex;
+                ItemsSource = Profile.GyroKeyLabels,
+                SelectedIndex = Math.Clamp(draft.GyroKey, 0, Profile.GyroKeyTouchRight),
+                Width = 156
+            };
+            var gyroKeyRow = MakeInlineRow(null, L.T("触发按键", "Activation Key"), L.T("支持所有按键与触控板触摸/按压", "Any button or touchpad touch/click"), gyroKeyBox, compact: true);
+            gyroKeyRow.Visibility = draft.EffectiveGyroMode == GyroTriggerMode.Always ? Visibility.Collapsed : Visibility.Visible;
+
+            void SyncGyroEncoding()
+            {
+                int tgt = gyroTargetBox.SelectedIndex;
+                var m = (GyroTriggerMode)Math.Clamp(gyroModeBox.SelectedIndex, 0, 3);
+                draft.GyroMode = m;
+                draft.Gyro = tgt switch
+                {
+                    1 => m == GyroTriggerMode.Always ? 2 : 1,
+                    2 => m == GyroTriggerMode.Always ? 4 : 3,
+                    _ => 0
+                };
                 gyroDetails.Visibility = draft.Gyro != 0 ? Visibility.Visible : Visibility.Collapsed;
+                gyroKeyRow.Visibility = m == GyroTriggerMode.Always ? Visibility.Collapsed : Visibility.Visible;
+                MarkDraftDirty();
+            }
+
+            gyroTargetBox.SelectionChanged += (_, _) => { if (gyroTargetBox.SelectedIndex >= 0 && !syncing) SyncGyroEncoding(); };
+            gyroModeBox.SelectionChanged += (_, _) => { if (gyroModeBox.SelectedIndex >= 0 && !syncing) SyncGyroEncoding(); };
+            gyroKeyBox.SelectionChanged += (_, _) =>
+            {
+                if (gyroKeyBox.SelectedIndex < 0 || syncing) return;
+                draft.GyroKey = gyroKeyBox.SelectedIndex;
                 MarkDraftDirty();
             };
-            var gyroHeaderRow = MakeInlineRow("\uE809", L.T("输出方式", "Output Mode"), null, gyroModeBox, compact: true);
+
+            var gyroHeaderRow = MakeInlineRow("\uE809", L.T("输出方式", "Output Target"), null, gyroTargetBox, compact: true);
+            gyroDetails.Children.Add(MakeInlineRow(null, L.T("激活模式", "Activation Mode"), null, gyroModeBox, compact: true));
+            gyroDetails.Children.Add(gyroKeyRow);
             SliderRow(gyroDetails, L.T("灵敏度", "Sensitivity"), 1, 400, draft.Gain, v => draft.Gain = v);
             SliderRow(gyroDetails, L.T("平滑", "Smoothing"), 0, 95, draft.Smooth, v => draft.Smooth = v);
             Toggle(gyroDetails, L.T("反转 Y 轴", "Invert Gyro Y"), draft.InvertGyro, v => draft.InvertGyro = v);
@@ -1436,10 +1472,31 @@ public sealed partial class Dashboard
             var gyroStack = new StackPanel { Spacing = 8, Children = { gyroHeaderRow, gyroDetails } };
             Page.Children.Add(SettingsCard(gyroStack, new Thickness(12, 8, 12, 8)));
 
-            // Section 4: Adaptive Triggers (single flat Win11 card, zero nested boxes)
+            // Section 4: Mode-Aware Adaptive Triggers (Native Passthrough by default on DS5/DSE; full custom controls on Xbox/DS4)
             SettingsSection(Page, L.T("自适应扳机", "Adaptive Triggers"));
             var triggerStack = new StackPanel { Spacing = 8 };
-            AdaptiveControls(triggerStack, draft);
+            if (draft.SupportsNativeTriggers)
+            {
+                var overrideBody = new StackPanel { Spacing = 8, Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
+                var overrideToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
+                overrideToggle.Toggled += (_, _) =>
+                {
+                    if (syncing) return;
+                    draft.OverrideNativeTriggers = overrideToggle.IsOn;
+                    overrideBody.Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed;
+                    MarkDraftDirty();
+                };
+                triggerStack.Children.Add(MakeInlineRow("\uE7FC",
+                    L.T("手动覆盖游戏原生扳机", "Override native game triggers"),
+                    L.T("关闭时 100% 透传游戏原生自适应扳机（推荐）", "Off = full native game trigger passthrough (recommended)"),
+                    overrideToggle, compact: true));
+                AdaptiveControls(overrideBody, draft);
+                triggerStack.Children.Add(overrideBody);
+            }
+            else
+            {
+                AdaptiveControls(triggerStack, draft);
+            }
             Page.Children.Add(SettingsCard(triggerStack, new Thickness(12, 8, 12, 8)));
         }
 
@@ -1638,7 +1695,7 @@ public sealed partial class Dashboard
         });
         var installUsbip = new Button
         {
-            Content = L.T("无线触觉…", "BT Haptics…"),
+            Content = L.T("蓝牙全功能…", "BT Full…"),
             Height = 28,
             Padding = new(9, 0, 9, 0),
             CornerRadius = new(4),
@@ -1647,13 +1704,13 @@ public sealed partial class Dashboard
         installUsbip.Click += async (_, _) => await Guard(async () =>
         {
             if (App.Testing) return;
-            if (!await Confirm(L.T("安装无线触觉驱动 (USB/IP)", "Install Wireless Haptics Driver (USB/IP)"),
-                L.T("将请求管理员权限安装微软签名的 USB/IP 复合设备驱动，用于蓝牙下完整触觉、自适应扳机与手柄音频？",
-                    "Request Administrator privileges to install the Microsoft-signed USB/IP composite driver for Bluetooth HD haptics, adaptive triggers, and audio?"))) return;
+            if (!await Confirm(L.T("安装蓝牙全功能驱动 (USB/IP)", "Install BT Full Features Driver (USB/IP)"),
+                L.T("将请求管理员权限安装微软签名的 USB/IP 复合设备驱动，用于在蓝牙下启用高清触觉、自适应扳机、扬声器/耳机与无线麦？",
+                    "Request Administrator privileges to install the Microsoft-signed USB/IP composite driver for wireless HD haptics, adaptive triggers, audio & mic?"))) return;
             using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-usbip") { UseShellExecute = true, Verb = "runas" });
         });
         SettingsRow(Page, "\uE7FC", L.T("虚拟 DS5 (HIDMaestro)", "Virtual DS5 (HIDMaestro)"),
-            L.T("Edge 降级虚拟与蓝牙无线触觉/音频", "Edge spoof & Bluetooth HD haptics/audio"),
+            L.T("Edge 降级与蓝牙全功能（触觉 / 扳机 / 音频）", "Edge spoof & wireless full features (haptics/triggers/audio)"),
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { installDs5, installUsbip } }, minHeight: 46);
 
         if (!app.Manage)

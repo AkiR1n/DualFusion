@@ -83,7 +83,11 @@ public sealed partial class Dashboard : UserControl
 
         backdrop = new GlassBackdrop(window, GlassRole.Flyout, true, app.Look.Glass);
 
-        BackBtn.Click += async (_, _) => await CloseWithDraftGuardAsync();
+        BackBtn.Click += async (_, _) =>
+        {
+            if (app.Coordinator.GoBack()) return;
+            await CloseWithDraftGuardAsync();
+        };
         CloseBtn.Click += async (_, _) => await CloseWithDraftGuardAsync();
 
         MappingTabs.SelectionChanged += (_, _) =>
@@ -163,7 +167,7 @@ public sealed partial class Dashboard : UserControl
         ToolTipService.SetToolTip(CloseBtn, L.T("收起弹出面板", "Close panel"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(MappingTabs, L.T("配置分类", "Mapping categories"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(KeyboardTabs, L.T("键盘配置分类", "Keyboard categories"));
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(TelemetryTabs, L.T("硬件测控", "Hardware Telemetry"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(TelemetryTabs, L.T("硬件测试", "Hardware Test"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SettingsTabs, L.T("软件设置", "Settings"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Scroll, L.T("弹出配置内容", "Configuration content"));
         TabMapButtons.Text = L.T("按键映射", "Buttons");
@@ -378,7 +382,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Mapping or CompanionRoute.Axes => Edited.Mode == OutputMode.Keyboard ? L.T("键鼠映射与扳机", "Keyboard & Mouse") : L.T("按键与摇杆配置", "Buttons & Sticks"),
             CompanionRoute.Feel => L.T("高级手感与反馈", "Feel, Touchpad & Gyro"),
             CompanionRoute.KeyboardMapping => L.T("键鼠映射配置", "Keyboard & Mouse"),
-            CompanionRoute.Telemetry => L.T("硬件精度测控", "Hardware Telemetry"),
+            CompanionRoute.Telemetry => L.T("硬件测试", "Hardware Test"),
             CompanionRoute.BtDebug => L.T("蓝牙触觉与音频调试", "Bluetooth Haptics Debug"),
             CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
                 or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug
@@ -391,9 +395,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Profiles => L.F("{0} 个方案 · {1}", "{0} profile(s) · {1}", app.Config.Profiles.Count, app.Config.Auto ? L.T("自动切换已开", "Auto-switch on") : L.T("自动切换已关", "Auto-switch off")),
             CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping
                 => $"{Edited.Title} · {ProtocolTheme.OutputFullName(Edited.Mode)}",
-            CompanionRoute.Telemetry => string.IsNullOrEmpty(CurrentModelName)
-                ? L.T("摇杆圆度、3MHz 链路与微动防抖体检", "Circularity, 3MHz link & chatter diagnostics")
-                : L.F("{0} · 原始传感器零转换测控", "{0} · Raw sensor precision diagnostics", CurrentModelName),
+            CompanionRoute.Telemetry => "",
             CompanionRoute.BtDebug => L.T("0x31 / 0x32 / 0x36 实发计数与物理硬件自检", "Live 0x31/0x32/0x36 counters & hardware self-tests"),
             CompanionRoute.SettingsGeneral => L.T("启动、语言、轮盘、权限与快捷键", "Startup, language, radial, admin & hotkeys"),
             CompanionRoute.SettingsAppearance => L.T("主题、玻璃透度与浮窗位置", "Theme, glass translucency & overlays"),
@@ -402,6 +404,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.SettingsAbout => $"DualFusion · v{DebugReport.Version}",
             _ => ""
         };
+        RouteSubtitle.Visibility = string.IsNullOrEmpty(RouteSubtitle.Text) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     void MountEmbeddedLog()

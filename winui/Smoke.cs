@@ -593,9 +593,18 @@ public partial class App
             Check(Edited.Left == 6 && Edited.Right == 7, "Telemetry ApplyRecommendedDeadzones updates active profile");
         }
 
-        // ---- Phase 3: Bluetooth Haptics & Audio Debug Panel (Zero-Scroll in zh-CN & en-US) ----
+        // ---- Phase 3: Bluetooth Haptics & Audio Debug Panel (Zero-Scroll in zh-CN & en-US + Back Stack) ----
         {
-            OpenCompanion(CompanionRoute.BtDebug, toggleIfSame: false);
+            OpenCompanion(CompanionRoute.SettingsDebug, toggleIfSame: false);
+            await Task.Delay(70);
+            OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false, returnTo: CompanionRoute.SettingsDebug);
+            await Task.Delay(70);
+            Click(companion.BackBtn);
+            await Task.Delay(70);
+            Check(companion.Route == CompanionRoute.SettingsDebug && Coordinator.IsCompanionVisible,
+                  "Back from Hardware Test opened via Debug returns to Debug instead of closing companion");
+
+            OpenCompanion(CompanionRoute.BtDebug, toggleIfSame: false, returnTo: CompanionRoute.SettingsDebug);
             await Task.Delay(90);
             Check(companion.Route == CompanionRoute.BtDebug, "BtDebug companion route opens cleanly");
             Check(companion.SettingsScrollableHeight <= 1.0, $"Chinese BtDebug zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
@@ -606,6 +615,9 @@ public partial class App
             Check(companion.SettingsScrollableHeight <= 1.0, $"English BtDebug zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
             SaveGeneral(General with { Language = AppLanguage.ZhCn });
             await Task.Delay(60);
+            Click(companion.BackBtn);
+            await Task.Delay(70);
+            Check(companion.Route == CompanionRoute.SettingsDebug, "Back from BtDebug returns to SettingsDebug");
         }
 
         // ---- Phase 2: Direct-Mode Mapping Discoverability + Hybrid/Turbo/Outer/RapidTrigger UI ----

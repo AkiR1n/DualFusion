@@ -565,10 +565,17 @@ sealed class Engine : IDisposable
                                 }
                             }
                         }
-                        if (matchedCount > 0)
-                            rateMeter.Record(matchedCount, frameMono);
-                        else if (wantTelem)
-                            rateMeter.Tick(frameMono);
+                        if (wantTelem)
+                        {
+                            if (matchedCount > 0)
+                                rateMeter.Record(matchedCount, frameMono);
+                            else
+                                rateMeter.Tick(frameMono);
+                        }
+                        else if (rateMeter.Fresh || rateMeter.Measuring)
+                        {
+                            rateMeter.Reset();
+                        }
                     }
 
                     long startTick = Environment.TickCount64;
@@ -645,6 +652,8 @@ sealed class Engine : IDisposable
                         bool wantTelem = WantTelemetry();
                         bool wantMute = WantMuteButton();
                         bool needPassive = wantRadial || wantTelem || wantMute;
+                        if (!wantTelem && (rateMeter.Fresh || rateMeter.Measuring))
+                            rateMeter.Reset();
 
                         int rawCount = 0;
                         if (rawReceiver.IsActive)
@@ -896,11 +905,20 @@ sealed class Engine : IDisposable
             }
             Report(guarded,!allowed,received);
             if(!ok)throw new IOException(L.T("Windows 未接受键盘输入，请检查目标程序","Windows rejected keyboard input; check the target window"));
-            count++;
-            if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
-            if(now-ui>=32){
-                Current=new(model,allowed?L.T("键盘","Keyboard"):L.T("键盘 · 等待前台","Keyboard · Waiting for focus"),guarded,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){WaitingForeground=!allowed,DeviceGeneration=devGen,DevicePath=devPath};
-                ui=now;
+            if (TelemetryRequested || DiagnosticsRequested)
+            {
+                count++;
+                if (now - start >= 1000) { rate = (int)(count * 1000L / (now - start)); start = now; count = 0; }
+            }
+            else if (count != 0 || rate != 0)
+            {
+                count = 0; rate = 0; start = now;
+            }
+            int uiStep = TelemetryRequested || DiagnosticsRequested ? 32 : 500;
+            if (now - ui >= uiStep)
+            {
+                Current = new(model, allowed ? L.T("键盘", "Keyboard") : L.T("键盘 · 等待前台", "Keyboard · Waiting for focus"), guarded, Rate: rate, Name: p.Title, Warning: audioWarning, Mode: OutputMode.Keyboard) { WaitingForeground = !allowed, DeviceGeneration = devGen, DevicePath = devPath };
+                ui = now;
             }
         }
         try{
@@ -1270,7 +1288,7 @@ sealed class Engine : IDisposable
                                             try { using var ag = new AudioGuard(); ag.Apply(100, false); } catch { }
                                         });
                                     }else if(bt){
-                                        warning = L.T("无线触觉/音频需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless haptics & audio");
+                                        warning = L.T("蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless full features");
                                     }
                                 }else{
                                     target=desired.Mode switch {
@@ -1472,13 +1490,23 @@ sealed class Engine : IDisposable
                     if(rxQpc!=0)Telemetry.Record(f,rxQpc,0);
                     ObserveInput?.Invoke(new(guarded,Received:received));
                 }
-                count++;
-                if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
-                if(now-ui>=32){
-                    string note=target==null?L.T("转换未就绪","Output not ready"):
-                        calEnd>0?L.T("正在校准，请保持静止","Calibrating — hold still"):p.ModeName+(bar?" · Game Bar":filter.Active?L.T(" · 全局接管"," · Cloaked"):!f.Full?L.T(" · 基础报告"," · Basic Report"):stream.Locked?L.T(" · 独占"," · Exclusive"):L.T(" · 已连接"," · Connected"));
-                    Current=new(model,note,guarded,mapped,rate,target!=null && p.Xbox,p.Title,filterWarning!=""?filterWarning:warning,target==null?OutputMode.Direct:p.Mode,filter.Active,touch){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath};
-                    ui=now;
+                bool wantUiRate = TelemetryRequested || DiagnosticsRequested;
+                if (wantUiRate)
+                {
+                    count++;
+                    if (now - start >= 1000) { rate = (int)Math.Round(count * 1000d / (now - start)); count = 0; start = now; }
+                }
+                else if (count != 0 || rate != 0)
+                {
+                    count = 0; rate = 0; start = now;
+                }
+                int uiInterval = wantUiRate ? 32 : 500;
+                if (now - ui >= uiInterval)
+                {
+                    string note = target == null ? L.T("转换未就绪", "Output not ready") :
+                        calEnd > 0 ? L.T("正在校准，请保持静止", "Calibrating — hold still") : p.ModeName + (bar ? " · Game Bar" : filter.Active ? L.T(" · 全局接管", " · Cloaked") : !f.Full ? L.T(" · 基础报告", " · Basic Report") : stream.Locked ? L.T(" · 独占", " · Exclusive") : L.T(" · 已连接", " · Connected"));
+                    Current = new(model, note, guarded, mapped, rate, target != null && p.Xbox, p.Title, filterWarning != "" ? filterWarning : warning, target == null ? OutputMode.Direct : p.Mode, filter.Active, touch) { OverlayInput = fromOverlay, DeviceGeneration = devGen, DevicePath = devPath };
+                    ui = now;
                 }
             }
         }finally{Interlocked.Exchange(ref PulseUntil,0);hybridKeys.Reset();mouse.Reset();Reset();}

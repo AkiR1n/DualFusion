@@ -106,7 +106,7 @@ sealed class VirtualSense : ITarget
     }
     public static void InstallUsbip(Action<string>? progress = null)
     {
-        if (!Elevated) throw new IOException(L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Installing the wireless haptics driver (USB/IP) requires Administrator privileges."));
+        if (!Elevated) throw new IOException(L.T("安装蓝牙全功能驱动（USB/IP）需要管理员权限。", "Installing the BT full-features driver (USB/IP) requires Administrator privileges."));
         HMContext.InstallUsbipBackend(progress ?? (_ => { }));
     }
     public static HMProfile Persona(HMContext context,bool edge,bool composite=false){

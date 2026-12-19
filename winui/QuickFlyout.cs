@@ -207,7 +207,7 @@ internal sealed class QuickFlyout : UserControl
         backdrop = new GlassBackdrop(window, GlassRole.Flyout, dark, glassLevel);
 
         railHideTimer = window.DispatcherQueue.CreateTimer();
-        railHideTimer.Interval = TimeSpan.FromMilliseconds(260);
+        railHideTimer.Interval = TimeSpan.FromMilliseconds(520);
         railHideTimer.IsRepeating = false;
         railHideTimer.Tick += (_, _) => UpdateRailVisibility();
 
@@ -354,7 +354,9 @@ internal sealed class QuickFlyout : UserControl
             Spacing = 2,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 0, 2, 0),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Padding = new Thickness(26, 8, 2, 8),
+            Margin = new Thickness(0),
             Opacity = 0,
             IsHitTestVisible = false,
             OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(140) }
@@ -873,7 +875,7 @@ internal sealed class QuickFlyout : UserControl
         directUsbPanel = new StackPanel { Spacing = 11, Children = { dRow1, dRow2 } };
         directBtOnlyText = new TextBlock
         {
-            Text = L.T("蓝牙基础直连", "Bluetooth Basic Direct"),
+            Text = L.T("蓝牙直连（基础手柄）", "BT Direct (Basic)"),
             FontSize = 12,
             Opacity = 0.78,
             VerticalAlignment = VerticalAlignment.Center,
@@ -881,13 +883,14 @@ internal sealed class QuickFlyout : UserControl
         };
         directBtHapticsBtn = new Button
         {
-            Content = L.T("开启无线触觉 (DS5) ↗", "Enable BT Haptics (DS5) ↗"),
+            Content = L.T("开启无线全功能 ↗", "Wireless Full ↗"),
             Height = 28,
             Padding = new Thickness(9, 0, 9, 0),
             CornerRadius = new CornerRadius(4),
             FontSize = 11.5,
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"]
         };
+        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
         directBtHapticsBtn.Click += (_, _) =>
         {
             app.CancelModeCandidate();
@@ -1168,11 +1171,12 @@ internal sealed class QuickFlyout : UserControl
         AutomationProperties.SetName(directFollowToggle, L.T("切换音量跟随系统", "Toggle follow system volume"));
         ToolTipService.SetToolTip(directFollowToggle, L.T("跟随系统音量", "Follow system volume"));
         directVolLabel.Text = L.T("音量", "Volume");
-        directBtOnlyText.Text = L.T("蓝牙基础直连", "Bluetooth Basic Direct");
-        directBtHapticsBtn.Content = L.T("开启无线触觉 (DS5) ↗", "Enable BT Haptics (DS5) ↗");
+        directBtOnlyText.Text = L.T("蓝牙直连（基础手柄）", "BT Direct (Basic)");
+        directBtHapticsBtn.Content = L.T("开启无线全功能 ↗", "Wireless Full ↗");
+        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
-        btAllowMicItem.Text = L.T("允许无线麦克风（需 HidHide）", "Allow Wireless Mic (HidHide)");
+        btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
         directMapBtnText.Text = L.T("按键与摇杆配置", "Buttons & Sticks");
         kbdPresetBtn.Content = L.T("桌面预设", "Desktop Preset");
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
@@ -1500,7 +1504,7 @@ internal sealed class QuickFlyout : UserControl
                 Content = row
             };
             AutomationProperties.SetName(btn, $"{ProtocolTheme.OutputFullName(mode)} ({i + 1}/{modes.Length})");
-            btn.Click += (_, _) => SelectFromRail(idx);
+            btn.Click += (_, _) => SelectFromRail(idx, immediate: true);
             btn.KeyDown += (_, e) => OnRailKeyDown(idx, e);
             railPanel.Children.Add(btn);
         }
@@ -1521,10 +1525,10 @@ internal sealed class QuickFlyout : UserControl
         }
         e.Handled = true;
         railButtons[next].Focus(FocusState.Keyboard);
-        SelectFromRail(next);
+        SelectFromRail(next, immediate: false);
     }
 
-    void SelectFromRail(int targetIdx)
+    void SelectFromRail(int targetIdx, bool immediate = false)
     {
         if (targetIdx < 0 || targetIdx >= activeModes.Length || app.Paused) return;
         var chosen = activeModes[targetIdx];
@@ -1537,6 +1541,8 @@ internal sealed class QuickFlyout : UserControl
         int curIdx = Array.IndexOf(activeModes, currentDisplayed);
         int dir = curIdx < 0 || targetIdx >= curIdx ? 1 : -1;
         app.StepModeCandidate(chosen, dir, fromTray: false);
+        if (immediate)
+            app.ConfirmModeCandidateNow();
     }
 
     void OnOrbModeScrolled(int steps)

@@ -328,6 +328,7 @@ public partial class App : Application
                         bool diag = !Paused && Coordinator.IsCompanionVisible && route == CompanionRoute.Telemetry;
                         engine.DiagnosticsRequested = diag;
                         engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
+                        if (!diag) System.Threading.Interlocked.Exchange(ref engine.TriggerLoadTestUntil, 0);
                     }
                     if (route is CompanionRoute.Log or CompanionRoute.SettingsDebug or CompanionRoute.Telemetry) Tick();
                 },
@@ -747,11 +748,11 @@ public partial class App : Application
         OfferPermission(quickView, quickWindow);
     }
 
-    internal void OpenCompanion(CompanionRoute route, bool toggleIfSame = true)
+    internal void OpenCompanion(CompanionRoute route, bool toggleIfSame = true, CompanionRoute? returnTo = null)
     {
         if (Busy) return;
         nextInfo = 0;
-        Coordinator.OpenRoute(route, toggleIfSame);
+        Coordinator.OpenRoute(route, toggleIfSame, returnTo);
         if (Coordinator.IsCompanionVisible)
         {
             companion.PrepareEditor();

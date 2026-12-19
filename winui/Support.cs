@@ -153,10 +153,10 @@ public sealed partial class Dashboard
             FontSize=12,
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
                 new FontIcon{Glyph="\uE9D9",FontSize=12,VerticalAlignment=VerticalAlignment.Center},
-                new TextBlock{Text=L.T("测控","Telemetry"),VerticalAlignment=VerticalAlignment.Center}}}
+                new TextBlock{Text=L.T("硬件测试","HW Test"),VerticalAlignment=VerticalAlignment.Center}}}
         };
-        ToolTipService.SetToolTip(telemetryBtn,L.T("打开硬件精度测控面板","Open hardware precision telemetry"));
-        telemetryBtn.Click+=(_,_)=>app.OpenCompanion(CompanionRoute.Telemetry,toggleIfSame:false);
+        ToolTipService.SetToolTip(telemetryBtn,L.T("打开硬件测试面板","Open hardware test panel"));
+        telemetryBtn.Click+=(_,_)=>app.OpenCompanion(CompanionRoute.Telemetry,toggleIfSame:false,returnTo:CompanionRoute.SettingsDebug);
 
         var btDbgBtn=new Button{
             Height=28,
@@ -168,7 +168,7 @@ public sealed partial class Dashboard
                 new TextBlock{Text=L.T("蓝牙调试","BT Debug"),VerticalAlignment=VerticalAlignment.Center}}}
         };
         ToolTipService.SetToolTip(btDbgBtn,L.T("打开蓝牙触觉与音频实时调试面板","Open Bluetooth haptics & audio debug panel"));
-        btDbgBtn.Click+=(_,_)=>app.OpenCompanion(CompanionRoute.BtDebug,toggleIfSame:false);
+        btDbgBtn.Click+=(_,_)=>app.OpenCompanion(CompanionRoute.BtDebug,toggleIfSame:false,returnTo:CompanionRoute.SettingsDebug);
 
         var barGrid=new Grid{ColumnSpacing=6};
         barGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
