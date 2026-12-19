@@ -88,31 +88,64 @@ sealed class VirtualSense : ITarget
     readonly HMContext context;
     readonly HMController pad;
     readonly bool edge;
+    readonly bool composite;
     byte sequence;
     volatile int motors;
     public int Motors=>motors;
+    public bool IsComposite => composite;
+    public HMUsbAudio? UsbAudio => composite ? pad.UsbAudio : null;
+    public event Action<byte[]>? FullOutputReceived;
+
     public static bool Elevated {
         get {using var id=WindowsIdentity.GetCurrent();return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);}
     }
-    public static HMProfile Persona(HMContext context,bool edge){
-        var profile=context.GetProfile(edge?"dualsense-edge":"dualsense");
+    public static bool IsUsbipAvailable()
+    {
+        try { using var ctx = new HMContext(); return ctx.IsUsbipBackendAvailable; }
+        catch { return false; }
+    }
+    public static void InstallUsbip(Action<string>? progress = null)
+    {
+        if (!Elevated) throw new IOException(L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Installing the wireless haptics driver (USB/IP) requires Administrator privileges."));
+        using var ctx = new HMContext();
+        ctx.InstallUsbipBackend(progress ?? (_ => { }));
+    }
+    public static HMProfile Persona(HMContext context,bool edge,bool composite=false){
+        string id = composite
+            ? (edge ? "dualsense-edge-composite" : "dualsense-composite")
+            : (edge ? "dualsense-edge" : "dualsense");
+        var profile=context.GetProfile(id);
         if(profile==null || profile.VendorId!=0x054c || profile.ProductId!=(edge?0x0df2:0x0ce6))
             throw new IOException(L.T("HIDMaestro 设备描述不匹配","HIDMaestro device profile mismatch"));
         return profile;
     }
-    public VirtualSense(bool edge){
+    public VirtualSense(bool edge,bool composite=false){
         if(!Elevated)throw new IOException(L.T("DS5 / DSE 需要管理员权限，首次使用请在驱动页安装驱动。","DS5 / DSE requires Administrator privileges. Install HIDMaestro in Settings → Drivers first."));
         this.edge=edge;
+        this.composite=composite;
         context=new();
         try{
-            if(!context.IsDriverInstalled)throw new IOException(L.T("请在驱动页安装 HIDMaestro 驱动。","Please install the HIDMaestro driver in Settings → Drivers."));
+            if(composite){
+                if(!context.IsUsbipBackendAvailable)
+                    throw new IOException(L.T("蓝牙完整触觉/音频需要安装 USB/IP 驱动，请在「设置 → 驱动」一键安装。","Bluetooth full haptics/audio requires the USB/IP driver. Install it in Settings → Drivers."));
+            }else if(!context.IsDriverInstalled){
+                throw new IOException(L.T("请在驱动页安装 HIDMaestro 驱动。","Please install the HIDMaestro driver in Settings → Drivers."));
+            }
             context.LoadDefaultProfiles();
-            pad=context.CreateController(Persona(context,edge));
+            pad=context.CreateController(Persona(context,edge,composite));
             pad.OutputReceived+=(_,packet)=>{
                 if(packet.ReportId!=2 || packet.Source!=HMOutputSource.HidOutput)return;
                 var body=packet.Data.Span;
                 if(body.Length>=48 && body[0]==2)body=body[1..];
                 if(body.Length>=4 && (body[0]&1)!=0)motors=(body[3]<<8)|body[2];
+                if(composite && body.Length>=47){
+                    var cb = FullOutputReceived;
+                    if(cb != null){
+                        var copy = new byte[47];
+                        body[..47].CopyTo(copy);
+                        cb(copy);
+                    }
+                }
             };
             Submit(default);
         }catch{context.Dispose();throw;}

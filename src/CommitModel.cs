@@ -309,6 +309,8 @@ internal sealed class ProfileDraftSession
         Baseline.Light = Working.Light = committed.Light;
         Baseline.Speaker = Working.Speaker = committed.Speaker;
         Baseline.MuteMic = Working.MuteMic = committed.MuteMic;
+        Baseline.BtAudio = Working.BtAudio = committed.BtAudio;
+        Baseline.AllowBtMic = Working.AllowBtMic = committed.AllowBtMic;
         Baseline.Name = Working.Name = committed.Name;
         Baseline.WhileRunning = Working.WhileRunning = committed.WhileRunning;
     }

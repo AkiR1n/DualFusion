@@ -35,8 +35,12 @@ internal static class Components
         if(!force && cachedSony is {Length:>0} cached && cachedSonyEn==L.IsEnglish)return cached;
         try{
             using var ctx=new HIDMaestro.HMContext();
-            string status=!ctx.IsDriverInstalled?L.T("未检测到驱动","Not installed"):
-                VirtualSense.Elevated?L.T("已安装","Installed"):L.T("已安装 · 需管理员权限","Installed · Admin required");
+            bool usbip = false;
+            try { usbip = ctx.IsUsbipBackendAvailable; } catch { }
+            string status=!ctx.IsDriverInstalled && !usbip ? L.T("未检测到驱动","Not installed"):
+                !VirtualSense.Elevated ? L.T("已安装 · 需管理员权限","Installed · Admin required"):
+                usbip ? L.T("已安装 · 无线触觉就绪","Installed · BT Haptics Ready")
+                      : L.T("已安装 · 未装无线触觉","Installed · No USB/IP");
             cachedSony=status;
             cachedSonyEn=L.IsEnglish;
             return status;
@@ -110,7 +114,7 @@ public sealed partial class Dashboard
             row.Text=result[i];
             if(i<4){
                 string text=result[i];
-                bool ok=text is "运行中" or "Running" || text.StartsWith("已启用 · 1000Hz") || text.StartsWith("Active · 1000Hz") || text.StartsWith("运行中 · NoPatch") || text.StartsWith("Running · NoPatch");
+                bool ok=text is "运行中" or "Running" || text.StartsWith("已启用 · 1000Hz") || text.StartsWith("Active · 1000Hz") || text.StartsWith("运行中 · NoPatch") || text.StartsWith("Running · NoPatch") || text.Contains("无线触觉就绪") || text.Contains("BT Haptics Ready");
                 bool warn=text.Contains("未") || text.Contains("无法") || text=="缺失" || text.Contains("非 NoPatch")
                     || text.Contains("Not ") || text.Contains("Unavailable") || text=="Missing" || text.Contains("Non-NoPatch") || text.Contains("Stopped");
                 if(ok)

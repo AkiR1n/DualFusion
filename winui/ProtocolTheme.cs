@@ -101,11 +101,12 @@ internal static class ProtocolTheme
 
     // Context-aware output modes:
     // - DualSense Edge connected -> 5 modes (allows downgrading DSE -> virtual DS5 for older games)
-    // - Standard DualSense connected -> 4 modes (Xbox / DS4 / Direct / Keyboard; hides DS5 & DSE)
+    // - Standard DualSense over Bluetooth -> 5 modes (unlocks virtual Composite DS5 for wireless HD haptics & audio!)
+    // - Standard DualSense over USB -> 4 modes (Xbox / Direct / Keyboard / DS4; hides redundant DS5)
     // - Disconnected/waiting -> 4 modes unless the edited profile is already DS5
-    internal static OutputMode[] ModesFor(string? model, OutputMode currentMode = OutputMode.Direct)
+    internal static OutputMode[] ModesFor(string? model, OutputMode currentMode = OutputMode.Direct, bool bluetooth = false)
     {
-        if (IsEdge(model)) return EdgeModes;
+        if (IsEdge(model) || bluetooth) return EdgeModes;
         if (string.IsNullOrEmpty(model) && currentMode == OutputMode.DS5) return EdgeModes;
         return StandardModes;
     }

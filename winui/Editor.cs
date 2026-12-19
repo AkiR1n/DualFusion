@@ -1614,9 +1614,9 @@ public sealed partial class Dashboard
 
         var installDs5 = new Button
         {
-            Content = L.T("安装驱动…", "Install…"),
+            Content = L.T("基础驱动", "Base"),
             Height = 28,
-            Padding = new(10, 0, 10, 0),
+            Padding = new(9, 0, 9, 0),
             CornerRadius = new(4),
             FontSize = 12
         };
@@ -1626,7 +1626,25 @@ public sealed partial class Dashboard
             if (!await Confirm(L.T("安装驱动", "Install Driver"), L.T("将请求管理员权限安装 HIDMaestro 虚拟手柄驱动？", "Request Administrator privileges to install the HIDMaestro virtual controller driver?"))) return;
             using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-sony") { UseShellExecute = true, Verb = "runas" });
         });
-        SettingsRow(Page, "\uE7FC", L.T("虚拟 DS5 (HIDMaestro)", "Virtual DS5 (HIDMaestro)"), L.T("仅 DualSense Edge 需虚拟为标准 DS5 时安装", "Only needed to spoof DualSense Edge as standard DS5"), installDs5, minHeight: 46);
+        var installUsbip = new Button
+        {
+            Content = L.T("无线触觉…", "BT Haptics…"),
+            Height = 28,
+            Padding = new(9, 0, 9, 0),
+            CornerRadius = new(4),
+            FontSize = 12
+        };
+        installUsbip.Click += async (_, _) => await Guard(async () =>
+        {
+            if (App.Testing) return;
+            if (!await Confirm(L.T("安装无线触觉驱动 (USB/IP)", "Install Wireless Haptics Driver (USB/IP)"),
+                L.T("将请求管理员权限安装微软签名的 USB/IP 复合设备驱动，用于蓝牙下完整触觉、自适应扳机与手柄音频？",
+                    "Request Administrator privileges to install the Microsoft-signed USB/IP composite driver for Bluetooth HD haptics, adaptive triggers, and audio?"))) return;
+            using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-usbip") { UseShellExecute = true, Verb = "runas" });
+        });
+        SettingsRow(Page, "\uE7FC", L.T("虚拟 DS5 (HIDMaestro)", "Virtual DS5 (HIDMaestro)"),
+            L.T("Edge 降级虚拟与蓝牙无线触觉/音频", "Edge spoof & Bluetooth HD haptics/audio"),
+            new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { installDs5, installUsbip } }, minHeight: 46);
 
         if (!app.Manage)
             SettingsToggleRow(Page, "\uE72E", L.T("虚拟输出时独占实体手柄", "Exclusive HID fallback"), L.T("未开启 HidHide 时的备用防双输入方案", "Fallback anti-double-input when HidHide is off"), p.Exclusive,

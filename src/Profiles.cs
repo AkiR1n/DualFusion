@@ -12,6 +12,7 @@ enum GuideMethod { Auto=0, Native=1, GameBar=2, Disabled=3 }
 enum RadialTrigger { Disabled = 0, PsOptions = 1, PsCreate = 2, TouchOptions = 3, L1R1Options = 4, MuteHold = 5 }
 enum StickKeyboardMode { Off = 0, Wasd = 1, Arrows = 2, MouseMove = 3, MouseScroll = 4, WheelDial = 5 }
 enum TouchDialMode { Off = 0, Full = 1, Left = 2, Right = 3 }
+enum BtAudioRoute { Speaker = 0, Headphone = 1 }
 
 static class RadialTriggers
 {
@@ -201,6 +202,8 @@ sealed record Profile
     public int Resistance { get; set; }
     public int Speaker { get; set; } = -1;
     public bool MuteMic { get; set; }
+    public BtAudioRoute BtAudio { get; set; } = BtAudioRoute.Speaker;
+    public bool AllowBtMic { get; set; }
     public const int MaxNameLength=32;
     public string Name {get;set;}="";
     public string DefaultTitle=>Exe==""?L.T("全局默认","Global Default"):Path.GetFileName(Exe);
@@ -241,6 +244,7 @@ sealed record Profile
         && Exe == other.Exe && Name == other.Name && Mode == other.Mode
         && Exclusive == other.Exclusive && WhileRunning == other.WhileRunning
         && Rumble == other.Rumble && Light == other.Light && Speaker == other.Speaker && MuteMic == other.MuteMic
+        && BtAudio == other.BtAudio && AllowBtMic == other.AllowBtMic
         && SameMappingAs(other);
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsTouchSplit => Keys is { Length: > 24 } && Keys[17] == 0 && (Keys[23] != 0 || Keys[24] != 0);
@@ -325,7 +329,7 @@ sealed record Profile
         Name=Name.Trim();
         HybridKeys ??= new int[Sources.Length];
         if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
-            || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick)
+            || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick) || !Enum.IsDefined(BtAudio)
             || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
             || KeyboardKeys==null || KeyboardKeys.Length!=Sources.Length || KeyboardKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
             || HybridKeys.Length!=Sources.Length || HybridKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))

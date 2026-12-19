@@ -1022,6 +1022,7 @@ sealed class Engine : IDisposable
         long checkFilter=0;
         string filterWarning=initialFilterWarning;
         ITarget? target=null;
+        BluetoothPacer? btPacer=null;
         using var audio=new AudioGuard();
         using var mouse=new MouseOutput();
         using var hybridKeys=new KeyboardOutput();
@@ -1048,7 +1049,8 @@ sealed class Engine : IDisposable
         {
             try{
                 var bytes=Reports.Make(bt,seq++,p,next,led,triggers,vib,micLed,micMuted);
-                stream.Write(bytes);
+                if(btPacer!=null)btPacer.EnqueueCustomState31(bytes);
+                else stream.Write(bytes);
                 motors=next;lit=p.Light!=0;resist=p.HasResistance;feedbackError=false;
             }catch(Exception e){
                 if(!feedbackError)Log.Write(e.Message);
@@ -1058,6 +1060,10 @@ sealed class Engine : IDisposable
         }
         void Reset()
         {
+            if(btPacer!=null){
+                try{btPacer.Dispose();}catch(Exception e){Log.Write(e.Message);}
+                btPacer=null;
+            }
             if(lit || resist || motors!=0)Write(new(),0,lit,resist,motors!=0);
             if(target!=null){
                 try{target.Dispose();}catch(Exception e){Log.Write(e.Message);}
@@ -1167,6 +1173,11 @@ sealed class Engine : IDisposable
                 if(!Desired.Virtual || Restart || stop.WaitOne(0))break;
                 if(fromOverlay && !rawForHidStall && !GameBarFocused)continue;
                 if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
+                // M3d: Strip 0xD4 wireless microphone uplink frames BEFORE Frame.Parse so sticks/buttons are never corrupted.
+                if(bt && BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out var micPayload)){
+                    btPacer?.FeedMicPayload(micPayload);
+                    continue;
+                }
                 if(!Frame.Parse(raw.AsSpan(0,len),out var f)){
                     if(++invalid>=3)target?.Submit(default);
                     if(invalid>45)throw new IOException(L.T("无法解析手柄报告","Unable to parse controller report"));
@@ -1217,6 +1228,7 @@ sealed class Engine : IDisposable
                         }
                         if (effective.Rumble != last.Rumble || effective.Light != last.Light)
                             pendingFeedback = true;
+                        btPacer?.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
                         last = desired;
                     }
                     else
@@ -1229,12 +1241,25 @@ sealed class Engine : IDisposable
                         if(desired.Virtual && target==null){
                             if(bt && !f.Full)stream.EnableMotion();
                             try{
-                                target=desired.Mode switch {
-                                    OutputMode.XInput=>new Xbox(),
-                                    OutputMode.DS4=>new DualShock(),
-                                    OutputMode.DSE or OutputMode.DS5=>new VirtualSense(desired.Mode==OutputMode.DSE),
-                                    _=>throw new InvalidOperationException()
-                                };
+                                if(desired.Mode is OutputMode.DSE or OutputMode.DS5){
+                                    bool wantComposite = bt && VirtualSense.IsUsbipAvailable();
+                                    var vs = new VirtualSense(desired.Mode==OutputMode.DSE, composite: wantComposite);
+                                    target = vs;
+                                    if(wantComposite){
+                                        btPacer = new BluetoothPacer(stream, vs.UsbAudio);
+                                        vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
+                                        btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
+                                        Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");
+                                    }else if(bt){
+                                        warning = L.T("无线触觉/音频需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless haptics & audio");
+                                    }
+                                }else{
+                                    target=desired.Mode switch {
+                                        OutputMode.XInput=>new Xbox(),
+                                        OutputMode.DS4=>new DualShock(),
+                                        _=>throw new InvalidOperationException()
+                                    };
+                                }
                             }catch(Exception e){
                                 if(desired.Managed && !desired.Xbox){
                                     Log.Write(desired.ModeName+" 回退 XInput："+e.Message);
@@ -1280,7 +1305,7 @@ sealed class Engine : IDisposable
                     }
                 }
                 HandleRadialFrame(f,wallNow,out bool radialSuppressed,out var guarded,out bool psSuppressed,out bool touchSuppressed);
-                if(!radialSuppressed && !bt && muteTap.Update(f,RadialMode,!IsPaused && p.Keys[18]==0,wallNow))
+                if(!radialSuppressed && (!bt || btPacer!=null) && muteTap.Update(f,RadialMode,!IsPaused && p.Keys[18]==0,wallNow))
                     PhysicalMicTapRequested?.Invoke();
                 if(radialSuppressed){
                     if(change)pendingFeedback=true;
@@ -1402,7 +1427,9 @@ sealed class Engine : IDisposable
                         bool led=fbChange && (fbProfile.Light!=0 || lit),triggers=fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
                         bool vib=motors!=next || (next!=0 && (fbChange || now-feedback>200));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
-                        bool sendMicLed = !bt && pendingMicLed && desiredLed >= 0;
+                        bool sendMicLed = (!bt || btPacer!=null) && pendingMicLed && desiredLed >= 0;
+                        if(btPacer!=null && (pendingMicLed || change))
+                            btPacer.UpdateConfig(p, filter.Active, desiredLed == 1);
                         if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
                             Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1);
                             feedback=now;

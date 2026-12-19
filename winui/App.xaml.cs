@@ -254,6 +254,16 @@ public partial class App : Application
                 }
                 Exit(); return;
             }
+            if (mode == "--install-usbip")
+            {
+                if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Administrator privileges are required to install the USB/IP wireless haptics driver."), "DualFusion", 48); Exit(); return; }
+                if (Shell.MessageBox(0, L.T("安装微软签名的 USB/IP 复合设备驱动（用于蓝牙完整声学触觉、自适应扳机与手柄音频）？", "Install the Microsoft-signed USB/IP composite driver for Bluetooth HD haptics, adaptive triggers, and audio?"), L.T("确认安装无线触觉驱动", "Install Wireless Haptics Driver"), 0x134) == 6)
+                {
+                    VirtualSense.InstallUsbip();
+                    Shell.MessageBox(0, L.T("无线触觉驱动（USB/IP）已安装。", "Wireless haptics driver (USB/IP) installed."), "DualFusion", 64);
+                }
+                Exit(); return;
+            }
             if (mode is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
             {
                 Environment.ExitCode = Tests.Run(mode); Exit(); return;
@@ -665,7 +675,8 @@ public partial class App : Application
         var s = CurrentStatusSnapshot;
         var target = radialTarget = active ?? Edited;
         radialEpoch = epoch;
-        var modes = ProtocolTheme.ModesFor(s.Model, target.Mode);
+        bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+        var modes = ProtocolTheme.ModesFor(s.Model, target.Mode, isBt);
         bool waiting = !Paused && !s.Connected;
         int intensity = target.Mode == OutputMode.Direct ? target.Speaker : target.Rumble;
 
@@ -678,7 +689,7 @@ public partial class App : Application
         }
 
         radial.Open(s.Model, target.Mode, target.Title, Paused, waiting, Manage, intensity,
-            fromGamepad: true, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fgHwnd);
+            fromGamepad: true, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fgHwnd, bluetooth: isBt);
     }
 
     internal void ToggleRadialOverlay(bool fromGamepad)
@@ -692,14 +703,15 @@ public partial class App : Application
         CancelModeCandidate();
         var s = CurrentStatusSnapshot;
         var target = radialTarget = active ?? Edited;
-        var modes = ProtocolTheme.ModesFor(s.Model, target.Mode);
+        bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+        var modes = ProtocolTheme.ModesFor(s.Model, target.Mode, isBt);
         bool waiting = !Paused && !s.Connected;
         int intensity = target.Mode == OutputMode.Direct ? target.Speaker : target.Rumble;
         long epoch = engine?.BeginUiRadial(modes, target.Mode,
             intensity < 0 ? 100 : intensity, target.Mode != OutputMode.Keyboard) ?? 1;
         radialEpoch = epoch;
         radial.Open(s.Model, target.Mode, target.Title, Paused, waiting, Manage, intensity,
-            fromGamepad: fromGamepad, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fromGamepad ? GetForegroundWindow() : 0);
+            fromGamepad: fromGamepad, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fromGamepad ? GetForegroundWindow() : 0, bluetooth: isBt);
     }
 
     void TrayAction(int id)
@@ -915,7 +927,8 @@ public partial class App : Application
         var s = CurrentStatusSnapshot;
         var targetProfile = active ?? Edited;
         var baseMode = ModeCandidate.Active ? ModeCandidate.TargetMode : targetProfile.Mode;
-        var modes = ProtocolTheme.ModesFor(s.Model, baseMode);
+        bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+        var modes = ProtocolTheme.ModesFor(s.Model, baseMode, isBt);
         if (modes.Length == 0) return;
         int cur = Array.IndexOf(modes, baseMode);
         int nextIdx = cur < 0

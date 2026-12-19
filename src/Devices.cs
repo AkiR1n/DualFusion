@@ -66,6 +66,50 @@ static class Reports
     public static byte[] MakeMicLed(bool bt,int seq,bool muted) =>
         Make(bt,seq,new Profile(),0,light:false,triggers:false,vibration:false,micLed:true,micMuted:muted);
 
+    // M3a: Full 47-byte USB 0x02 game output passthrough -> 78-byte Bluetooth 0x31 report.
+    // Preserves native adaptive triggers, RGB lightbar, player LEDs, and audio/mute control bits.
+    public static byte[] MakePassthrough(int seq, ReadOnlySpan<byte> usbBody47, int rumblePct)
+    {
+        var data = new byte[78];
+        data[0] = 0x31;
+        data[1] = (byte)(seq << 4);
+        data[2] = 0x10;
+        int copyLen = Math.Min(47, usbBody47.Length);
+        usbBody47[..copyLen].CopyTo(data.AsSpan(3));
+        // Scale classic rumble amplitudes by user Rumble slider (0..100%)
+        if ((data[3] & 0x03) != 0)
+        {
+            int scale = Math.Clamp(rumblePct, 0, 100);
+            data[5] = (byte)(data[5] * scale / 100);
+            data[6] = (byte)(data[6] * scale / 100);
+        }
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
+        return data;
+    }
+
+    // M3b/M3c: Bluetooth 0x31 DSP voice-coil & audio routing activation packet.
+    // Clears classic rumble bit (valid_flag0 = 0x00) so DualSense switches actuators to HD voice-coil mode.
+    public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted)
+    {
+        var data = new byte[78];
+        data[0] = 0x31;
+        data[1] = (byte)(seq << 4);
+        data[2] = 0x10;
+        var b = data.AsSpan(3);
+        b[0] = 0x00; // valid_flag0: classic rumble OFF -> HD voice-coil haptics ON
+        b[1] = 0x01 | 0x02 | 0x20 | 0x40; // valid_flag1: mic_led | power_save_control | audio_control | audio_volume
+        int vol = speakerVolPct < 0 ? 85 : Math.Clamp(speakerVolPct, 0, 100);
+        b[4] = route == BtAudioRoute.Headphone ? (byte)(vol * 0x7F / 100) : (byte)0; // headphone_volume (0..127)
+        b[5] = route == BtAudioRoute.Speaker ? (byte)(vol * 0x64 / 100) : (byte)0;   // speaker_volume (0..100)
+        b[6] = micMuted ? (byte)0 : (byte)0x40;                                      // mic_volume
+        // audio_control: bit5 (0x20) routes to internal speaker, bit4 (0x10) enables speaker preamp; 0x00 routes to 3.5mm jack
+        b[7] = route == BtAudioRoute.Speaker ? (byte)0x30 : (byte)0x00;
+        b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
+        b[9] = 0x00;                     // power_save_control: keep haptics + audio DSP powered ON
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
+        return data;
+    }
+
     public static readonly TriggerPair LoadTestTriggers = new(true,
         new TriggerSetting(TriggerStyle.Constant, 10, 50),
         new TriggerSetting(TriggerStyle.Constant, 10, 50));
@@ -187,8 +231,15 @@ static class Reports
             return false;
         }
     }
+    public static bool IsVirtualBusId(string deviceId)
+    {
+        if (string.IsNullOrEmpty(deviceId)) return false;
+        var key = deviceId.ToUpperInvariant();
+        return key.Contains("HIDMAESTRO") || key.Contains("VIGEM") || key.Contains("VIRTUALPAD") || key.Contains("USBIP");
+    }
+
     // Follow the entire HID collection parent chain to its bus. Virtual personas spoof Sony VID/PID,
-    // so never short-circuit on USB before ruling out HIDMaestro / ViGEm / VirtualPad anywhere in the chain.
+    // so never short-circuit on USB before ruling out HIDMaestro / ViGEm / VirtualPad / USBIP anywhere in the chain.
     public static bool IsPhysical(string path){
         var parts=path.Split('#');
         if(parts.Length<4)return false;
@@ -199,7 +250,7 @@ static class Reports
             node=parent;
             if(CM_Get_Device_IDW(node,id,id.Capacity,0)!=0)return false;
             string key=id.ToString().ToUpperInvariant();
-            if(key.Contains("HIDMAESTRO") || key.Contains("VIGEM") || key.Contains("VIRTUALPAD"))return false;
+            if(IsVirtualBusId(key))return false;
             if(key.StartsWith(@"ROOT\") && !sawBus)return false;
             if(key.StartsWith(@"USB\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\"))sawBus=true;
             if(key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\"))break;
@@ -278,8 +329,13 @@ sealed class InputStream : IDisposable
 {
     readonly HidStream? shared;
     readonly FileStream? exclusive;
+    readonly object writeGate = new();
     public bool Locked=>exclusive!=null;
+    public int MaxOutputReportLength { get; }
     public InputStream(HidDevice device,bool request,bool enhanced){
+        int maxOut = 0;
+        try { maxOut = device.GetMaxOutputReportLength(); } catch { }
+        MaxOutputReportLength = maxOut;
         if(request){
             try{
                 exclusive=new FileStream(device.DevicePath,FileMode.Open,FileAccess.ReadWrite,FileShare.None,1,FileOptions.Asynchronous);
@@ -314,11 +370,15 @@ sealed class InputStream : IDisposable
             }
         }
     }
-    public void Write(byte[] data){
-        if(shared!=null){shared.Write(data,0,data.Length);return;}
-        timeout.CancelAfter(150);
-        exclusive!.WriteAsync(data.AsMemory(),timeout.Token).AsTask().GetAwaiter().GetResult();
-        timeout.CancelAfter(-1);
+    public void Write(byte[] data) => Write(data, data.Length);
+    public void Write(byte[] data, int count){
+        lock (writeGate)
+        {
+            if(shared!=null){shared.Write(data,0,count);return;}
+            timeout.CancelAfter(150);
+            exclusive!.WriteAsync(data.AsMemory(0,count),timeout.Token).AsTask().GetAwaiter().GetResult();
+            timeout.CancelAfter(-1);
+        }
     }
     public void Dispose(){shared?.Dispose();exclusive?.Dispose();timeout.Dispose();}
 }

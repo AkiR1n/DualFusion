@@ -83,10 +83,13 @@ public partial class App
         TrayAction(0); Check(Coordinator.IsPrimaryVisible, "tray restore");
 
         // ---- Context-Aware Protocol Modes & Exact User-Specified Order (Xbox / Direct / Keyboard / DS4 [/ DS5]) ----
-        var ds5Modes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct);
-        var dseModes = ProtocolTheme.ModesFor("DualSense Edge", OutputMode.Direct);
+        var ds5Modes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: false);
+        var ds5BtModes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: true);
+        var dseModes = ProtocolTheme.ModesFor("DualSense Edge", OutputMode.Direct, bluetooth: false);
         Check(ds5Modes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4]),
-            "DS5 mode order is Xbox -> Direct -> Keyboard -> DS4");
+            "DS5 USB mode order is Xbox -> Direct -> Keyboard -> DS4");
+        Check(ds5BtModes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4, OutputMode.DS5]),
+            "DS5 Bluetooth unlocks DS5 slot for wireless composite haptics & audio");
         Check(dseModes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4, OutputMode.DS5]),
             "DSE mode order is Xbox -> Direct -> Keyboard -> DS4 -> DS5");
 

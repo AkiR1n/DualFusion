@@ -252,6 +252,12 @@ internal sealed class TelemetryView
             var liveFill = new Border { Height = 8, CornerRadius = new CornerRadius(4), Background = accent, HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
             trigLiveFill[i] = liveFill;
             liveTrack.Children.Add(liveFill);
+            int capIdx = i;
+            liveTrack.SizeChanged += (_, e) =>
+            {
+                if (e.NewSize.Width > 0)
+                    trigLiveFill[capIdx].Width = e.NewSize.Width * ((snap.HasFrame ? (capIdx == 0 ? snap.Latest.LT : snap.Latest.RT) : 0) / 255.0);
+            };
             trigValText[i] = new TextBlock { Text = "0 / 255 · 0%", FontSize = 11.5, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center, MinWidth = 92, TextAlignment = TextAlignment.Right };
 
             headerRow.Children.Add(name);
@@ -333,6 +339,16 @@ internal sealed class TelemetryView
             var bar = new Border { Height = 9, CornerRadius = new CornerRadius(4), Background = barBrushes[i], HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
             histBars[i] = bar;
             track.Children.Add(bar);
+            int hIdx = i;
+            track.SizeChanged += (_, e) =>
+            {
+                if (e.NewSize.Width > 0 && snap.IntervalCount > 0)
+                {
+                    int cnt = hIdx switch { 0 => snap.Bucket1ms, 1 => snap.Bucket2ms, 2 => snap.Bucket4ms, _ => snap.Bucket8msPlus };
+                    double ratio = cnt / (double)snap.IntervalCount;
+                    histBars[hIdx].Width = Math.Max(ratio > 0 ? 3 : 0, e.NewSize.Width * ratio);
+                }
+            };
             Grid.SetColumn(track, 1);
             row.Children.Add(track);
 

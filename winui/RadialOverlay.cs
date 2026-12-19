@@ -175,6 +175,7 @@ internal sealed class RadialOverlay : IDisposable
     OverlayPosition position = OverlayPosition.Center;
     Color accentColor;
     string model = "";
+    bool bluetoothMode;
     string profileName = "";
     OutputMode currentMode = OutputMode.Direct;
     OutputMode previewMode = OutputMode.Direct;
@@ -744,7 +745,8 @@ internal sealed class RadialOverlay : IDisposable
         bool fromGamepad = false,
         long epoch = 0,
         RadialReducer? reducer = null,
-        nint foregroundHwnd = 0)
+        nint foregroundHwnd = 0,
+        bool bluetooth = false)
     {
         if (disposed) return;
 
@@ -758,6 +760,7 @@ internal sealed class RadialOverlay : IDisposable
         stickArmed = !fromGamepad;
 
         this.model = model ?? "";
+        this.bluetoothMode = bluetooth;
         this.currentMode = currentMode;
         this.previewMode = currentMode;
         this.profileName = string.IsNullOrWhiteSpace(profileName) ? "" : profileName;
@@ -768,7 +771,7 @@ internal sealed class RadialOverlay : IDisposable
 
         if (reducer == null)
         {
-            var modes = ProtocolTheme.ModesFor(this.model, this.currentMode);
+            var modes = ProtocolTheme.ModesFor(this.model, this.currentMode, this.bluetoothMode);
             testReducer.Begin(epoch, modes, this.currentMode, this.intensity < 0 ? 100 : this.intensity,
                 this.currentMode != OutputMode.Keyboard, 0, now);
         }
@@ -1192,7 +1195,7 @@ internal sealed class RadialOverlay : IDisposable
             ? Color.FromArgb(24, 255, 255, 255)
             : Color.FromArgb(20, 0, 0, 0));
 
-        var modes = ProtocolTheme.ModesFor(model, currentMode);
+        var modes = ProtocolTheme.ModesFor(model, currentMode, bluetoothMode);
         if (!ReferenceEquals(modes, activeModes)) RebuildWheelNodes(modes);
 
         ModeNode? previewNode = modeNodes.Find(n => n.Mode == previewMode);
