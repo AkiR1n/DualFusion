@@ -93,7 +93,7 @@ static class Reports
     // M3b/M3c: Bluetooth 0x31 DSP voice-coil & audio routing activation packet.
     // Keeps classic rumble OFF (valid_flag0 bits 0..1 = 0) while setting audio volume/routing flags in valid_flag0
     // and power-save / motor-power-reduction / preamp flags in valid_flag1 so voice-coil haptics run at 100% power.
-    public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted)
+    public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
     {
         var data = new byte[78];
         data[0] = 0x31;
@@ -108,7 +108,8 @@ static class Reports
         b[4] = route == BtAudioRoute.Headphone ? (byte)(vol * 0x7F / 100) : (byte)0;
         // DualSense internal speaker responds cleanly in 0x3D..0x64
         b[5] = route == BtAudioRoute.Speaker && vol > 0 ? (byte)(0x3D + (0x64 - 0x3D) * vol / 100) : (byte)0;
-        b[6] = micMuted ? (byte)0 : (byte)0x40;
+        int mVol = micMuted ? 0 : Math.Clamp(micVolPct, 0, 100);
+        b[6] = mVol > 0 ? (byte)Math.Clamp((int)Math.Round(mVol * 0x40 / 100.0), 1, 0x40) : (byte)0;
         // audio_control: bits 4..5 output path (0x30 speaker / 0x00 3.5mm), bit 3 noise cancel (0x08),
         // bit 0 force internal mic (0x01) in speaker mode or 0x00 (auto TRRS/internal) in 3.5mm mode.
         b[7] = route == BtAudioRoute.Speaker ? (byte)0x39 : (byte)0x08;

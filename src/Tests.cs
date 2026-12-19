@@ -1057,6 +1057,10 @@ static class Tests
                           "M3d normal BT 0x31 gamepad input packet (including LY==0xD4) not misclassified as mic");
                     using var opusDec = new NativeOpusDecoder();
                     Check(opusDec.IsAvailable, "M3d native libopus 48 kHz mono decoder initializes cleanly");
+                    Check(BluetoothPacer.MapHostSpeakerDbToPct(0) == 100 && BluetoothPacer.MapHostSpeakerDbToPct(-100) == 0 &&
+                          BluetoothPacer.MapHostSpeakerDbToPct(-12) is >= 45 and <= 55 &&
+                          BluetoothPacer.MapHostMicDbToPct(0) == 0 && BluetoothPacer.MapHostMicDbToPct(24) == 50 && BluetoothPacer.MapHostMicDbToPct(48) == 100,
+                          "M3d Windows UAC speaker (-100..0 dB) and microphone (0..+48 dB) host volume mapping");
                 }
             }
             if(mode=="--overclock-test"){

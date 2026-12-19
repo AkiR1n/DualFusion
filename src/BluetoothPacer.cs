@@ -84,6 +84,10 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool cfgHidHideActive;
     volatile bool audioStreaming;
     volatile bool micStreaming;
+    volatile int hostSpeakerPct = 85;
+    volatile bool hostSpeakerMuted;
+    volatile int hostMicPct = 80;
+    volatile bool hostMicMuted;
 
     // Built-in test generators (runs inside pacer thread so tests bypass game audio & verify BT wire directly)
     volatile int testHapticsTicksLeft;
@@ -245,9 +249,39 @@ internal sealed class BluetoothPacer : IDisposable
         }
     }
 
+    public static int MapHostSpeakerDbToPct(double volumeDb)
+    {
+        if (double.IsNaN(volumeDb) || volumeDb <= -96.0) return 0;
+        if (volumeDb >= 0.0) return 100;
+        // Perceptual curve across Sony UAC speaker range (-100..0 dB): 0dB=100%, -12dB=50%, -24dB=25%, -40dB=10%
+        return Math.Clamp((int)Math.Round(Math.Pow(10.0, volumeDb / 40.0) * 100.0), 1, 100);
+    }
+
+    public static int MapHostMicDbToPct(double volumeDb)
+    {
+        if (double.IsNaN(volumeDb) || volumeDb <= 0.0) return 0;
+        // Sony UAC microphone Feature Unit range is 0..+48 dB (0..12288 raw)
+        return Math.Clamp((int)Math.Round(volumeDb / 48.0 * 100.0), 0, 100);
+    }
+
     void OnAudioControlChanged(object? sender, HMAudioControlChangedEventArgs e)
     {
-        needVoiceCoilInit = true;
+        if (string.Equals(e.Function, "microphone", StringComparison.OrdinalIgnoreCase))
+        {
+            if (e.IsMute) hostMicMuted = e.MuteValue;
+            else hostMicPct = MapHostMicDbToPct(e.VolumeDb);
+            needVoiceCoilInit = true;
+        }
+        else if (string.Equals(e.Function, "speaker", StringComparison.OrdinalIgnoreCase))
+        {
+            if (e.IsMute) hostSpeakerMuted = e.MuteValue;
+            else hostSpeakerPct = MapHostSpeakerDbToPct(e.VolumeDb);
+            needVoiceCoilInit = true;
+        }
+        else
+        {
+            needVoiceCoilInit = true;
+        }
     }
 
     // Receives 4-channel 16-bit LE 48 kHz PCM from HIDMaestro's virtual DualSense USB Audio endpoint:
@@ -397,12 +431,15 @@ internal sealed class BluetoothPacer : IDisposable
                 DownsampleHaptics512To32(hap512, hap64, rumbleScale * 0.01, ref lpfL, ref lpfR);
             if (!hapNonSilent) Array.Clear(hap64);
 
-            // Implicit bandwidth switch: Speaker == 0% => Haptics-only (0x32), Speaker != 0 => Audio+Haptics (0x36)
-            bool wantAudio = (testingSpeaker || cfgSpeakerVol != 0) && encoder.IsAvailable && (gotAud || audioStreaming);
+            // Implicit bandwidth switch: Effective Speaker == 0% => Haptics-only (0x32), > 0% => Audio+Haptics (0x36).
+            // When DualFusion slider is "Auto" (-1), follow Windows UAC speaker volume/mute seamlessly!
+            int effSpeakerVol = cfgSpeakerVol >= 0 ? Math.Clamp(cfgSpeakerVol, 0, 100) : (hostSpeakerMuted ? 0 : hostSpeakerPct);
+            bool effMicMuted = cfgMicMuted || hostMicMuted;
+            bool wantAudio = (testingSpeaker || effSpeakerVol > 0) && encoder.IsAvailable && (gotAud || audioStreaming);
             bool audNonSilent = false;
             if (wantAudio && gotAud)
             {
-                double volGain = (cfgSpeakerVol <= 0 ? 85 : Math.Clamp(cfgSpeakerVol, 0, 100)) * 0.01;
+                double volGain = (testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol) * 0.01;
                 audNonSilent = Resample512To480(aud512, aud480, volGain);
             }
             else
@@ -419,8 +456,9 @@ internal sealed class BluetoothPacer : IDisposable
                 var initPkt = Reports.MakeBtVoiceCoilInit(
                     Interlocked.Increment(ref seq31) & 0x0F,
                     (BtAudioRoute)cfgAudioRoute,
-                    testingSpeaker && cfgSpeakerVol == 0 ? 85 : cfgSpeakerVol,
-                    cfgMicMuted);
+                    testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol,
+                    effMicMuted,
+                    hostMicPct);
                 SafeWrite(initPkt, initPkt.Length, ref packets31);
             }
 
@@ -652,6 +690,9 @@ internal sealed class BluetoothPacer : IDisposable
                 return;
             }
             Interlocked.Increment(ref micDecoded);
+            bool effMuted = cfgMicMuted || hostMicMuted;
+            int micPct = hostMicPct;
+            double micGain = effMuted ? 0.0 : (micPct * 0.02); // 50% = 1.0x, 100% = 2.0x headroom
             int peak = 0;
             int outCh = Math.Clamp(usbAudio.Microphone.Channels, 1, 2);
             int byteCount = decoded * outCh * 2;
@@ -660,7 +701,7 @@ internal sealed class BluetoothPacer : IDisposable
             {
                 for (int i = 0; i < decoded; i++)
                 {
-                    short s = cfgMicMuted ? (short)0 : micMono480[i];
+                    short s = effMuted ? (short)0 : (short)Math.Clamp((int)Math.Round(micMono480[i] * micGain), -32768, 32767);
                     int a = Math.Abs((int)s);
                     if (a > peak) peak = a;
                     int off = i * 4;
@@ -672,14 +713,14 @@ internal sealed class BluetoothPacer : IDisposable
             {
                 for (int i = 0; i < decoded; i++)
                 {
-                    short s = cfgMicMuted ? (short)0 : micMono480[i];
+                    short s = effMuted ? (short)0 : (short)Math.Clamp((int)Math.Round(micMono480[i] * micGain), -32768, 32767);
                     int a = Math.Abs((int)s);
                     if (a > peak) peak = a;
                     BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), s);
                 }
             }
             micPeakPct = Math.Clamp(peak * 100 / 32767, 0, 100);
-            micInfo = $"{outCh}ch {usbAudio.Microphone.SampleRateHz}Hz · {decoded}f";
+            micInfo = $"{outCh}ch {usbAudio.Microphone.SampleRateHz}Hz · gain={(effMuted ? 0 : micPct)}%";
             usbAudio.Microphone.Submit(dst);
         }
         catch (Exception ex)
