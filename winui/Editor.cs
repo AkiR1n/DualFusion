@@ -1046,6 +1046,16 @@ public sealed partial class Dashboard
             return;
         }
 
+        if (Route == CompanionRoute.Telemetry)
+        {
+            Telemetry ??= new TelemetryView(app, this);
+            Telemetry.Build(telemetryTabIndex, Page, TelemetryFooterText, TelemetryFooterActions);
+            Telemetry.Render(app.CurrentStatusSnapshot, TelemetryFooterText);
+            Scroll.ChangeView(null, 0, null, true);
+            Rise(Page);
+            return;
+        }
+
         if (Route == CompanionRoute.SettingsGeneral)
         {
             GeneralPage();

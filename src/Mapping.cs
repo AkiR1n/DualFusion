@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 
 namespace DualFusion;
 
-readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int Bits,short Pitch,short Yaw,int Battery,bool Charging,bool Full,bool BT,int TouchX=-1,int TouchY=-1,int Finger=-1,int TouchX2=-1,int TouchY2=-1,int Finger2=-1)
+readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int Bits,short Pitch,short Yaw,int Battery,bool Charging,bool Full,bool BT,int TouchX=-1,int TouchY=-1,int Finger=-1,int TouchX2=-1,int TouchY2=-1,int Finger2=-1,uint SensorTimestamp=0,short Roll=0,short AccelX=0,short AccelY=0,short AccelZ=0)
 {
     public int Contacts=>(Finger>=0?1:0)+(Finger2>=0?1:0);
     static (int id,int x,int y) Contact(ReadOnlySpan<byte> data){
@@ -38,7 +38,12 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         frame=new(b[0],b[1],b[2],b[3],l,r,bits,
             full?BinaryPrimitives.ReadInt16LittleEndian(b[15..]):(short)0,
             full?BinaryPrimitives.ReadInt16LittleEndian(b[17..]):(short)0,
-            (power>>4) switch {0 or 1=>Math.Min(100,(power&15)*10+5),2=>100,_=>-1},(power>>4)==1,full,bt,x,y,id,x2,y2,id2);
+            (power>>4) switch {0 or 1=>Math.Min(100,(power&15)*10+5),2=>100,_=>-1},(power>>4)==1,full,bt,x,y,id,x2,y2,id2,
+            full?BinaryPrimitives.ReadUInt32LittleEndian(b[27..]):0u,
+            full?BinaryPrimitives.ReadInt16LittleEndian(b[19..]):(short)0,
+            full?BinaryPrimitives.ReadInt16LittleEndian(b[21..]):(short)0,
+            full?BinaryPrimitives.ReadInt16LittleEndian(b[23..]):(short)0,
+            full?BinaryPrimitives.ReadInt16LittleEndian(b[25..]):(short)0);
         return true;
     }
 }

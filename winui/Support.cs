@@ -146,13 +146,25 @@ public sealed partial class Dashboard
             Process.Start(new ProcessStartInfo(Settings.Folder){UseShellExecute=true});
         };
 
+        var telemetryBtn=new Button{
+            Height=28,
+            Padding=new(9,0,9,0),
+            CornerRadius=new(4),
+            FontSize=12,
+            Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
+                new FontIcon{Glyph="\uE9D9",FontSize=12,VerticalAlignment=VerticalAlignment.Center},
+                new TextBlock{Text=L.T("测控","Telemetry"),VerticalAlignment=VerticalAlignment.Center}}}
+        };
+        ToolTipService.SetToolTip(telemetryBtn,L.T("打开硬件精度测控面板","Open hardware precision telemetry"));
+        telemetryBtn.Click+=(_,_)=>app.OpenCompanion(CompanionRoute.Telemetry,toggleIfSame:false);
+
         var barGrid=new Grid{ColumnSpacing=6};
         barGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         barGrid.ColumnDefinitions.Add(new());
         barGrid.Children.Add(new StackPanel{
             Orientation=Orientation.Horizontal,
             Spacing=6,
-            Children={copyBtn,exportBtn,folderBtn}
+            Children={copyBtn,exportBtn,folderBtn,telemetryBtn}
         });
         Grid.SetColumn(statusText,1);
         barGrid.Children.Add(statusText);

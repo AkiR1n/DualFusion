@@ -846,6 +846,63 @@ static class Tests
                 {
                     L.Set(prevLang);
                 }
+
+                // Phase 1: Hardware Precision Telemetry (3MHz SensorTimestamp, Roll/Accel, Circularity, 256-step triggers, Packet loss, Button chatter)
+                {
+                    var rawTel = new byte[64];
+                    rawTel[0] = 1; rawTel[1] = 128; rawTel[2] = 128; rawTel[3] = 128; rawTel[4] = 128; rawTel[8] = 8; rawTel[33] = rawTel[37] = 128;
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(rawTel.AsSpan(20), -321); // Roll
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(rawTel.AsSpan(22), 1100); // AccelX
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(rawTel.AsSpan(24), -2200); // AccelY
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(rawTel.AsSpan(26), 8192); // AccelZ
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(rawTel.AsSpan(28), 3_000_000u); // 1.0s @ 3MHz
+                    Check(Frame.Parse(rawTel, out var tf) && tf.SensorTimestamp == 3_000_000u && tf.Roll == -321 &&
+                          tf.AccelX == 1100 && tf.AccelY == -2200 && tf.AccelZ == 8192,
+                          "Frame.Parse extracts 3MHz SensorTimestamp, Roll, and AccelX/Y/Z");
+
+                    var col = new TelemetryCollector();
+                    var snap = new TelemetrySnapshot();
+                    const double fakeFreq = 1_000_000.0; // 1 tick = 1 us
+                    long qpc = 10_000;
+                    uint ts = 30_000;
+                    // Simulate 64-sector unit circle + 1 dropped frame every 20 frames (nominal 1000us = 3000 ticks @ 3MHz)
+                    for (int k = 0; k < 80; k++)
+                    {
+                        double ang = k * (Math.PI * 2.0 / 64.0);
+                        byte lx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(ang) * 127.5), 0, 255);
+                        byte ly = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(ang) * 127.5), 0, 255);
+                        int step = (k == 40 || k == 60) ? 2 : 1; // 2 dropped frames
+                        qpc += 1000 * step;
+                        ts += (uint)(3000 * step);
+                        var rf = new Frame(lx, ly, 128, 128, (byte)(k * 3 % 256), (byte)(k * 2 % 256), 0,
+                            (short)(k % 5), (short)(-(k % 5)), 80, false, true, false,
+                            SensorTimestamp: ts, Roll: (short)(k % 3), AccelX: 100, AccelY: -100, AccelZ: 8192);
+                        col.Record(rf, qpc, pipelineUs: 42.0, tickFrequency: fakeFreq);
+                    }
+                    // Simulate stick recenter with ~6% drift and a 9ms button chatter pulse on Cross (bit 1)
+                    qpc += 1000; ts += 3000;
+                    col.Record(new Frame(136, 128, 128, 128, 0, 0, 1 << 1, 0, 0, 80, false, true, false, SensorTimestamp: ts), qpc, 38.0, fakeFreq);
+                    qpc += 9000; ts += 27000; // 9 ms pulse -> chatter (<15 ms)
+                    col.Record(new Frame(136, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false, SensorTimestamp: ts), qpc, 38.0, fakeFreq);
+
+                    col.CopyTo(snap);
+                    Check(snap.HasFrame && snap.LeftCoverageSectors >= 60 && snap.LeftCircularityErrorPct < 3.5,
+                          $"Telemetry circularity envelope covered={snap.LeftCoverageSectors} err={snap.LeftCircularityErrorPct:F2}%");
+                    Check(snap.LeftScatterCount == 1 && snap.RecLeftDeadzone >= 8 && snap.RecLeftDeadzone <= 12,
+                          $"Telemetry recenter drift recommends deadzone={snap.RecLeftDeadzone}%");
+                    Check(snap.LtUniqueSteps >= 70 && snap.MeasuredHz is >= 850 and <= 1050,
+                          $"Telemetry trigger steps={snap.LtUniqueSteps} measuredHz={snap.MeasuredHz}");
+                    Check(snap.HasSensorClock && snap.DroppedFrames >= 2 && snap.PacketLossPct > 0.5,
+                          $"Telemetry 3MHz packet loss dropped={snap.DroppedFrames} pct={snap.PacketLossPct:F2}%");
+                    Check(snap.ChatterCount == 1 && (snap.ChatterMask & (1 << 1)) != 0 && snap.ShortestPulseMs is >= 8.5 and <= 9.5,
+                          $"Telemetry button chatter detected minPulse={snap.ShortestPulseMs:F1}ms");
+                    Check(snap.HasPipelineTiming && snap.PipelineAvgUs is >= 35.0 and <= 45.0,
+                          $"Telemetry pipeline timing avg={snap.PipelineAvgUs:F1}us");
+                    col.Reset();
+                    col.CopyTo(snap);
+                    Check(!snap.HasFrame && snap.TotalSamples == 0 && snap.ChatterCount == 0 && snap.LeftCoverageSectors == 0,
+                          "Telemetry reset clears all buffers cleanly");
+                }
             }
             if(mode=="--overclock-test"){
                 int MeasureUsbHz(){

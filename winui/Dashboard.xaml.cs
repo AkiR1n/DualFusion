@@ -31,6 +31,20 @@ public sealed partial class Dashboard : UserControl
     bool? edgeKeysExpanded;
     string lastModel = "";
     InputPreview? embeddedLog;
+    internal TelemetryView? Telemetry;
+    int telemetryTabIndex;
+
+    internal void SelectTelemetryTab(int idx)
+    {
+        telemetryTabIndex = Math.Clamp(idx, 0, 2);
+        if (Route == CompanionRoute.Telemetry)
+        {
+            navigating = true;
+            TelemetryTabs.SelectedItem = TelemetryTabs.Items[telemetryTabIndex];
+            navigating = false;
+            BuildEditor(force: true);
+        }
+    }
 
     internal CompanionRoute Route { get; private set; } = CompanionRoute.None;
     internal bool EditorPending { get; private set; }
@@ -52,6 +66,7 @@ public sealed partial class Dashboard : UserControl
         CompanionRoute.SettingsAbout => 6,
         CompanionRoute.SettingsGeneral => 7,
         CompanionRoute.SettingsDebug or CompanionRoute.Log => 8,
+        CompanionRoute.Telemetry => 9,
         _ => 0
     };
 
@@ -82,6 +97,16 @@ public sealed partial class Dashboard : UserControl
             int idx = KeyboardTabs.Items.IndexOf(KeyboardTabs.SelectedItem);
             var next = idx == 1 ? CompanionRoute.Axes : CompanionRoute.KeyboardMapping;
             if (next != Route) ShowRoute(next);
+        };
+        TelemetryTabs.SelectionChanged += (_, _) =>
+        {
+            if (navigating) return;
+            int idx = TelemetryTabs.Items.IndexOf(TelemetryTabs.SelectedItem);
+            if (idx >= 0 && idx != telemetryTabIndex)
+            {
+                telemetryTabIndex = idx;
+                if (Route == CompanionRoute.Telemetry) BuildEditor(force: true);
+            }
         };
         SettingsTabs.SelectionChanged += (_, _) =>
         {
@@ -136,12 +161,16 @@ public sealed partial class Dashboard : UserControl
         ToolTipService.SetToolTip(CloseBtn, L.T("收起弹出面板", "Close panel"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(MappingTabs, L.T("配置分类", "Mapping categories"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(KeyboardTabs, L.T("键盘配置分类", "Keyboard categories"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(TelemetryTabs, L.T("硬件测控", "Hardware Telemetry"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SettingsTabs, L.T("软件设置", "Settings"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Scroll, L.T("弹出配置内容", "Configuration content"));
         TabMapButtons.Text = L.T("按键映射", "Buttons");
         TabMapAxes.Text = L.T("摇杆与曲线", "Sticks & Curves");
         TabKbdMap.Text = L.T("键鼠映射", "Key & Mouse");
         TabKbdTrig.Text = L.T("扳机预览", "Triggers");
+        TabTelSticks.Text = L.T("摇杆与扳机", "Sticks & Triggers");
+        TabTelLink.Text = L.T("回报率与链路", "Polling & Link");
+        TabTelInputs.Text = L.T("按键与触控", "Buttons & Touch");
         TabSetGeneral.Text = L.T("通用", "General");
         TabSetAppearance.Text = L.T("外观", "Appearance");
         TabSetDrivers.Text = L.T("驱动", "Drivers");
@@ -270,20 +299,24 @@ public sealed partial class Dashboard : UserControl
 
         bool isMappingPair = (route is CompanionRoute.Mapping or CompanionRoute.Axes) && Edited.Mode != OutputMode.Keyboard;
         bool isKbdPair = route == CompanionRoute.KeyboardMapping || (route == CompanionRoute.Axes && Edited.Mode == OutputMode.Keyboard);
+        bool isTelemetry = route == CompanionRoute.Telemetry;
         bool isSettings = route is CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
             or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug or CompanionRoute.SettingsAbout;
         bool isProfiles = route == CompanionRoute.Profiles;
         bool isDebug = route == CompanionRoute.SettingsDebug;
 
-        SelectorRow.Visibility = isMappingPair || isKbdPair || isSettings ? Visibility.Visible : Visibility.Collapsed;
+        SelectorRow.Visibility = isMappingPair || isKbdPair || isTelemetry || isSettings ? Visibility.Visible : Visibility.Collapsed;
         MappingTabs.Visibility = isMappingPair ? Visibility.Visible : Visibility.Collapsed;
         KeyboardTabs.Visibility = isKbdPair ? Visibility.Visible : Visibility.Collapsed;
+        TelemetryTabs.Visibility = isTelemetry ? Visibility.Visible : Visibility.Collapsed;
         SettingsTabs.Visibility = isSettings ? Visibility.Visible : Visibility.Collapsed;
 
         if (isMappingPair)
             MappingTabs.SelectedItem = MappingTabs.Items[route == CompanionRoute.Axes ? 1 : 0];
         else if (isKbdPair)
             KeyboardTabs.SelectedItem = KeyboardTabs.Items[route == CompanionRoute.Axes ? 1 : 0];
+        else if (isTelemetry)
+            TelemetryTabs.SelectedItem = TelemetryTabs.Items[Math.Clamp(telemetryTabIndex, 0, 2)];
         else if (isSettings)
             SettingsTabs.SelectedItem = SettingsTabs.Items[route switch
             {
@@ -296,14 +329,15 @@ public sealed partial class Dashboard : UserControl
 
         Scroll.Visibility = isDebug ? Visibility.Collapsed : Visibility.Visible;
         LogHost.Visibility = isDebug ? Visibility.Visible : Visibility.Collapsed;
-        Page.Margin = isSettings ? new Thickness(0) : new Thickness(0, 0, 8, 0);
-        Page.Spacing = isSettings ? 5 : 10;
+        Page.Margin = isSettings || isTelemetry ? new Thickness(0) : new Thickness(0, 0, 8, 0);
+        Page.Spacing = isSettings ? 5 : isTelemetry ? 7 : 10;
         if (!isDebug) TearDownEmbeddedLog();
 
         bool showEditorFooter = route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping;
-        CompanionActions.Visibility = isProfiles || showEditorFooter ? Visibility.Visible : Visibility.Collapsed;
+        CompanionActions.Visibility = isProfiles || showEditorFooter || isTelemetry ? Visibility.Visible : Visibility.Collapsed;
         ProfileFooterLeft.Visibility = Bind.Visibility = isProfiles ? Visibility.Visible : Visibility.Collapsed;
         Saved.Visibility = showEditorFooter ? Visibility.Visible : Visibility.Collapsed;
+        TelemetryFooterText.Visibility = TelemetryFooterActions.Visibility = isTelemetry ? Visibility.Visible : Visibility.Collapsed;
         if (!showEditorFooter)
         {
             Reset.Visibility = Visibility.Collapsed;
@@ -342,6 +376,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Mapping or CompanionRoute.Axes => Edited.Mode == OutputMode.Keyboard ? L.T("键鼠映射与扳机", "Keyboard & Mouse") : L.T("按键与摇杆配置", "Buttons & Sticks"),
             CompanionRoute.Feel => L.T("高级手感与反馈", "Feel, Touchpad & Gyro"),
             CompanionRoute.KeyboardMapping => L.T("键鼠映射配置", "Keyboard & Mouse"),
+            CompanionRoute.Telemetry => L.T("硬件精度测控", "Hardware Telemetry"),
             CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
                 or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug
                 or CompanionRoute.SettingsAbout or CompanionRoute.Log => L.T("软件设置", "Settings"),
@@ -353,6 +388,9 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Profiles => L.F("{0} 个方案 · {1}", "{0} profile(s) · {1}", app.Config.Profiles.Count, app.Config.Auto ? L.T("自动切换已开", "Auto-switch on") : L.T("自动切换已关", "Auto-switch off")),
             CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping
                 => $"{Edited.Title} · {ProtocolTheme.OutputFullName(Edited.Mode)}",
+            CompanionRoute.Telemetry => string.IsNullOrEmpty(CurrentModelName)
+                ? L.T("摇杆圆度、3MHz 链路与微动防抖体检", "Circularity, 3MHz link & chatter diagnostics")
+                : L.F("{0} · 原始传感器零转换测控", "{0} · Raw sensor precision diagnostics", CurrentModelName),
             CompanionRoute.SettingsGeneral => L.T("启动、语言、轮盘、权限与快捷键", "Startup, language, radial, admin & hotkeys"),
             CompanionRoute.SettingsAppearance => L.T("主题、玻璃透度与浮窗位置", "Theme, glass translucency & overlays"),
             CompanionRoute.SettingsDrivers => L.T("驱动状态、1000Hz 与隐藏手柄", "Drivers, 1000Hz overclock & HidHide"),
@@ -784,6 +822,7 @@ public sealed partial class Dashboard : UserControl
     {
         bool isDark = ActualTheme == ElementTheme.Dark;
         if (Route is CompanionRoute.Log or CompanionRoute.SettingsDebug) embeddedLog?.Drain();
+        if (Route == CompanionRoute.Telemetry) Telemetry?.Render(s, TelemetryFooterText);
         AxisView?.Render(s.Released || app.Paused ? null : s.Raw);
 
         int bits = !app.Paused && !s.Released && s.Raw is Frame rf ? rf.Bits : 0;

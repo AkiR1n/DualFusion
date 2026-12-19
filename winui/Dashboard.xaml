@@ -82,6 +82,11 @@
        <SelectorBarItem x:Name="TabKbdMap" Text="键盘映射"/>
        <SelectorBarItem x:Name="TabKbdTrig" Text="扳机预览"/>
       </SelectorBar>
+      <SelectorBar x:Name="TelemetryTabs" x:FieldModifier="internal" AutomationProperties.Name="硬件测控" Visibility="Collapsed">
+       <SelectorBarItem x:Name="TabTelSticks" Text="摇杆与扳机"/>
+       <SelectorBarItem x:Name="TabTelLink" Text="回报率与链路"/>
+       <SelectorBarItem x:Name="TabTelInputs" Text="按键与触控"/>
+      </SelectorBar>
       <SelectorBar x:Name="SettingsTabs" x:FieldModifier="internal" AutomationProperties.Name="软件设置" Visibility="Collapsed">
        <SelectorBarItem x:Name="TabSetGeneral" Text="通用"/>
        <SelectorBarItem x:Name="TabSetAppearance" Text="外观"/>
@@ -109,8 +114,10 @@
         <Button x:Name="Export" Content="导出全部" Height="30" Padding="10,0" CornerRadius="4" FontSize="12"/>
        </StackPanel>
        <TextBlock x:Name="Saved" x:FieldModifier="public" Style="{StaticResource Minor}" Text="已保存" Visibility="Collapsed"/>
+       <TextBlock x:Name="TelemetryFooterText" x:FieldModifier="internal" Style="{StaticResource Minor}" FontSize="11.5" Visibility="Collapsed"/>
       </StackPanel>
       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right" VerticalAlignment="Center">
+       <StackPanel x:Name="TelemetryFooterActions" x:FieldModifier="internal" Orientation="Horizontal" Spacing="6" Visibility="Collapsed"/>
        <Button x:Name="Reset" Content="恢复默认" Height="30" Padding="10,0" CornerRadius="4" FontSize="12" Visibility="Collapsed"/>
        <Button x:Name="DiscardDraftBtn" x:FieldModifier="internal" Content="取消" Height="30" Padding="10,0" CornerRadius="4" FontSize="12" Visibility="Collapsed"/>
        <Button x:Name="SaveDraftBtn" x:FieldModifier="internal" Content="保存" Height="30" Padding="12,0" CornerRadius="4" FontSize="12"

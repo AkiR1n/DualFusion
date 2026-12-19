@@ -313,11 +313,22 @@ public partial class App : Application
                 {
                     companion.ShowRoute(route);
                     quickView.HighlightActiveRoute(route);
-                    if (route is CompanionRoute.Log or CompanionRoute.SettingsDebug) Tick();
+                    if (engine != null)
+                    {
+                        bool diag = !Paused && Coordinator.IsCompanionVisible && route == CompanionRoute.Telemetry;
+                        engine.DiagnosticsRequested = diag;
+                        engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
+                    }
+                    if (route is CompanionRoute.Log or CompanionRoute.SettingsDebug or CompanionRoute.Telemetry) Tick();
                 },
                 VisibilityChanged = visible =>
                 {
-                    if (engine != null) engine.TelemetryRequested = visible && !Paused;
+                    if (engine != null)
+                    {
+                        bool diag = visible && !Paused && Coordinator.IsCompanionVisible && companion.Route == CompanionRoute.Telemetry;
+                        engine.DiagnosticsRequested = diag;
+                        engine.TelemetryRequested = visible && !Paused;
+                    }
                     if (visible)
                     {
                         quickView.OnPrimaryOpened();
@@ -1019,6 +1030,24 @@ public partial class App : Application
         QueueSave(); Apply(true); RefreshViews();
     }
 
+    internal void ApplyRecommendedDeadzones(int left, int right)
+    {
+        int l = Math.Clamp(left, 0, 50);
+        int r = Math.Clamp(right, 0, 50);
+        Edited.Left = l;
+        Edited.Right = r;
+        if (Draft.Matches(Edited))
+        {
+            Draft.Working.Left = l;
+            Draft.Working.Right = r;
+            Draft.SyncLiveFieldsFrom(Edited);
+        }
+        QueueSave();
+        Apply(true);
+        RefreshViews();
+        quickView.ShowSaveFeedback(saving: false, error: false, customText: L.F("已应用死区 {0}%/{1}%", "Applied DZ {0}%/{1}%", l, r));
+    }
+
     void Save()
     {
         try
@@ -1206,7 +1235,9 @@ public partial class App : Application
         if (engine != null)
         {
             engine.IsPaused = Paused;
-            engine.TelemetryRequested = !Paused && Coordinator.IsPrimaryVisible;
+            bool diag = !Paused && Coordinator.IsCompanionVisible && companion.Route == CompanionRoute.Telemetry;
+            engine.DiagnosticsRequested = diag;
+            engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
         }
         if (ModeCandidate.Active)
         {

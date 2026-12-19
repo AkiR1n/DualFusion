@@ -66,6 +66,29 @@ static class Reports
     public static byte[] MakeMicLed(bool bt,int seq,bool muted) =>
         Make(bt,seq,new Profile(),0,light:false,triggers:false,vibration:false,micLed:true,micMuted:muted);
 
+    public static readonly TriggerPair LoadTestTriggers = new(true,
+        new TriggerSetting(TriggerStyle.Constant, 10, 50),
+        new TriggerSetting(TriggerStyle.Constant, 10, 50));
+
+    public static bool TryWriteTriggerLoad(string? devicePath, bool active, bool isBluetooth = false)
+    {
+        if (isBluetooth) return false;
+        try
+        {
+            string norm = NormalizeDevicePath(devicePath);
+            if (norm.Length == 0) return false;
+            using var handle = CreateFileW(norm, 0x40000000u, 3u, 0, 3u, 0u, 0);
+            if (handle.IsInvalid) return false;
+            using var fs = new FileStream(handle, FileAccess.Write, 48, isAsync: false);
+            var prof = new Profile { Mode = OutputMode.XInput, Adaptive = active ? LoadTestTriggers : null, Resistance = 0 };
+            var pkt = Make(false, 0, prof, 0, light: false, triggers: true, vibration: false);
+            fs.Write(pkt, 0, pkt.Length);
+            fs.Flush();
+            return true;
+        }
+        catch { return false; }
+    }
+
     // Direct zero-enumeration USB mic LED write (<1 ms) when the physical HID path is already known.
     // Bluetooth DualSense has no USB microphone endpoint, so BT is skipped intentionally.
     public static bool TryWriteMicLed(string? devicePath,bool muted,bool isBluetooth=false)

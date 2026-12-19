@@ -195,6 +195,7 @@ sealed class Engine : IDisposable
     readonly MuteTapDetector muteTap=new();
     readonly PsChordGuard chordGuard=new();
     public readonly RadialReducer Radial=new();
+    public readonly TelemetryCollector Telemetry=new();
 
     public volatile Profile Desired=new();
     public volatile Status Current=new();
@@ -204,7 +205,13 @@ sealed class Engine : IDisposable
     public volatile Action<long>? RadialCloseRequested;
     public volatile Action? RadialWakeUi;
     public volatile Action? PhysicalMicTapRequested;
-    public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,IsPaused;
+    public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,DiagnosticsRequested,IsPaused;
+    public volatile bool GyroCalibrating,GyroCalibrated;
+    public long TriggerLoadTestUntil;
+    public void TestTriggerLoad(int durationMs = 2000)
+    {
+        Interlocked.Exchange(ref TriggerLoadTestUntil, Environment.TickCount64 + Math.Clamp(durationMs, 400, 5000));
+    }
 
     long radialEpochCounter;
     long activeRadialEpoch;
@@ -472,8 +479,9 @@ sealed class Engine : IDisposable
                     long lastRawFrameTick = Environment.TickCount64;
 
                     bool WantRadial() => RadialMode != RadialTrigger.Disabled || radialOpen || radialOpening;
-                    bool WantTelemetry() => !IsPaused && TelemetryRequested && probe.Connected;
+                    bool WantTelemetry() => !IsPaused && (TelemetryRequested || DiagnosticsRequested) && probe.Connected;
                     bool WantMuteButton() => !IsPaused && probe.Connected && !probe.Bluetooth;
+                    bool directLoadActive = false;
 
                     void SyncReceiver(long nowTick)
                     {
@@ -534,6 +542,8 @@ sealed class Engine : IDisposable
                                 item.DevicePath.Equals(probe.Path, StringComparison.OrdinalIgnoreCase))
                             {
                                 matchedCount++;
+                                if (DiagnosticsRequested)
+                                    Telemetry.Record(item.Frame, Stopwatch.GetTimestamp(), 0);
                                 if (item.Frame.Full)
                                 {
                                     passiveBat = item.Frame.Battery;
@@ -603,6 +613,12 @@ sealed class Engine : IDisposable
                             seenLedGen = curLedGen;
                             if (probe.Connected && !probe.Bluetooth && Volatile.Read(ref desiredMicLed) is int ledVal and >= 0)
                                 Reports.TryWriteMicLed(probe.Path, ledVal == 1, probe.Bluetooth);
+                        }
+                        bool wantDirectLoad = probe.Connected && !probe.Bluetooth && Environment.TickCount64 < Interlocked.Read(ref TriggerLoadTestUntil);
+                        if (wantDirectLoad != directLoadActive)
+                        {
+                            directLoadActive = wantDirectLoad;
+                            Reports.TryWriteTriggerLoad(probe.Path, directLoadActive, probe.Bluetooth);
                         }
                         if (!ReferenceEquals(desired, currentProfile))
                         {
@@ -821,6 +837,7 @@ sealed class Engine : IDisposable
         bool matched=false;
         bool wasRadialSuppressed=false;
         void ProcessFrame(Frame frame,double kbElapsed,DateTimeOffset received){
+            long rxQpc=DiagnosticsRequested?Stopwatch.GetTimestamp():0;
             long now=Environment.TickCount64;
             HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
             if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
@@ -866,6 +883,10 @@ sealed class Engine : IDisposable
             }else{
                 mouse.Reset();
                 stickMouse.Reset();
+            }
+            if(rxQpc!=0){
+                double us=(Stopwatch.GetTimestamp()-rxQpc)*1_000_000.0/Stopwatch.Frequency;
+                Telemetry.Record(frame,rxQpc,us);
             }
             Report(guarded,!allowed,received);
             if(!ok)throw new IOException(L.T("Windows 未接受键盘输入，请检查目标程序","Windows rejected keyboard input; check the target window"));
@@ -1021,7 +1042,7 @@ sealed class Engine : IDisposable
         var clock=Stopwatch.StartNew();
         long start=0,ui=-100,feedback=-100,calEnd=0,prev=0;
         string warning="";
-        bool lit=false,resist=false,feedbackError=false;
+        bool lit=false,resist=false,feedbackError=false,loadTestActive=false;
         void Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false)
         {
             try{
@@ -1150,6 +1171,7 @@ sealed class Engine : IDisposable
                     if(invalid>45)throw new IOException(L.T("无法解析手柄报告","Unable to parse controller report"));
                     continue;
                 }
+                long rxQpc=DiagnosticsRequested?Stopwatch.GetTimestamp():0;
                 lastFrame=f;
                 invalid=0;error="";
                 var now=clock.ElapsedMilliseconds;
@@ -1245,11 +1267,14 @@ sealed class Engine : IDisposable
                 var p=effective;
                 if(Calibrate){
                     Calibrate=false;calEnd=now+1500;calN=0;pitch=yaw=0;
+                    GyroCalibrating=true;
                 }
                 if(calEnd>0 && f.Full){
                     pitch+=f.Pitch;yaw+=f.Yaw;calN++;
                     if(now>=calEnd){
                         mapper.PitchBias=pitch/calN;mapper.YawBias=yaw/calN;calEnd=0;
+                        GyroCalibrating=false;
+                        GyroCalibrated=true;
                     }
                 }
                 HandleRadialFrame(f,wallNow,out bool radialSuppressed,out var guarded,out bool psSuppressed,out bool touchSuppressed);
@@ -1327,6 +1352,10 @@ sealed class Engine : IDisposable
                         submitRaw = sanitizedRaw.AsSpan(0, len);
                     }
                     target.Submit(sent,submitRaw,touch);
+                    if(rxQpc!=0){
+                        double us=(Stopwatch.GetTimestamp()-rxQpc)*1_000_000.0/Stopwatch.Frequency;
+                        Telemetry.Record(f,rxQpc,us);
+                    }
                     var submitted=ObserveInput==null?default:DateTimeOffset.UtcNow;
                     mapped=sent;
                     if(p.Managed && ((change && !liveOnlyDelta) || now>=checkFilter)){
@@ -1353,15 +1382,19 @@ sealed class Engine : IDisposable
                         HoldStarted:bar?0:mapper.HoldStarted));
                     int next=wallNow<Interlocked.Read(ref PulseUntil)?Volatile.Read(ref pulseMotors):target.Motors;
                     if(p.Rumble==0)next=0;
-                    bool fbChange=change || pendingFeedback;
+                    bool wantLoadTest=wallNow<Interlocked.Read(ref TriggerLoadTestUntil);
+                    bool loadChanged=wantLoadTest!=loadTestActive;
+                    if(loadChanged)loadTestActive=wantLoadTest;
+                    var fbProfile=wantLoadTest?p with{Adaptive=Reports.LoadTestTriggers}:p;
+                    bool fbChange=change || pendingFeedback || loadChanged;
                     int minFbGap=bt?16:6;
                     if(fbChange || now-feedback>=minFbGap){
-                        bool led=fbChange && (p.Light!=0 || lit),triggers=fbChange && (p.HasResistance || resist || p.Adaptive!=null);
+                        bool led=fbChange && (fbProfile.Light!=0 || lit),triggers=fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
                         bool vib=motors!=next || (next!=0 && (fbChange || now-feedback>200));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
                         bool sendMicLed = !bt && pendingMicLed && desiredLed >= 0;
                         if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
-                            Write(p,next,led,triggers,vib,sendMicLed,desiredLed==1);
+                            Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1);
                             feedback=now;
                             pendingFeedback=false;
                             pendingMicLed=false;
@@ -1369,7 +1402,10 @@ sealed class Engine : IDisposable
                             pendingFeedback=false;
                         }
                     }
-                }else ObserveInput?.Invoke(new(guarded,Received:received));
+                }else{
+                    if(rxQpc!=0)Telemetry.Record(f,rxQpc,0);
+                    ObserveInput?.Invoke(new(guarded,Received:received));
+                }
                 count++;
                 if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                 if(now-ui>=32){

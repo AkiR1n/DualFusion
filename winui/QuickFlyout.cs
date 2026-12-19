@@ -469,8 +469,9 @@ internal sealed class QuickFlyout : UserControl
                 Children = { hwDot, hwOcActiveIcon, hwText, hwOcHintIcon }
             }
         };
-        AutomationProperties.SetName(hwRateBtn, L.T("USB 回报率与 1000Hz 超频切换", "USB polling rate and 1000Hz overclock toggle"));
+        AutomationProperties.SetName(hwRateBtn, L.T("USB 回报率与 1000Hz 超频切换（右键测控）", "USB polling rate & 1000Hz toggle (right-click for telemetry)"));
         hwRateBtn.Click += async (_, _) => await OnInlineOverclockClickedAsync();
+        hwRateBtn.RightTapped += (_, e) => { e.Handled = true; app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
 
         hwContainer = new Grid
         {
@@ -479,6 +480,7 @@ internal sealed class QuickFlyout : UserControl
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             Children = { hwRateBtn }
         };
+        hwContainer.RightTapped += (_, e) => { e.Handled = true; app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
 
         shieldGlyph = new FontIcon { Glyph = "\uEA18", FontFamily = IconFont, FontSize = 11.5 };
         shieldText = new TextBlock { Text = L.T("未隐藏", "Visible"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
@@ -1489,7 +1491,7 @@ internal sealed class QuickFlyout : UserControl
     void OnInputOrbClicked()
     {
         app.CancelModeCandidate();
-        app.OpenCompanion(CompanionRoute.SettingsDrivers);
+        app.OpenCompanion(CompanionRoute.Telemetry);
     }
 
     internal void PreviewOrbTransition(OutputMode nextMode, int dir)

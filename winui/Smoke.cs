@@ -545,6 +545,54 @@ public partial class App
         Check(companion.SettingsScrollableHeight <= 1.0, $"English About settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
         await Capture(companion, "companion-settings-about-en-dark");
 
+        // ---- Phase 1: Hardware Precision Telemetry (Zero-Scroll in BOTH zh-CN & en-US + Apply Deadzone) ----
+        {
+            if (engine != null)
+            {
+                engine.Telemetry.Reset();
+                long q = System.Diagnostics.Stopwatch.GetTimestamp();
+                uint ts = 300_000;
+                for (int k = 0; k < 64; k++)
+                {
+                    double a = k * (Math.PI * 2.0 / 64.0);
+                    byte lx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 124), 0, 255);
+                    byte ly = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 124), 0, 255);
+                    byte rx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 127), 0, 255);
+                    byte ry = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 127), 0, 255);
+                    q += System.Diagnostics.Stopwatch.Frequency / 1000;
+                    ts += 3000;
+                    engine.Telemetry.Record(new Frame(lx, ly, rx, ry, (byte)(k * 4), (byte)(255 - k * 4),
+                        k == 63 ? (1 << 1) | (1 << 10) : 0, 12, -8, 85, false, true, false,
+                        TouchX: 400 + k * 14, TouchY: 320 + (k % 12) * 20, Finger: 1,
+                        SensorTimestamp: ts, Roll: 5, AccelX: 120, AccelY: -64, AccelZ: 8192), q, 36.0);
+                }
+            }
+
+            // English Telemetry 3-tab zero-scroll check
+            OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
+            for (int t = 0; t < 3; t++)
+            {
+                companion.SelectTelemetryTab(t);
+                await Task.Delay(90);
+                Check(companion.SettingsScrollableHeight <= 1.0, $"English Telemetry tab {t} zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+            }
+
+            // Chinese Telemetry 3-tab zero-scroll check + high-res visual captures
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            await Task.Delay(90);
+            string[] telNames = ["companion-telemetry-sticks-dark", "companion-telemetry-link-dark", "companion-telemetry-inputs-dark"];
+            for (int t = 0; t < 3; t++)
+            {
+                companion.SelectTelemetryTab(t);
+                await Task.Delay(90);
+                Check(companion.SettingsScrollableHeight <= 1.0, $"Chinese Telemetry tab {t} zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+                await Capture(companion, telNames[t]);
+            }
+
+            ApplyRecommendedDeadzones(6, 7);
+            Check(Edited.Left == 6 && Edited.Right == 7, "Telemetry ApplyRecommendedDeadzones updates active profile");
+        }
+
         Coordinator.CloseCompanion();
         SaveGeneral(General with { Language = AppLanguage.System });
 

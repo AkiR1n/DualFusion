@@ -19,6 +19,7 @@ internal enum CompanionRoute
     Axes,
     Feel,
     KeyboardMapping,
+    Telemetry,
     SettingsGeneral,
     SettingsAppearance,
     SettingsDrivers,

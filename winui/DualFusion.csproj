@@ -25,7 +25,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="HIDMaestro.Core" HintPath="../vendor/HIDMaestro/HIDMaestro.Core.dll" Private="true"/>
-    <Compile Include="../src/L10n.cs;../src/AudioGuard.cs;../src/Overclock.cs;../src/KeyboardOutput.cs;../src/VirtualOutputs.cs;../src/Devices.cs;../src/GameBarInput.cs;../src/RadialSession.cs;../src/CommitModel.cs;../src/Engine.cs;../src/HidHide.cs;../src/Profiles.cs;../src/Mapping.cs;../src/Tests.cs" LinkBase="Core" />
+    <Compile Include="../src/L10n.cs;../src/AudioGuard.cs;../src/Overclock.cs;../src/KeyboardOutput.cs;../src/VirtualOutputs.cs;../src/Devices.cs;../src/GameBarInput.cs;../src/RadialSession.cs;../src/CommitModel.cs;../src/Telemetry.cs;../src/Engine.cs;../src/HidHide.cs;../src/Profiles.cs;../src/Mapping.cs;../src/Tests.cs" LinkBase="Core" />
     <Content Include="../src/controller.png" Link="controller.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../src/controller.ico" Link="controller.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../vendor/hidusbf/hidusbf.sys" Link="drivers/hidusbf.sys" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
