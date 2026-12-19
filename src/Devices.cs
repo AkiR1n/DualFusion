@@ -88,8 +88,8 @@ static class Reports
     }
 
     // M3b/M3c: Bluetooth 0x31 DSP voice-coil & audio routing activation packet.
-    // Clears classic rumble bit (valid_flag0 = 0x00), sets motor_power_reduction = 0 (full 100% amplitude),
-    // and enables the internal haptics low-pass filter (valid_flag2 = 0x02).
+    // Keeps classic rumble OFF (valid_flag0 bits 0..1 = 0) while setting audio volume/routing flags in valid_flag0
+    // and power-save / motor-power-reduction / preamp flags in valid_flag1 so voice-coil haptics run at 100% power.
     public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted)
     {
         var data = new byte[78];
@@ -97,18 +97,22 @@ static class Reports
         data[1] = (byte)((seq & 0x0F) << 4);
         data[2] = 0x10;
         var b = data.AsSpan(3);
-        b[0] = 0x00; // valid_flag0: classic rumble OFF -> HD voice-coil haptics ON
-        b[1] = 0x01 | 0x02 | 0x20 | 0x40; // valid_flag1: mic_led | power_save_control | audio_control | motor_power_reduction
+        // valid_flag0: classic rumble bits 0..1 = 0 (HD voice-coil mode!), bits 4..7 = headphone/speaker/mic vol + audio_control
+        b[0] = 0x10 | 0x20 | 0x40 | 0x80;
+        // valid_flag1: mic_led (0x01) | power_save_control (0x02) | motor_power_reduction (0x40) | audio_control2 (0x80)
+        b[1] = 0x01 | 0x02 | 0x40 | 0x80;
         int vol = speakerVolPct < 0 ? 85 : Math.Clamp(speakerVolPct, 0, 100);
-        b[4] = route == BtAudioRoute.Headphone ? (byte)(vol * 0x7F / 100) : (byte)0; // headphone_volume (0..127)
-        b[5] = route == BtAudioRoute.Speaker ? (byte)(vol * 0x64 / 100) : (byte)0;   // speaker_volume (0..100)
-        b[6] = micMuted ? (byte)0 : (byte)0x40;                                      // mic_volume
-        // audio_control: bit5 (0x20) routes to internal speaker, bit4 (0x10) enables speaker preamp; 0x00 routes to 3.5mm jack
+        b[4] = route == BtAudioRoute.Headphone ? (byte)(vol * 0x7F / 100) : (byte)0;
+        // DualSense internal speaker responds cleanly in 0x3D..0x64
+        b[5] = route == BtAudioRoute.Speaker && vol > 0 ? (byte)(0x3D + (0x64 - 0x3D) * vol / 100) : (byte)0;
+        b[6] = micMuted ? (byte)0 : (byte)0x40;
+        // audio_control: bits 4..5 path = 0x30 (internal speaker) or 0x00 (3.5mm stereo headphones)
         b[7] = route == BtAudioRoute.Speaker ? (byte)0x30 : (byte)0x00;
         b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
-        b[9] = 0x00;                     // power_save_control: keep haptics + audio DSP powered ON
-        b[36] = 0x00;                    // motor_power_reduction: 0 = full voice-coil amplitude (no 12.5% attenuation)
-        b[38] = 0x02;                    // valid_flag2: enable haptics low-pass filter
+        b[9] = 0x00;                     // power_save_control: 0 = keep haptics & audio DSP powered ON
+        b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil amplitude
+        b[37] = 0x02;                    // audio_control2: speaker preamp +6 dB
+        b[38] = 0x02;                    // valid_flag2: enable internal haptics low-pass filter
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
         return data;
     }

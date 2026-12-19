@@ -32,6 +32,7 @@ public sealed partial class Dashboard : UserControl
     string lastModel = "";
     InputPreview? embeddedLog;
     internal TelemetryView? Telemetry;
+    internal BtDebugView? BtDebug;
     int telemetryTabIndex;
 
     internal void SelectTelemetryTab(int idx)
@@ -67,6 +68,7 @@ public sealed partial class Dashboard : UserControl
         CompanionRoute.SettingsGeneral => 7,
         CompanionRoute.SettingsDebug or CompanionRoute.Log => 8,
         CompanionRoute.Telemetry => 9,
+        CompanionRoute.BtDebug => 10,
         _ => 0
     };
 
@@ -329,8 +331,8 @@ public sealed partial class Dashboard : UserControl
 
         Scroll.Visibility = isDebug ? Visibility.Collapsed : Visibility.Visible;
         LogHost.Visibility = isDebug ? Visibility.Visible : Visibility.Collapsed;
-        Page.Margin = isSettings || isTelemetry ? new Thickness(0) : new Thickness(0, 0, 8, 0);
-        Page.Spacing = isSettings ? 5 : isTelemetry ? 7 : 10;
+        Page.Margin = isSettings || isTelemetry || route == CompanionRoute.BtDebug ? new Thickness(0) : new Thickness(0, 0, 8, 0);
+        Page.Spacing = isSettings ? 5 : (isTelemetry || route == CompanionRoute.BtDebug) ? 7 : 10;
         if (!isDebug) TearDownEmbeddedLog();
 
         bool showEditorFooter = route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping;
@@ -377,6 +379,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Feel => L.T("高级手感与反馈", "Feel, Touchpad & Gyro"),
             CompanionRoute.KeyboardMapping => L.T("键鼠映射配置", "Keyboard & Mouse"),
             CompanionRoute.Telemetry => L.T("硬件精度测控", "Hardware Telemetry"),
+            CompanionRoute.BtDebug => L.T("蓝牙触觉与音频调试", "Bluetooth Haptics Debug"),
             CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
                 or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug
                 or CompanionRoute.SettingsAbout or CompanionRoute.Log => L.T("软件设置", "Settings"),
@@ -391,6 +394,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Telemetry => string.IsNullOrEmpty(CurrentModelName)
                 ? L.T("摇杆圆度、3MHz 链路与微动防抖体检", "Circularity, 3MHz link & chatter diagnostics")
                 : L.F("{0} · 原始传感器零转换测控", "{0} · Raw sensor precision diagnostics", CurrentModelName),
+            CompanionRoute.BtDebug => L.T("0x31 / 0x32 / 0x36 实发计数与物理硬件自检", "Live 0x31/0x32/0x36 counters & hardware self-tests"),
             CompanionRoute.SettingsGeneral => L.T("启动、语言、轮盘、权限与快捷键", "Startup, language, radial, admin & hotkeys"),
             CompanionRoute.SettingsAppearance => L.T("主题、玻璃透度与浮窗位置", "Theme, glass translucency & overlays"),
             CompanionRoute.SettingsDrivers => L.T("驱动状态、1000Hz 与隐藏手柄", "Drivers, 1000Hz overclock & HidHide"),
@@ -823,6 +827,7 @@ public sealed partial class Dashboard : UserControl
         bool isDark = ActualTheme == ElementTheme.Dark;
         if (Route is CompanionRoute.Log or CompanionRoute.SettingsDebug) embeddedLog?.Drain();
         if (Route == CompanionRoute.Telemetry) Telemetry?.Render(s, TelemetryFooterText);
+        if (Route == CompanionRoute.BtDebug) BtDebug?.Render(s);
         AxisView?.Render(s.Released || app.Paused ? null : s.Raw);
 
         int bits = !app.Paused && !s.Released && s.Raw is Frame rf ? rf.Bits : 0;

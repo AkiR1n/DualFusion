@@ -1221,6 +1221,16 @@ public sealed partial class Dashboard
             return;
         }
 
+        if (Route == CompanionRoute.BtDebug)
+        {
+            BtDebug ??= new BtDebugView(app, this);
+            BtDebug.Build(Page);
+            BtDebug.Render(app.CurrentStatusSnapshot);
+            Scroll.ChangeView(null, 0, null, true);
+            Rise(Page);
+            return;
+        }
+
         if (Route == CompanionRoute.SettingsGeneral)
         {
             GeneralPage();

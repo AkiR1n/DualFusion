@@ -20,6 +20,7 @@ internal enum CompanionRoute
     Feel,
     KeyboardMapping,
     Telemetry,
+    BtDebug,
     SettingsGeneral,
     SettingsAppearance,
     SettingsDrivers,

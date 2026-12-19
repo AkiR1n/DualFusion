@@ -208,6 +208,11 @@ sealed class Engine : IDisposable
     public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,DiagnosticsRequested,IsPaused;
     public volatile bool GyroCalibrating,GyroCalibrated;
     public long TriggerLoadTestUntil;
+    volatile BluetoothPacer? activeBtPacer;
+    public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
+    public void InjectBtHapticsTest(int durationMs = 800) => activeBtPacer?.InjectHapticsTest(durationMs);
+    public void InjectBtSpeakerTest(int durationMs = 800) => activeBtPacer?.InjectSpeakerTest(durationMs);
+    public void ForceBtVoiceCoilInit() => activeBtPacer?.ForceVoiceCoilInit();
     public void TestTriggerLoad(int durationMs = 2000)
     {
         Interlocked.Exchange(ref TriggerLoadTestUntil, Environment.TickCount64 + Math.Clamp(durationMs, 400, 5000));
@@ -1061,6 +1066,7 @@ sealed class Engine : IDisposable
         void Reset()
         {
             if(btPacer!=null){
+                activeBtPacer=null;
                 try{btPacer.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 btPacer=null;
             }
@@ -1250,6 +1256,7 @@ sealed class Engine : IDisposable
                                     target = vs;
                                     if(wantComposite){
                                         btPacer = new BluetoothPacer(stream, vs.UsbAudio);
+                                        activeBtPacer = btPacer;
                                         vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
                                         btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
                                         Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");

@@ -593,6 +593,21 @@ public partial class App
             Check(Edited.Left == 6 && Edited.Right == 7, "Telemetry ApplyRecommendedDeadzones updates active profile");
         }
 
+        // ---- Phase 3: Bluetooth Haptics & Audio Debug Panel (Zero-Scroll in zh-CN & en-US) ----
+        {
+            OpenCompanion(CompanionRoute.BtDebug, toggleIfSame: false);
+            await Task.Delay(90);
+            Check(companion.Route == CompanionRoute.BtDebug, "BtDebug companion route opens cleanly");
+            Check(companion.SettingsScrollableHeight <= 1.0, $"Chinese BtDebug zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+            await Capture(companion, "companion-bt-debug-dark");
+
+            SaveGeneral(General with { Language = AppLanguage.EnUs });
+            await Task.Delay(90);
+            Check(companion.SettingsScrollableHeight <= 1.0, $"English BtDebug zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            await Task.Delay(60);
+        }
+
         // ---- Phase 2: Direct-Mode Mapping Discoverability + Hybrid/Turbo/Outer/RapidTrigger UI ----
         {
             Mode(OutputMode.Direct); Save();
