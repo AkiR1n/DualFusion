@@ -36,7 +36,7 @@ internal static class Components
         try{
             using var ctx=new HIDMaestro.HMContext();
             bool usbip = false;
-            try { usbip = ctx.IsUsbipBackendAvailable; } catch { }
+            try { usbip = HIDMaestro.HMContext.IsUsbipBackendAvailable; } catch { }
             string status=!ctx.IsDriverInstalled && !usbip ? L.T("未检测到驱动","Not installed"):
                 !VirtualSense.Elevated ? L.T("已安装 · 需管理员权限","Installed · Admin required"):
                 usbip ? L.T("已安装 · 无线触觉就绪","Installed · BT Haptics Ready")

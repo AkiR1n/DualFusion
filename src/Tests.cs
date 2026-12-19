@@ -1011,9 +1011,9 @@ static class Tests
                     var pcm512 = new short[BluetoothPacer.TickInputFrames * 2];
                     for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
                     {
-                        double s = Math.Sin(2.0 * Math.PI * 180.0 * i / 48000.0);
-                        pcm512[i * 2] = (short)(s * 24000);
-                        pcm512[i * 2 + 1] = (short)(-s * 24000);
+                        double wave = Math.Sin(2.0 * Math.PI * 180.0 * i / 48000.0);
+                        pcm512[i * 2] = (short)(wave * 24000);
+                        pcm512[i * 2 + 1] = (short)(-wave * 24000);
                     }
                     var hap64 = new byte[64];
                     BluetoothPacer.BiquadState lpfL = default, lpfR = default;

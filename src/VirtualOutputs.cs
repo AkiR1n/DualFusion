@@ -101,14 +101,13 @@ sealed class VirtualSense : ITarget
     }
     public static bool IsUsbipAvailable()
     {
-        try { using var ctx = new HMContext(); return ctx.IsUsbipBackendAvailable; }
+        try { return HMContext.IsUsbipBackendAvailable; }
         catch { return false; }
     }
     public static void InstallUsbip(Action<string>? progress = null)
     {
         if (!Elevated) throw new IOException(L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Installing the wireless haptics driver (USB/IP) requires Administrator privileges."));
-        using var ctx = new HMContext();
-        ctx.InstallUsbipBackend(progress ?? (_ => { }));
+        HMContext.InstallUsbipBackend(progress ?? (_ => { }));
     }
     public static HMProfile Persona(HMContext context,bool edge,bool composite=false){
         string id = composite
@@ -126,7 +125,7 @@ sealed class VirtualSense : ITarget
         context=new();
         try{
             if(composite){
-                if(!context.IsUsbipBackendAvailable)
+                if(!HMContext.IsUsbipBackendAvailable)
                     throw new IOException(L.T("蓝牙完整触觉/音频需要安装 USB/IP 驱动，请在「设置 → 驱动」一键安装。","Bluetooth full haptics/audio requires the USB/IP driver. Install it in Settings → Drivers."));
             }else if(!context.IsDriverInstalled){
                 throw new IOException(L.T("请在驱动页安装 HIDMaestro 驱动。","Please install the HIDMaestro driver in Settings → Drivers."));
