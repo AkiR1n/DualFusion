@@ -212,6 +212,7 @@ sealed class Engine : IDisposable
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
     public void InjectBtHapticsTest(int durationMs = 800) => activeBtPacer?.InjectHapticsTest(durationMs);
     public void InjectBtSpeakerTest(int durationMs = 800) => activeBtPacer?.InjectSpeakerTest(durationMs);
+    public void InjectBtTriggerTest(int durationMs = 2500) => activeBtPacer?.InjectTriggerTest(durationMs);
     public void ForceBtVoiceCoilInit() => activeBtPacer?.ForceVoiceCoilInit();
     public void TestTriggerLoad(int durationMs = 2000)
     {
@@ -1444,7 +1445,11 @@ sealed class Engine : IDisposable
                     int minFbGap=bt?16:6;
                     if(fbChange || now-feedback>=minFbGap){
                         bool led=fbChange && (fbProfile.Light!=0 || lit);
-                        bool triggers=fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
+                        // In Bluetooth composite mode, native game adaptive triggers flow directly via BluetoothPacer;
+                        // only send DualFusion trigger overrides if the user explicitly configured resistance/adaptive or load test.
+                        bool triggers=btPacer!=null
+                            ? fbChange && (fbProfile.HasResistance || fbProfile.Adaptive!=null || loadChanged)
+                            : fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
                         // In Bluetooth composite mode, game 0x02 rumble & adaptive triggers flow directly via FullOutputReceived -> BluetoothPacer;
                         // only send DualFusion's own rumble packet for UI rumble self-tests so we never overwrite game state!
                         bool vib=btPacer!=null

@@ -45,6 +45,7 @@ internal sealed class BluetoothPacer : IDisposable
     public const int OpusInputFrames = 480;      // 10.0000 ms @ 48 kHz
     public const int HapticOutFrames = 32;       // 512 / 16 = 32 stereo frames @ 3 kHz (64 bytes)
     public const int Report32LogicalLen = 142;
+    public const int Report33LogicalLen = 206;
     public const int Report36LogicalLen = 398;
     public const int WindowsBtOutputPadLen = 547;
     public const byte DefaultHapticsBufferDepth = 0x20; // ~50 ms controller DSP jitter buffer
@@ -72,8 +73,11 @@ internal sealed class BluetoothPacer : IDisposable
     int hapWrite, hapRead;
     int audWrite, audRead;
 
-    // Pending 0x31 state passthrough / control mailbox
-    byte[]? pendingState31;
+    // Losslessly coalesced 47-byte common state mailbox (never drops adaptive triggers when multiple 0x02 arrive in one tick!)
+    readonly object stateGate = new();
+    readonly byte[] pendingBody47 = new byte[47];
+    readonly byte[] tickState47 = new byte[47];
+    bool hasPendingState;
     volatile bool needVoiceCoilInit;
     volatile bool voiceCoilActive;
     volatile int cfgRumblePct = 80;
@@ -92,6 +96,8 @@ internal sealed class BluetoothPacer : IDisposable
     // Built-in test generators (runs inside pacer thread so tests bypass game audio & verify BT wire directly)
     volatile int testHapticsTicksLeft;
     volatile int testSpeakerTicksLeft;
+    volatile int testTriggerTicksLeft;
+    bool testTriggerActive;
     double testPhaseHap, testPhaseAud;
 
     // 2nd-order Butterworth LPF state (fc = 1150 Hz @ 48 kHz) for stereo HD haptics decimation
@@ -104,7 +110,7 @@ internal sealed class BluetoothPacer : IDisposable
     volatile string lastWriteError = "";
     volatile string micInfo = "--";
     int loggedFirstHidOut, loggedFirstAudioOut, loggedFirstWriteErr, loggedFirstMicIn, loggedFirstOther31;
-    int seq31, seqAudio;
+    int seqBt; // Single unified monotonic 4-bit BT output sequence across 0x31 / 0x32 / 0x33 / 0x36!
     int silentTicks;
     bool disposed;
 
@@ -190,6 +196,11 @@ internal sealed class BluetoothPacer : IDisposable
         testSpeakerTicksLeft = Math.Clamp(durationMs / 10, 10, 300);
     }
 
+    public void InjectTriggerTest(int durationMs = 2500)
+    {
+        testTriggerTicksLeft = Math.Clamp(durationMs / 10, 40, 400);
+    }
+
     public void ForceVoiceCoilInit()
     {
         voiceCoilActive = false;
@@ -209,24 +220,77 @@ internal sealed class BluetoothPacer : IDisposable
             needVoiceCoilInit = true;
     }
 
+    // Losslessly merges an incoming 47-byte common state body into an accumulated pending body so back-to-back
+    // USB 0x02 packets (e.g., adaptive trigger command followed 2 ms later by LED/rumble packet) NEVER drop triggers!
+    public static void MergeStateBody47(Span<byte> target47, ReadOnlySpan<byte> incoming47)
+    {
+        if (incoming47.Length < 4 || target47.Length < 47) return;
+        byte f0 = incoming47[0];
+        byte f1 = incoming47[1];
+        byte f2 = incoming47.Length > 38 ? incoming47[38] : (byte)0;
+        target47[0] |= f0;
+        target47[1] |= f1;
+        target47[38] |= f2;
+
+        if ((f0 & 0x03) != 0)
+        {
+            target47[2] = incoming47[2];
+            target47[3] = incoming47[3];
+        }
+        if ((f0 & 0x04) != 0 && incoming47.Length >= 21) incoming47.Slice(10, 11).CopyTo(target47.Slice(10, 11));
+        if ((f0 & 0x08) != 0 && incoming47.Length >= 32) incoming47.Slice(21, 11).CopyTo(target47.Slice(21, 11));
+        if ((f0 & 0x10) != 0 && incoming47.Length > 4) target47[4] = incoming47[4];
+        if ((f0 & 0x20) != 0 && incoming47.Length > 5) target47[5] = incoming47[5];
+        if ((f0 & 0x40) != 0 && incoming47.Length > 6) target47[6] = incoming47[6];
+        if ((f0 & 0x80) != 0 && incoming47.Length > 7) target47[7] = incoming47[7];
+
+        if ((f1 & 0x01) != 0 && incoming47.Length > 8) target47[8] = incoming47[8];
+        if ((f1 & 0x02) != 0 && incoming47.Length > 9) target47[9] = incoming47[9];
+        if ((f1 & 0x04) != 0 && incoming47.Length >= 47) incoming47.Slice(44, 3).CopyTo(target47.Slice(44, 3));
+        if ((f1 & 0x10) != 0 && incoming47.Length > 43) target47[43] = incoming47[43];
+        if ((f1 & 0x40) != 0 && incoming47.Length > 36) target47[36] = incoming47[36];
+        if ((f1 & 0x80) != 0 && incoming47.Length > 37) target47[37] = incoming47[37];
+        if ((f2 & 0x02) != 0 && incoming47.Length > 42)
+        {
+            target47[41] = incoming47[41];
+            target47[42] = incoming47[42];
+        }
+    }
+
     public void EnqueueStatePassthrough(byte[] usbBody47)
     {
-        if (disposed || usbBody47.Length == 0) return;
+        if (disposed || usbBody47.Length < 4) return;
         Interlocked.Increment(ref hid02Count);
-        lastHid02 = $"f0=0x{usbBody47[0]:X2} f1=0x{usbBody47[1]:X2} m={usbBody47[2]},{usbBody47[3]}";
+        byte rTrig = usbBody47.Length > 10 ? usbBody47[10] : (byte)0;
+        byte lTrig = usbBody47.Length > 21 ? usbBody47[21] : (byte)0;
+        lastHid02 = $"f0=0x{usbBody47[0]:X2} R={rTrig:X2} L={lTrig:X2} m={usbBody47[2]},{usbBody47[3]}";
         if (Interlocked.Exchange(ref loggedFirstHidOut, 1) == 0)
             Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 ({lastHid02})");
         if ((usbBody47[0] & 0x03) != 0 && (usbBody47[2] != 0 || usbBody47[3] != 0))
             voiceCoilActive = false;
-        var pkt = Reports.MakePassthrough(Interlocked.Increment(ref seq31) & 0x0F, usbBody47, cfgRumblePct,
-            preserveMic: IsMicDuplexActive && !cfgMicMuted);
-        Interlocked.Exchange(ref pendingState31, pkt);
+
+        Span<byte> prepared = stackalloc byte[47];
+        Reports.PreparePassthroughBody47(prepared, usbBody47, cfgRumblePct,
+            voiceCoilActive: voiceCoilActive,
+            preserveMic: IsMicDuplexActive && !(cfgMicMuted || hostMicMuted));
+        lock (stateGate)
+        {
+            if (!hasPendingState) Array.Clear(pendingBody47);
+            MergeStateBody47(pendingBody47, prepared);
+            hasPendingState = true;
+        }
     }
 
     public void EnqueueCustomState31(byte[] btReport78)
     {
-        if (disposed || btReport78.Length < 78) return;
-        Interlocked.Exchange(ref pendingState31, btReport78);
+        if (disposed || btReport78.Length < 50) return;
+        var body = btReport78.AsSpan(3, 47);
+        lock (stateGate)
+        {
+            if (!hasPendingState) Array.Clear(pendingBody47);
+            MergeStateBody47(pendingBody47, body);
+            hasPendingState = true;
+        }
     }
 
     void OnOutputStreamingChanged(HMAudioOutput sender, bool streaming)
@@ -367,6 +431,7 @@ internal sealed class BluetoothPacer : IDisposable
         var aud480 = new short[OpusInputFrames * 2];
         var hap64 = new byte[HapticOutFrames * 2];
         var opus200 = new byte[200];
+        var scratch47 = new byte[47];
 
         while (!stop.IsSet)
         {
@@ -385,10 +450,48 @@ internal sealed class BluetoothPacer : IDisposable
             nextTick += (long)Math.Round(tickTicks);
             if (now - nextTick > tickTicks * 4) nextTick = now + (long)Math.Round(tickTicks);
 
-            // 1. Game 0x02 -> 0x31 state passthrough (classic rumble, adaptive triggers, lightbar, LEDs)
-            var statePkt = Interlocked.Exchange(ref pendingState31, null);
-            if (statePkt != null)
-                SafeWrite(statePkt, statePkt.Length, ref packets31);
+            // 1. Drain losslessly coalesced game 0x02 / custom 0x31 state (triggers, lightbar, LEDs, classic rumble)
+            bool hasState = false;
+            lock (stateGate)
+            {
+                if (hasPendingState)
+                {
+                    Buffer.BlockCopy(pendingBody47, 0, tickState47, 0, 47);
+                    hasPendingState = false;
+                    hasState = true;
+                }
+            }
+
+            // Built-in full-strength adaptive trigger self-test (L2 + R2 max resistance 0x21, then clean 0x05 release)
+            if (testTriggerTicksLeft > 0)
+            {
+                int rem = testTriggerTicksLeft--;
+                if (!testTriggerActive)
+                {
+                    testTriggerActive = true;
+                    Array.Clear(scratch47);
+                    scratch47[0] = 0x04 | 0x08;
+                    scratch47[1] = 0x40; // motor_power_reduction = 0x00 (100% trigger force)
+                    scratch47[36] = 0x00;
+                    var strong = new TriggerSetting(TriggerStyle.Constant, Start: 10, Strength: 100);
+                    strong.Encode(scratch47.AsSpan(10, 11));
+                    strong.Encode(scratch47.AsSpan(21, 11));
+                    if (!hasState) Array.Clear(tickState47);
+                    MergeStateBody47(tickState47, scratch47);
+                    hasState = true;
+                }
+                else if (rem == 1)
+                {
+                    testTriggerActive = false;
+                    Array.Clear(scratch47);
+                    scratch47[0] = 0x04 | 0x08;
+                    scratch47[10] = 0x05;
+                    scratch47[21] = 0x05;
+                    if (!hasState) Array.Clear(tickState47);
+                    MergeStateBody47(tickState47, scratch47);
+                    hasState = true;
+                }
+            }
 
             // 2. Drain 512 stereo frames of haptics & audio (or synthesize built-in hardware self-test waveforms)
             bool gotHap = PopFrames(hapticRing, ref hapRead, ref hapWrite, hap512, TickInputFrames);
@@ -431,7 +534,7 @@ internal sealed class BluetoothPacer : IDisposable
                 DownsampleHaptics512To32(hap512, hap64, rumbleScale * 0.01, ref lpfL, ref lpfR);
             if (!hapNonSilent) Array.Clear(hap64);
 
-            // Implicit bandwidth switch: Effective Speaker == 0% => Haptics-only (0x32), > 0% => Audio+Haptics (0x36).
+            // Implicit bandwidth switch: Effective Speaker == 0% => Haptics-only (0x32/0x33), > 0% => Audio+Haptics (0x36).
             // When DualFusion slider is "Auto" (-1), follow Windows UAC speaker volume/mute seamlessly!
             int effSpeakerVol = cfgSpeakerVol >= 0 ? Math.Clamp(cfgSpeakerVol, 0, 100) : (hostSpeakerMuted ? 0 : hostSpeakerPct);
             bool effMicMuted = cfgMicMuted || hostMicMuted;
@@ -448,27 +551,31 @@ internal sealed class BluetoothPacer : IDisposable
             }
             bool duplexMic = IsMicDuplexActive;
 
-            // 3. Send 0x31 voice-coil & audio routing activation ONLY when HD haptics/audio is active (or forced)
+            // 3. Merge voice-coil & audio routing init into the same atomic state block when HD haptics/audio activates
             if ((hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit) && (!voiceCoilActive || needVoiceCoilInit))
             {
                 voiceCoilActive = true;
                 needVoiceCoilInit = false;
-                var initPkt = Reports.MakeBtVoiceCoilInit(
-                    Interlocked.Increment(ref seq31) & 0x0F,
+                Reports.FillBtVoiceCoilInitBody(
+                    scratch47,
                     (BtAudioRoute)cfgAudioRoute,
                     testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol,
                     effMicMuted,
                     hostMicPct);
-                SafeWrite(initPkt, initPkt.Length, ref packets31);
+                if (!hasState) Array.Clear(tickState47);
+                MergeStateBody47(tickState47, scratch47);
+                hasState = true;
             }
 
+            // 4. Send ONE unified Bluetooth output packet with a single monotonic seq (multiplexing 0x90 state inside 0x36/0x33!)
             if (wantAudio && (audNonSilent || testingSpeaker || (hapNonSilent && audioStreaming) || duplexMic))
             {
                 silentTicks = 0;
                 int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
                 if (encoded > 0)
                 {
-                    BuildReport36(txBuf, ref seqAudio, hap64, opus200, (BtAudioRoute)cfgAudioRoute == BtAudioRoute.Headphone, duplexMic);
+                    BuildReport36(txBuf, ref seqBt, hap64, opus200, (BtAudioRoute)cfgAudioRoute == BtAudioRoute.Headphone, duplexMic,
+                        state47: hasState ? tickState47 : default);
                     SafeWrite(txBuf, btWriteLen, ref packets36);
                     continue;
                 }
@@ -477,15 +584,23 @@ internal sealed class BluetoothPacer : IDisposable
             if (hapNonSilent || duplexMic)
             {
                 silentTicks = 0;
-                BuildReport32(txBuf, ref seqAudio, hap64, duplexMic);
+                if (hasState)
+                    BuildReport33WithState(txBuf, ref seqBt, tickState47, hap64, duplexMic);
+                else
+                    BuildReport32(txBuf, ref seqBt, hap64, duplexMic);
                 SafeWrite(txBuf, btWriteLen, ref packets32);
+            }
+            else if (hasState)
+            {
+                var statePkt = Reports.MakeBtState31(seqBt++, tickState47);
+                SafeWrite(statePkt, statePkt.Length, ref packets31);
             }
             else if (silentTicks < 12 && (packets32 > 0 || packets36 > 0))
             {
                 // Trailing zero frames let voice coils settle cleanly before pausing BT traffic.
                 silentTicks++;
                 Array.Clear(hap64);
-                BuildReport32(txBuf, ref seqAudio, hap64, duplexMic: false);
+                BuildReport32(txBuf, ref seqBt, hap64, duplexMic: false);
                 SafeWrite(txBuf, btWriteLen, ref packets32);
             }
             else if (hapticPeakPct > 0 && !gotHap)
@@ -607,10 +722,48 @@ internal sealed class BluetoothPacer : IDisposable
             Reports.Crc(0xa2, buf[..(Report32LogicalLen - 4)]));
     }
 
+    // M3b+: Report 0x33 (206B logical payload, zero-padded to 547B for Windows hid.dll).
+    // Multiplexes 0x90 0x3F (63B controller state: adaptive triggers, LEDs, audio routing) + 0x92 0x40 (64B haptics)
+    // inside ONE atomic BT packet with unified seq so rapid trigger updates NEVER collide with haptics!
+    public static void BuildReport33WithState(
+        Span<byte> buf,
+        ref int seq,
+        ReadOnlySpan<byte> state47,
+        ReadOnlySpan<byte> haptics64,
+        bool duplexMic,
+        byte bufferDepth = DefaultHapticsBufferDepth)
+    {
+        buf.Clear();
+        int s = seq++;
+        buf[0] = 0x33;
+        buf[1] = (byte)((s & 0x0F) << 4);
+        buf[2] = 0x91;
+        buf[3] = 0x07;
+        buf[4] = (byte)(duplexMic ? 0xFF : 0xFE);
+        buf[9] = bufferDepth;
+        buf[10] = (byte)(s & 0xFF);
+        buf[11] = 0x90; // 0x10 | 0x80 controller state subpacket
+        buf[12] = 0x3F; // 63 bytes
+        state47[..Math.Min(47, state47.Length)].CopyTo(buf.Slice(13, 47));
+        buf[76] = 0x92;
+        buf[77] = 0x40;
+        haptics64[..64].CopyTo(buf.Slice(78, 64));
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(Report33LogicalLen - 4, 4),
+            Reports.Crc(0xa2, buf[..(Report33LogicalLen - 4)]));
+    }
+
     // M3c: Report 0x36 (398B logical payload, zero-padded to buffer length e.g. 547B for Windows hid.dll).
-    //   [2..10]=0x91 0x07 (0xFE/0xFF) <depth x5=0x50> <counter>,
-    //   [11..76]=0x92 0x40 + 64B haptics, [77..278]=(0x93 speaker / 0x96 headset) 0xC8 + 200B Opus CBR, [394..397]=CRC32(0xA2).
-    public static void BuildReport36(Span<byte> buf, ref int seq, ReadOnlySpan<byte> haptics64, ReadOnlySpan<byte> opus200, bool headset = false, bool duplexMic = false, byte bufferDepth = MinAudioBufferDepth)
+    // Supports optional inline 0x90 0x3F (63B) controller state TLV (adaptive triggers, LEDs, audio init) at [11..75],
+    // matching official Sony PS5 BT framing (verified in ds5_membrane_sink.c / init_probe.py)!
+    public static void BuildReport36(
+        Span<byte> buf,
+        ref int seq,
+        ReadOnlySpan<byte> haptics64,
+        ReadOnlySpan<byte> opus200,
+        bool headset = false,
+        bool duplexMic = false,
+        byte bufferDepth = MinAudioBufferDepth,
+        ReadOnlySpan<byte> state47 = default)
     {
         buf.Clear();
         int s = seq++;
@@ -626,12 +779,21 @@ internal sealed class BluetoothPacer : IDisposable
         buf[8] = depth;
         buf[9] = depth;
         buf[10] = (byte)(s & 0xFF);
-        buf[11] = 0x92;
-        buf[12] = 0x40;
-        haptics64[..64].CopyTo(buf.Slice(13, 64));
-        buf[77] = (byte)(0x80 | (headset ? 0x16 : 0x13));
-        buf[78] = 0xC8;
-        opus200[..200].CopyTo(buf.Slice(79, 200));
+        int off = 11;
+        if (!state47.IsEmpty)
+        {
+            buf[off++] = 0x90; // 0x10 | 0x80 controller state subpacket
+            buf[off++] = 0x3F; // 63 bytes
+            state47[..Math.Min(47, state47.Length)].CopyTo(buf.Slice(off, 47));
+            off += 63;
+        }
+        buf[off++] = 0x92;
+        buf[off++] = 0x40;
+        haptics64[..64].CopyTo(buf.Slice(off, 64));
+        off += 64;
+        buf[off++] = (byte)(0x80 | (headset ? 0x16 : 0x13));
+        buf[off++] = 0xC8;
+        opus200[..200].CopyTo(buf.Slice(off, 200));
         BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(Report36LogicalLen - 4, 4),
             Reports.Crc(0xa2, buf[..(Report36LogicalLen - 4)]));
     }

@@ -1061,6 +1061,37 @@ static class Tests
                           BluetoothPacer.MapHostSpeakerDbToPct(-12) is >= 45 and <= 55 &&
                           BluetoothPacer.MapHostMicDbToPct(0) == 0 && BluetoothPacer.MapHostMicDbToPct(24) == 50 && BluetoothPacer.MapHostMicDbToPct(48) == 100,
                           "M3d Windows UAC speaker (-100..0 dB) and microphone (0..+48 dB) host volume mapping");
+
+                    // M3e: Lossless state coalescing + atomic 0x90 0x3F state multiplexing inside 0x33 and 0x36 (no dropped adaptive triggers!)
+                    var merged47 = new byte[47];
+                    var trigOnly = new byte[47];
+                    trigOnly[0] = 0x0D; trigOnly[10] = 0x26; trigOnly[11] = 0xFF; trigOnly[21] = 0x21; trigOnly[22] = 0xAA;
+                    var prepTrig = new byte[47];
+                    Reports.PreparePassthroughBody47(prepTrig, trigOnly, rumblePct: 80, voiceCoilActive: true, preserveMic: true);
+                    Check((prepTrig[0] & 0x03) == 0 && (prepTrig[0] & 0x0C) == 0x0C && (prepTrig[1] & 0x40) != 0 && prepTrig[36] == 0,
+                          "M3e voice-coil passthrough preserves triggers, clears zero-motor classic rumble, and forces 100% trigger power");
+                    var ledOnly = new byte[47];
+                    ledOnly[1] = 0x04; ledOnly[44] = 0x10; ledOnly[45] = 0x20; ledOnly[46] = 0x30;
+                    BluetoothPacer.MergeStateBody47(merged47, prepTrig);
+                    BluetoothPacer.MergeStateBody47(merged47, ledOnly);
+                    Check((merged47[0] & 0x0C) == 0x0C && merged47[10] == 0x26 && merged47[21] == 0x21 &&
+                          (merged47[1] & 0x04) != 0 && merged47[44] == 0x10 && merged47[46] == 0x30,
+                          "M3e MergeStateBody47 preserves both adaptive triggers and subsequent LED update in one tick");
+
+                    var pkt33 = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    BluetoothPacer.BuildReport33WithState(pkt33, ref seqA, merged47, hap64, duplexMic: false);
+                    Check(pkt33[0] == 0x33 && pkt33[11] == 0x90 && pkt33[12] == 0x3F && pkt33[13 + 10] == 0x26 && pkt33[76] == 0x92 && pkt33[77] == 0x40 &&
+                          System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pkt33.AsSpan(BluetoothPacer.Report33LogicalLen - 4, 4)) ==
+                          Reports.Crc(0xa2, pkt33.AsSpan(0, BluetoothPacer.Report33LogicalLen - 4)),
+                          "M3e Report 0x33 multiplexes 0x90 0x3F state + 0x92 0x40 haptics with valid CRC32");
+
+                    var pkt36State = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    BluetoothPacer.BuildReport36(pkt36State, ref seqA, hap64, opus200, headset: false, duplexMic: false, state47: merged47);
+                    Check(pkt36State[0] == 0x36 && pkt36State[11] == 0x90 && pkt36State[12] == 0x3F && pkt36State[13 + 10] == 0x26 &&
+                          pkt36State[76] == 0x92 && pkt36State[77] == 0x40 && pkt36State[142] == 0x93 && pkt36State[143] == 0xC8 &&
+                          System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pkt36State.AsSpan(BluetoothPacer.Report36LogicalLen - 4, 4)) ==
+                          Reports.Crc(0xa2, pkt36State.AsSpan(0, BluetoothPacer.Report36LogicalLen - 4)),
+                          "M3e Report 0x36 multiplexes 0x90 0x3F state + 0x92 haptics + 0x93 Opus with valid CRC32");
                 }
             }
             if(mode=="--overclock-test"){

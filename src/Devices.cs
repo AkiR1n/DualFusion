@@ -66,40 +66,68 @@ static class Reports
     public static byte[] MakeMicLed(bool bt,int seq,bool muted) =>
         Make(bt,seq,new Profile(),0,light:false,triggers:false,vibration:false,micLed:true,micMuted:muted);
 
-    // M3a: Full 47-byte USB 0x02 game output passthrough -> 78-byte Bluetooth 0x31 report.
-    // Preserves native adaptive triggers, RGB lightbar, player LEDs, and audio/mute control bits.
-    public static byte[] MakePassthrough(int seq, ReadOnlySpan<byte> usbBody47, int rumblePct, bool preserveMic = false)
+    // M3a: Prepare a 47-byte common state body from a game's USB 0x02 output report for BT passthrough.
+    // Preserves native adaptive triggers, RGB lightbar, and player LEDs while keeping BT audio/haptics/trigger power intact.
+    public static void PreparePassthroughBody47(
+        Span<byte> dst47,
+        ReadOnlySpan<byte> usbBody47,
+        int rumblePct,
+        bool voiceCoilActive = false,
+        bool preserveMic = false)
     {
-        var data = new byte[78];
-        data[0] = 0x31;
-        data[1] = (byte)(seq << 4);
-        data[2] = 0x10;
+        dst47.Clear();
         int copyLen = Math.Min(47, usbBody47.Length);
-        usbBody47[..copyLen].CopyTo(data.AsSpan(3));
+        usbBody47[..copyLen].CopyTo(dst47);
         // Scale classic rumble amplitudes by user Rumble slider (0..100%)
-        if ((data[3] & 0x03) != 0)
+        if ((dst47[0] & 0x03) != 0)
         {
             int scale = Math.Clamp(rumblePct, 0, 100);
-            data[5] = (byte)(data[5] * scale / 100);
-            data[6] = (byte)(data[6] * scale / 100);
+            dst47[2] = (byte)(dst47[2] * scale / 100);
+            dst47[3] = (byte)(dst47[3] * scale / 100);
+            // Games like ZZZ send valid_flag0=0x0D (compatible_vibration | R/L triggers) with motors=(0,0) during HD haptics.
+            // Clearing classic rumble bits when motors are 0 prevents firmware from fighting 0x32/0x36 voice-coil haptics.
+            if (voiceCoilActive && dst47[2] == 0 && dst47[3] == 0)
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+        }
+        // In BT composite audio mode, DualFusion owns BT audio routing & DAC volume; don't let USB 0x02 reset BT audio flags.
+        if (voiceCoilActive)
+        {
+            dst47[0] = (byte)(dst47[0] & ~0xF0);
+            // Ensure DualSense firmware never applies silent trigger/motor power reduction while speaker/haptics DSP is active.
+            dst47[1] |= 0x40;
+            dst47[36] = 0x00;
         }
         // When BT wireless mic duplex is active & unmuted, never let a game's power_save_control mute the mic DSP.
-        if (preserveMic && (data[4] & 0x02) != 0)
-            data[12] = (byte)(data[12] & ~0x10);
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
-        return data;
+        if (preserveMic && (dst47[1] & 0x02) != 0)
+            dst47[9] = (byte)(dst47[9] & ~0x10);
     }
 
-    // M3b/M3c: Bluetooth 0x31 DSP voice-coil & audio routing activation packet.
-    // Keeps classic rumble OFF (valid_flag0 bits 0..1 = 0) while setting audio volume/routing flags in valid_flag0
-    // and power-save / motor-power-reduction / preamp flags in valid_flag1 so voice-coil haptics run at 100% power.
-    public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
+    public static byte[] MakeBtState31(int seq, ReadOnlySpan<byte> body47)
     {
         var data = new byte[78];
         data[0] = 0x31;
         data[1] = (byte)((seq & 0x0F) << 4);
         data[2] = 0x10;
-        var b = data.AsSpan(3);
+        int copyLen = Math.Min(47, body47.Length);
+        body47[..copyLen].CopyTo(data.AsSpan(3));
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
+        return data;
+    }
+
+    // M3a: Full 47-byte USB 0x02 game output passthrough -> 78-byte Bluetooth 0x31 report.
+    public static byte[] MakePassthrough(int seq, ReadOnlySpan<byte> usbBody47, int rumblePct, bool preserveMic = false)
+    {
+        Span<byte> body47 = stackalloc byte[47];
+        PreparePassthroughBody47(body47, usbBody47, rumblePct, voiceCoilActive: false, preserveMic: preserveMic);
+        return MakeBtState31(seq, body47);
+    }
+
+    // M3b/M3c: Fill 47-byte Bluetooth DSP voice-coil & audio routing activation body.
+    // Keeps classic rumble OFF (valid_flag0 bits 0..1 = 0) while setting audio volume/routing flags in valid_flag0
+    // and power-save / motor-power-reduction / preamp flags in valid_flag1 so voice-coil haptics & triggers run at 100% power.
+    public static void FillBtVoiceCoilInitBody(Span<byte> b, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
+    {
+        b.Clear();
         // valid_flag0: classic rumble bits 0..1 = 0 (HD voice-coil mode!), bits 4..7 = headphone/speaker/mic vol + audio_control
         b[0] = 0x10 | 0x20 | 0x40 | 0x80;
         // valid_flag1: mic_led (0x01) | power_save_control (0x02) | motor_power_reduction (0x40) | audio_control2 (0x80)
@@ -115,11 +143,16 @@ static class Reports
         b[7] = route == BtAudioRoute.Speaker ? (byte)0x39 : (byte)0x08;
         b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
         b[9] = micMuted ? (byte)0x10 : (byte)0x00; // power_save_control: clear bit 4 (0x10) so mic DSP stays awake
-        b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil amplitude
+        b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil & adaptive trigger amplitude
         b[37] = 0x02;                    // audio_control2: speaker preamp +6 dB
         b[38] = 0x02;                    // valid_flag2: enable internal haptics low-pass filter
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
-        return data;
+    }
+
+    public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
+    {
+        Span<byte> b = stackalloc byte[47];
+        FillBtVoiceCoilInitBody(b, route, speakerVolPct, micMuted, micVolPct);
+        return MakeBtState31(seq, b);
     }
 
     public static readonly TriggerPair LoadTestTriggers = new(true,

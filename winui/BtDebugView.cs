@@ -140,10 +140,13 @@ internal sealed class BtDebugView
         var rowA = new Grid { ColumnSpacing = 6 };
         rowA.ColumnDefinitions.Add(new());
         rowA.ColumnDefinitions.Add(new());
-        var bHap = TestBtn(L.T("测 0x32 声学触觉 (190Hz)", "Test 0x32 Haptics (190Hz)"), () => app.engine?.InjectBtHapticsTest(900), accent: true);
-        var bSpk = TestBtn(L.T("测 0x36 扬声器 (440Hz)", "Test 0x36 Speaker (440Hz)"), () => app.engine?.InjectBtSpeakerTest(900));
+        rowA.ColumnDefinitions.Add(new());
+        var bHap = TestBtn(L.T("测 0x32 触觉", "0x32 Haptics"), () => app.engine?.InjectBtHapticsTest(900), accent: true);
+        var bSpk = TestBtn(L.T("测 0x36 扬声器", "0x36 Speaker"), () => app.engine?.InjectBtSpeakerTest(900));
+        var bTrg = TestBtn(L.T("测强阻尼扳机", "Full Triggers"), () => app.engine?.InjectBtTriggerTest(2500));
         rowA.Children.Add(bHap);
         Grid.SetColumn(bSpk, 1); rowA.Children.Add(bSpk);
+        Grid.SetColumn(bTrg, 2); rowA.Children.Add(bTrg);
         s3.Children.Add(rowA);
 
         var rowB = new Grid { ColumnSpacing = 6 };
