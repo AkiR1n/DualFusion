@@ -472,15 +472,9 @@ internal sealed class RadialOverlay : IDisposable
         diamondCanvas.Children.Add(exitAction.Button);
         diamondCanvas.Children.Add(saveGameAction.Button);
 
-        var rightColumn = new StackPanel
-        {
-            Spacing = 14,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Children = { bumperSlot, diamondCanvas }
-        };
-
-        // Colored vector battery icon (approximate fill + positive nub + charging bolt) + percentage, tucked at bottom-right
+        // Colored vector battery icon (approximate fill + positive nub + charging bolt) + percentage,
+        // placed in a 36 DIP slot symmetrically mirroring the 36 DIP R1 bumper slot above the diamond
+        // so the PlayStation diamond sits on the exact horizontal centerline of the main wheel.
         batteryScale = new ScaleTransform { ScaleX = 0, ScaleY = 1 };
         batteryFill = new Border
         {
@@ -492,10 +486,10 @@ internal sealed class RadialOverlay : IDisposable
         };
         batteryShell = new Border
         {
-            Width = 22,
-            Height = 11.5,
-            CornerRadius = new CornerRadius(2.8),
-            BorderThickness = new Thickness(1.3),
+            Width = 24,
+            Height = 12,
+            CornerRadius = new CornerRadius(3),
+            BorderThickness = new Thickness(1.35),
             Padding = new Thickness(1.5),
             VerticalAlignment = VerticalAlignment.Center,
             Child = batteryFill
@@ -503,7 +497,7 @@ internal sealed class RadialOverlay : IDisposable
         batteryNub = new Border
         {
             Width = 2,
-            Height = 5,
+            Height = 5.5,
             CornerRadius = new CornerRadius(0, 1, 1, 0),
             Margin = new Thickness(1, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center
@@ -518,31 +512,40 @@ internal sealed class RadialOverlay : IDisposable
         {
             FontFamily = IconFont,
             Glyph = "\uE945",
-            FontSize = 10,
+            FontSize = 10.5,
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed
         };
         batteryText = new TextBlock
         {
             Text = "",
-            FontSize = 11.5,
+            FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
         batteryRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Spacing = 5,
+            Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 0, 6),
+            VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
             Children = { batteryGlyph, batteryBolt, batteryText }
         };
 
-        var rightPane = new Grid
+        var batterySlot = new Grid
         {
-            Children = { rightColumn, batteryRow }
+            Height = 36,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Children = { batteryRow }
+        };
+
+        var rightColumn = new StackPanel
+        {
+            Spacing = 14,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Children = { bumperSlot, diamondCanvas, batterySlot }
         };
 
         var mainColumns = new Grid();
@@ -552,10 +555,10 @@ internal sealed class RadialOverlay : IDisposable
 
         Grid.SetColumn(leftColumn, 0);
         Grid.SetColumn(wheelCanvas, 1);
-        Grid.SetColumn(rightPane, 2);
+        Grid.SetColumn(rightColumn, 2);
         mainColumns.Children.Add(leftColumn);
         mainColumns.Children.Add(wheelCanvas);
-        mainColumns.Children.Add(rightPane);
+        mainColumns.Children.Add(rightColumn);
 
         rootGrid = new Grid
         {
