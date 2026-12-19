@@ -25,7 +25,7 @@ namespace DualFusion;
 internal sealed class RadialOverlay : IDisposable
 {
     const int WindowWidthDip = 528;
-    const int WindowHeightDip = 386;
+    const int WindowHeightDip = 364;
     const double WheelSize = 328;
     const double WheelCenter = 164;
     const double OrbitRadius = 112;
@@ -164,12 +164,13 @@ internal sealed class RadialOverlay : IDisposable
     readonly TextBlock remapTag, remapCaption;
     readonly FaceActionButton pauseAction, hidHideAction, exitAction, saveGameAction;
 
-    // Bottom status pill: battery level & charging indicator
-    readonly Border batteryPill;
-    readonly FontIcon batteryIcon;
-    readonly Border batteryTrack;
+    // Bottom-right colored battery icon + percentage indicator (inside right column footer)
+    readonly StackPanel batteryRow;
+    readonly Border batteryShell;
+    readonly Border batteryNub;
     readonly Border batteryFill;
     readonly ScaleTransform batteryScale;
+    readonly FontIcon batteryBolt;
     readonly TextBlock batteryText;
 
     // Local test reducer (used by --smoke synthetic feed)
@@ -479,42 +480,47 @@ internal sealed class RadialOverlay : IDisposable
             Children = { bumperSlot, diamondCanvas }
         };
 
-        var mainColumns = new Grid();
-        mainColumns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
-        mainColumns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        mainColumns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116) });
-
-        Grid.SetColumn(leftColumn, 0);
-        Grid.SetColumn(wheelCanvas, 1);
-        Grid.SetColumn(rightColumn, 2);
-        mainColumns.Children.Add(leftColumn);
-        mainColumns.Children.Add(wheelCanvas);
-        mainColumns.Children.Add(rightColumn);
-
-        // Bottom centered battery readout pill (hidden cleanly when battery is unknown)
-        batteryIcon = new FontIcon
-        {
-            FontFamily = IconFont,
-            Glyph = "\uEBA8",
-            FontSize = 12.5,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        // Colored vector battery icon (approximate fill + positive nub + charging bolt) + percentage, tucked at bottom-right
         batteryScale = new ScaleTransform { ScaleX = 0, ScaleY = 1 };
         batteryFill = new Border
         {
-            Height = 5,
-            CornerRadius = new CornerRadius(2.5),
+            CornerRadius = new CornerRadius(1.5),
             HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
             RenderTransformOrigin = new Point(0, 0.5),
             RenderTransform = batteryScale
         };
-        batteryTrack = new Border
+        batteryShell = new Border
         {
-            Width = 46,
-            Height = 5,
-            CornerRadius = new CornerRadius(2.5),
+            Width = 22,
+            Height = 11.5,
+            CornerRadius = new CornerRadius(2.8),
+            BorderThickness = new Thickness(1.3),
+            Padding = new Thickness(1.5),
             VerticalAlignment = VerticalAlignment.Center,
             Child = batteryFill
+        };
+        batteryNub = new Border
+        {
+            Width = 2,
+            Height = 5,
+            CornerRadius = new CornerRadius(0, 1, 1, 0),
+            Margin = new Thickness(1, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var batteryGlyph = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { batteryShell, batteryNub }
+        };
+        batteryBolt = new FontIcon
+        {
+            FontFamily = IconFont,
+            Glyph = "\uE945",
+            FontSize = 10,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
         };
         batteryText = new TextBlock
         {
@@ -523,33 +529,40 @@ internal sealed class RadialOverlay : IDisposable
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
-        batteryPill = new Border
+        batteryRow = new StackPanel
         {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(10, 3, 10, 3),
-            Margin = new Thickness(0, 4, 0, 0),
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 6),
             Visibility = Visibility.Collapsed,
-            Child = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
-                Children = { batteryIcon, batteryTrack, batteryText }
-            }
+            Children = { batteryGlyph, batteryBolt, batteryText }
         };
+
+        var rightPane = new Grid
+        {
+            Children = { rightColumn, batteryRow }
+        };
+
+        var mainColumns = new Grid();
+        mainColumns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+        mainColumns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        mainColumns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116) });
+
+        Grid.SetColumn(leftColumn, 0);
+        Grid.SetColumn(wheelCanvas, 1);
+        Grid.SetColumn(rightPane, 2);
+        mainColumns.Children.Add(leftColumn);
+        mainColumns.Children.Add(wheelCanvas);
+        mainColumns.Children.Add(rightPane);
 
         rootGrid = new Grid
         {
-            Padding = new Thickness(12, 12, 12, 10),
-            IsTabStop = true
+            Padding = new Thickness(12, 14, 12, 14),
+            IsTabStop = true,
+            Children = { mainColumns }
         };
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetRow(mainColumns, 0);
-        Grid.SetRow(batteryPill, 1);
-        rootGrid.Children.Add(mainColumns);
-        rootGrid.Children.Add(batteryPill);
 
         rootGrid.PreviewKeyDown += OnKeyDown;
 
@@ -1317,34 +1330,34 @@ internal sealed class RadialOverlay : IDisposable
                 ? L.T("松开右摇杆确认", "Release R-Stick to apply")
                 : string.IsNullOrEmpty(profileName) ? L.T("全局默认", "Global Default") : L.ProfileName(profileName);
 
-        // Bottom battery pill
+        // Bottom-right colored battery icon + percentage
         if (battery >= 0 && !waiting)
         {
             int pct = Math.Clamp(battery, 0, 100);
-            int step = Math.Clamp((pct + 5) / 10, 0, 10);
-            batteryIcon.Glyph = ((char)((charging ? 0xEBAB : 0xEBA0) + step)).ToString();
-            Color batColor = pct <= 20 && !charging
-                ? (dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText)
-                : charging
-                    ? (dark ? ProtocolTheme.XInput : ProtocolTheme.XInputDarkText)
-                    : (dark ? Color.FromArgb(255, 118, 212, 160) : Color.FromArgb(255, 16, 134, 74));
-            var batBrush = new SolidColorBrush(batColor);
-            batteryIcon.Foreground = batBrush;
-            batteryFill.Background = batBrush;
-            batteryScale.ScaleX = pct / 100.0;
-            batteryTrack.Background = new SolidColorBrush(dark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0));
-            batteryPill.Background = new SolidColorBrush(dark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0));
+            // Color-coded approximate battery level: <=20% coral-red/amber, 21-50% warm amber-gold, >50% fresh green, charging teal-green
+            Color fillColor = charging
+                ? (dark ? Color.FromArgb(255, 78, 224, 168) : Color.FromArgb(255, 14, 152, 98))
+                : pct <= 20
+                    ? (dark ? Color.FromArgb(255, 255, 112, 102) : Color.FromArgb(255, 206, 46, 38))
+                    : pct <= 50
+                        ? (dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText)
+                        : (dark ? Color.FromArgb(255, 98, 214, 142) : Color.FromArgb(255, 22, 148, 78));
+            Color shellColor = ProtocolTheme.WithAlpha(fillColor, dark ? (byte)205 : (byte)215);
+            batteryFill.Background = new SolidColorBrush(fillColor);
+            batteryShell.BorderBrush = new SolidColorBrush(shellColor);
+            batteryNub.Background = new SolidColorBrush(shellColor);
+            batteryScale.ScaleX = Math.Clamp(pct / 100.0, 0.08, 1.0);
+            batteryBolt.Foreground = new SolidColorBrush(fillColor);
+            batteryBolt.Visibility = charging ? Visibility.Visible : Visibility.Collapsed;
             batteryText.Foreground = new SolidColorBrush(pct <= 20 && !charging
-                ? batColor
-                : (dark ? Color.FromArgb(225, 240, 242, 246) : Color.FromArgb(225, 24, 28, 34)));
-            batteryText.Text = charging
-                ? L.F("{0}% · 充电中", "{0}% · Charging", pct)
-                : $"{pct}%";
-            batteryPill.Visibility = Visibility.Visible;
+                ? fillColor
+                : (dark ? Color.FromArgb(228, 240, 242, 246) : Color.FromArgb(228, 24, 28, 34)));
+            batteryText.Text = $"{pct}%";
+            batteryRow.Visibility = Visibility.Visible;
         }
         else
         {
-            batteryPill.Visibility = Visibility.Collapsed;
+            batteryRow.Visibility = Visibility.Collapsed;
         }
 
         // MD3E Expressive Fusion icon-only orbital nodes:
