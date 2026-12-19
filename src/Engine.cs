@@ -1253,6 +1253,12 @@ sealed class Engine : IDisposable
                                         vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
                                         btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
                                         Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");
+                                        // Ensure the newly mounted virtual 4ch USB audio endpoint is unmuted at 100% so Windows WASAPI
+                                        // never zeros out ch3/ch4 HD haptics before HIDMaestro receives them (speaker volume is scaled inside BluetoothPacer).
+                                        ThreadPool.QueueUserWorkItem(_ => {
+                                            Thread.Sleep(700);
+                                            try { using var ag = new AudioGuard(); ag.Apply(100, false); } catch { }
+                                        });
                                     }else if(bt){
                                         warning = L.T("无线触觉/音频需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless haptics & audio");
                                     }
@@ -1418,7 +1424,8 @@ sealed class Engine : IDisposable
                     ObserveInput?.Invoke(new(guarded,p.Mode,sent,touch,open,Received:received,
                         Submitted:open || hasMouseEvent?DateTimeOffset.UtcNow:submitted,
                         HoldStarted:bar?0:mapper.HoldStarted));
-                    int next=wallNow<Interlocked.Read(ref PulseUntil)?Volatile.Read(ref pulseMotors):target.Motors;
+                    bool isTestPulse = wallNow < Interlocked.Read(ref PulseUntil);
+                    int next = isTestPulse ? Volatile.Read(ref pulseMotors) : target.Motors;
                     if(p.Rumble==0)next=0;
                     bool wantLoadTest=wallNow<Interlocked.Read(ref TriggerLoadTestUntil);
                     bool loadChanged=wantLoadTest!=loadTestActive;
@@ -1427,8 +1434,13 @@ sealed class Engine : IDisposable
                     bool fbChange=change || pendingFeedback || loadChanged;
                     int minFbGap=bt?16:6;
                     if(fbChange || now-feedback>=minFbGap){
-                        bool led=fbChange && (fbProfile.Light!=0 || lit),triggers=fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
-                        bool vib=motors!=next || (next!=0 && (fbChange || now-feedback>200));
+                        bool led=fbChange && (fbProfile.Light!=0 || lit);
+                        bool triggers=fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
+                        // In Bluetooth composite mode, game 0x02 rumble & adaptive triggers flow directly via FullOutputReceived -> BluetoothPacer;
+                        // only send DualFusion's own rumble packet for UI rumble self-tests so we never overwrite game state!
+                        bool vib=btPacer!=null
+                            ? (isTestPulse || motors!=0) && (motors!=next || (next!=0 && now-feedback>200))
+                            : (motors!=next || (next!=0 && (fbChange || now-feedback>200)));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
                         bool sendMicLed = (!bt || btPacer!=null) && pendingMicLed && desiredLed >= 0;
                         if(btPacer!=null && (pendingMicLed || change))

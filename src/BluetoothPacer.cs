@@ -41,7 +41,8 @@ internal sealed class BluetoothPacer : IDisposable
 
     // Pending 0x31 state passthrough / control mailbox
     byte[]? pendingState31;
-    volatile bool needVoiceCoilInit = true;
+    volatile bool needVoiceCoilInit;
+    volatile bool voiceCoilActive;
     volatile int cfgRumblePct = 80;
     volatile int cfgSpeakerVol = -1; // -1 = Auto, 0 = Haptics-only (0x32), 1..100 = Audio+Haptics (0x36)
     volatile int cfgAudioRoute;      // 0 = Speaker, 1 = Headphone
@@ -50,6 +51,7 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool cfgHidHideActive;
     volatile bool audioStreaming;
     volatile bool micStreaming;
+    int loggedFirstHidOut, loggedFirstAudioOut;
 
     // 2nd-order Butterworth LPF state (fc = 1150 Hz @ 48 kHz) for stereo HD haptics decimation
     BiquadState lpfL, lpfR;
@@ -110,13 +112,18 @@ internal sealed class BluetoothPacer : IDisposable
         cfgMicMuted = micMuted;
         cfgAllowBtMic = p.AllowBtMic;
         cfgHidHideActive = hidHideActive;
-        if (routeOrVolChanged)
+        if (routeOrVolChanged && voiceCoilActive)
             needVoiceCoilInit = true;
     }
 
     public void EnqueueStatePassthrough(byte[] usbBody47)
     {
         if (disposed || usbBody47.Length == 0) return;
+        if (Interlocked.Exchange(ref loggedFirstHidOut, 1) == 0)
+            Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 (f0=0x{usbBody47[0]:X2} f1=0x{usbBody47[1]:X2} m={usbBody47[2]},{usbBody47[3]})");
+        // If game actively drives classic rumble motors, mark voice-coil init needed again when HD audio resumes.
+        if ((usbBody47[0] & 0x03) != 0 && (usbBody47[2] != 0 || usbBody47[3] != 0))
+            voiceCoilActive = false;
         var pkt = Reports.MakePassthrough(Interlocked.Increment(ref seq31) & 0x0F, usbBody47, cfgRumblePct);
         Interlocked.Exchange(ref pendingState31, pkt);
     }
@@ -152,6 +159,8 @@ internal sealed class BluetoothPacer : IDisposable
         var span = pcmBytes.Span;
         int frames = span.Length / frameBytes;
         if (frames <= 0) return;
+        if (Interlocked.Exchange(ref loggedFirstAudioOut, 1) == 0)
+            Log.Write($"蓝牙复合 DS5 收到首帧 4ch 音频/触觉流 (ch={channels} rate={sender.SampleRateHz} bytes={span.Length})");
 
         int hw = Volatile.Read(ref hapWrite);
         int hr = Volatile.Read(ref hapRead);
@@ -217,20 +226,7 @@ internal sealed class BluetoothPacer : IDisposable
 
             try
             {
-                // 1. Voice-coil & audio routing init packet (highest priority on start/route change)
-                if (needVoiceCoilInit)
-                {
-                    needVoiceCoilInit = false;
-                    var initPkt = Reports.MakeBtVoiceCoilInit(
-                        Interlocked.Increment(ref seq31) & 0x0F,
-                        (BtAudioRoute)cfgAudioRoute,
-                        cfgSpeakerVol,
-                        cfgMicMuted);
-                    stream.Write(initPkt, initPkt.Length);
-                    Interlocked.Increment(ref packets31);
-                }
-
-                // 2. Game 0x02 -> 0x31 state passthrough (adaptive triggers, lightbar, LEDs)
+                // 1. Game 0x02 -> 0x31 state passthrough (classic rumble, adaptive triggers, lightbar, LEDs)
                 var statePkt = Interlocked.Exchange(ref pendingState31, null);
                 if (statePkt != null)
                 {
@@ -238,7 +234,7 @@ internal sealed class BluetoothPacer : IDisposable
                     Interlocked.Increment(ref packets31);
                 }
 
-                // 3. Drain 512 stereo frames of haptics & audio
+                // 2. Drain 512 stereo frames of haptics & audio
                 bool gotHap = PopFrames(hapticRing, ref hapRead, ref hapWrite, hap512, TickInputFrames);
                 bool gotAud = PopFrames(audioRing, ref audRead, ref audWrite, aud512, TickInputFrames);
                 if (!gotHap) Array.Clear(hap512);
@@ -251,23 +247,42 @@ internal sealed class BluetoothPacer : IDisposable
 
                 // Implicit bandwidth switch: Speaker == 0% => Haptics-only (0x32), Speaker != 0 => Audio+Haptics (0x36)
                 bool wantAudio = cfgSpeakerVol != 0 && encoder.IsAvailable && (gotAud || audioStreaming);
-                bool duplexMic = IsMicDuplexActive;
-
-                if (wantAudio)
+                bool audNonSilent = false;
+                if (wantAudio && gotAud)
                 {
                     double volGain = (cfgSpeakerVol < 0 ? 85 : Math.Clamp(cfgSpeakerVol, 0, 100)) * 0.01;
-                    bool audNonSilent = gotAud && Resample512To480(aud512, aud480, volGain);
-                    if (audNonSilent || hapNonSilent || duplexMic)
+                    audNonSilent = Resample512To480(aud512, aud480, volGain);
+                }
+                else
+                {
+                    Array.Clear(aud480);
+                }
+                bool duplexMic = IsMicDuplexActive;
+
+                // 3. Send 0x31 voice-coil activation ONLY when HD haptics/audio is actually active (preserves classic rumble for games that don't stream audio!)
+                if ((hapNonSilent || audNonSilent || duplexMic) && (!voiceCoilActive || needVoiceCoilInit))
+                {
+                    voiceCoilActive = true;
+                    needVoiceCoilInit = false;
+                    var initPkt = Reports.MakeBtVoiceCoilInit(
+                        Interlocked.Increment(ref seq31) & 0x0F,
+                        (BtAudioRoute)cfgAudioRoute,
+                        cfgSpeakerVol,
+                        cfgMicMuted);
+                    stream.Write(initPkt, initPkt.Length);
+                    Interlocked.Increment(ref packets31);
+                }
+
+                if (wantAudio && (audNonSilent || hapNonSilent || duplexMic))
+                {
+                    silentTicks = 0;
+                    int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
+                    if (encoded > 0)
                     {
-                        silentTicks = 0;
-                        int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
-                        if (encoded > 0)
-                        {
-                            BuildReport36(txBuf, ref seqAudio, hap64, opus200, duplexMic);
-                            stream.Write(txBuf, btWriteLen);
-                            Interlocked.Increment(ref packets36);
-                            continue;
-                        }
+                        BuildReport36(txBuf, ref seqAudio, hap64, opus200, duplexMic);
+                        stream.Write(txBuf, btWriteLen);
+                        Interlocked.Increment(ref packets36);
+                        continue;
                     }
                 }
 
@@ -390,47 +405,48 @@ internal sealed class BluetoothPacer : IDisposable
     }
 
     // M3b: Report 0x32 (142B logical payload, zero-padded to buffer length e.g. 547B for Windows hid.dll).
-    // Layout: [0]=0x32, [1]=seq|flag, [2]=0x11 control subpacket (0xFE normal / 0xFF duplex mic), [3]=0x12 haptics subpacket (64B PCM), [138..141]=CRC32(0xA2).
+    // Sony TLV wire format uses tag | 0x80:
+    //   [0]=0x32, [1]=(seq<<4), [2..10]=0x91 0x07 (0xFE/0xFF) <queue/seq>, [11..12]=0x92 0x40, [13..76]=64B 3kHz s8 PCM, [138..141]=CRC32(0xA2).
     public static void BuildReport32(Span<byte> buf, ref int seq, ReadOnlySpan<byte> haptics64, bool duplexMic)
     {
         buf.Clear();
-        int s = (seq++) & 0x3F;
+        int s = seq++;
         buf[0] = 0x32;
-        buf[1] = (byte)(s | 0x40);
-        // Subpacket 0x11: DSP stream control header (7 bytes)
-        buf[2] = 0x11;
+        buf[1] = (byte)((s & 0x0F) << 4);
+        // Subpacket 0x11 -> wire tag 0x91 (0x11 | 0x80), len 7 bytes (bytes 2..10 inclusive)
+        buf[2] = 0x91;
         buf[3] = 0x07;
         buf[4] = (byte)(duplexMic ? 0xFF : 0xFE);
-        buf[5] = (byte)(s & 0xFF);
-        // Subpacket 0x12: 3 kHz stereo 8-bit HD haptics (64 bytes)
-        buf[10] = 0x12;
-        buf[11] = 0x40;
-        haptics64[..64].CopyTo(buf.Slice(12, 64));
+        buf[10] = (byte)(s & 0xFF);
+        // Subpacket 0x12 -> wire tag 0x92 (0x12 | 0x80), len 64 bytes (bytes 11..76 inclusive)
+        buf[11] = 0x92;
+        buf[12] = 0x40;
+        haptics64[..64].CopyTo(buf.Slice(13, 64));
         BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(Report32LogicalLen - 4, 4),
             Reports.Crc(0xa2, buf[..(Report32LogicalLen - 4)]));
     }
 
     // M3c: Report 0x36 (398B logical payload, zero-padded to buffer length e.g. 547B for Windows hid.dll).
-    // Layout: [0]=0x36, subpacket 0x11 control, subpacket 0x12 haptics (64B), subpacket 0x13 Opus CBR audio (200B), [394..397]=CRC32(0xA2).
+    //   [2..10]=0x91 0x07, [11..76]=0x92 0x40 + 64B haptics, [77..278]=0x93 0xC8 + 200B Opus CBR, [394..397]=CRC32(0xA2).
     public static void BuildReport36(Span<byte> buf, ref int seq, ReadOnlySpan<byte> haptics64, ReadOnlySpan<byte> opus200, bool duplexMic)
     {
         buf.Clear();
-        int s = (seq++) & 0x3F;
+        int s = seq++;
         buf[0] = 0x36;
-        buf[1] = (byte)(s | 0x40);
-        // Subpacket 0x11: DSP stream control header
-        buf[2] = 0x11;
+        buf[1] = (byte)((s & 0x0F) << 4);
+        // Subpacket 0x11 -> wire tag 0x91, len 7 bytes
+        buf[2] = 0x91;
         buf[3] = 0x07;
         buf[4] = (byte)(duplexMic ? 0xFF : 0xFE);
-        buf[5] = (byte)(s & 0xFF);
-        // Subpacket 0x12: 3 kHz stereo 8-bit HD haptics (64 bytes)
-        buf[10] = 0x12;
-        buf[11] = 0x40;
-        haptics64[..64].CopyTo(buf.Slice(12, 64));
-        // Subpacket 0x13: 48 kHz stereo 160 kbps CBR Opus frame (200 bytes)
-        buf[78] = 0x13;
-        buf[79] = 0xC8; // 200 bytes
-        opus200[..200].CopyTo(buf.Slice(80, 200));
+        buf[10] = (byte)(s & 0xFF);
+        // Subpacket 0x12 -> wire tag 0x92, len 64 bytes
+        buf[11] = 0x92;
+        buf[12] = 0x40;
+        haptics64[..64].CopyTo(buf.Slice(13, 64));
+        // Subpacket 0x13 -> wire tag 0x93, len 200 bytes (0xC8)
+        buf[77] = 0x93;
+        buf[78] = 0xC8;
+        opus200[..200].CopyTo(buf.Slice(79, 200));
         BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(Report36LogicalLen - 4, 4),
             Reports.Crc(0xa2, buf[..(Report36LogicalLen - 4)]));
     }

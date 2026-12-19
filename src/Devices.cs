@@ -88,16 +88,17 @@ static class Reports
     }
 
     // M3b/M3c: Bluetooth 0x31 DSP voice-coil & audio routing activation packet.
-    // Clears classic rumble bit (valid_flag0 = 0x00) so DualSense switches actuators to HD voice-coil mode.
+    // Clears classic rumble bit (valid_flag0 = 0x00), sets motor_power_reduction = 0 (full 100% amplitude),
+    // and enables the internal haptics low-pass filter (valid_flag2 = 0x02).
     public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted)
     {
         var data = new byte[78];
         data[0] = 0x31;
-        data[1] = (byte)(seq << 4);
+        data[1] = (byte)((seq & 0x0F) << 4);
         data[2] = 0x10;
         var b = data.AsSpan(3);
         b[0] = 0x00; // valid_flag0: classic rumble OFF -> HD voice-coil haptics ON
-        b[1] = 0x01 | 0x02 | 0x20 | 0x40; // valid_flag1: mic_led | power_save_control | audio_control | audio_volume
+        b[1] = 0x01 | 0x02 | 0x20 | 0x40; // valid_flag1: mic_led | power_save_control | audio_control | motor_power_reduction
         int vol = speakerVolPct < 0 ? 85 : Math.Clamp(speakerVolPct, 0, 100);
         b[4] = route == BtAudioRoute.Headphone ? (byte)(vol * 0x7F / 100) : (byte)0; // headphone_volume (0..127)
         b[5] = route == BtAudioRoute.Speaker ? (byte)(vol * 0x64 / 100) : (byte)0;   // speaker_volume (0..100)
@@ -106,6 +107,8 @@ static class Reports
         b[7] = route == BtAudioRoute.Speaker ? (byte)0x30 : (byte)0x00;
         b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
         b[9] = 0x00;                     // power_save_control: keep haptics + audio DSP powered ON
+        b[36] = 0x00;                    // motor_power_reduction: 0 = full voice-coil amplitude (no 12.5% attenuation)
+        b[38] = 0x02;                    // valid_flag2: enable haptics low-pass filter
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
         return data;
     }

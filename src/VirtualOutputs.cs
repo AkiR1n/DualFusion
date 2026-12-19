@@ -136,12 +136,12 @@ sealed class VirtualSense : ITarget
                 if(packet.ReportId!=2 || packet.Source!=HMOutputSource.HidOutput)return;
                 var body=packet.Data.Span;
                 if(body.Length>=48 && body[0]==2)body=body[1..];
-                if(body.Length>=4 && (body[0]&1)!=0)motors=(body[3]<<8)|body[2];
-                if(composite && body.Length>=47){
+                if(body.Length>=4 && (body[0]&3)!=0)motors=(body[3]<<8)|body[2];
+                if(composite && body.Length>=4){
                     var cb = FullOutputReceived;
                     if(cb != null){
                         var copy = new byte[47];
-                        body[..47].CopyTo(copy);
+                        body[..Math.Min(47, body.Length)].CopyTo(copy);
                         cb(copy);
                     }
                 }
