@@ -1,5 +1,18 @@
 # 更新日志 · Changelog
 
+## 0.3.1
+
+为长按快捷轮盘新增彩色电量显示，并校准右侧键区与主轮盘的几何对齐。
+
+### 改动
+- **快捷轮盘彩色电量显示**：在长按快捷轮盘右侧下方新增带正极凸起与按电量比例填充的矢量彩色电池图标 + 百分比（`> 50%` 绿色、`21%–50%` 琥珀黄、`≤ 20%` 珊瑚红、充电中青绿色带闪电图标），原生直连模式下呼出轮盘也能实时读取电量。
+- **右侧键区与主轮盘水平中轴对齐**：将右侧区域改为 `R1 改键 (36)` — `菱形键区 (128)` — `电量槽位 (36)` 严格上下对称三段布局，使 `□ / ○` 中轴与主轮盘中心、左侧滑条中心处于同一水平线上。
+
+### English
+Small polish release **DualFusion 0.3.1**:
+- **Colored battery indicator on the Radial Overlay**: added a custom vector battery icon (proportional fill + charging bolt, color-coded green / amber / coral-red / teal) + percentage tucked neatly below the PlayStation face-button diamond, with live Direct-mode battery reads while the radial menu is open.
+- **Exact centerline symmetry**: mirrored the `36 DIP` bottom battery slot with the `36 DIP` `R1` remap slot above the diamond so the face-button diamond aligns on the exact horizontal centerline of the main wheel and left volume/rumble slider.
+
 ## 0.3.0
 
 重磅推出 **蓝牙全功能（无线高清触觉、自适应扳机、扬声器 / 3.5mm 耳机与无线麦克风）**、**硬件测试面板** 与 **全面升级的键位 / 陀螺仪 / 扳机映射系统**。
