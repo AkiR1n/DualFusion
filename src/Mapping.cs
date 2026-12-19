@@ -8,7 +8,9 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
     public int Contacts=>(Finger>=0?1:0)+(Finger2>=0?1:0);
     static (int id,int x,int y) Contact(ReadOnlySpan<byte> data){
         if((data[0]&128)!=0)return (-1,-1,-1);
-        return (data[0],data[1]+((data[2]&15)<<8),(data[2]>>4)+(data[3]<<4));
+        int x=data[1]+((data[2]&15)<<8), y=(data[2]>>4)+(data[3]<<4);
+        if(x>1919 || y>1079)return (-1,-1,-1);
+        return (data[0],x,y);
     }
     public bool Held(int i) => (Bits & (1<<i))!=0;
     public static bool Parse(ReadOnlySpan<byte> b,out Frame frame)
@@ -18,7 +20,9 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         if(b[0]==1 && b.Length is not (10 or 64 or 78))return false;
         bool bt=b[0]==0x31 || b.Length!=64;
         bool full=b[0]==0x31 || b.Length==64;
-        if(b[0]==0x31 && (b.Length!=78 || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
+        // Standard DualSense BT 0x31 gamepad input has low nibble 0x01 (high nibble may carry rolling BT seq) or 0x00 in synthetic tests.
+        // Non-gamepad 0x31 sub-frames (e.g., 0xD4 mic audio, low nibble != 0/1) MUST NOT be parsed as controller input!
+        if(b[0]==0x31 && (b.Length!=78 || (b[1]&0x0F) is not (0x00 or 0x01) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
         b=b[(b[0]==0x31?2:1)..];
         byte f=b[full?7:4], s=b[full?8:5], t=b[full?9:6];
         int bits=(f>>4) | ((f&15) switch {0=>16,1=>144,2=>128,3=>160,4=>32,5=>96,6=>64,7=>80,_=>0});
@@ -307,7 +311,7 @@ sealed class Mapper
             }
         }else if(tapActive){
             tapActive=false;
-            if(p.TouchTapClick && !tapHadPress && tapElapsed<=0.20 && tapTravel<=34){
+            if(p.TouchTapClick && !tapHadPress && tapElapsed>=0.025 && tapElapsed<=0.20 && tapTravel<=34){
                 tapPulseBtn=(byte)(tapPeakContacts>=2?2:1);
                 tapPulseRemaining=0.030;
                 tapJustFired=true;

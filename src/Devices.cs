@@ -235,27 +235,32 @@ static class Reports
     {
         if (string.IsNullOrEmpty(deviceId)) return false;
         var key = deviceId.ToUpperInvariant();
-        return key.Contains("HIDMAESTRO") || key.Contains("VIGEM") || key.Contains("VIRTUALPAD") || key.Contains("USBIP");
+        return key.StartsWith(@"ROOT\")
+            || key.Contains("HIDMAESTRO")
+            || key.Contains("VIGEM")
+            || key.Contains("VIRTUALPAD")
+            || key.Contains("USBIP")
+            || key.Contains("ALKAID");
     }
 
-    // Follow the entire HID collection parent chain to its bus. Virtual personas spoof Sony VID/PID,
-    // so never short-circuit on USB before ruling out HIDMaestro / ViGEm / VirtualPad / USBIP anywhere in the chain.
+    // Follow the entire HID collection parent chain to its hardware root.
+    // Virtual personas (HIDMaestro / ViGEm / USBIP ROOT\USB\000x) spoof Sony VID/PID under USB\ROOT_HUB30,
+    // so ALWAYS reject any ROOT\ ancestor and require a real PCI\ or ACPI\ hardware root.
     public static bool IsPhysical(string path){
         var parts=path.Split('#');
         if(parts.Length<4)return false;
         if(CM_Locate_DevNodeW(out var node,@"HID\"+parts[1]+@"\"+parts[2],0)!=0)return false;
         var id=new System.Text.StringBuilder(512);
-        bool sawBus=false;
+        bool sawBus=false,sawHardwareRoot=false;
         for(int i=0;i<16 && CM_Get_Parent(out var parent,node,0)==0;i++){
             node=parent;
             if(CM_Get_Device_IDW(node,id,id.Capacity,0)!=0)return false;
             string key=id.ToString().ToUpperInvariant();
             if(IsVirtualBusId(key))return false;
-            if(key.StartsWith(@"ROOT\") && !sawBus)return false;
             if(key.StartsWith(@"USB\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\"))sawBus=true;
-            if(key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\"))break;
+            if(key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")){sawHardwareRoot=true;break;}
         }
-        return sawBus;
+        return sawBus && sawHardwareRoot;
     }
     [StructLayout(LayoutKind.Sequential)]
     struct PropertyKey {public Guid Format;public uint Key;}

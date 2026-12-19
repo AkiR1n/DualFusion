@@ -1178,6 +1178,9 @@ sealed class Engine : IDisposable
                     btPacer?.FeedMicPayload(micPayload);
                     continue;
                 }
+                // Silently drop other non-gamepad BT 0x31 DSP/audio sub-frames (low nibble != 0x00/0x01) without counting as parse errors!
+                if(bt && len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01))
+                    continue;
                 if(!Frame.Parse(raw.AsSpan(0,len),out var f)){
                     if(++invalid>=3)target?.Submit(default);
                     if(invalid>45)throw new IOException(L.T("无法解析手柄报告","Unable to parse controller report"));

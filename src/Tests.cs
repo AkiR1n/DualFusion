@@ -979,13 +979,15 @@ static class Tests
 
                 // Phase 3: Bluetooth Full-Feature Composite DualSense (M3a loopback guard + 47B passthrough, M3b 0x32 haptics DSP, M3c 512->480 resampler + NativeOpus 200B CBR + 0x36, M3d 0xD4 mic filter)
                 {
-                    // M3a: USBIP loopback guard rejects virtual USB/IP bus IDs while allowing physical USB / Bluetooth buses
-                    Check(Reports.IsVirtualBusId(@"ROOT\USBIP_WIN2\0000") &&
+                    // M3a: USBIP / ROOT\USB loopback guard rejects ALL ROOT\ virtual buses while allowing physical USB / Bluetooth buses
+                    Check(Reports.IsVirtualBusId(@"ROOT\USB\0001") &&
+                          Reports.IsVirtualBusId(@"ROOT\USB\0000") &&
+                          Reports.IsVirtualBusId(@"ROOT\USBIP_WIN2\0000") &&
                           Reports.IsVirtualBusId(@"USBIP_WIN2\UDE\VID_054C&PID_0CE6") &&
                           Reports.IsVirtualBusId(@"ROOT\HIDMAESTRO\0000") &&
                           !Reports.IsVirtualBusId(@"USB\VID_054C&PID_0CE6\6&1A2B3C&0&0") &&
                           !Reports.IsVirtualBusId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6"),
-                          "M3a Reports.IsVirtualBusId blocks USBIP virtual devices and allows physical USB/BT");
+                          "M3a Reports.IsVirtualBusId blocks ROOT\\USB / USBIP virtual devices and allows physical USB/BT");
 
                     // M3a: 47-byte USB 0x02 passthrough -> 78-byte BT 0x31 with scaled rumble, preserved adaptive triggers/RGB, and valid CRC32(0xA2)
                     var usb47 = new byte[47];
