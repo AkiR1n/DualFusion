@@ -1,5 +1,44 @@
 # 更新日志 · Changelog
 
+## 0.3.0
+
+重磅推出 **蓝牙全功能（无线高清触觉、自适应扳机、扬声器 / 3.5mm 耳机与无线麦克风）**、**硬件测试面板** 与 **全面升级的键位 / 陀螺仪 / 扳机映射系统**。
+
+### 新特性
+- **蓝牙全功能模式（复合虚拟 DS5）**：
+  - 蓝牙连接 DualSense / DualSense Edge 时，可在主面板一键切换至 **DS5 复合模式**（需在「设置 → 驱动 → 蓝牙全功能…」安装微软签名 USB/IP 驱动），让游戏直接识别为有线 DualSense 复合设备。
+  - **无线高清声学触觉（`0x32`）**：10.667 ms 精确起搏 + 二阶巴特沃斯低通滤波与 16:1 抽样，蓝牙下畅享原生四声道声学触觉。
+  - **无线手柄扬声器 & 3.5mm 耳机（`0x36`）**：内置原生 `libopus 1.6.1`（BSD-3-Clause）48 kHz 160 kbps CBR 实时编码，主面板「音量 ▾」支持切换手柄扬声器 / 3.5mm 耳机，拉至 `0%` 自动回退省带宽纯触觉模式；「跟随」状态同步 Windows 系统音量条且不削弱触觉。
+  - **全双工无线麦克风（`0xD4`）**：有应用录音时按需唤醒 `0xD4` Opus 上行流并实时解码为 48 kHz 双声道虚拟麦克风，支持 Windows 声音设置实时调节输入增益与静音。
+  - **PS5 原生级自适应扳机透传**：无损合并游戏高速 `0x02` 指令并以 `0x90 0x3F` 内联复用进 `0x33`/`0x36` 单帧下发，统一蓝牙序列号并锁定 100% 扳机功率。
+  - **蓝牙调试面板**：在「设置 → 调试 → 蓝牙调试」实时查看链路状态、虚拟 4ch 声卡、三通道电平与 6 项物理硬件直发自检（触觉 / 扬声器 / 强阻尼扳机 / 传统震动 / 重发音圈 / 声卡 100%）。
+- **硬件测试面板**：
+  - 点击主界面左侧输入球或「设置 → 调试 → 硬件测试」进入，覆盖 **摇杆圆度与死区推荐 / 256 级扳机线性**、**实测回报率 / 抖动 σ / 3 MHz 链路丢包**、**设备自适应按键矩阵 / 融合按压与左右区的双指触控板 / 6 轴陀螺仪底噪与校准**，底部收纳左右马达震动、扬声器试听与带载扳机测试。
+  - 严格按需采样：硬件测试仅在打开时运行，主界面回报率（Hz）仅在主面板可见时统计，收起至托盘后零后台采样开销。
+- **按键映射、陀螺仪与扳机全面升级**：
+  - **直连模式直接配置映射**：直连状态下可直接打开映射页提前编辑保存，顶部提供一键切换提示条。
+  - **混合键鼠 & 连发（Turbo）**：虚拟手柄模式下单键支持独立绑定键盘/鼠标快捷键，并支持逐键开启连发（4–25 Hz）。
+  - **外死区 & 扳机快速触发（Rapid Trigger）**：摇杆与曲线页新增左右摇杆外满偏调节与扳机 Rapid Trigger。
+  - **陀螺仪自定义激活键与模式**：支持 `按住开启 / 按住暂停 / 点按切换 / 始终开启` 四种模式，触发键覆盖全部 25 个实体按键（含触控板按下/左按/右按）与 **触控板触摸（整块 / 左半 / 右半）**。
+  - **模式化自适应扳机**：DS5 / DSE 默认 100% 透传游戏原生扳机（提供可选「手动覆盖」开关）；Xbox / DS4 保留完整自定义阻尼与脉冲。
+
+### 界面与交互打磨
+- **双球微下压反馈 & 右侧协议列表顺畅点击**：输入球与输出球均新增悬浮/按压微缩放动效；鼠标从输出球移向右侧协议列表不再中途消失，点击任意协议项立即生效。
+- **高级手感精简 & 侧栏返回栈修复**：将震动/试听测试从高级手感移至硬件测试页；从「设置 → 调试」进入硬件测试或蓝牙调试后，点返回会回到调试页而非直接关闭侧栏。
+- **蓝牙稳定性加固**：严格过滤虚拟 USB/IP 总线与非手柄 `0x31` 子帧，彻底消除蓝牙连接时的触摸板误触与自环回。
+
+### English
+Major release **DualFusion 0.3.0** — Wireless Full Features (Bluetooth Composite DualSense), Hardware Test Diagnostics, and Next-Gen Mapping & Gyro Controls:
+- **Wireless Full Features over Bluetooth (Composite DS5)**:
+  - One-click switch from Bluetooth Direct to Composite DS5 (using Microsoft-signed USB/IP driver in `Settings → Drivers → BT Full…`) with **HD Voice-Coil Haptics (`0x32`)**, **Native `libopus 1.6.1` Speaker & 3.5mm Headset Audio (`0x36`, 0% auto-downgrades to haptics-only)**, **On-Demand Full-Duplex Wireless Microphone (`0xD4` Opus decode)**, **Windows UAC speaker & mic volume sync**, and **PS5-style `0x90` inline adaptive trigger multiplexing** with lossless `0x02` coalescing and 100% trigger power.
+  - Added a Fluent 2 **Bluetooth Debug** panel (`Settings → Debug → BT Debug`) with live link/audio KPIs, 3-channel level meters, and 6 direct hardware self-tests.
+- **Hardware Test Panel**:
+  - Zero-GC 3-tab diagnostics (`Sticks & Triggers` circularity + deadzone apply, `Polling & Link` Hz/jitter/3 MHz loss, `Buttons & Touch` device-aware button matrix, merged click/L/R touchpad canvas, 6-axis gyro noise & calibration, plus compact `Rumble ▾` / speaker / trigger-load tests).
+  - Strictly on-demand sampling: both Hardware Test and primary flyout Hz metering pause immediately when hidden to tray.
+- **Mapping, Gyro & Trigger Upgrades**:
+  - Direct-mode mapping access with one-click switch banner, per-key **Hybrid Keyboard/Mouse** bindings, per-key **Turbo (4–25 Hz)**, **Stick Outer Deadzones**, **Trigger Rapid Trigger**, **Custom Gyro Activation Keys (all 25 buttons + touchpad touch Any/Left/Right) & Modes (`Hold / Suppress / Toggle / Always`)**, and **Mode-Aware Adaptive Triggers** (native game passthrough by default on DS5/DSE with optional manual override).
+- **Interaction Polish**: tactile hover/press scale micro-animation on both orbs, seamless hover bridge & instant click-to-switch on the right protocol rail, relocated motor/speaker tests out of Feel into Hardware Test, and proper companion back-stack navigation from `Settings → Debug`.
+
 ## 0.2.3
 
 调整开箱默认外观为「跟随系统 + 实底」，首次安装界面更清爽稳重。

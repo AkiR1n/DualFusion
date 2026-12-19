@@ -13,7 +13,7 @@
     <AssemblyName>DualFusion</AssemblyName>
     <Product>DualFusion</Product>
     <Title>DualFusion</Title>
-    <Version>0.2.3</Version>
+    <Version>0.3.0</Version>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <DisableWindowsAppSDKMLAutoInitialize>true</DisableWindowsAppSDKMLAutoInitialize>
     <ApplicationIcon>../src/controller.ico</ApplicationIcon>
