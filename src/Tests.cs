@@ -903,6 +903,79 @@ static class Tests
                     Check(!snap.HasFrame && snap.TotalSamples == 0 && snap.ChatterCount == 0 && snap.LeftCoverageSectors == 0,
                           "Telemetry reset clears all buffers cleanly");
                 }
+
+                // Phase 2: Outer deadzone, Rapid Trigger, Turbo rapid-fire, Hybrid Keyboard/Mouse keys in virtual mode, and legacy JSON backward compatibility
+                {
+                    // Legacy JSON without new Phase 2 fields deserializes cleanly with safe defaults
+                    var legacyJson = System.Text.Json.JsonSerializer.Serialize(new { Mode = OutputMode.XInput, Left = 10 });
+                    var migrated = Profile.FromSingleJson(legacyJson);
+                    Check(migrated.LeftOuter == 100 && migrated.RightOuter == 100 && !migrated.RapidTrigger &&
+                          migrated.TurboMask == 0 && migrated.TurboHz == 12 && !migrated.HasHybridKeys,
+                          "Legacy profile JSON migrates cleanly with Phase 2 defaults");
+
+                    // Outer deadzone saturates early at 80% travel
+                    double outAt80 = Mapper.Response(0.80, dead: 10, curve: 100, outer: 80);
+                    double outAt45 = Mapper.Response(0.45, dead: 10, curve: 100, outer: 80);
+                    Check(Math.Abs(outAt80 - 1.0) < 0.001 && Math.Abs(outAt45 - 0.5) < 0.001,
+                          $"Outer deadzone saturates at 80% (at80={outAt80:F2}, at45={outAt45:F2})");
+
+                    // Rapid Trigger fires on downstroke and resets immediately on slight release without returning to 0
+                    var rtProf = new Profile { Mode = OutputMode.XInput, Trigger = 10, RapidTrigger = true };
+                    var rtMap = new Mapper();
+                    var rt1 = rtMap.Apply(new Frame(128, 128, 128, 128, 40, 0, 1 << 14, 0, 0, 80, false, true, false), rtProf, 0.004);
+                    var rt2 = rtMap.Apply(new Frame(128, 128, 128, 128, 200, 0, 1 << 14, 0, 0, 80, false, true, false), rtProf, 0.004);
+                    var rt3 = rtMap.Apply(new Frame(128, 128, 128, 128, 160, 0, 1 << 14, 0, 0, 80, false, true, false), rtProf, 0.004); // released 40 > 25 sens
+                    var rt4 = rtMap.Apply(new Frame(128, 128, 128, 128, 195, 0, 1 << 14, 0, 0, 80, false, true, false), rtProf, 0.004); // re-pressed 35 > 25 sens
+                    Check(rt1.LT == 255 && rt2.LT == 255 && rt3.LT == 0 && rt4.LT == 255,
+                          $"Rapid Trigger fires/resets/refires mid-travel ({rt1.LT},{rt2.LT},{rt3.LT},{rt4.LT})");
+
+                    // Turbo 10 Hz oscillates ON (0..50ms), OFF (50..100ms), ON (100..150ms) and resets cleanly on release
+                    var tbProf = new Profile { Mode = OutputMode.XInput, TurboMask = 1 << 1, TurboHz = 10 };
+                    var tbMap = new Mapper();
+                    var fCross = new Frame(128, 128, 128, 128, 0, 0, 1 << 1, 0, 0, 80, false, true, false);
+                    var fNone = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                    bool t0 = (tbMap.Apply(fCross, tbProf, 0.030).Buttons & 4096) != 0; // clock 0 -> 0.030 (ON)
+                    bool t1 = (tbMap.Apply(fCross, tbProf, 0.030).Buttons & 4096) != 0; // clock 0.030 -> 0.060 (ON)
+                    bool t2 = (tbMap.Apply(fCross, tbProf, 0.030).Buttons & 4096) != 0; // clock 0.060 -> 0.090 (OFF)
+                    bool t3 = (tbMap.Apply(fCross, tbProf, 0.030).Buttons & 4096) != 0; // clock 0.090 -> 0.120 (OFF -> next ON)
+                    bool t4 = (tbMap.Apply(fCross, tbProf, 0.010).Buttons & 4096) != 0; // clock 0.120 -> ON
+                    tbMap.Apply(fNone, tbProf, 0.010);
+                    bool tReset = (tbMap.Apply(fCross, tbProf, 0.010).Buttons & 4096) != 0; // immediate fire after release
+                    Check(t0 && t1 && !t2 && !t3 && t4 && tReset, "Turbo 10Hz duty cycle and release reset");
+
+                    // Hybrid key (Edge Left Paddle bit 21 -> F12 VK 123, Right Paddle bit 22 -> LMB VK 1) works in Xbox mode without emitting gamepad bits
+                    var hyProf = new Profile { Mode = OutputMode.XInput };
+                    hyProf.HybridKeys[21] = 123; // F12
+                    hyProf.HybridKeys[22] = 1;   // LMB
+                    var hyMap = new Mapper();
+                    var sentKeys = new List<(int vk, bool down)>();
+                    using var hyOut = new KeyboardOutput((vk, dn) => { sentKeys.Add((vk, dn)); return true; });
+                    var fIdle = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                    var fPad = new Frame(128, 128, 128, 128, 0, 0, (1 << 21) | (1 << 22), 0, 0, 80, false, true, false);
+                    hyMap.Apply(fIdle, hyProf, 0.004);
+                    hyOut.SubmitHybrid(hyMap.ActiveHybridBits, hyProf, true, out _); // arm on idle
+                    var hyOutFrame = hyMap.Apply(fPad, hyProf, 0.004);
+                    bool hyOk = hyOut.SubmitHybrid(hyMap.ActiveHybridBits, hyProf, true, out byte hyMouse);
+                    hyMap.Apply(fIdle, hyProf, 0.004);
+                    hyOut.SubmitHybrid(hyMap.ActiveHybridBits, hyProf, true, out byte hyMouseUp);
+                    Check(hyOk && hyOutFrame.Buttons == 0 && hyMouse == 1 && hyMouseUp == 0 &&
+                          sentKeys.Count == 2 && sentKeys[0] == (123, true) && sentKeys[1] == (123, false),
+                          "Hybrid keyboard/mouse bindings fire cleanly in virtual gamepad mode");
+
+                    // Draft session tracks and merges Phase 2 fields
+                    var hyBase = new Profile { Mode = OutputMode.XInput };
+                    var hyDraft = new ProfileDraftSession();
+                    hyDraft.Bind(hyBase);
+                    hyDraft.Working.HybridKeys[21] = 123;
+                    hyDraft.Working.TurboMask |= 1 << 1;
+                    hyDraft.Working.LeftOuter = 85;
+                    hyDraft.Working.RapidTrigger = true;
+                    Check(hyDraft.DirtyCount == 4, $"Draft tracks Phase 2 fields (dirty={hyDraft.DirtyCount})");
+                    hyDraft.MergeInto(hyBase);
+                    Check(hyBase.HybridKeys[21] == 123 && (hyBase.TurboMask & (1 << 1)) != 0 &&
+                          hyBase.LeftOuter == 85 && hyBase.RapidTrigger && !hyDraft.IsDirty,
+                          "Draft merges Phase 2 fields onto committed profile");
+                }
             }
             if(mode=="--overclock-test"){
                 int MeasureUsbHz(){

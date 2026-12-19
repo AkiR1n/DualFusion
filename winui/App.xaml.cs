@@ -1024,6 +1024,9 @@ public partial class App : Application
         companion.Sync();
     }
 
+    readonly TelemetryCollector fallbackTelemetry = new();
+    internal TelemetryCollector ActiveTelemetry => engine?.Telemetry ?? fallbackTelemetry;
+
     internal void Change()
     {
         Draft.SyncLiveFieldsFrom(Edited);

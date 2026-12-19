@@ -1024,6 +1024,7 @@ sealed class Engine : IDisposable
         ITarget? target=null;
         using var audio=new AudioGuard();
         using var mouse=new MouseOutput();
+        using var hybridKeys=new KeyboardOutput();
         long seenMicGen = Interlocked.Read(ref manualMicGen);
         long seenLedGen = -1;
         bool pendingMicLed = Volatile.Read(ref desiredMicLed) >= 0;
@@ -1260,6 +1261,7 @@ sealed class Engine : IDisposable
                         }
                         mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
                         mouse.Reset();
+                        hybridKeys.Reset();
                         last=desired;
                         ui=-100;
                     }
@@ -1286,6 +1288,7 @@ sealed class Engine : IDisposable
                         wasRadialSuppressed=true;
                         target?.Submit(default);
                         mouse.Reset();
+                        hybridKeys.Reset();
                         Interlocked.Exchange(ref PulseUntil,0);
                         if(motors!=0){
                             bool led=pendingFeedback && (p.Light!=0 || lit),triggers=pendingFeedback && (p.HasResistance || resist || p.Adaptive!=null);
@@ -1325,6 +1328,7 @@ sealed class Engine : IDisposable
                     mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
                     barMapper=new Mapper();
                     mouse.Reset();
+                    hybridKeys.Reset();
                     previousBar=bar;
                 }
                 double elapsed=(ticks-prev)/(double)Stopwatch.Frequency;
@@ -1374,8 +1378,14 @@ sealed class Engine : IDisposable
                         }
                     }
                     if(open)GuideSwitch.Open();
-                    bool hasMouseEvent=mapped.DX!=0 || mapped.DY!=0 || mapped.WheelY!=0 || mapped.WheelX!=0 || mapped.MouseButtons!=0;
-                    if(!bar)mouse.Submit(mapped.DX,mapped.DY,mapped.WheelY,mapped.WheelX,mapped.MouseButtons);
+                    byte hybridMouse=0;
+                    if(!bar && p.HasHybridKeys)
+                        hybridKeys.SubmitHybrid(mapper.ActiveHybridBits,p,!GameBarFocused,out hybridMouse);
+                    else
+                        hybridKeys.Reset();
+                    byte combinedMouse=(byte)(mapped.MouseButtons | hybridMouse);
+                    bool hasMouseEvent=mapped.DX!=0 || mapped.DY!=0 || mapped.WheelY!=0 || mapped.WheelX!=0 || combinedMouse!=0;
+                    if(!bar)mouse.Submit(mapped.DX,mapped.DY,mapped.WheelY,mapped.WheelX,combinedMouse);
                     else mouse.Reset();
                     ObserveInput?.Invoke(new(guarded,p.Mode,sent,touch,open,Received:received,
                         Submitted:open || hasMouseEvent?DateTimeOffset.UtcNow:submitted,
@@ -1415,6 +1425,6 @@ sealed class Engine : IDisposable
                     ui=now;
                 }
             }
-        }finally{Interlocked.Exchange(ref PulseUntil,0);mouse.Reset();Reset();}
+        }finally{Interlocked.Exchange(ref PulseUntil,0);hybridKeys.Reset();mouse.Reset();Reset();}
     }
 }

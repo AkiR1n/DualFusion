@@ -115,11 +115,8 @@ internal sealed class TelemetryView
 
     Border Card(UIElement child, Thickness? padding = null) => new()
     {
-        CornerRadius = new CornerRadius(8),
+        Style = (Style)host.Resources["Card"],
         Padding = padding ?? new Thickness(11, 8, 11, 8),
-        Background = (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"],
-        BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
-        BorderThickness = new Thickness(1),
         Child = child
     };
 
@@ -151,7 +148,7 @@ internal sealed class TelemetryView
         };
         ToolTipService.SetToolTip(btn, L.T("清空本次测控采样", "Reset telemetry samples"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, L.T("重置采样", "Reset telemetry"));
-        btn.Click += (_, _) => app.engine?.Telemetry.Reset();
+        btn.Click += (_, _) => app.ActiveTelemetry.Reset();
         return btn;
     }
 
@@ -504,8 +501,7 @@ internal sealed class TelemetryView
     internal void Render(Status s, TextBlock footerText)
     {
         UpdateThemeBrushes();
-        if (app.engine != null)
-            app.engine.Telemetry.CopyTo(snap);
+        app.ActiveTelemetry.CopyTo(snap);
 
         switch (activeTab)
         {

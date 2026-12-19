@@ -167,9 +167,15 @@ sealed record Profile
     public bool? WhileRunning { get; set; }
     public GuideMethod Guide { get; set; } = GuideMethod.Auto;
     public int[] Keys { get; set; } = [3,1,2,4, 5,6,7,8, 9,10,11,12, 13,14,15,16, 17,9,0,0,0,0,0,0,0];
+    public int[] HybridKeys { get; set; } = new int[Sources.Length];
+    public int TurboMask { get; set; }
+    public int TurboHz { get; set; } = 12;
     public int Left { get; set; } = 8;
     public int Right { get; set; } = 8;
+    public int LeftOuter { get; set; } = 100;
+    public int RightOuter { get; set; } = 100;
     public int Trigger { get; set; } = 3;
+    public bool RapidTrigger { get; set; }
     public int Curve { get; set; } = 100;
     public bool Flip { get; set; }
     public bool Swap { get; set; }
@@ -199,12 +205,23 @@ sealed record Profile
     public string Name {get;set;}="";
     public string DefaultTitle=>Exe==""?L.T("全局默认","Global Default"):Path.GetFileName(Exe);
     public string Title=>Name.Length==0?DefaultTitle:L.ProfileName(Name);
-    public Profile Copy() => this with { KeyboardKeys=(int[])KeyboardKeys.Clone(), Keys = (int[])Keys.Clone(), Alternate=(int[])Alternate.Clone(), Hold=(int[])Hold.Clone() };
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasHybridKeys => HybridKeys != null && HybridKeys.Any(k => k > 0);
+    public Profile Copy() => this with
+    {
+        KeyboardKeys = (int[])KeyboardKeys.Clone(),
+        Keys = (int[])Keys.Clone(),
+        HybridKeys = (int[])(HybridKeys ?? new int[Sources.Length]).Clone(),
+        Alternate = (int[])Alternate.Clone(),
+        Hold = (int[])Hold.Clone()
+    };
 
     public bool SameMappingAs(Profile? other) =>
         other != null
         && Guide == other.Guide
-        && Left == other.Left && Right == other.Right && Trigger == other.Trigger && Curve == other.Curve
+        && Left == other.Left && Right == other.Right && LeftOuter == other.LeftOuter && RightOuter == other.RightOuter
+        && Trigger == other.Trigger && RapidTrigger == other.RapidTrigger && Curve == other.Curve
+        && TurboMask == other.TurboMask && TurboHz == other.TurboHz
         && Flip == other.Flip && Swap == other.Swap
         && Shift == other.Shift && HoldMs == other.HoldMs
         && TouchMouse == other.TouchMouse && TouchInertia == other.TouchInertia
@@ -214,7 +231,9 @@ sealed record Profile
         && KeyboardMouseSpeed == other.KeyboardMouseSpeed
         && Gyro == other.Gyro && Gain == other.Gain && InvertGyro == other.InvertGyro && Smooth == other.Smooth
         && Resistance == other.Resistance && Equals(TriggerEffects, other.TriggerEffects) && Equals(Adaptive, other.Adaptive)
-        && Keys.SequenceEqual(other.Keys) && Alternate.SequenceEqual(other.Alternate)
+        && Keys.SequenceEqual(other.Keys)
+        && (HybridKeys ?? new int[Sources.Length]).SequenceEqual(other.HybridKeys ?? new int[Sources.Length])
+        && Alternate.SequenceEqual(other.Alternate)
         && Hold.SequenceEqual(other.Hold) && KeyboardKeys.SequenceEqual(other.KeyboardKeys);
 
     public bool ContentEquals(Profile? other) =>
@@ -304,14 +323,19 @@ sealed record Profile
     {
         if (Name==null || Name.Length>MaxNameLength || Name.Any(char.IsControl))throw new InvalidDataException(L.T("方案名称无效","Invalid profile name"));
         Name=Name.Trim();
+        HybridKeys ??= new int[Sources.Length];
         if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
             || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick)
             || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
             || KeyboardKeys==null || KeyboardKeys.Length!=Sources.Length || KeyboardKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
+            || HybridKeys.Length!=Sources.Length || HybridKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
             || Keys == null || Keys.Length != Sources.Length || Keys.Any(x => x < 0 || x >= Targets.Length)
             || Alternate==null || Hold==null || Alternate.Length!=Keys.Length || Hold.Length!=Keys.Length
             || Alternate.Concat(Hold).Any(x=>x< -1 || x>=Targets.Length) || Shift<0 || Shift>Sources.Length || HoldMs is <150 or >1200
-            || Left is <0 or >50 || Right is <0 or >50 || Trigger is <0 or >90 || Curve is <50 or >250
+            || TurboHz is <4 or >25
+            || Left is <0 or >50 || Right is <0 or >50 || LeftOuter is <60 or >100 || RightOuter is <60 or >100
+            || LeftOuter <= Left || RightOuter <= Right
+            || Trigger is <0 or >90 || Curve is <50 or >250
             || TouchInertia is <0 or >100 || TouchSensitivity is <20 or >250 || KeyboardMouseSpeed is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
             || TriggerEffects is {Valid:false} || Light is <0 or >5 || Resistance is <0 or >3 || Speaker is <-1 or >100)
             throw new InvalidDataException(L.T("配置内容无效或版本不匹配","Invalid configuration or version mismatch"));

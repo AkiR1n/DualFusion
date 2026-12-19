@@ -25,7 +25,7 @@ internal sealed class AxisPreview : StackPanel
     readonly Brush ink;
     readonly Brush[] colors;
     readonly SolidColorBrush purpleResist=new(),purpleEdge=new(),amberResist=new(),amberEdge=new();
-    readonly Ellipse[] zones=new Ellipse[2],raw=new Ellipse[2],mapped=new Ellipse[2],markers=new Ellipse[2];
+    readonly Ellipse[] zones=new Ellipse[2],outers=new Ellipse[2],raw=new Ellipse[2],mapped=new Ellipse[2],markers=new Ellipse[2];
     readonly Polyline[] curves=new Polyline[2];
     readonly TextBlock[] values=new TextBlock[2],travel=new TextBlock[2];
     readonly Grid[] tracks=new Grid[2];
@@ -92,6 +92,8 @@ internal sealed class AxisPreview : StackPanel
                 At(Circle(pad,ink,96,false,.35),5,5);
                 Rule(pad,ink,5,53,101,53);Rule(pad,ink,53,5,53,101);
                 zones[i]=Circle(pad,colors[i],0,true,.25);
+                outers[i]=Circle(pad,colors[i],96,false,.45);
+                outers[i].StrokeDashArray=new(){2,2};
                 mapped[i]=Circle(pad,colors[i],7,true);
                 raw[i]=Circle(pad,ink,12,false,.9);
                 var name=Label(i==0?L.T("左摇杆","Left Stick"):L.T("右摇杆","Right Stick"));name.Foreground=colors[i];
@@ -138,10 +140,14 @@ internal sealed class AxisPreview : StackPanel
     internal void Refresh(){
         if(!keyboard)for(int i=0;i<2;i++){
             int dead=i==0?profile.Left:profile.Right;
+            int outer=i==0?profile.LeftOuter:profile.RightOuter;
             double r=48*dead*.01;
             zones[i].Width=zones[i].Height=r*2;At(zones[i],53-r,53-r);
+            double ro=48*Math.Clamp(outer,dead+5,100)*.01;
+            outers[i].Width=outers[i].Height=ro*2;At(outers[i],53-ro,53-ro);
+            outers[i].Visibility=outer<100?Visibility.Visible:Visibility.Collapsed;
             var points=new PointCollection();
-            for(int j=0;j<=100;j++)points.Add(new(7+j*1.4,101-96*Mapper.Response(j*.01,dead,profile.Curve)));
+            for(int j=0;j<=100;j++)points.Add(new(7+j*1.4,101-96*Mapper.Response(j*.01,dead,profile.Curve,outer)));
             curves[i].Points=points;
         }
         Draw();
@@ -189,7 +195,9 @@ internal sealed class AxisPreview : StackPanel
         bars[i].Width=width*result/255;
         ticks[i].Margin=new(Math.Max(0,width-2)*v/255,0,0,0);
         ticks[i].Visibility=current==null?Visibility.Collapsed:Visibility.Visible;
-        travel[i].Text=current==null?L.F("死区 {0}%","Deadzone {0}%",profile.Trigger):$"{v/255d:P0} → "+(keyboard?(result>0?L.T("触发","Active"):L.T("松开","Idle")):$"{result/255d:P0}");
+        travel[i].Text=current==null
+            ?(profile.RapidTrigger && !keyboard ? L.F("快触 {0}%","RT {0}%",Math.Max(profile.Trigger,4)) : L.F("死区 {0}%","Deadzone {0}%",profile.Trigger))
+            :$"{v/255d:P0} → "+(keyboard?(result>0?L.T("触发","Active"):L.T("松开","Idle")):$"{result/255d:P0}");
     }
     void Draw(){
         var f=current.GetValueOrDefault();
@@ -207,16 +215,18 @@ internal sealed class AxisPreview : StackPanel
             DrawTrigger(i,tracks[i].ActualWidth);
             if(keyboard)continue;
             int dead=i==0?profile.Left:profile.Right;
+            int outer=i==0?profile.LeftOuter:profile.RightOuter;
             mapped[i].Visibility=raw[i].Visibility=markers[i].Visibility=current==null?Visibility.Collapsed:Visibility.Visible;
-            if(current==null){values[i].Text=L.F("死区 {0}%","DZ {0}%",dead);continue;}
+            if(current==null){values[i].Text=outer<100?L.F("死区 {0}%/{1}%","DZ {0}%/{1}%",dead,outer):L.F("死区 {0}%","DZ {0}%",dead);continue;}
             byte rx=i==0?f.LX:f.RX,ry=i==0?f.LY:f.RY;
             int src=profile.Swap?1-i:i;
             int srcDead=src==0?profile.Left:profile.Right;
+            int srcOuter=src==0?profile.LeftOuter:profile.RightOuter;
             byte ox=src==0?f.LX:f.RX,oy=src==0?f.LY:f.RY;
             var input=Mapper.Stick(rx,ry,0,100);
-            var output=Mapper.Stick(ox,oy,srcDead,profile.Curve);
+            var output=Mapper.Stick(ox,oy,srcDead,profile.Curve,srcOuter);
             if(profile.Flip && i==1)output=(output.x,-output.y);
-            var curveOut=profile.Swap?Mapper.Stick(rx,ry,dead,profile.Curve):output;
+            var curveOut=profile.Swap?Mapper.Stick(rx,ry,dead,profile.Curve,outer):output;
             double a=Math.Sqrt(input.x*input.x+input.y*input.y);
             double b=Math.Sqrt(output.x*output.x+output.y*output.y);
             double c=Math.Sqrt(curveOut.x*curveOut.x+curveOut.y*curveOut.y);

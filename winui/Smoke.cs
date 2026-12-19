@@ -547,25 +547,22 @@ public partial class App
 
         // ---- Phase 1: Hardware Precision Telemetry (Zero-Scroll in BOTH zh-CN & en-US + Apply Deadzone) ----
         {
-            if (engine != null)
+            ActiveTelemetry.Reset();
+            long q = System.Diagnostics.Stopwatch.GetTimestamp();
+            uint ts = 300_000;
+            for (int k = 0; k < 128; k++)
             {
-                engine.Telemetry.Reset();
-                long q = System.Diagnostics.Stopwatch.GetTimestamp();
-                uint ts = 300_000;
-                for (int k = 0; k < 128; k++)
-                {
-                    double a = (k + 0.5) * (Math.PI * 2.0 / 128.0);
-                    byte lx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 124), 0, 255);
-                    byte ly = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 124), 0, 255);
-                    byte rx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 127), 0, 255);
-                    byte ry = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 127), 0, 255);
-                    q += System.Diagnostics.Stopwatch.Frequency / 1000;
-                    ts += 3000;
-                    engine.Telemetry.Record(new Frame(lx, ly, rx, ry, (byte)(k * 2), (byte)(255 - k * 2),
-                        k == 127 ? (1 << 1) | (1 << 10) : 0, 12, -8, 85, false, true, false,
-                        TouchX: 300 + k * 10, TouchY: 320 + (k % 16) * 20, Finger: 1,
-                        SensorTimestamp: ts, Roll: 5, AccelX: 120, AccelY: -64, AccelZ: 8192), q, 36.0);
-                }
+                double a = (k + 0.5) * (Math.PI * 2.0 / 128.0);
+                byte lx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 124), 0, 255);
+                byte ly = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 124), 0, 255);
+                byte rx = (byte)Math.Clamp(Math.Round(127.5 + Math.Cos(a) * 127), 0, 255);
+                byte ry = (byte)Math.Clamp(Math.Round(127.5 + Math.Sin(a) * 127), 0, 255);
+                q += System.Diagnostics.Stopwatch.Frequency / 1000;
+                ts += 3000;
+                ActiveTelemetry.Record(new Frame(lx, ly, rx, ry, (byte)(k * 2), (byte)(255 - k * 2),
+                    k == 127 ? (1 << 1) | (1 << 10) : 0, 12, -8, 85, false, true, false,
+                    TouchX: 300 + k * 10, TouchY: 320 + (k % 16) * 20, Finger: 1,
+                    SensorTimestamp: ts, Roll: 5, AccelX: 120, AccelY: -64, AccelZ: 8192), q, 36.0);
             }
 
             // English Telemetry 3-tab zero-scroll check
@@ -591,6 +588,34 @@ public partial class App
 
             ApplyRecommendedDeadzones(6, 7);
             Check(Edited.Left == 6 && Edited.Right == 7, "Telemetry ApplyRecommendedDeadzones updates active profile");
+        }
+
+        // ---- Phase 2: Direct-Mode Mapping Discoverability + Hybrid/Turbo/Outer/RapidTrigger UI ----
+        {
+            Mode(OutputMode.Direct); Save();
+            OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+            await Task.Delay(120);
+            Check(companion.Route == CompanionRoute.Mapping && companion.MappingTiles != null,
+                  "Direct mode opens MappingPage with switch banner instead of blocking");
+
+            Mode(OutputMode.XInput);
+            Edited.HybridKeys[21] = 123; // F12 on Left Paddle
+            Edited.TurboMask = 1 << 1;   // Turbo on Cross
+            Edited.LeftOuter = 85;
+            Edited.RapidTrigger = true;
+            Save();
+            OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+            await Task.Delay(100);
+            await Capture(companion, "companion-mapping-phase2-dark");
+            OpenCompanion(CompanionRoute.Axes, toggleIfSame: false);
+            await Task.Delay(100);
+            Check(companion.AxisView != null, "Axes view renders outer deadzone and Rapid Trigger");
+            await Capture(companion, "companion-axes-phase2-dark");
+            Edited.HybridKeys[21] = 0;
+            Edited.TurboMask = 0;
+            Edited.LeftOuter = 100;
+            Edited.RapidTrigger = false;
+            Save();
         }
 
         Coordinator.CloseCompanion();

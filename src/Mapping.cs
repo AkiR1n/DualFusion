@@ -55,6 +55,10 @@ sealed class Mapper
     double gx,gy,mx,my;
     readonly double[] heldFor=new double[Profile.Sources.Length];
     readonly double[] tapFor=new double[Profile.Sources.Length];
+    readonly double[] turboClock=new double[Profile.Sources.Length];
+    readonly bool[] rtActive=new bool[2];
+    readonly byte[] rtPeak=new byte[2];
+    readonly byte[] rtTrough=new byte[2];
     int lastId=-1,lastX,lastY;
     double vx,vy,carryX,carryY,still;
     double moveCarryX,moveCarryY;
@@ -329,53 +333,93 @@ sealed class Mapper
     public double PitchBias,YawBias;
     // Links a deferred hold action to its source on the threshold frame.
     public int HoldStarted {get;private set;}
-    internal static double Response(double radius,int dead,int curve){
+    public int ActiveHybridBits {get;private set;}
+    internal static double Response(double radius,int dead,int curve,int outer=100){
         double z=dead*.01;
-        return radius<=z?0:Math.Pow((Math.Min(1,radius)-z)/(1-z),curve*.01);
+        double hi=Math.Clamp(outer,dead+5,100)*.01;
+        if(radius<=z)return 0;
+        double norm=Math.Clamp((radius-z)/(hi-z),0,1);
+        return Math.Pow(norm,curve*.01);
     }
     internal static int TriggerValue(int value,int dead)=>Math.Max(0,(value*100-255*dead)/(100-dead));
-    internal static (double x,double y) Stick(byte x,byte y,int dead,int curve)
+    int RapidTriggerValue(int side,byte raw,int dead){
+        int sens=Math.Clamp(Math.Max(dead,4)*255/100,10,128);
+        if(!rtActive[side]){
+            if(raw<rtTrough[side])rtTrough[side]=raw;
+            if(raw>=sens && raw-rtTrough[side]>=sens){
+                rtActive[side]=true;
+                rtPeak[side]=raw;
+            }
+        }else{
+            if(raw>rtPeak[side])rtPeak[side]=raw;
+            if(raw<=4 || rtPeak[side]-raw>=sens){
+                rtActive[side]=false;
+                rtTrough[side]=raw;
+            }
+        }
+        return rtActive[side]?255:0;
+    }
+    internal static (double x,double y) Stick(byte x,byte y,int dead,int curve,int outer=100)
     {
         double a=(x-127.5)/127.5,b=(127.5-y)/127.5,d=Math.Sqrt(a*a+b*b);
         if(d==0)return (0,0);
-        var scale=Response(d,dead,curve)/d;
+        var scale=Response(d,dead,curve,outer)/d;
         return (a*scale,b*scale);
     }
     static short Axis(double v)=>(short)Math.Round(Math.Clamp(v,-1,1)*32767);
     public Output Apply(Frame f,Profile p,double dt)
     {
         HoldStarted=0;
+        ActiveHybridBits=0;
         var pointerDt=dt;
-        var l=Stick(f.LX,f.LY,p.Left,p.Curve);
-        var r=Stick(f.RX,f.RY,p.Right,p.Curve);
+        var l=Stick(f.LX,f.LY,p.Left,p.Curve,p.LeftOuter);
+        var r=Stick(f.RX,f.RY,p.Right,p.Curve,p.RightOuter);
         if(p.Swap) (l,r)=(r,l);
         if(p.Flip) r.y=-r.y;
         bool mouseClickOwnsPad=UsesTouchClickAsMouse(p);
+        int rapidLT=p.RapidTrigger?RapidTriggerValue(0,f.LT,p.Trigger):-1;
+        int rapidRT=p.RapidTrigger?RapidTriggerValue(1,f.RT,p.Trigger):-1;
+        if(!p.RapidTrigger){rtActive[0]=rtActive[1]=false;rtPeak[0]=rtPeak[1]=0;rtTrough[0]=rtTrough[1]=0;}
+        double turboPeriod=1.0/Math.Clamp(p.TurboHz,4,25);
         int btn=0,lt=0,rt=0,dx=0,dy=0;
         for(int i=0;i<p.Keys.Length;i++)
         {
             if(mouseClickOwnsPad && i is 17 or 23 or 24)continue;
-            bool down=f.Held(i);
-            int target=p.Shift>0 && f.Held(p.Shift-1) && p.Alternate[i]>=0?p.Alternate[i]:p.Keys[i];
+            bool down=i==14 && rapidLT>=0 ? rapidLT>0 : i==15 && rapidRT>=0 ? rapidRT>0 : f.Held(i);
+            bool useAlt=p.Shift>0 && f.Held(p.Shift-1) && p.Alternate[i]>=0;
+            int target=useAlt?p.Alternate[i]:p.Keys[i];
+            bool isHybrid=!useAlt && p.HybridKeys is {Length:>0} && i<p.HybridKeys.Length && p.HybridKeys[i]>0;
             // In Sony modes the default touch click is its own button, not Share.
-            if(i==17 && !p.Xbox && target==9 && p.Keys[17]==9 && p.Hold[17]<0 &&
-                !(p.Shift>0 && f.Held(p.Shift-1) && p.Alternate[17]>=0))continue;
-            int v=i==14?f.LT:i==15?f.RT:255;
+            if(i==17 && !p.Xbox && !isHybrid && target==9 && p.Keys[17]==9 && p.Hold[17]<0 && !useAlt)continue;
+            int v=i==14?(rapidLT>=0?rapidLT:f.LT):i==15?(rapidRT>=0?rapidRT:f.RT):255;
+            bool usingHoldTarget=false;
             if(p.Hold[i]>=0){
                 if(down && v>=128){
                     bool pending=heldFor[i]<p.HoldMs;
                     heldFor[i]+=dt*1000;tapFor[i]=0;
-                    if(heldFor[i]<p.HoldMs)continue;
+                    if(heldFor[i]<p.HoldMs){turboClock[i]=0;continue;}
                     if(pending && p.Hold[i]>0)HoldStarted|=1<<i;
                     target=p.Hold[i];
+                    usingHoldTarget=true;
                 }else{
                     if(heldFor[i]>0 && heldFor[i]<p.HoldMs)tapFor[i]=.045;
                     heldFor[i]=0;
-                    if(tapFor[i]<=0)continue;
+                    if(tapFor[i]<=0){turboClock[i]=0;continue;}
                     tapFor[i]-=dt;v=255;
                 }
-            }else if(!down)continue;
-            v=TriggerValue(v,p.Trigger);
+            }else if(!down){turboClock[i]=0;continue;}
+            if(i is not (14 or 15) || !p.RapidTrigger)
+                v=TriggerValue(v,p.Trigger);
+            if(v==0){turboClock[i]=0;continue;}
+            if((p.TurboMask & (1<<i))!=0){
+                double phase=turboClock[i]%turboPeriod;
+                turboClock[i]+=Math.Clamp(dt,0,0.1);
+                if(phase>=turboPeriod*0.5)continue;
+            }else turboClock[i]=0;
+            if(isHybrid && !usingHoldTarget){
+                if(v>=128)ActiveHybridBits|=1<<i;
+                continue;
+            }
             if(target==15)lt=Math.Max(lt,v);
             else if(target==16)rt=Math.Max(rt,v);
             else if(v>=128)btn|=Masks[target];

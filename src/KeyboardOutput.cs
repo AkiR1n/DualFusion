@@ -81,6 +81,35 @@ sealed class KeyboardOutput : IDisposable
         }
         return true;
     }
+
+    // Hybrid per-key keyboard/mouse emission while in Virtual Gamepad modes (Xbox / DS4 / DS5 / DSE).
+    public bool SubmitHybrid(int activeSourceBits,Profile profile,bool allowed,out byte mouseButtons){
+        mouseButtons=0;
+        if(!allowed || !profile.HasHybridKeys)return Reset();
+        int bits=activeSourceBits;
+        if(!armed){blocked=bits;armed=true;}
+        blocked&=bits;
+        bits&=~blocked;
+        wanted.Clear();
+        while(bits!=0){
+            int i=System.Numerics.BitOperations.TrailingZeroCount((uint)bits);
+            bits&=bits-1;
+            if(i<profile.HybridKeys.Length){
+                int vk=profile.HybridKeys[i];
+                if(vk==1)mouseButtons|=1;
+                else if(vk==2)mouseButtons|=2;
+                else if(vk==4)mouseButtons|=4;
+                else if(vk>0)wanted.Add(vk);
+            }
+        }
+        if(!ReleaseUnused())return false;
+        foreach(int key in wanted){
+            if(held.Contains(key))continue;
+            if(!send(key,true)){Reset();return false;}
+            held.Add(key);Accepted?.Invoke(key,true);
+        }
+        return true;
+    }
     bool ReleaseUnused(){
         release.Clear();
         foreach(int key in held)if(!wanted.Contains(key))release.Add(key);

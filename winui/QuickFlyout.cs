@@ -118,6 +118,8 @@ internal sealed class QuickFlyout : UserControl
     readonly StackPanel directSection;
     readonly StackPanel directUsbPanel;
     readonly TextBlock directBtOnlyText;
+    readonly Button directMapBtn;
+    readonly TextBlock directMapBtnText;
     readonly Border ch4Dot;
     readonly TextBlock ch4Text;
     readonly Button directPrimaryActionBtn;
@@ -835,12 +837,25 @@ internal sealed class QuickFlyout : UserControl
             Visibility = Visibility.Collapsed
         };
 
+        directMapBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12, FontWeight = FontWeights.Medium, Opacity = 0.86, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        directMapBtn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(10, 5, 8, 5),
+            MinHeight = 30,
+            CornerRadius = new CornerRadius(4),
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+            Content = MakePopoutBtnContent("\uE7FC", directMapBtnText)
+        };
+        directMapBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
+
         directSection = new StackPanel
         {
             Spacing = 8,
             Padding = new Thickness(2, 2, 2, 2),
             Visibility = Visibility.Collapsed,
-            Children = { directUsbPanel, directBtOnlyText }
+            Children = { directUsbPanel, directBtOnlyText, directMapBtn }
         };
 
         // ---- Frameless Section 3: Keyboard Mode ----
@@ -1090,6 +1105,7 @@ internal sealed class QuickFlyout : UserControl
         ToolTipService.SetToolTip(directFollowToggle, L.T("跟随系统音量", "Follow system volume"));
         directVolLabel.Text = L.T("音量", "Volume");
         directBtOnlyText.Text = L.T("使用 USB 连接可调节手柄声音与原生振动", "Connect via USB for speaker audio and native haptics");
+        directMapBtnText.Text = L.T("按键与摇杆配置", "Buttons & Sticks");
         kbdPresetBtn.Content = L.T("桌面预设", "Desktop Preset");
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
         ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));

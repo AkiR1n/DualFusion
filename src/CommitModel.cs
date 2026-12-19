@@ -204,15 +204,21 @@ internal sealed class ProfileDraftSession
             for (int i = 0; i < Profile.Sources.Length; i++)
             {
                 if (Working.Keys[i] != Baseline.Keys[i] ||
+                    Working.HybridKeys[i] != Baseline.HybridKeys[i] ||
                     Working.Alternate[i] != Baseline.Alternate[i] ||
                     Working.Hold[i] != Baseline.Hold[i])
                     count++;
                 if (Working.KeyboardKeys[i] != Baseline.KeyboardKeys[i])
                     count++;
             }
+            if (Working.TurboMask != Baseline.TurboMask) count++;
+            if (Working.TurboHz != Baseline.TurboHz) count++;
             if (Working.Left != Baseline.Left) count++;
             if (Working.Right != Baseline.Right) count++;
+            if (Working.LeftOuter != Baseline.LeftOuter) count++;
+            if (Working.RightOuter != Baseline.RightOuter) count++;
             if (Working.Trigger != Baseline.Trigger) count++;
+            if (Working.RapidTrigger != Baseline.RapidTrigger) count++;
             if (Working.Curve != Baseline.Curve) count++;
             if (Working.Flip != Baseline.Flip) count++;
             if (Working.Swap != Baseline.Swap) count++;
@@ -249,14 +255,20 @@ internal sealed class ProfileDraftSession
         for (int i = 0; i < Profile.Sources.Length; i++)
         {
             if (Working.Keys[i] != Baseline.Keys[i]) target.Keys[i] = Working.Keys[i];
+            if (Working.HybridKeys[i] != Baseline.HybridKeys[i]) target.HybridKeys[i] = Working.HybridKeys[i];
             if (Working.Alternate[i] != Baseline.Alternate[i]) target.Alternate[i] = Working.Alternate[i];
             if (Working.Hold[i] != Baseline.Hold[i]) target.Hold[i] = Working.Hold[i];
             if (Working.KeyboardKeys[i] != Baseline.KeyboardKeys[i]) target.KeyboardKeys[i] = Working.KeyboardKeys[i];
         }
 
+        if (Working.TurboMask != Baseline.TurboMask) target.TurboMask = Working.TurboMask;
+        if (Working.TurboHz != Baseline.TurboHz) target.TurboHz = Working.TurboHz;
         if (Working.Left != Baseline.Left) target.Left = Working.Left;
         if (Working.Right != Baseline.Right) target.Right = Working.Right;
+        if (Working.LeftOuter != Baseline.LeftOuter) target.LeftOuter = Working.LeftOuter;
+        if (Working.RightOuter != Baseline.RightOuter) target.RightOuter = Working.RightOuter;
         if (Working.Trigger != Baseline.Trigger) target.Trigger = Working.Trigger;
+        if (Working.RapidTrigger != Baseline.RapidTrigger) target.RapidTrigger = Working.RapidTrigger;
         if (Working.Curve != Baseline.Curve) target.Curve = Working.Curve;
         if (Working.Flip != Baseline.Flip) target.Flip = Working.Flip;
         if (Working.Swap != Baseline.Swap) target.Swap = Working.Swap;
