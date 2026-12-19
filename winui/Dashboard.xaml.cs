@@ -383,7 +383,7 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Feel => L.T("高级手感与反馈", "Feel, Touchpad & Gyro"),
             CompanionRoute.KeyboardMapping => L.T("键鼠映射配置", "Keyboard & Mouse"),
             CompanionRoute.Telemetry => L.T("硬件测试", "Hardware Test"),
-            CompanionRoute.BtDebug => L.T("蓝牙触觉与音频调试", "Bluetooth Haptics Debug"),
+            CompanionRoute.BtDebug => L.T("蓝牙调试", "Bluetooth Debug"),
             CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
                 or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug
                 or CompanionRoute.SettingsAbout or CompanionRoute.Log => L.T("软件设置", "Settings"),
@@ -395,8 +395,10 @@ public sealed partial class Dashboard : UserControl
             CompanionRoute.Profiles => L.F("{0} 个方案 · {1}", "{0} profile(s) · {1}", app.Config.Profiles.Count, app.Config.Auto ? L.T("自动切换已开", "Auto-switch on") : L.T("自动切换已关", "Auto-switch off")),
             CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping
                 => $"{Edited.Title} · {ProtocolTheme.OutputFullName(Edited.Mode)}",
-            CompanionRoute.Telemetry => "",
-            CompanionRoute.BtDebug => L.T("0x31 / 0x32 / 0x36 实发计数与物理硬件自检", "Live 0x31/0x32/0x36 counters & hardware self-tests"),
+            CompanionRoute.Telemetry => string.IsNullOrEmpty(CurrentModelName)
+                ? L.T("摇杆、扳机、链路与按键实时检测", "Sticks, triggers, link & button tests")
+                : L.F("{0} · 摇杆、扳机、链路与按键实时检测", "{0} · Sticks, triggers, link & button tests", CurrentModelName),
+            CompanionRoute.BtDebug => L.T("无线全功能链路状态、实时电平与硬件自检", "Wireless full-feature link, live levels & self-tests"),
             CompanionRoute.SettingsGeneral => L.T("启动、语言、轮盘、权限与快捷键", "Startup, language, radial, admin & hotkeys"),
             CompanionRoute.SettingsAppearance => L.T("主题、玻璃透度与浮窗位置", "Theme, glass translucency & overlays"),
             CompanionRoute.SettingsDrivers => L.T("驱动状态、1000Hz 与隐藏手柄", "Drivers, 1000Hz overclock & HidHide"),

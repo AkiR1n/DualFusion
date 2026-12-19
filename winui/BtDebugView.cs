@@ -8,7 +8,7 @@ using Windows.UI;
 
 namespace DualFusion;
 
-// Zero-scroll Bluetooth Composite DS5 & HD Haptics diagnostic & hardware self-test panel (476x556 Companion).
+// Zero-scroll Win11 Fluent 2 Bluetooth full-feature diagnostic & hardware self-test panel (476x556 Companion).
 internal sealed class BtDebugView
 {
     readonly App app;
@@ -21,10 +21,17 @@ internal sealed class BtDebugView
     readonly SolidColorBrush audBrush = new();
     readonly SolidColorBrush micBrush = new();
     readonly SolidColorBrush trackBrush = new();
+    readonly SolidColorBrush errBgBrush = new();
 
-    TextBlock? stateLine, driverLine, hid02Line, audioLine, micLine, pacerLine, errorLine, endpointLine;
+    TextBlock? linkValText, linkSubText;
+    TextBlock? audioEpValText, audioEpSubText;
+    TextBlock? writeValText, writeSubText;
+    Border? errBanner;
+    TextBlock? errBannerText;
+
+    TextBlock? hid02Text, streamText, pacerSummaryText;
     ScaleTransform? hapScale, audScale, micScale;
-    TextBlock? hapPctText, audPctText, micPctText;
+    TextBlock? hapPctText, audPctText, micPctText, micTagText;
     long nextAudioPollTick;
 
     internal BtDebugView(App owner, Dashboard dashboard)
@@ -43,49 +50,55 @@ internal sealed class BtDebugView
         audBrush.Color = dark ? Color.FromArgb(255, 166, 138, 255) : Color.FromArgb(255, 102, 68, 210);
         micBrush.Color = dark ? Color.FromArgb(255, 76, 214, 148) : Color.FromArgb(255, 16, 138, 76);
         trackBrush.Color = dark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0);
+        errBgBrush.Color = dark ? Color.FromArgb(36, 252, 186, 74) : Color.FromArgb(28, 180, 96, 0);
     }
 
     Border Card(UIElement child, Thickness? pad = null) => new()
     {
         Style = (Style)host.Resources["Card"],
-        Padding = pad ?? new Thickness(11, 7, 11, 7),
+        Padding = pad ?? new Thickness(12, 9, 12, 9),
         Child = child
     };
 
-    static Grid MetricRow(string label, out TextBlock value)
+    Border KpiTile(string caption, out TextBlock val, out TextBlock sub)
     {
-        var g = new Grid { ColumnSpacing = 8 };
-        g.ColumnDefinitions.Add(new() { Width = new GridLength(98) });
-        g.ColumnDefinitions.Add(new());
-        g.Children.Add(new TextBlock { Text = label, FontSize = 11.5, Opacity = 0.72, VerticalAlignment = VerticalAlignment.Center });
-        value = new TextBlock { Text = "--", FontSize = 11.5, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(value, 1);
-        g.Children.Add(value);
-        return g;
+        var cap = new TextBlock { Text = caption, FontSize = 11, Opacity = 0.68, TextTrimming = TextTrimming.CharacterEllipsis };
+        val = new TextBlock { Text = "--", FontSize = 15, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+        sub = new TextBlock { Text = "--", FontSize = 10.5, Opacity = 0.68, TextTrimming = TextTrimming.CharacterEllipsis };
+        return Card(new StackPanel { Spacing = 2, Children = { cap, val, sub } }, new Thickness(10, 8, 10, 8));
     }
 
-    Grid LevelRow(string label, Brush fill, out ScaleTransform scale, out TextBlock pct)
+    Grid MeterRow(string glyph, string label, Brush fill, out ScaleTransform scale, out TextBlock pct, TextBlock? extraTag = null)
     {
         var g = new Grid { ColumnSpacing = 8 };
-        g.ColumnDefinitions.Add(new() { Width = new GridLength(98) });
+        g.ColumnDefinitions.Add(new() { Width = new GridLength(96) });
         g.ColumnDefinitions.Add(new());
         g.ColumnDefinitions.Add(new() { Width = new GridLength(36) });
-        g.Children.Add(new TextBlock { Text = label, FontSize = 11.5, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center });
-        var track = new Grid { Height = 7, CornerRadius = new CornerRadius(3.5), Background = trackBrush, VerticalAlignment = VerticalAlignment.Center };
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(new FontIcon { Glyph = glyph, FontSize = 12, Foreground = fill, VerticalAlignment = VerticalAlignment.Center });
+        left.Children.Add(new TextBlock { Text = label, FontSize = 12, Opacity = 0.86, VerticalAlignment = VerticalAlignment.Center });
+        g.Children.Add(left);
+
+        var trackWrap = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        var track = new Grid { Height = 8, CornerRadius = new CornerRadius(4), Background = trackBrush };
         scale = new ScaleTransform { ScaleX = 0, ScaleY = 1 };
         var bar = new Border
         {
-            Height = 7,
-            CornerRadius = new CornerRadius(3.5),
+            Height = 8,
+            CornerRadius = new CornerRadius(4),
             Background = fill,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             RenderTransformOrigin = new Windows.Foundation.Point(0, 0.5),
             RenderTransform = scale
         };
         track.Children.Add(bar);
-        Grid.SetColumn(track, 1);
-        g.Children.Add(track);
-        pct = new TextBlock { Text = "0%", FontSize = 11.5, Opacity = 0.78, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+        trackWrap.Children.Add(track);
+        if (extraTag != null) trackWrap.Children.Add(extraTag);
+        Grid.SetColumn(trackWrap, 1);
+        g.Children.Add(trackWrap);
+
+        pct = new TextBlock { Text = "0%", FontSize = 11.5, FontWeight = FontWeights.Medium, Opacity = 0.82, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(pct, 2);
         g.Children.Add(pct);
         return g;
@@ -96,66 +109,108 @@ internal sealed class BtDebugView
         UpdateBrushes();
         nextAudioPollTick = 0;
 
-        // Card 1: Composite Pipeline & Driver Status
-        var s1 = new StackPanel { Spacing = 4 };
-        s1.Children.Add(new TextBlock { Text = L.T("蓝牙复合链路状态", "Bluetooth Composite Link"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.86 });
-        s1.Children.Add(MetricRow(L.T("复合起搏器", "BT Pacer"), out stateLine));
-        s1.Children.Add(MetricRow(L.T("编码与缓冲", "Opus & Pad"), out driverLine));
-        s1.Children.Add(MetricRow(L.T("虚拟 4ch 声卡", "Virtual 4ch"), out endpointLine));
-        page.Children.Add(Card(s1));
+        // Section 1: 3 Compact KPI Status Tiles (Link / Virtual 4ch Audio / Write Health)
+        var kpiRow = new Grid { ColumnSpacing = 8 };
+        kpiRow.ColumnDefinitions.Add(new());
+        kpiRow.ColumnDefinitions.Add(new());
+        kpiRow.ColumnDefinitions.Add(new());
 
-        // Card 2: Live Counters & Peak Meters
-        var s2 = new StackPanel { Spacing = 4 };
-        s2.Children.Add(new TextBlock { Text = L.T("实时帧流与电平", "Live Packet Flow & Levels"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.86 });
-        s2.Children.Add(MetricRow(L.T("游戏 0x02 输出", "Game 0x02"), out hid02Line));
-        s2.Children.Add(MetricRow(L.T("4ch 音频回调", "4ch Audio"), out audioLine));
-        s2.Children.Add(LevelRow(L.T("ch3/4 触觉峰值", "ch3/4 Haptics"), hapBrush, out hapScale, out hapPctText));
-        s2.Children.Add(LevelRow(L.T("ch1/2 音频峰值", "ch1/2 Audio"), audBrush, out audScale, out audPctText));
-        s2.Children.Add(MetricRow(L.T("无线麦 0xD4", "Mic 0xD4"), out micLine));
-        s2.Children.Add(LevelRow(L.T("无线麦电平", "Mic Level"), micBrush, out micScale, out micPctText));
-        s2.Children.Add(MetricRow(L.T("BT 已发报告", "BT Sent"), out pacerLine));
-        s2.Children.Add(MetricRow(L.T("最近写入状态", "Last Write"), out errorLine));
-        page.Children.Add(Card(s2));
+        var t0 = KpiTile(L.T("蓝牙链路", "BT Link"), out linkValText, out linkSubText);
+        var t1 = KpiTile(L.T("虚拟声卡", "Virtual Audio"), out audioEpValText, out audioEpSubText);
+        var t2 = KpiTile(L.T("写入状态", "HID Write"), out writeValText, out writeSubText);
+        Grid.SetColumn(t0, 0); Grid.SetColumn(t1, 1); Grid.SetColumn(t2, 2);
+        kpiRow.Children.Add(t0); kpiRow.Children.Add(t1); kpiRow.Children.Add(t2);
+        page.Children.Add(kpiRow);
 
-        // Card 3: Direct Hardware Self-Tests (Bypass Game Audio to Verify Physical BT Link)
-        var s3 = new StackPanel { Spacing = 6 };
-        s3.Children.Add(new TextBlock { Text = L.T("绕过游戏 · 直发物理蓝牙硬件自检", "Direct Physical Bluetooth Self-Tests"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.86 });
-
-        Button TestBtn(string text, Action act, bool accent = false)
+        // Conditional inline error banner (collapsed when 0 errors)
+        errBannerText = new TextBlock { FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis, Foreground = warnBrush };
+        errBanner = new Border
         {
+            CornerRadius = new CornerRadius(6),
+            Background = errBgBrush,
+            Padding = new Thickness(10, 5, 10, 5),
+            Visibility = Visibility.Collapsed,
+            Child = errBannerText
+        };
+        page.Children.Add(errBanner);
+
+        // Section 2: Live 3-Channel Level Meters & Compact Frame Flow
+        var s2 = new StackPanel { Spacing = 8 };
+        var head2 = new Grid { ColumnSpacing = 8 };
+        head2.ColumnDefinitions.Add(new());
+        head2.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        head2.Children.Add(new TextBlock { Text = L.T("实时电平与帧流", "Live Levels & Stream"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.86 });
+        pacerSummaryText = new TextBlock { Text = "0x31 0 · 0x32 0 · 0x36 0", FontSize = 11, Opacity = 0.64, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(pacerSummaryText, 1);
+        head2.Children.Add(pacerSummaryText);
+        s2.Children.Add(head2);
+
+        micTagText = new TextBlock { Text = "--", FontSize = 10.5, Opacity = 0.66, TextTrimming = TextTrimming.CharacterEllipsis };
+        s2.Children.Add(MeterRow("\uE877", L.T("触觉 ch3/4", "Haptics"), hapBrush, out hapScale, out hapPctText));
+        s2.Children.Add(MeterRow("\uE767", L.T("音频 ch1/2", "Audio"), audBrush, out audScale, out audPctText));
+        s2.Children.Add(MeterRow("\uE720", L.T("无线麦", "BT Mic"), micBrush, out micScale, out micPctText, micTagText));
+
+        var flowGrid = new Grid { ColumnSpacing = 10, Margin = new Thickness(0, 2, 0, 0) };
+        flowGrid.ColumnDefinitions.Add(new());
+        flowGrid.ColumnDefinitions.Add(new());
+        hid02Text = new TextBlock { Text = L.T("游戏指令：--", "Game 0x02: --"), FontSize = 11, Opacity = 0.72, TextTrimming = TextTrimming.CharacterEllipsis };
+        streamText = new TextBlock { Text = L.T("4ch 流：--", "4ch Stream: --"), FontSize = 11, Opacity = 0.72, TextTrimming = TextTrimming.CharacterEllipsis, HorizontalAlignment = HorizontalAlignment.Right };
+        flowGrid.Children.Add(hid02Text);
+        Grid.SetColumn(streamText, 1); flowGrid.Children.Add(streamText);
+        s2.Children.Add(flowGrid);
+
+        page.Children.Add(Card(s2, new Thickness(12, 10, 12, 10)));
+
+        // Section 3: Direct Hardware Self-Tests (2x3 Balanced Icon Grid)
+        var s3 = new StackPanel { Spacing = 8 };
+        s3.Children.Add(new TextBlock { Text = L.T("物理硬件直发自检", "Direct Hardware Self-Tests"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.86 });
+
+        Button TestBtn(string glyph, string text, string tip, Action act, bool accent = false)
+        {
+            var inner = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Children =
+                {
+                    new FontIcon { Glyph = glyph, FontSize = 12, VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = text, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center }
+                }
+            };
             var b = new Button
             {
-                Content = text,
-                Height = 30,
-                Padding = new Thickness(9, 0, 9, 0),
-                CornerRadius = new CornerRadius(4),
-                FontSize = 11.5,
+                Content = inner,
+                Height = 34,
+                Padding = new Thickness(8, 0, 8, 0),
+                CornerRadius = new CornerRadius(5),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             if (accent) b.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            ToolTipService.SetToolTip(b, tip);
             b.Click += (_, _) => act();
             return b;
         }
 
-        var rowA = new Grid { ColumnSpacing = 6 };
+        var rowA = new Grid { ColumnSpacing = 7 };
         rowA.ColumnDefinitions.Add(new());
         rowA.ColumnDefinitions.Add(new());
         rowA.ColumnDefinitions.Add(new());
-        var bHap = TestBtn(L.T("测 0x32 触觉", "0x32 Haptics"), () => app.engine?.InjectBtHapticsTest(900), accent: true);
-        var bSpk = TestBtn(L.T("测 0x36 扬声器", "0x36 Speaker"), () => app.engine?.InjectBtSpeakerTest(900));
-        var bTrg = TestBtn(L.T("测强阻尼扳机", "Full Triggers"), () => app.engine?.InjectBtTriggerTest(2500));
+        var bHap = TestBtn("\uE877", L.T("声学触觉", "Haptics"), L.T("直发 0x32 190Hz 左右扫频触觉（绕过游戏）", "Send direct 0x32 190Hz L→R haptics test"), () => app.engine?.InjectBtHapticsTest(900), accent: true);
+        var bSpk = TestBtn("\uE767", L.T("扬声器", "Speaker"), L.T("直发 0x36 440Hz Opus 测试音", "Send direct 0x36 440Hz Opus test tone"), () => app.engine?.InjectBtSpeakerTest(900));
+        var bTrg = TestBtn("\uE7FC", L.T("强阻尼扳机", "Triggers"), L.T("锁定 L2/R2 满阻尼 2.5 秒后自动释放", "Lock L2/R2 full resistance for 2.5s"), () => app.engine?.InjectBtTriggerTest(2500));
         rowA.Children.Add(bHap);
         Grid.SetColumn(bSpk, 1); rowA.Children.Add(bSpk);
         Grid.SetColumn(bTrg, 2); rowA.Children.Add(bTrg);
         s3.Children.Add(rowA);
 
-        var rowB = new Grid { ColumnSpacing = 6 };
+        var rowB = new Grid { ColumnSpacing = 7 };
         rowB.ColumnDefinitions.Add(new());
         rowB.ColumnDefinitions.Add(new());
         rowB.ColumnDefinitions.Add(new());
-        var bRum = TestBtn(L.T("测 0x31 传统震动", "0x31 Rumble"), () => app.engine?.TestRumble(0x8080));
-        var bInit = TestBtn(L.T("重发音圈唤醒", "Re-init DSP"), () => app.engine?.ForceBtVoiceCoilInit());
-        var bVol = TestBtn(L.T("虚拟声卡 100%", "Set Audio 100%"), () =>
+        var bRum = TestBtn("\uE7F5", L.T("传统震动", "Rumble"), L.T("直发 0x31 传统双马达震动", "Send 0x31 classic dual-motor rumble"), () => app.engine?.TestRumble(0x8080));
+        var bInit = TestBtn("\uE72C", L.T("重发音圈", "Re-init DSP"), L.T("重新下发 0x31 音频路由与音圈唤醒", "Re-send 0x31 audio route & voice-coil init"), () => app.engine?.ForceBtVoiceCoilInit());
+        var bVol = TestBtn("\uE995", L.T("声卡 100%", "Audio 100%"), L.T("将虚拟 DualSense 4ch 声卡重置为 100% 且取消静音", "Reset virtual 4ch DualSense endpoint to 100% unmuted"), () =>
         {
             if (App.Testing) return;
             _ = Task.Run(() =>
@@ -169,56 +224,77 @@ internal sealed class BtDebugView
         Grid.SetColumn(bVol, 2); rowB.Children.Add(bVol);
         s3.Children.Add(rowB);
 
-        page.Children.Add(Card(s3));
+        page.Children.Add(Card(s3, new Thickness(12, 10, 12, 11)));
     }
 
     internal void Render(Status s)
     {
-        if (stateLine == null || driverLine == null || hid02Line == null || audioLine == null || micLine == null || pacerLine == null || errorLine == null || endpointLine == null || hapScale == null || audScale == null || micScale == null || hapPctText == null || audPctText == null || micPctText == null)
+        if (linkValText == null || linkSubText == null || audioEpValText == null || audioEpSubText == null ||
+            writeValText == null || writeSubText == null || errBanner == null || errBannerText == null ||
+            hid02Text == null || streamText == null || pacerSummaryText == null ||
+            hapScale == null || audScale == null || micScale == null ||
+            hapPctText == null || audPctText == null || micPctText == null || micTagText == null)
             return;
         UpdateBrushes();
 
         var snap = app.engine?.GetBtDebugSnapshot() ?? default;
         if (!snap.Active)
         {
-            stateLine.Text = L.T("未激活（请先用蓝牙连手柄并切到 DS5）", "Inactive (connect over BT and switch to DS5)");
-            stateLine.Foreground = warnBrush;
-            driverLine.Text = $"libopus={(NativeOpusEncoder.EnsureLoaded() ? "OK" : "Missing")}";
-            hid02Line.Text = "--";
-            audioLine.Text = "--";
-            micLine.Text = "--";
-            pacerLine.Text = "--";
-            errorLine.Text = "--";
+            linkValText.Text = L.T("未激活", "Inactive");
+            linkValText.Foreground = warnBrush;
+            linkSubText.Text = L.T("需蓝牙连手柄并切 DS5", "BT + DS5 required");
+            audioEpSubText.Text = NativeOpusEncoder.EnsureLoaded() ? "libopus OK" : "Opus Missing";
+            writeValText.Text = "--";
+            writeValText.Foreground = mutedBrush;
+            writeSubText.Text = L.T("等待起搏器", "Pacer idle");
+            errBanner.Visibility = Visibility.Collapsed;
+            hid02Text.Text = L.T("游戏指令：--", "Game 0x02: --");
+            streamText.Text = L.T("4ch 流：--", "4ch Stream: --");
+            pacerSummaryText.Text = "0x31 0 · 0x32 0 · 0x36 0";
+            micTagText.Text = L.T("未运行", "Inactive");
             hapScale.ScaleX = audScale.ScaleX = micScale.ScaleX = 0;
             hapPctText.Text = audPctText.Text = micPctText.Text = "0%";
         }
         else
         {
-            stateLine.Text = L.F("运行中 · 音圈={0} · 音频流={1} · 麦双工={2}",
-                "Active · VoiceCoil={0} · Stream={1} · Mic={2}",
-                snap.VoiceCoilActive ? "ON" : "Wait",
-                snap.AudioStreaming ? "ON" : "Idle",
-                snap.MicDuplexActive ? "ON" : "OFF");
-            stateLine.Foreground = okBrush;
-            driverLine.Text = $"{(snap.IsOpusAvailable ? snap.OpusVersion : "Opus OFF")} · Write={snap.BtWriteLen}B (MaxOut={snap.MaxOutLen}B)";
-            hid02Line.Text = $"{snap.Hid02Count} ({snap.LastHid02})";
-            audioLine.Text = snap.AudioChunks > 0 ? $"{snap.AudioChunks} chunks ({snap.AudioChannels}ch 48kHz)" : L.T("0（等待游戏播放音频）", "0 (waiting for game audio)");
-            micLine.Text = !snap.AllowBtMic
-                ? L.T("已关闭（在主面板「音量 ▾」开启无线麦）", "Disabled (enable in Vol ▾ menu)")
-                : !snap.MicStreaming
-                    ? L.T("待机（有程序录音时自动唤醒）", "Standby (wakes when app records)")
-                    : $"rx={snap.MicPackets} dec={snap.MicDecoded} ({snap.MicInfo})";
-            pacerLine.Text = $"0x31={snap.Packets31} · 0x32={snap.Packets32} · 0x36={snap.Packets36}";
+            linkValText.Text = L.T("运行中", "Active");
+            linkValText.Foreground = okBrush;
+            linkSubText.Text = L.F("音圈{0} · 流{1} · 麦{2}", "DSP:{0} · Aud:{1} · Mic:{2}",
+                snap.VoiceCoilActive ? "✓" : "…",
+                snap.AudioStreaming ? "✓" : "·",
+                snap.MicDuplexActive ? "✓" : "·");
+
+            string opusShort = snap.IsOpusAvailable
+                ? (snap.OpusVersion.Replace("libopus ", "Opus ").Trim())
+                : "Opus OFF";
+            audioEpSubText.Text = $"{opusShort} · {snap.BtWriteLen}B";
+
             if (snap.WriteErrors > 0)
             {
-                errorLine.Text = $"ERR x{snap.WriteErrors}: {snap.LastWriteError}";
-                errorLine.Foreground = warnBrush;
+                writeValText.Text = L.F("{0} 错误", "{0} Err", snap.WriteErrors);
+                writeValText.Foreground = warnBrush;
+                errBannerText.Text = snap.LastWriteError;
+                errBanner.Visibility = Visibility.Visible;
             }
             else
             {
-                errorLine.Text = L.T("正常（0 错误）", "OK (0 errors)");
-                errorLine.Foreground = okBrush;
+                writeValText.Text = L.T("正常", "Healthy");
+                writeValText.Foreground = okBrush;
+                errBanner.Visibility = Visibility.Collapsed;
             }
+            writeSubText.Text = $"MaxOut {snap.MaxOutLen}B";
+
+            pacerSummaryText.Text = $"0x31 {snap.Packets31} · 0x32 {snap.Packets32} · 0x36 {snap.Packets36}";
+            hid02Text.Text = L.F("指令 {0} ({1})", "0x02: {0} ({1})", snap.Hid02Count, snap.LastHid02);
+            streamText.Text = snap.AudioChunks > 0
+                ? L.F("4ch 流：{0} 帧", "4ch: {0} chunks", snap.AudioChunks)
+                : L.T("4ch 流：待机", "4ch: Idle");
+
+            micTagText.Text = !snap.AllowBtMic
+                ? L.T("已禁用（在主面板「音量 ▾」开启）", "Off (enable in Vol ▾ menu)")
+                : !snap.MicStreaming
+                    ? L.T("待机（有程序录音时自动唤醒）", "Standby (wakes when recording)")
+                    : $"0xD4 rx={snap.MicPackets} · {snap.MicInfo}";
 
             hapPctText.Text = $"{snap.HapticPeakPct}%";
             audPctText.Text = $"{snap.AudioPeakPct}%";
@@ -232,7 +308,7 @@ internal sealed class BtDebugView
         if (!App.Testing && now >= nextAudioPollTick)
         {
             nextAudioPollTick = now + 2000;
-            var targetText = endpointLine;
+            var targetVal = audioEpValText;
             _ = Task.Run(AudioGuard.Inspect).ContinueWith(t =>
             {
                 if (t.Status != TaskStatus.RanToCompletion) return;
@@ -240,15 +316,24 @@ internal sealed class BtDebugView
                 host.DispatcherQueue.TryEnqueue(() =>
                 {
                     if (!h.Found || !h.HasRender)
-                        targetText.Text = L.T("未检测到 DualSense 声卡", "DualSense audio device not found");
+                    {
+                        targetVal.Text = L.T("未就绪", "Missing");
+                        targetVal.Foreground = warnBrush;
+                    }
                     else
-                        targetText.Text = $"{h.Channels}ch · {(h.Quadraphonic ? "Quad OK" : "Not Quad!")} · {h.VolumePercent}%{(h.RenderMuted ? " (Muted)" : "")}";
+                    {
+                        targetVal.Text = h.RenderMuted
+                            ? L.F("{0}ch · 静音", "{0}ch · Muted", h.Channels)
+                            : $"{h.Channels}ch · {h.VolumePercent}%";
+                        targetVal.Foreground = h.Quadraphonic && !h.RenderMuted ? okBrush : warnBrush;
+                    }
                 });
             });
         }
         else if (App.Testing)
         {
-            endpointLine.Text = "4ch · Quad OK · 100%";
+            audioEpValText.Text = "4ch · 100%";
+            audioEpValText.Foreground = okBrush;
         }
     }
 }
