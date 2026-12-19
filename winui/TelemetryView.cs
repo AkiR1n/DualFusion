@@ -561,7 +561,7 @@ internal sealed class TelemetryView
                 else if (app.engine is { Current: { Released: true, ProbedConnected: true, ProbedBluetooth: false } } && !App.Testing)
                 {
                     ShowTempFooter(L.T("正在触发直连触觉测试…", "Testing direct USB haptics…"));
-                    _ = System.Threading.Tasks.Task.Run(AudioGuard.PlayQuadHapticPulse);
+                    _ = System.Threading.Tasks.Task.Run(AudioGuard.PlayQuadHapticsTest);
                 }
                 else
                 {
