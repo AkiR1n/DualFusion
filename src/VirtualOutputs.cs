@@ -137,7 +137,7 @@ sealed class VirtualSense : ITarget
                 var body=packet.Data.Span;
                 if(body.Length>=48 && body[0]==2)body=body[1..];
                 if(body.Length>=4 && (body[0]&3)!=0)motors=(body[3]<<8)|body[2];
-                if(composite && body.Length>=4){
+                if(body.Length>=4){
                     var cb = FullOutputReceived;
                     if(cb != null){
                         var copy = new byte[47];

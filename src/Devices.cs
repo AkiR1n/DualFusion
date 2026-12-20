@@ -102,6 +102,57 @@ static class Reports
             dst47[9] = (byte)(dst47[9] & ~0x10);
     }
 
+    // Prepare a 47-byte common state body from a game's USB 0x02 HID output report for wired USB (or non-composite)
+    // virtual DS5/DSE passthrough. Preserves native adaptive triggers, RGB lightbar, player LEDs, and audio control
+    // while honoring user Rumble scaling, explicit manual trigger/lightbar overrides, and DualFusion's mute LED state.
+    public static bool TryPrepareUsbPassthroughBody47(
+        Span<byte> dst47,
+        ReadOnlySpan<byte> usbBody47,
+        int rumblePct,
+        bool overrideTriggers = false,
+        bool overrideLight = false,
+        bool suppressGameRumble = false,
+        bool suppressGameMicLed = false)
+    {
+        dst47.Clear();
+        if (usbBody47.Length < 4) return false;
+        int copyLen = Math.Min(47, usbBody47.Length);
+        usbBody47[..copyLen].CopyTo(dst47);
+
+        if ((dst47[0] & 0x03) != 0)
+        {
+            if (suppressGameRumble)
+            {
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[2] = 0;
+                dst47[3] = 0;
+            }
+            else
+            {
+                int scale = Math.Clamp(rumblePct, 0, 100);
+                dst47[2] = (byte)(dst47[2] * scale / 100);
+                dst47[3] = (byte)(dst47[3] * scale / 100);
+            }
+        }
+        if (overrideTriggers)
+            dst47[0] = (byte)(dst47[0] & ~0x0C);
+        if (overrideLight)
+            dst47[1] = (byte)(dst47[1] & ~0x0C);
+        if (suppressGameMicLed)
+            dst47[1] = (byte)(dst47[1] & ~0x01);
+
+        return dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0;
+    }
+
+    public static byte[] MakeUsbState02(ReadOnlySpan<byte> body47)
+    {
+        var data = new byte[48];
+        data[0] = 0x02;
+        int copyLen = Math.Min(47, body47.Length);
+        body47[..copyLen].CopyTo(data.AsSpan(1));
+        return data;
+    }
+
     public static byte[] MakeBtState31(int seq, ReadOnlySpan<byte> body47)
     {
         var data = new byte[78];

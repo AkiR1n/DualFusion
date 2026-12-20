@@ -87,29 +87,16 @@ internal static class ProtocolTheme
         OutputMode.XInput,
         OutputMode.Direct,
         OutputMode.Keyboard,
-        OutputMode.DS4
-    ];
-
-    internal static readonly OutputMode[] EdgeModes =
-    [
-        OutputMode.XInput,
-        OutputMode.Direct,
-        OutputMode.Keyboard,
         OutputMode.DS4,
         OutputMode.DS5
     ];
 
-    // Context-aware output modes:
-    // - DualSense Edge connected -> 5 modes (allows downgrading DSE -> virtual DS5 for older games)
-    // - Standard DualSense over Bluetooth -> 5 modes (unlocks virtual Composite DS5 for wireless HD haptics & audio!)
-    // - Standard DualSense over USB -> 4 modes (Xbox / Direct / Keyboard / DS4; hides redundant DS5)
-    // - Disconnected/waiting -> 4 modes unless the edited profile is already DS5
-    internal static OutputMode[] ModesFor(string? model, OutputMode currentMode = OutputMode.Direct, bool bluetooth = false)
-    {
-        if (IsEdge(model) || bluetooth) return EdgeModes;
-        if (string.IsNullOrEmpty(model) && currentMode == OutputMode.DS5) return EdgeModes;
-        return StandardModes;
-    }
+    internal static readonly OutputMode[] EdgeModes = StandardModes;
+
+    // Unified 5-mode output rail across wired DualSense, Bluetooth DualSense, and DualSense Edge:
+    // Xbox / Direct / Keyboard / DS4 / DS5 (wired DS5 enables full remapping + native USB 0x02 passthrough).
+    internal static OutputMode[] ModesFor(string? model, OutputMode currentMode = OutputMode.Direct, bool bluetooth = false) =>
+        StandardModes;
 
     internal static Color Rgb(byte r, byte g, byte b) => Color.FromArgb(255, r, g, b);
 

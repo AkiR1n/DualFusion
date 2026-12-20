@@ -1120,6 +1120,31 @@ sealed class Engine : IDisposable
         string filterWarning=initialFilterWarning;
         ITarget? target=null;
         BluetoothPacer? btPacer=null;
+        var direct02Gate = new object();
+        var direct02Pending = new byte[47];
+        var direct02Scratch = new byte[47];
+        var direct02Prepared = new byte[47];
+        bool direct02Active = false;
+        bool direct02HasPending = false;
+        bool direct02TouchedTriggers = false, direct02TouchedLight = false, direct02TouchedMotors = false;
+        int direct02LoggedFirst = 0;
+        long lastDirect02Write = -100;
+        void EnqueueDirect02(byte[] body47)
+        {
+            if (body47.Length < 4) return;
+            if (Interlocked.Exchange(ref direct02LoggedFirst, 1) == 0)
+            {
+                byte rTrig = body47.Length > 10 ? body47[10] : (byte)0;
+                byte lTrig = body47.Length > 21 ? body47[21] : (byte)0;
+                Log.Write($"{(bt ? "蓝牙" : "有线")}虚拟 DS5 收到首帧游戏 0x02 输出 (f0=0x{body47[0]:X2} f1=0x{body47[1]:X2} R={rTrig:X2} L={lTrig:X2} m={body47[2]},{body47[3]})");
+            }
+            lock (direct02Gate)
+            {
+                if (!direct02HasPending) Array.Clear(direct02Pending);
+                BluetoothPacer.MergeStateBody47(direct02Pending, body47);
+                direct02HasPending = true;
+            }
+        }
         using var audio=new AudioGuard();
         using var mouse=new MouseOutput();
         using var hybridKeys=new KeyboardOutput();
@@ -1157,12 +1182,18 @@ sealed class Engine : IDisposable
         }
         void Reset()
         {
+            direct02Active = false;
+            lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
             if(btPacer!=null){
                 activeBtPacer=null;
                 try{btPacer.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 btPacer=null;
             }
-            if(lit || resist || motors!=0)Write(new(),0,lit,resist,motors!=0);
+            bool clearLed = lit || direct02TouchedLight;
+            bool clearTrig = resist || direct02TouchedTriggers;
+            bool clearVib = motors!=0 || direct02TouchedMotors;
+            if(clearLed || clearTrig || clearVib)Write(new(),0,clearLed,clearTrig,clearVib);
+            direct02TouchedLight = direct02TouchedTriggers = direct02TouchedMotors = false;
             if(target!=null){
                 try{target.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 target=null;
@@ -1370,8 +1401,16 @@ sealed class Engine : IDisposable
                                             if (ReferenceEquals(activeBtPacer, capturedPacer))
                                                 AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true);
                                         });
-                                    }else if(bt){
-                                        warning = L.T("蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless full features");
+                                    }else{
+                                        lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
+                                        direct02LoggedFirst = 0;
+                                        direct02Active = true;
+                                        vs.FullOutputReceived += EnqueueDirect02;
+                                        if(bt){
+                                            warning = L.T("蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless full features");
+                                        }else{
+                                            Log.Write($"有线虚拟 {desired.ModeName} 已启动（支持游戏 0x02 反馈与自适应扳机透传）");
+                                        }
                                     }
                                 }else{
                                     target=desired.Mode switch {
@@ -1543,18 +1582,54 @@ sealed class Engine : IDisposable
                     if(loadChanged)loadTestActive=wantLoadTest;
                     var fbProfile=wantLoadTest?p with{Adaptive=Reports.LoadTestTriggers}:p;
                     bool fbChange=change || pendingFeedback || loadChanged;
+                    if(direct02Active && (!feedbackError || now-lastDirect02Write>1000) && now-lastDirect02Write>=(bt?14:4)){
+                        bool got02=false;
+                        lock(direct02Gate){
+                            if(direct02HasPending){
+                                Buffer.BlockCopy(direct02Pending,0,direct02Scratch,0,47);
+                                direct02HasPending=false;
+                                got02=true;
+                            }
+                        }
+                        if(got02){
+                            bool overrideTrig=fbProfile.HasResistance || fbProfile.Adaptive!=null || wantLoadTest;
+                            bool overrideLed=fbProfile.Light!=0;
+                            bool keepMicLed=Volatile.Read(ref desiredMicLed)>=0;
+                            if(Reports.TryPrepareUsbPassthroughBody47(direct02Prepared,direct02Scratch,fbProfile.Rumble,
+                                overrideTriggers:overrideTrig,overrideLight:overrideLed,
+                                suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed)){
+                                try{
+                                    var pkt=bt?Reports.MakeBtState31(seq++,direct02Prepared):Reports.MakeUsbState02(direct02Prepared);
+                                    stream.Write(pkt);
+                                    lastDirect02Write=now;
+                                    feedbackError=false;
+                                    if((direct02Prepared[0]&0x0C)!=0)direct02TouchedTriggers=true;
+                                    if((direct02Prepared[1]&0x1C)!=0)direct02TouchedLight=true;
+                                    if((direct02Prepared[0]&0x03)!=0)direct02TouchedMotors=direct02Prepared[2]!=0 || direct02Prepared[3]!=0;
+                                }catch(Exception e){
+                                    if(!feedbackError)Log.Write(e.Message);
+                                    feedbackError=true;
+                                    lastDirect02Write=now;
+                                    warning=L.T("手柄反馈写入失败：","Controller feedback write failed: ")+e.Message;
+                                }
+                            }
+                        }
+                    }
                     int minFbGap=bt?16:6;
                     if(fbChange || now-feedback>=minFbGap){
+                        bool nativePassthrough=btPacer!=null || direct02Active;
                         bool led=fbChange && (fbProfile.Light!=0 || lit);
-                        // In Bluetooth composite mode, native game adaptive triggers flow directly via BluetoothPacer;
-                        // only send DualFusion trigger overrides if the user explicitly configured resistance/adaptive or load test.
-                        bool triggers=btPacer!=null
-                            ? fbChange && (fbProfile.HasResistance || fbProfile.Adaptive!=null || loadChanged)
+                        // In native DS5/DSE passthrough mode (BT composite or wired USB HIDMaestro), game adaptive triggers
+                        // flow directly via 0x02 passthrough; only write DualFusion triggers when manual override/load test
+                        // is active or just disabled (resist==true).
+                        bool triggers=nativePassthrough
+                            ? fbChange && (fbProfile.HasResistance || fbProfile.Adaptive!=null || resist || loadChanged)
                             : fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged);
-                        // In Bluetooth composite mode, game 0x02 rumble & adaptive triggers flow directly via FullOutputReceived -> BluetoothPacer;
-                        // only send DualFusion's own rumble packet for UI rumble self-tests so we never overwrite game state!
-                        bool vib=btPacer!=null
-                            ? (isTestPulse || motors!=0) && (motors!=next || (next!=0 && now-feedback>200))
+                        bool zeroRumbleNow=fbChange && fbProfile.Rumble==0 && direct02TouchedMotors;
+                        // In native passthrough mode, game rumble flows via 0x02 passthrough; only write DualFusion rumble
+                        // for UI rumble tests or when user slides Rumble to 0% to immediately silence active motors.
+                        bool vib=nativePassthrough
+                            ? ((isTestPulse || motors!=0 || zeroRumbleNow) && (motors!=next || (next!=0 && now-feedback>200) || zeroRumbleNow))
                             : (motors!=next || (next!=0 && (fbChange || now-feedback>200)));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
                         bool sendMicLed = (!bt || btPacer!=null) && pendingMicLed && desiredLed >= 0;
@@ -1562,6 +1637,7 @@ sealed class Engine : IDisposable
                             btPacer.UpdateConfig(p, filter.Active, desiredLed == 1);
                         if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
                             Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1);
+                            if(zeroRumbleNow)direct02TouchedMotors=false;
                             feedback=now;
                             pendingFeedback=false;
                             pendingMicLed=false;

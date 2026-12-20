@@ -1172,6 +1172,47 @@ static class Tests
                               AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_054C&PID_0DF2&MI_00\7&abcdef&0&0000")) &&
                               !AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_045E&PID_028E\1234")),
                               "AudioGuard identifies DualSense & Edge audio endpoints by Sony VID/PID regardless of friendly name");
+
+                        // Stage 3: Wired USB 0x02 passthrough preparation, flag filtering & coalescing
+                        var trigBody = new byte[47];
+                        trigBody[0] = 0x0F; // rumble R/L + R2/L2 adaptive triggers
+                        trigBody[1] = 0x15; // mic LED + lightbar RGB + player LEDs
+                        trigBody[2] = 200; trigBody[3] = 100;
+                        trigBody[8] = 1; // game mute LED
+                        trigBody[10] = 0x02; trigBody[11] = 0x30; trigBody[12] = 0xFF; // R2 weapon trigger
+                        trigBody[21] = 0x06; trigBody[22] = 0x20; trigBody[23] = 0xAA; // L2 vibration trigger
+                        trigBody[43] = 0x04; // player LED
+                        trigBody[44] = 0x10; trigBody[45] = 0x80; trigBody[46] = 0xFF; // RGB lightbar
+
+                        Span<byte> usbOut = stackalloc byte[47];
+                        Check(Reports.TryPrepareUsbPassthroughBody47(usbOut, trigBody, rumblePct: 50,
+                                  overrideTriggers: false, overrideLight: false, suppressGameRumble: false, suppressGameMicLed: true) &&
+                              usbOut[0] == 0x0F && usbOut[2] == 100 && usbOut[3] == 50 &&
+                              usbOut[10] == 0x02 && usbOut[21] == 0x06 &&
+                              usbOut[1] == 0x14 && usbOut[43] == 0x04 && usbOut[44] == 0x10 && usbOut[46] == 0xFF,
+                              "USB 0x02 passthrough scales rumble, preserves native triggers/RGB/player LEDs, and protects managed mute LED");
+
+                        var pkt02 = Reports.MakeUsbState02(usbOut);
+                        Check(pkt02.Length == 48 && pkt02[0] == 0x02 && pkt02[1] == 0x0F && pkt02[11] == 0x02 && pkt02[22] == 0x06,
+                              "MakeUsbState02 wraps 47-byte passthrough body into valid 48-byte USB report 0x02");
+
+                        Check(Reports.TryPrepareUsbPassthroughBody47(usbOut, trigBody, rumblePct: 100,
+                                  overrideTriggers: true, overrideLight: true, suppressGameRumble: true, suppressGameMicLed: true) &&
+                              usbOut[0] == 0x00 && usbOut[1] == 0x10 && usbOut[2] == 0 && usbOut[3] == 0 && usbOut[43] == 0x04,
+                              "USB 0x02 passthrough cleanly strips overridden triggers/light/rumble/mic while keeping player LEDs");
+
+                        var onlyTrig = new byte[47];
+                        onlyTrig[0] = 0x0C; onlyTrig[10] = 0x02; onlyTrig[21] = 0x02;
+                        Check(!Reports.TryPrepareUsbPassthroughBody47(usbOut, onlyTrig, 100, overrideTriggers: true),
+                              "USB 0x02 passthrough skips empty report when all incoming flags are overridden");
+
+                        var coalesced = new byte[47];
+                        BluetoothPacer.MergeStateBody47(coalesced, onlyTrig);
+                        var onlyRgb = new byte[47]; onlyRgb[1] = 0x04; onlyRgb[44] = 0xEE; onlyRgb[45] = 0x22; onlyRgb[46] = 0x11;
+                        BluetoothPacer.MergeStateBody47(coalesced, onlyRgb);
+                        Check(Reports.TryPrepareUsbPassthroughBody47(usbOut, coalesced, 100) &&
+                              usbOut[0] == 0x0C && usbOut[10] == 0x02 && usbOut[1] == 0x04 && usbOut[44] == 0xEE,
+                              "Coalesced USB 0x02 trigger + RGB frames retain both payloads losslessly");
                     }
                 }
             }
