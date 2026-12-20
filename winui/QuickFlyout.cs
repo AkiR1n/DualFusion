@@ -98,7 +98,7 @@ internal sealed class QuickFlyout : UserControl
     Action? noticeActionHandler;
 
     // Frameless Mode-Adaptive Inline Settings: Virtual (Xbox / DS4 / DS5)
-    readonly StackPanel virtualSection;
+    readonly Grid virtualSection;
     readonly TextBlock rumbleRowLabel;
     internal readonly PageSlider RumbleSlider;
     readonly TextBlock rumbleVal;
@@ -115,17 +115,23 @@ internal sealed class QuickFlyout : UserControl
     internal readonly Button FeelPopoutBtn;
     readonly TextBlock feelBtnText;
 
-    // Frameless Mode-Adaptive Inline Settings: Direct Mode (2 compact rows)
-    readonly StackPanel directSection;
+    // Frameless Mode-Adaptive Inline Settings: Direct Mode (Unified 4-row rhythm)
+    readonly Grid directSection;
     readonly StackPanel directUsbPanel;
+    readonly StackPanel directBtPanel;
     readonly Grid directBtRow;
     readonly Border directBtStatusDot;
     readonly TextBlock directBtOnlyText;
+    readonly TextBlock directBtNoteText;
     readonly Ellipse directBtBlueDot;
     readonly TextBlock directBtBtnText;
     readonly Button directBtHapticsBtn;
+    readonly TextBlock directAutoMuteLabel;
+    readonly ToggleSwitch directAutoMuteToggle;
     readonly Button directMapBtn;
     readonly TextBlock directMapBtnText;
+    readonly Button directHwTestBtn;
+    readonly TextBlock directHwTestBtnText;
     readonly MenuFlyout btAudioMenu;
     readonly ToggleMenuFlyoutItem btRouteSpeakerItem;
     readonly ToggleMenuFlyoutItem btRouteHeadphoneItem;
@@ -149,12 +155,17 @@ internal sealed class QuickFlyout : UserControl
     long directTempStatusUntil;
     string directTempStatus = "";
 
-    // Frameless Mode-Adaptive Inline Settings: Keyboard Mode
-    readonly StackPanel keyboardSection;
+    // Frameless Mode-Adaptive Inline Settings: Keyboard Mode (Unified 4-row rhythm)
+    readonly Grid keyboardSection;
     readonly TextBlock kbdTriggerInfo;
     readonly Button kbdPresetBtn;
+    readonly TextBlock kbdSpeedLabel;
+    readonly PageSlider kbdSpeedSlider;
+    readonly TextBlock kbdSpeedVal;
     readonly Button kbdMicBtn;
     readonly FontIcon kbdMicIcon;
+    readonly TextBlock kbdTouchLabel;
+    readonly ToggleSwitch kbdTouchToggle;
     internal readonly Button KbdMappingPopoutBtn;
     readonly TextBlock kbdMapBtnText;
     readonly Button kbdPreviewBtn;
@@ -746,12 +757,9 @@ internal sealed class QuickFlyout : UserControl
         Grid.SetColumn(FeelPopoutBtn, 1);
         vRow4.Children.Add(FeelPopoutBtn);
 
-        virtualSection = new StackPanel
-        {
-            Spacing = 6,
-            Padding = new Thickness(2, 2, 2, 2),
-            Children = { vRow1, vRow2, vRow3, vRow4 }
-        };
+        virtualSection = MakeModeSection(
+            new StackPanel { Spacing = 6, Children = { vRow1, vRow2, vRow3 } },
+            vRow4);
 
         // ---- Frameless Section 2: Direct Mode (2 Compact Icon-Driven Rows) ----
         ch4Dot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), VerticalAlignment = VerticalAlignment.Center };
@@ -806,7 +814,7 @@ internal sealed class QuickFlyout : UserControl
         AutomationProperties.SetName(directMoreBtn, L.T("更多声音选项", "More audio options"));
         ToolTipService.SetToolTip(directMoreBtn, L.T("声音选项", "Audio options"));
 
-        var dRow1 = new Grid { ColumnSpacing = 4, MinHeight = 32 };
+        var dRow1 = new Grid { ColumnSpacing = 6, MinHeight = 30 };
         dRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         dRow1.ColumnDefinitions.Add(new ColumnDefinition());
         dRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -866,8 +874,8 @@ internal sealed class QuickFlyout : UserControl
             nextAudioCheckTick = Environment.TickCount64 + 350;
         };
 
-        var dRow2 = new Grid { ColumnSpacing = 7, MinHeight = 32 };
-        dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var dRow2 = new Grid { ColumnSpacing = 7, MinHeight = 30 };
+        dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
         dRow2.ColumnDefinitions.Add(new ColumnDefinition());
         dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -880,7 +888,32 @@ internal sealed class QuickFlyout : UserControl
         dRow2.Children.Add(directSpeakerVal);
         dRow2.Children.Add(directFollowToggle);
 
-        directUsbPanel = new StackPanel { Spacing = 11, Children = { dRow1, dRow2 } };
+        directAutoMuteLabel = new TextBlock { Text = L.T("直连自动静音麦", "Auto-mute Mic"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        directAutoMuteToggle = new ToggleSwitch
+        {
+            OffContent = "",
+            OnContent = "",
+            MinWidth = 0,
+            Width = 40,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
+        directAutoMuteToggle.Toggled += (_, _) =>
+        {
+            if (syncing || Edited.MuteMic == directAutoMuteToggle.IsOn) return;
+            Edited.MuteMic = directAutoMuteToggle.IsOn;
+            app.ChangeLive();
+            Sync();
+        };
+        var dRow3 = new Grid { ColumnSpacing = 8, MinHeight = 28 };
+        dRow3.ColumnDefinitions.Add(new ColumnDefinition());
+        dRow3.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        dRow3.Children.Add(directAutoMuteLabel);
+        Grid.SetColumn(directAutoMuteToggle, 1);
+        dRow3.Children.Add(directAutoMuteToggle);
+
+        directUsbPanel = new StackPanel { Spacing = 6, Children = { dRow1, dRow2, dRow3 } };
         directBtStatusDot = new Border
         {
             Width = 7,
@@ -933,7 +966,7 @@ internal sealed class QuickFlyout : UserControl
             app.Mode(OutputMode.DS5, bluetoothOverride: true);
             Sync();
         };
-        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 32, Margin = new Thickness(0, 2, 0, 2), Visibility = Visibility.Collapsed };
+        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 30 };
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition());
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -943,29 +976,55 @@ internal sealed class QuickFlyout : UserControl
         directBtRow.Children.Add(directBtOnlyText);
         directBtRow.Children.Add(directBtHapticsBtn);
 
-        directMapBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12, FontWeight = FontWeights.Medium, Opacity = 0.86, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        directBtNoteText = new TextBlock
+        {
+            Text = L.T("仅基础输入与震动 · 切至全功能解锁高清触觉与无线音频", "Basic input & rumble · Full Mode unlocks HD haptics & audio"),
+            FontSize = 11.5,
+            Opacity = 0.58,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(15, 2, 2, 0)
+        };
+        directBtPanel = new StackPanel { Spacing = 4, Visibility = Visibility.Collapsed, Children = { directBtRow, directBtNoteText } };
+
+        directMapBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         directMapBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(10, 5, 8, 5),
-            MinHeight = 30,
+            Padding = new Thickness(10, 6, 8, 6),
+            MinHeight = 32,
             CornerRadius = new CornerRadius(4),
-            Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-            Content = MakePopoutBtnContent("\uE7FC", directMapBtnText)
+            Content = MakePopoutBtnContent("\uE765", directMapBtnText)
         };
+        AutomationProperties.SetName(directMapBtn, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
         directMapBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
 
-        directSection = new StackPanel
+        directHwTestBtnText = new TextBlock { Text = L.T("硬件测试", "HW Test"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        directHwTestBtn = new Button
         {
-            Spacing = 8,
-            Padding = new Thickness(2, 2, 2, 2),
-            Visibility = Visibility.Collapsed,
-            Children = { directUsbPanel, directBtRow, directMapBtn }
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(10, 6, 8, 6),
+            MinHeight = 32,
+            CornerRadius = new CornerRadius(4),
+            Content = MakePopoutBtnContent("\uE9D9", directHwTestBtnText)
         };
+        AutomationProperties.SetName(directHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
+        directHwTestBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
 
-        // ---- Frameless Section 3: Keyboard Mode ----
-        kbdTriggerInfo = new TextBlock { Text = L.T("扳机触发死区 · 3%", "Trigger Deadzone · 3%"), FontSize = 12, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var dRow4 = new Grid { ColumnSpacing = 8 };
+        dRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+        dRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        dRow4.Children.Add(directMapBtn);
+        Grid.SetColumn(directHwTestBtn, 1);
+        dRow4.Children.Add(directHwTestBtn);
+
+        var directTopHost = new Grid { Children = { directUsbPanel, directBtPanel } };
+        directSection = MakeModeSection(directTopHost, dRow4);
+        directSection.Visibility = Visibility.Collapsed;
+
+        // ---- Frameless Section 3: Keyboard Mode (Unified 4-row rhythm) ----
+        kbdTriggerInfo = new TextBlock { Text = L.T("扳机触发死区 · 3%", "Trigger Deadzone · 3%"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         kbdPresetBtn = new Button
         {
             Content = L.T("桌面预设", "Desktop Preset"),
@@ -973,7 +1032,7 @@ internal sealed class QuickFlyout : UserControl
             Padding = new Thickness(9, 0, 9, 0),
             CornerRadius = new CornerRadius(4),
             FontSize = 11.5,
-            Style = (Style)Application.Current.Resources["SubtleButtonStyle"]
+            Style = (Style)Application.Current.Resources["DefaultButtonStyle"]
         };
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
         ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));
@@ -986,16 +1045,57 @@ internal sealed class QuickFlyout : UserControl
             Sync();
             app.NotifyHud(L.T("已应用桌面键鼠预设", "Desktop Preset Applied"), L.T("左摇杆转盘滚轮 · 右摇杆鼠标 · ×/R2 左键", "L-Stick Rotary Dial · R-Stick Mouse · ×/R2 LMB"), 1800, modeOverride: OutputMode.Keyboard);
         };
-        (kbdMicBtn, kbdMicIcon) = CreateMicIconButton();
-        var kRow1 = new Grid { ColumnSpacing = 6, MinHeight = 30 };
+        var kRow1 = new Grid { ColumnSpacing = 8, MinHeight = 30 };
         kRow1.ColumnDefinitions.Add(new ColumnDefinition());
-        kRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         kRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         kRow1.Children.Add(kbdTriggerInfo);
         Grid.SetColumn(kbdPresetBtn, 1);
-        Grid.SetColumn(kbdMicBtn, 2);
         kRow1.Children.Add(kbdPresetBtn);
-        kRow1.Children.Add(kbdMicBtn);
+
+        kbdSpeedLabel = new TextBlock { Text = L.T("指针", "Speed"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+        kbdSpeedSlider = new PageSlider { Minimum = 20, Maximum = 250, StepFrequency = 5, Value = 100, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(kbdSpeedSlider, L.T("摇杆指针与滚轮速度", "Stick pointer & scroll speed"));
+        kbdSpeedVal = new TextBlock { Text = "100%", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+        kbdSpeedSlider.ValueChanged += (_, e) =>
+        {
+            int v = Math.Clamp((int)Math.Round(e.NewValue), 20, 250);
+            kbdSpeedVal.Text = v + "%";
+            if (!syncing && Edited.KeyboardMouseSpeed != v)
+            {
+                Edited.KeyboardMouseSpeed = v;
+                app.Draft.Bind(Edited);
+                app.ChangeLive();
+            }
+        };
+        (kbdMicBtn, kbdMicIcon) = CreateMicIconButton();
+        var kRow2 = MakeSliderActionRow(kbdSpeedLabel, kbdSpeedSlider, kbdSpeedVal, kbdMicBtn);
+
+        kbdTouchLabel = new TextBlock { Text = L.T("触控板鼠标", "Touchpad Mouse"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        kbdTouchToggle = new ToggleSwitch
+        {
+            OffContent = "",
+            OnContent = "",
+            MinWidth = 0,
+            Width = 40,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        AutomationProperties.SetName(kbdTouchToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
+        kbdTouchToggle.Toggled += (_, _) =>
+        {
+            if (syncing || Edited.TouchMouse == kbdTouchToggle.IsOn) return;
+            Edited.TouchMouse = kbdTouchToggle.IsOn;
+            app.Draft.Bind(Edited);
+            app.ChangeLive();
+            if (app.Coordinator.CurrentRoute is CompanionRoute.KeyboardMapping or CompanionRoute.Feel) app.companion.BuildEditor();
+            Sync();
+        };
+        var kRow3 = new Grid { ColumnSpacing = 8, MinHeight = 28 };
+        kRow3.ColumnDefinitions.Add(new ColumnDefinition());
+        kRow3.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        kRow3.Children.Add(kbdTouchLabel);
+        Grid.SetColumn(kbdTouchToggle, 1);
+        kRow3.Children.Add(kbdTouchToggle);
 
         kbdMapBtnText = new TextBlock { Text = L.T("键鼠映射配置", "Key & Mouse Map"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         KbdMappingPopoutBtn = new Button
@@ -1021,20 +1121,17 @@ internal sealed class QuickFlyout : UserControl
         };
         kbdPreviewBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Axes); };
 
-        var kRow2 = new Grid { ColumnSpacing = 8 };
-        kRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
-        kRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        kRow2.Children.Add(KbdMappingPopoutBtn);
+        var kRow4 = new Grid { ColumnSpacing = 8 };
+        kRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+        kRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        kRow4.Children.Add(KbdMappingPopoutBtn);
         Grid.SetColumn(kbdPreviewBtn, 1);
-        kRow2.Children.Add(kbdPreviewBtn);
+        kRow4.Children.Add(kbdPreviewBtn);
 
-        keyboardSection = new StackPanel
-        {
-            Spacing = 11,
-            Padding = new Thickness(2, 2, 2, 2),
-            Visibility = Visibility.Collapsed,
-            Children = { kRow1, kRow2 }
-        };
+        keyboardSection = MakeModeSection(
+            new StackPanel { Spacing = 6, Children = { kRow1, kRow2, kRow3 } },
+            kRow4);
+        keyboardSection.Visibility = Visibility.Collapsed;
 
         // ---- Consolidated Footer (Transient Save Indicator + 5 Direct Icon Buttons, Zero Overflow Menu) ----
         savedIcon = new FontIcon
@@ -1100,23 +1197,17 @@ internal sealed class QuickFlyout : UserControl
             }
         };
 
-        var modeSlotStack = new StackPanel
+        // Stretch-hosted mode slot keeps inline controls top-aligned and the 32px dual popout bar
+        // pinned to the exact same bottom Y-coordinate across Virtual, Direct (USB/BT), and Keyboard modes.
+        var modeSlotHost = new Grid
         {
-            Spacing = 7,
-            VerticalAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Stretch,
             Children =
             {
                 virtualSection,
                 directSection,
                 keyboardSection
             }
-        };
-        var scroller = new ScrollViewer
-        {
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollMode = ScrollMode.Disabled,
-            VerticalContentAlignment = VerticalAlignment.Stretch,
-            Content = modeSlotStack
         };
 
         frameLayout = new Grid { RowSpacing = 5, Padding = new Thickness(16, 10, 16, 8) };
@@ -1128,8 +1219,8 @@ internal sealed class QuickFlyout : UserControl
         frameLayout.Children.Add(dragHeader);
         Grid.SetRow(topHeroStack, 1);
         frameLayout.Children.Add(topHeroStack);
-        Grid.SetRow(scroller, 2);
-        frameLayout.Children.Add(scroller);
+        Grid.SetRow(modeSlotHost, 2);
+        frameLayout.Children.Add(modeSlotHost);
         Grid.SetRow(footerDivider, 3);
         frameLayout.Children.Add(footerDivider);
         Grid.SetRow(footer, 4);
@@ -1210,7 +1301,10 @@ internal sealed class QuickFlyout : UserControl
         AutomationProperties.SetName(directFollowToggle, L.T("切换音量跟随系统", "Toggle follow system volume"));
         ToolTipService.SetToolTip(directFollowToggle, L.T("跟随系统音量", "Follow system volume"));
         directVolLabel.Text = L.T("音量", "Volume");
+        directAutoMuteLabel.Text = L.T("直连自动静音麦", "Auto-mute Mic");
+        AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
         directBtOnlyText.Text = L.T("蓝牙直连", "BT Direct");
+        directBtNoteText.Text = L.T("仅基础输入与震动 · 切至全功能解锁高清触觉与无线音频", "Basic input & rumble · Full Mode unlocks HD haptics & audio");
         directBtBtnText.Text = L.T("全功能模式", "Full Mode");
         AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
@@ -1218,9 +1312,14 @@ internal sealed class QuickFlyout : UserControl
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
         btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
         directMapBtnText.Text = L.T("按键与摇杆配置", "Buttons & Sticks");
+        directHwTestBtnText.Text = L.T("硬件测试", "HW Test");
+        AutomationProperties.SetName(directHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
         kbdPresetBtn.Content = L.T("桌面预设", "Desktop Preset");
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
         ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));
+        kbdSpeedLabel.Text = L.T("指针", "Speed");
+        AutomationProperties.SetName(kbdSpeedSlider, L.T("摇杆指针与滚轮速度", "Stick pointer & scroll speed"));
+        AutomationProperties.SetName(kbdTouchToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
         kbdPreviewBtnText.Text = L.T("扳机与预览", "Triggers");
         AutomationProperties.SetName(radialBtn, L.T("快捷轮盘", "Radial Menu"));
         ToolTipService.SetToolTip(radialBtn, L.T("快捷轮盘", "Radial Menu"));
@@ -1354,6 +1453,18 @@ internal sealed class QuickFlyout : UserControl
         {
             if (windowDragging) EndWindowDrag();
         };
+    }
+
+    static Grid MakeModeSection(FrameworkElement topControls, FrameworkElement bottomBar)
+    {
+        var g = new Grid { RowSpacing = 8, Padding = new Thickness(2, 4, 2, 2) };
+        g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        topControls.VerticalAlignment = VerticalAlignment.Top;
+        g.Children.Add(topControls);
+        Grid.SetRow(bottomBar, 1);
+        g.Children.Add(bottomBar);
+        return g;
     }
 
     static Grid MakeSliderActionRow(TextBlock label, PageSlider slider, TextBlock valueText, FrameworkElement trailing)
@@ -2188,6 +2299,7 @@ internal sealed class QuickFlyout : UserControl
             directSpeakerVal.Text = L.T("跟随", "Auto");
         }
         UpdateDirectFollowStyle();
+        directAutoMuteToggle.IsOn = p.MuteMic;
 
         string dialTag = p.TouchDial switch
         {
@@ -2196,13 +2308,18 @@ internal sealed class QuickFlyout : UserControl
             TouchDialMode.Right => L.T(" · 右转盘", " · R-Dial"),
             _ => ""
         };
-        touchStatusText.Text = p.TouchMouse
+        string touchLabelText = p.TouchMouse
             ? L.F("触控板鼠标 · {0}%{1}", "Touchpad Mouse · {0}%{1}", p.TouchSensitivity, dialTag)
             : L.T("触控板鼠标", "Touchpad Mouse");
+        touchStatusText.Text = touchLabelText;
         TouchMouseToggle.IsOn = p.TouchMouse;
+        kbdTouchLabel.Text = touchLabelText;
+        kbdTouchToggle.IsOn = p.TouchMouse;
 
         int modKeys = CountVirtualModifiedKeys(p);
-        mappingBtnText.Text = modKeys > 0 ? L.F("按键与摇杆 · {0} 改", "Mappings · {0}", modKeys) : L.T("按键与摇杆配置", "Buttons & Sticks");
+        string mapBtnLabel = modKeys > 0 ? L.F("按键与摇杆 · {0} 改", "Mappings · {0}", modKeys) : L.T("按键与摇杆配置", "Buttons & Sticks");
+        mappingBtnText.Text = mapBtnLabel;
+        directMapBtnText.Text = mapBtnLabel;
 
         static string StickShort(StickKeyboardMode m) => m switch
         {
@@ -2217,9 +2334,11 @@ internal sealed class QuickFlyout : UserControl
             kbdTriggerInfo.Text = L.F("左: {0} · 右: {1}", "L: {0} · R: {1}", StickShort(p.KeyboardLeftStick), StickShort(p.KeyboardRightStick));
         else
             kbdTriggerInfo.Text = L.F("扳机死区 · {0}%", "Trigger Deadzone · {0}%", p.Trigger);
+        kbdSpeedSlider.Value = Math.Clamp(p.KeyboardMouseSpeed, 20, 250);
+        kbdSpeedVal.Text = p.KeyboardMouseSpeed + "%";
         int boundKeys = CountKeyboardBoundKeys(p);
         kbdMapBtnText.Text = boundKeys > 0 ? L.F("键鼠映射 · {0} 键", "Bindings · {0}", boundKeys) : L.T("键鼠映射配置", "Key & Mouse Map");
-        kbdPresetBtn.Style = (Style)Application.Current.Resources[!p.HasAnyKeyboardControl ? "AccentButtonStyle" : "SubtleButtonStyle"];
+        kbdPresetBtn.Style = (Style)Application.Current.Resources[!p.HasAnyKeyboardControl ? "AccentButtonStyle" : "DefaultButtonStyle"];
 
         pauseIcon.Glyph = app.Paused ? "\uE768" : "\uE769";
         ToolTipService.SetToolTip(pauseButton, app.Paused ? L.T("继续", "Resume") : L.T("暂停", "Pause"));
@@ -2436,7 +2555,7 @@ internal sealed class QuickFlyout : UserControl
             }
 
             directUsbPanel.Visibility = btNoUsbAudio ? Visibility.Collapsed : Visibility.Visible;
-            directBtRow.Visibility = btNoUsbAudio ? Visibility.Visible : Visibility.Collapsed;
+            directBtPanel.Visibility = btNoUsbAudio ? Visibility.Visible : Visibility.Collapsed;
             rumbleTestBtn.IsEnabled = canRumble;
 
             if (message != "")
