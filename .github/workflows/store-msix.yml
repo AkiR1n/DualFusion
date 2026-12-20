@@ -41,14 +41,14 @@ jobs:
           SECRET_PUB: ${{ secrets.STORE_PUBLISHER }}
           SECRET_PUB_DISPLAY: ${{ secrets.STORE_PUBLISHER_DISPLAY_NAME }}
         run: |
-          $argsList = @('-SkipRestore')
+          $splat = @{ SkipRestore = $true }
           $pkg = if ($env:INPUT_PKG) { $env:INPUT_PKG } elseif ($env:SECRET_PKG) { $env:SECRET_PKG } else { '' }
           $pub = if ($env:INPUT_PUB) { $env:INPUT_PUB } elseif ($env:SECRET_PUB) { $env:SECRET_PUB } else { '' }
           $pubDisp = if ($env:INPUT_PUB_DISPLAY) { $env:INPUT_PUB_DISPLAY } elseif ($env:SECRET_PUB_DISPLAY) { $env:SECRET_PUB_DISPLAY } else { '' }
-          if ($pkg) { $argsList += @('-PackageName', $pkg) }
-          if ($pub) { $argsList += @('-Publisher', $pub) }
-          if ($pubDisp) { $argsList += @('-PublisherDisplayName', $pubDisp) }
-          & .\store\Build-Msix.ps1 @argsList
+          if ($pkg) { $splat['PackageName'] = $pkg }
+          if ($pub) { $splat['Publisher'] = $pub }
+          if ($pubDisp) { $splat['PublisherDisplayName'] = $pubDisp }
+          & .\store\Build-Msix.ps1 @splat
 
       - name: Upload Store MSIX artifact
         uses: actions/upload-artifact@v4
