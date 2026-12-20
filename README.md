@@ -9,14 +9,15 @@
 
 <p>
   <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
+  <a href="https://apps.microsoft.com/detail/9N495BC83M6W"><img src="https://img.shields.io/badge/Microsoft%20Store-MSIX-0078D4?style=flat-square&logo=microsoftstore&logoColor=white" alt="Microsoft Store"></a>
   <img src="https://img.shields.io/badge/Windows%2011-x64-2B2D31?style=flat-square" alt="Windows 11 x64">
   <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
   <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
 </p>
 
-**简体中文** · [English](README.en.md) · [更新日志](CHANGELOG.md)
+**简体中文** · [English](README.en.md) · [更新日志](CHANGELOG.md) · [隐私政策](PRIVACY.md)
 
-[**下载最新安装包**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[所有版本](https://github.com/AkiR1n/DualFusion/releases)　·　[使用指南](docs/GUIDE.zh-CN.md)　·　[反馈问题](https://github.com/AkiR1n/DualFusion/issues/new)
+[**GitHub 独立版下载**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[**Microsoft Store 版**](https://apps.microsoft.com/detail/9N495BC83M6W)　·　[使用指南](docs/GUIDE.zh-CN.md)　·　[反馈问题](https://github.com/AkiR1n/DualFusion/issues/new)
 
 <br>
 
@@ -51,7 +52,7 @@
 | **短按手柄静音键** | **4ms 极速静音/取消静音**手柄麦克风，并同步手柄橙色指示灯 |
 | **滚轮滚动输出圆 / 托盘图标** | 170ms Win11 Fluent 扫色切模式，停顿确认并弹出轻量状态浮窗 |
 | **Xbox 360 模式按 PS 键** | 默认自动打开 **Xbox Game Bar**（支持 Game Bar 期间保持虚拟手柄不断连） |
-| **触控板与摇杆键鼠** | 单指光标（20%–250% 灵敏度+惯性）· 单/双指轻触与按压左右键 · 双指滚轮 · **摇杆/触控板 iPod 转盘滚轮** · 一键桌面键鼠预设 |
+| **触控板与摇杆键鼠** | 单指光标（20%–250% 灵敏度+惯性）· 单/双指轻触与按压左右键 · 双指滚轮 · **摇杆/触控板转盘滚轮** · 一键桌面键鼠预设 |
 
 ---
 
@@ -62,8 +63,8 @@
 | **原生直连（默认）** | 原生支持 DualSense 的 PC 游戏 | 完全释放 HID 零延迟，保留自适应扳机与声学触觉；提供四声道检测、振动测试与音量同步 | 无需额外驱动 |
 | **Xbox 360** | 仅支持 XInput 的绝大多数 PC 游戏 | 虚拟 Xbox 360 手柄，默认开启 PS 键呼出 Game Bar，内置摇杆死区/曲线/陀螺仪/组合键映射 | ViGEmBus + HidHide |
 | **DualShock 4** | 需要 PlayStation 键位提示的老游戏 | 虚拟 DS4 手柄，保留触控板与陀螺仪输入 | ViGEmBus + HidHide |
-| **键盘（键鼠）** | 不支持手柄的老游戏 / 客厅躺平控桌面 | 一键桌面键鼠预设：左摇杆 iPod 转盘滚轮、右摇杆鼠标、按键绑鼠标左/右/中键与键盘、触控板手势 | 无需额外驱动 |
-| **虚拟 DS5** *(Edge 专属)* | 识别 DualSense 但不识别 Edge 的游戏 | 将 DualSense Edge 伪装为标准 DualSense（普通 DualSense 自动隐藏此项） | HIDMaestro + 管理员 |
+| **键盘（键鼠）** | 不支持手柄的老游戏 / 客厅躺平控桌面 | 一键桌面键鼠预设：左摇杆转盘滚轮、右摇杆鼠标、按键绑鼠标左/右/中键与键盘、触控板手势 | 无需额外驱动 |
+| **虚拟 DS5 / 蓝牙全功能** | 蓝牙无线高清触觉与音频 / Edge 降级兼容 | 蓝牙下完整支持四声道声学触觉（`0x32`）、原生 `libopus` 扬声器/耳机（`0x36`）、全双工无线麦（`0xD4`）与 PS5 级自适应扳机透传 | USB/IP + 管理员 |
 
 ---
 
@@ -87,32 +88,47 @@
 
 ### 4. HidHide 防双输入、触控板鼠标 & 蓝牙优化
 - **智能 HidHide 句柄重置**：进入虚拟输出隐藏实体手柄时，自动热重载对应 HID 节点切断 Steam 等已有占用句柄；切回直连时自动恢复并提示 Steam 白名单冲突。
-- **类笔记本触控板鼠标 + iPod 转盘滚轮**：支持灵敏度（`20%–250%`）、惯性滑行、按压 45ms 微抖动防偏针、左/中拖拽与右侧/双指右键、单/双指轻触点击、双指滚轮，以及 **iPod Click Wheel 环绕滚动**（支持摇杆外圈与触控板整块/左区/右区落指锁区，顺时针下滚、逆时针上滚）；虚拟手柄与键盘模式均可用。
-- **一键桌面键鼠 & Windows 11 后台防超时**：键盘模式支持左右摇杆独立选 `WASD / 方向键 / 鼠标 / 滚轮 / iPod 转盘`、按键绑定鼠标左/右/中键与一键桌面预设；内置 `HidStream ↔ Raw Input` 双向兜底，关闭主界面后不受 Windows 11 `GameInputSvc` 后台限流断连。
+- **类笔记本触控板鼠标 + 转盘滚轮**：支持灵敏度（`20%–250%`）、惯性滑行、按压 45ms 微抖动防偏针、左/中拖拽与右侧/双指右键、单/双指轻触点击、双指滚轮，以及 **环绕转盘滚轮**（支持摇杆外圈与触控板整块/左区/右区落指锁区，顺时针下滚、逆时针上滚）；虚拟手柄与键盘模式均可用。
+- **一键桌面键鼠 & Windows 11 后台防超时**：键盘模式支持左右摇杆独立选 `WASD / 方向键 / 鼠标 / 滚轮 / 转盘滚轮`、按键绑定鼠标左/右/中键与一键桌面预设；内置 `HidStream ↔ Raw Input` 双向兜底，关闭主界面后不受 Windows 11 `GameInputSvc` 后台限流断连。
 - **蓝牙 DualSense 专项加固**：修复蓝牙简化报告滚动计数器误触静音键问题，无线微抖动不误松键，自动跳过蓝牙无意义的 USB 音频告警与轮询。
 - **按游戏自动切换**：绑定 `.exe` 即可在前台或运行期间自动切换专属方案（按键映射、组合层/长按层、摇杆曲线、体感、自适应扳机）。
 
 ---
 
-## 安装与驱动
+## 安装与双版本区别
 
-前往 [Releases](https://github.com/AkiR1n/DualFusion/releases/latest) 下载最新的 **`DualFusion-<Version>-Setup.exe`** 运行即可（自包含 .NET 10 与 Windows App SDK 运行时，开箱即用）：
+DualFusion 同一套代码同时提供两个官方分发版本，按需任选其一即可：
 
-> [!IMPORTANT]
-> 安装器会自动检测并静默补装缺失的 **ViGEmBus**（虚拟 Xbox 360 / DS4）与 **HidHide**（防双输入隐藏实体手柄），期间 Windows 会请求一次管理员确认。  
-> 仅 DualSense Edge 需要模拟标准 DS5 时，才需在「软件设置 → 驱动」额外安装 HIDMaestro。请遵守各游戏的外设与第三方工具规范。
+| 对比项 | **GitHub 独立版（`Setup.exe`）** | **Microsoft Store 版（`MSIX`）** |
+| --- | --- | --- |
+| **获取方式** | [GitHub Releases](https://github.com/AkiR1n/DualFusion/releases/latest) | [Microsoft Store](https://apps.microsoft.com/detail/9N495BC83M6W) |
+| **数字签名与更新** | 内置自更新（支持国内镜像加速与预览通道） | **微软官方免费签名** · 商店静默差分更新 · 零 SmartScreen 警告 |
+| **驱动安装体验** | 安装器自动补装 ViGEmBus / HidHide，内置一键 1000Hz 与蓝牙全功能驱动安装 | 为符合商店 Policy 10.2.4，不内嵌 `.sys` 驱动；在「设置 → 驱动」提供官方微软签名驱动直达链接，用户自愿安装后自动识别 |
+| **开机自启动** | 当前用户注册表 `Run` 启动项 | Windows 11 原生 `StartupTask`（接入「设置 → 应用 → 启动」） |
+| **核心功能** | 全部功能一致（双球主控、快捷轮盘、硬件测试、蓝牙全功能、映射、陀螺仪、音频控制） | 全部功能一致 |
+
+> [!TIP]
+> 追求**一键装齐驱动 + 1000Hz 一键超频**选 **GitHub 独立版**；追求**微软商店一键安装/卸载 + 自动静默更新**选 **Microsoft Store 版**。请遵守各游戏的外设与第三方工具规范。
 
 ---
 
-## 从源码构建
+## 从源码构建（单代码库双版本）
 
 需要 Windows 11 x64 与 .NET 10 SDK：
 
 ```powershell
+# 1. 还原依赖（锁定模式）
 dotnet restore winui --locked-mode
+
+# 2. 构建 GitHub 独立版（完整含内置驱动）
 dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
+
+# 3. 构建 Microsoft Store 版（MSIX + .msixupload，零 .sys 断言校验）
+.\store\Build-Msix.ps1 -SkipRestore -SelfSign
 ```
+
+详见 [发布与双版本维护指南](docs/RELEASING.md) 与 [Microsoft Store 上架文档](docs/MICROSOFT-STORE.md)。
 
 运行自动化验证（342 项核心单测 + 85 项 WinUI 冒烟与零滚动检验）：
 

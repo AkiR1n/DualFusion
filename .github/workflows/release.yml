@@ -95,3 +95,31 @@ jobs:
             gh release upload $tag $setup --clobber
             if ($hasNotes) { gh release edit $tag --title "DualFusion $version" --notes-file $notesFile }
           }
+
+  build-store-msix:
+    if: ${{ !contains(github.ref_name, '-preview') }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore NuGet packages
+        shell: pwsh
+        run: dotnet restore winui/DualFusion.csproj --locked-mode
+
+      - name: Build Store MSIXUpload
+        shell: pwsh
+        run: .\store\Build-Msix.ps1 -SkipRestore
+
+      - name: Upload Microsoft Store MSIXUpload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualFusion-Store-MSIXUpload
+          path: dist/store/*.msixupload
+          if-no-files-found: error
+          retention-days: 30

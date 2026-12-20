@@ -9,14 +9,15 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 
 <p>
   <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
+  <a href="https://apps.microsoft.com/detail/9N495BC83M6W"><img src="https://img.shields.io/badge/Microsoft%20Store-MSIX-0078D4?style=flat-square&logo=microsoftstore&logoColor=white" alt="Microsoft Store"></a>
   <img src="https://img.shields.io/badge/Windows%2011-x64-2B2D31?style=flat-square" alt="Windows 11 x64">
   <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
   <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
 </p>
 
-[简体中文](README.md) · **English** · [Changelog](CHANGELOG.md)
+[简体中文](README.md) · **English** · [Changelog](CHANGELOG.md) · [Privacy Policy](PRIVACY.md)
 
-[**Download Latest Installer**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[All Releases](https://github.com/AkiR1n/DualFusion/releases)　·　[Report an Issue](https://github.com/AkiR1n/DualFusion/issues/new)
+[**Download GitHub Installer**](https://github.com/AkiR1n/DualFusion/releases/latest)　·　[**Microsoft Store**](https://apps.microsoft.com/detail/9N495BC83M6W)　·　[Report an Issue](https://github.com/AkiR1n/DualFusion/issues/new)
 
 <br>
 
@@ -51,7 +52,7 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 | **Tap Controller Mute Button** | **~4ms mic mute toggle** with instant DualSense orange LED sync |
 | **Scroll Output Orb / Tray Icon** | Snappy 170ms Win11 Fluent directional sweep to preview & switch output modes |
 | **Press PS in Xbox 360 Mode** | Opens **Xbox Game Bar** automatically (`GuideMethod.Auto`) without dropping the virtual controller |
-| **Touchpad & Stick Mouse** | 1-finger cursor (20%–250% sens + inertia) · tap/press L/R click · 2-finger scroll · **iPod Click Wheel rotary scroll** (stick & touchpad) · 1-click Desktop preset |
+| **Touchpad & Stick Mouse** | 1-finger cursor (20%–250% sens + inertia) · tap/press L/R click · 2-finger scroll · **Rotary Dial scroll** (stick & touchpad) · 1-click Desktop preset |
 
 ---
 
@@ -62,8 +63,8 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 | **Direct (Default)** | Games with native DualSense support | Zero-latency HID passthrough (adaptive triggers + acoustic haptics), 4ch readiness check, haptic test pulse | None |
 | **Xbox 360** | XInput-only PC games | Virtual Xbox 360 pad, PS → Game Bar out of the box, remapping, layers, deadzones, curves, gyro, touchpad mouse | ViGEmBus + HidHide |
 | **DualShock 4** | Legacy PlayStation-prompt PC games | Virtual DS4 pad with touchpad & gyro support | ViGEmBus + HidHide |
-| **Keyboard & Mouse** | Non-controller games & couch desktop control | 1-click Desktop preset: Left stick iPod rotary scroll, Right stick cursor, LMB/RMB/MMB + keyboard keys, touchpad gestures | None |
-| **Virtual DS5** *(Edge only)* | Games recognizing DualSense but not Edge | Exposes DualSense Edge as standard DualSense (auto-hidden on standard DualSense) | HIDMaestro + Admin |
+| **Keyboard & Mouse** | Non-controller games & couch desktop control | 1-click Desktop preset: Left stick rotary dial scroll, Right stick cursor, LMB/RMB/MMB + keyboard keys, touchpad gestures | None |
+| **Virtual DS5 / BT Full** | Wireless HD haptics, triggers, audio & mic / Edge compat | Bluetooth 4ch acoustic haptics (`0x32`), native `libopus` speaker/headset (`0x36`), wireless mic (`0xD4`), PS5-grade adaptive trigger passthrough | USB/IP + Admin |
 
 ---
 
@@ -72,27 +73,38 @@ High-transparency acrylic tray flyout · Flat MD3E dual-orb motion · Non-activa
 - **Tray-First Acrylic Dual-Orb Flyout**: Neutral Windows 11 acrylic harmonized with your system accent and light/dark theme, non-blocking zero-hang window dragging with live companion follow, outer battery arc readout, toggleable Dual-Ring Fusion intro on open, and diagonal pause separation.
 - **Non-Activating Overlays with 7 Screen Anchors**: Independently place both the Status HUD and the In-Game Radial Wheel at any screen edge/corner or center in `Settings → Appearance`. Cold-start uses WinUI 3 `AppWindow.Show(false)` plus an automatic read-only shared HID fallback (`PassiveHidReader`) if Windows UIPI blocks `WM_INPUT` under standard user privileges.
 - **Native Direct Guard, 4ms Mic Mute & HVCI-Safe 1000Hz**: Instant 4-channel haptics check & pulse test, ~4ms hardware mic mute + orange LED sync via cached registry endpoint lookup & zero-enumeration HID writes, and one-click Microsoft-signed HIDUSBF NoPatch 1000Hz USB overclocking without disabling Memory Integrity.
-- **Reliable HidHide Cloaking, Trackpad-Grade Mouse, iPod Rotary Scroll & Bluetooth Hardening**: Cycles the HID devnode on cloak/uncloak to sever pre-existing handles (e.g., Steam); full touchpad & stick mouse with sensitivity, click-drag stabilization, tap-to-click, 2-finger scroll, and **iPod Click Wheel rotary scrolling** (on either stick or Full/Left/Right touchpad zones); bidirectional `HidStream ↔ Raw Input` failover prevents Windows 11 `GameInputSvc` background timeouts when the main window hides; hardened Bluetooth `0x01`/`0x31` parsing and radio-jitter immunity.
+- **Reliable HidHide Cloaking, Trackpad-Grade Mouse, Rotary Dial Scroll & Bluetooth Hardening**: Cycles the HID devnode on cloak/uncloak to sever pre-existing handles (e.g., Steam); full touchpad & stick mouse with sensitivity, click-drag stabilization, tap-to-click, 2-finger scroll, and **Rotary Dial circular scrolling** (on either stick or Full/Left/Right touchpad zones); bidirectional `HidStream ↔ Raw Input` failover prevents Windows 11 `GameInputSvc` background timeouts when the main window hides; hardened Bluetooth `0x01`/`0x31` parsing and radio-jitter immunity.
 
 ---
 
-## Installation
+## Installation & Editions
 
-Download and run the latest **`DualFusion-<Version>-Setup.exe`** from [Releases](https://github.com/AkiR1n/DualFusion/releases/latest) (self-contained .NET 10 + Windows App SDK):
+DualFusion ships two official editions built from the exact same codebase:
 
-> [!IMPORTANT]
-> The installer automatically detects and installs **ViGEmBus** (Xbox 360 / DS4 emulation) and **HidHide** (double-input prevention) if missing; Windows may prompt for elevation. HIDMaestro is only needed for DualSense Edge → Virtual DS5 emulation and can be installed from `Settings → Drivers`.
+| Aspect | **GitHub Standalone (`Setup.exe`)** | **Microsoft Store (`MSIX`)** |
+| --- | --- | --- |
+| **Download** | [GitHub Releases](https://github.com/AkiR1n/DualFusion/releases/latest) | [Microsoft Store](https://apps.microsoft.com/detail/9N495BC83M6W) |
+| **Signing & Updates** | Built-in self-updater (with mirror acceleration & preview channel) | **Microsoft-signed** · automatic silent Store updates · zero SmartScreen prompts |
+| **Optional Drivers** | Installer auto-installs ViGEmBus / HidHide; built-in 1-click 1000Hz & USB/IP setup | Policy 10.2.4 compliant (zero bundled `.sys`); links to official Microsoft-signed drivers in `Settings → Drivers` and auto-detects once installed |
+| **Run at Login** | Per-user Registry `Run` entry | Native Windows 11 `StartupTask` (`Settings → Apps → Startup`) |
+| **Core Features** | Full feature parity | Full feature parity |
 
 ---
 
-## Build from Source
+## Build from Source (Single Codebase, Dual Editions)
 
 Requires Windows 11 x64 and the .NET 10 SDK:
 
 ```powershell
+# 1. Restore locked NuGet packages
 dotnet restore winui --locked-mode
+
+# 2. Build GitHub Standalone Edition
 dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
+
+# 3. Build Microsoft Store Edition (MSIX + .msixupload, zero .sys guard)
+.\store\Build-Msix.ps1 -SkipRestore -SelfSign
 ```
 
 Run automated tests (342 unit checks + 85 WinUI smoke & zero-scroll checks):

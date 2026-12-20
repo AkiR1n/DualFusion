@@ -89,3 +89,30 @@ jobs:
           name: DualFusion-ci-release
           path: ci-release
           retention-days: 7
+
+  verify-store-msix:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore NuGet packages
+        shell: pwsh
+        run: dotnet restore winui/DualFusion.csproj --locked-mode
+
+      - name: Build and verify Store MSIX (zero .sys guard)
+        shell: pwsh
+        run: .\store\Build-Msix.ps1 -SkipRestore
+
+      - name: Upload CI Store MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualFusion-ci-store-msix
+          path: dist/store/*.msixupload
+          if-no-files-found: error
+          retention-days: 7

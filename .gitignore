@@ -25,3 +25,5 @@ dist/
 *.msixupload
 *.appxsym
 *.cer
+.DS_Store
+xiaoheihe-post/
