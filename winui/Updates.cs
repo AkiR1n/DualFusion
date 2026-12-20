@@ -162,7 +162,8 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
         }
         if(selected.ValueKind==JsonValueKind.Undefined)return null;
         string name=$"DualFusion-{highest}-Setup.exe";
-        var asset=selected.GetProperty("assets").EnumerateArray().Single(a=>a.GetProperty("name").GetString()==name);
+        var asset=selected.GetProperty("assets").EnumerateArray().FirstOrDefault(a=>a.GetProperty("name").GetString()==name);
+        if(asset.ValueKind==JsonValueKind.Undefined)return null;
         string url=Dashboard.Repository+"/releases/download/v"+highest+"/"+name;
         var size=asset.GetProperty("size").GetInt64();
         string hash=asset.GetProperty("digest").GetString()??"";
@@ -399,7 +400,7 @@ public partial class App
             UpdateStatus=FormatExitCode(setup.ExitCode);
         }catch(Exception e){
             if(!install)Available=null;
-            if(!updateUserCanceled)checkDue=long.MaxValue;
+            if(!updateUserCanceled)checkDue=NextCheck(Environment.TickCount64,Updates,false);
             UpdateStatus=e switch{
                 InvalidDataException=>L.T("更新包校验失败，未安装","Checksum verification failed"),
                 OperationCanceledException when updateUserCanceled=>Available!=null

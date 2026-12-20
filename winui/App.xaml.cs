@@ -81,20 +81,34 @@ public partial class App : Application
     volatile string bgForegroundPath = "";
     volatile bool bgGameBar;
     volatile HashSet<string> bgRunningPaths = new(StringComparer.OrdinalIgnoreCase);
-    string focused = "", conflict = "", saveError = "";
+    string focused = "", conflict = "", saveError = "", startupWarning = "";
     internal string Audio = "";
     internal string Recent { get; private set; } = "";
     internal bool RecentIsForeground => Recent != "" && focused == Recent;
     bool lowBatteryNotified;
+    bool? lastTransportBt;
     Profile? lastHudActive;
 
     internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? Demo : new Status());
+    internal bool CurrentTransportIsBt
+    {
+        get
+        {
+            var s = CurrentStatusSnapshot;
+            if (!s.Connected) return false;
+            return s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+        }
+    }
+    internal OutputMode ModeOf(Profile p) => p.ModeFor(CurrentTransportIsBt);
     internal string CurrentWarningText
     {
         get
         {
             var s = CurrentStatusSnapshot;
-            return saveError != "" ? saveError : s.Warning != "" ? s.Warning : s.Released ? "" : conflict;
+            return saveError != "" ? saveError
+                : startupWarning != "" ? startupWarning
+                : s.Warning != "" ? s.Warning
+                : s.Released ? "" : conflict;
         }
     }
 
@@ -103,7 +117,8 @@ public partial class App : Application
         PreviewingProfile = !PreviewingProfile;
         Apply(true);
         RefreshViews();
-        if (PreviewingProfile) NotifyHud(L.F("正在试玩「{0}」", "Previewing “{0}”", Edited.Title), L.F("{0} · 收起面板或切游戏自动恢复", "{0} · Restores when panel closes", ProtocolTheme.OutputFullName(Edited.Mode)), modeOverride: Edited.Mode);
+        var previewMode = ModeOf(Edited);
+        if (PreviewingProfile) NotifyHud(L.F("正在试玩「{0}」", "Previewing “{0}”", Edited.Title), L.F("{0} · 收起面板或切游戏自动恢复", "{0} · Restores when panel closes", ProtocolTheme.OutputFullName(previewMode)), modeOverride: previewMode);
     }
 
     internal void ApplyLanguage()
@@ -123,6 +138,7 @@ public partial class App : Application
             else File.Delete(Takeover.Preference);
         }
         Manage = value;
+        if (!value) startupWarning = "";
         Apply(true); RefreshViews(); companion.BuildEditor();
     }
 
@@ -224,19 +240,42 @@ public partial class App : Application
         Change();
     }
 
+    internal OverlayHud EnsureHud()
+    {
+        if (hud == null)
+        {
+            hud = new OverlayHud(dark, Look.Glass);
+            hud.SetPosition(General.HudPosition);
+            hud.SetTheme(dark, Look.Glass, Accent);
+        }
+        return hud;
+    }
+
+    internal RadialOverlay EnsureRadial()
+    {
+        if (radial == null)
+        {
+            radial = CreateRadialOverlay();
+            radial.SetPosition(General.RadialPosition);
+            radial.SetTheme(dark, Look.Glass, Accent);
+        }
+        return radial;
+    }
+
     internal void NotifyHud(string title, string subtitle, int durationMs = 1800, OutputMode? modeOverride = null)
     {
-        if (quitting || !General.HudEnabled || hud == null) return;
+        if (quitting || !General.HudEnabled) return;
         var s = CurrentStatusSnapshot;
         bool connected = s.Connected;
         bool waiting = !Paused && !connected;
         OutputMode mode = modeOverride ?? (s.Released ? OutputMode.Direct : s.Mode);
         bool direct = !Paused && connected && mode == OutputMode.Direct;
-        hud.Show(title, subtitle, s.Model, mode, Paused, waiting, direct, durationMs);
+        EnsureHud().Show(title, subtitle, s.Model, mode, Paused, waiting, direct, durationMs);
     }
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
+        var startupSw = Stopwatch.StartNew();
         var command = Environment.GetCommandLineArgs();
         string mode = command.Skip(1).FirstOrDefault() ?? "";
         if (string.IsNullOrEmpty(mode) && StoreEnv.IsPackaged)
@@ -250,6 +289,7 @@ public partial class App : Application
             catch { }
         }
         bool restart = mode == "--restart-admin";
+        bool explicitBackground = mode is "--tray" or "--login" || (restart && command.Contains("--tray"));
         trayLaunch = mode == "--tray" || (restart && command.Contains("--tray"));
         try
         {
@@ -285,20 +325,42 @@ public partial class App : Application
                 if (restart) AwaitPrevious(command);
                 LoadGeneral();
                 trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
-                mutex = new Mutex(true, @"Local\DualFusion.Desktop", out bool owner);
+                bool owner;
+                try
+                {
+                    mutex = new Mutex(true, @"Local\DualFusion.Desktop", out owner);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Existing elevated DualFusion instance holds the session mutex.
+                    owner = false;
+                }
                 if (!owner)
                 {
-                    if (!trayLaunch) Shell.MessageBox(0, L.T("已有 DualFusion 在运行，请先从托盘退出旧版。", "DualFusion is already running. Exit the existing instance from the system tray first."), "DualFusion", 64);
-                    Environment.ExitCode = 32; Exit(); return;
+                    if (!explicitBackground)
+                    {
+                        Shell.WakeExisting();
+                        Environment.ExitCode = 0;
+                    }
+                    else
+                    {
+                        Environment.ExitCode = 32;
+                    }
+                    Exit(); return;
                 }
                 Paused = (trayLaunch || restart) && command.Contains("--paused");
                 try { if (File.Exists(PermissionFile)) AlwaysAdmin = ParsePermission(File.ReadAllText(PermissionFile)); }
                 catch (IOException e) { Log.Write(e.Message); }
                 bool setup = trayLaunch && command.Contains("--setup-start");
                 bool elevated = VirtualSense.Elevated;
-                permissionPending = setup && AlwaysAdmin == true && !elevated;
-                if (AutoRequest(AlwaysAdmin, elevated, setup) && RequestAdmin(trayLaunch)) return;
-                if (!Takeover.Recover()) throw new IOException(L.T("无法恢复手柄，请关闭 HidHide 配置器后重试。", "Failed to restore controller from HidHide. Close HidHide Client and retry."));
+                permissionPending = setup && AlwaysAdmin == true && !elevated && !StoreEnv.IsPackaged;
+                if (AutoRequest(AlwaysAdmin, elevated, setup, StoreEnv.IsPackaged) && await RequestAdminAsync(trayLaunch)) return;
+                bool recovered = await Task.Run(() => Takeover.Recover());
+                if (!recovered)
+                {
+                    startupWarning = L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
+                    Log.Write("启动警告：" + startupWarning);
+                }
                 Manage = File.Exists(Takeover.Preference);
                 Config = Settings.Load(Settings.FileName);
                 LoadTriggers();
@@ -364,11 +426,8 @@ public partial class App : Application
                     }
                 }
             };
-            hud = new OverlayHud(dark, Look.Glass);
-            hud.SetPosition(General.HudPosition);
-            radial = CreateRadialOverlay();
-            radial.SetPosition(General.RadialPosition);
-
+            // OverlayHud and RadialOverlay are created lazily on first use (EnsureHud / EnsureRadial)
+            // to keep cold startup fast and avoid spawning unused WinUI windows.
             if (engine != null)
             {
                 engine.RadialOpenRequested = epoch => quickWindow.DispatcherQueue.TryEnqueue(() => OpenRadialFromGamepad(epoch));
@@ -391,11 +450,13 @@ public partial class App : Application
             Reload(0);
             if (Testing)
             {
+                EnsureHud();
+                EnsureRadial();
                 shell = new(Handle(quickWindow), _ => { });
                 RegisterShortcuts();
                 await Smoke(); Quit(); return;
             }
-            Log.Write("DualFusion " + DebugReport.Version + " 启动，管理员=" + VirtualSense.Elevated);
+            Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
             shell = new(Handle(quickWindow), id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)));
             shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
             shell.SetTrayScrollEnabled(General.TrayScroll);
@@ -411,20 +472,21 @@ public partial class App : Application
             try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged += BarChanged; } catch (Exception) { }
             Observe(Native.Foreground());
             Apply(true);
-                bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
-                if (firstLaunch) trayLaunch = false;
-                if (restart && command.Contains("--permissions"))
-                {
-                    ShowQuick();
-                    OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
-                }
-                else if (!trayLaunch || !shell.HasTray)
-                {
-                    ShowQuick();
-                }
+            bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
+            if (firstLaunch) trayLaunch = false;
+            if (restart && command.Contains("--permissions"))
+            {
+                ShowQuick();
+                OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+            }
+            else if (!trayLaunch || !shell.HasTray)
+            {
+                ShowQuick();
+            }
             Tick();
             updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId);
             ScheduleBackgroundWarmup();
+            Log.Write($"DualFusion 启动完成，总耗时={startupSw.ElapsedMilliseconds}ms，托盘={shell.HasTray}，静默={trayLaunch}");
         }
         catch (Exception ex)
         {
@@ -437,7 +499,9 @@ public partial class App : Application
     void ScheduleBackgroundWarmup()
     {
         if (Testing || quitting) return;
-        // 1. Pre-warm registry fonts, driver/library health, and bound game exe icons off the UI thread.
+        // Pre-warm registry fonts, driver/library health, and bound game exe icons off the UI thread.
+        // Avoid showing an off-screen (-32000,-32000) companion window at startup, which can interfere
+        // with focus/activation and Win10 DWM composition.
         var boundPaths = Config.Profiles.Skip(1).Select(p => p.Exe).Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
         _ = Task.Run(() =>
         {
@@ -445,19 +509,6 @@ public partial class App : Application
             try { Components.Prewarm(); } catch { }
             try { ExeIcon.PrewarmPixels(boundPaths, large: true); } catch { }
         });
-
-        // 2. Silently pre-realize the Companion WinUI Window, DesktopAcrylicController, and control templates
-        // off-screen once after startup settles so the very first click on Settings/Mapping opens instantly.
-        var warmTimer = quickWindow.DispatcherQueue.CreateTimer();
-        warmTimer.Interval = TimeSpan.FromMilliseconds(320);
-        warmTimer.IsRepeating = false;
-        warmTimer.Tick += (_, _) =>
-        {
-            warmTimer.Stop();
-            if (quitting || Testing) return;
-            Coordinator?.WarmUpCompanion(companion.WarmUpTemplates, companion.ClearWarmUpTemplates);
-        };
-        warmTimer.Start();
     }
 
     internal static nint Handle(Window w) => WinRT.Interop.WindowNative.GetWindowHandle(w);
@@ -580,7 +631,7 @@ public partial class App : Application
             CancelModeCandidate();
             var target = radialTarget != null && Config.Profiles.Contains(radialTarget) ? radialTarget : active ?? Edited;
             if (Paused) Paused = false;
-            target.Mode = mode;
+            target.SetModeFor(CurrentTransportIsBt, mode);
             Change();
             if (companion.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
                 companion.BuildEditor();
@@ -592,8 +643,9 @@ public partial class App : Application
         {
             if (epoch != 0 && radialEpoch != 0 && epoch != radialEpoch) return;
             var target = radialTarget != null && Config.Profiles.Contains(radialTarget) ? radialTarget : active ?? Edited;
-            if (target.Mode == OutputMode.Direct) target.Speaker = val;
-            else if (target.Mode != OutputMode.Keyboard) target.Rumble = val;
+            var effMode = ModeOf(target);
+            if (effMode == OutputMode.Direct) target.Speaker = val;
+            else if (effMode != OutputMode.Keyboard) target.Rumble = val;
             ChangeLive();
         };
         r.PauseToggled += _ => TogglePause();
@@ -621,7 +673,7 @@ public partial class App : Application
             }
             var source = radialTarget != null && Config.Profiles.Contains(radialTarget) ? radialTarget : active ?? Edited;
             var snapshot = source.Copy();
-            snapshot.Mode = previewMode;
+            snapshot.SetModeFor(CurrentTransportIsBt, previewMode);
 
             int existingIdx = Config.Profiles.FindIndex(p => p.Exe.Equals(gameExe, StringComparison.OrdinalIgnoreCase));
             int targetIdx;
@@ -643,11 +695,12 @@ public partial class App : Application
             radialTarget = savedProfile;
             Reload(targetIdx);
             Change();
+            var savedMode = ModeOf(savedProfile);
             NotifyHud(
                 created ? L.F("已为「{0}」保存方案", "Saved Profile for “{0}”", savedProfile.Title) : L.F("已更新「{0}」方案", "Updated Profile for “{0}”", savedProfile.Title),
-                ProtocolTheme.OutputFullName(savedProfile.Mode),
+                ProtocolTheme.OutputFullName(savedMode),
                 durationMs: 2000,
-                modeOverride: savedProfile.Mode);
+                modeOverride: savedMode);
         };
         r.OpenMappingRequested += epoch =>
         {
@@ -655,9 +708,10 @@ public partial class App : Application
             var target = radialTarget != null && Config.Profiles.Contains(radialTarget) ? radialTarget : active ?? Edited;
             int idx = Config.Profiles.IndexOf(target);
             if (idx >= 0 && idx != index) Select(idx);
-            if (Edited.Mode == OutputMode.Direct) return;
+            var effMode = ModeOf(Edited);
+            if (effMode == OutputMode.Direct) return;
             ShowQuick();
-            OpenCompanion(Edited.Mode == OutputMode.Keyboard ? CompanionRoute.KeyboardMapping : CompanionRoute.Mapping, toggleIfSame: false);
+            OpenCompanion(effMode == OutputMode.Keyboard ? CompanionRoute.KeyboardMapping : CompanionRoute.Mapping, toggleIfSame: false);
         };
         r.Closed += epoch =>
         {
@@ -671,15 +725,16 @@ public partial class App : Application
 
     void OpenRadialFromGamepad(long epoch)
     {
-        if (Busy || radial == null || quitting)
+        if (Busy || quitting)
         {
             engine?.RejectRadialOpen(epoch);
             return;
         }
+        var r = EnsureRadial();
         CancelModeCandidate();
-        if (radial.IsOpen)
+        if (r.IsOpen)
         {
-            radial.Close();
+            r.Close();
             engine?.RejectRadialOpen(epoch);
             return;
         }
@@ -688,50 +743,53 @@ public partial class App : Application
         var s = CurrentStatusSnapshot;
         var target = radialTarget = active ?? Edited;
         radialEpoch = epoch;
-        bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
-        var modes = ProtocolTheme.ModesFor(s.Model, target.Mode, isBt);
+        bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+        var effMode = target.ModeFor(isBt);
+        var modes = ProtocolTheme.ModesFor(s.Model, effMode, isBt);
         bool waiting = !Paused && !s.Connected;
-        int intensity = target.Mode == OutputMode.Direct ? target.Speaker : target.Rumble;
+        int intensity = effMode == OutputMode.Direct ? target.Speaker : target.Rumble;
 
-        if (engine != null && !engine.ConfirmRadialOpen(epoch, modes, target.Mode,
-            intensity < 0 ? 100 : intensity, target.Mode != OutputMode.Keyboard))
+        if (engine != null && !engine.ConfirmRadialOpen(epoch, modes, effMode,
+            intensity < 0 ? 100 : intensity, effMode != OutputMode.Keyboard))
         {
             radialTarget = null;
             radialEpoch = 0;
             return;
         }
 
-        radial.Open(s.Model, target.Mode, target.Title, Paused, waiting, Manage, intensity,
+        r.Open(s.Model, effMode, target.Title, Paused, waiting, Manage, intensity,
             fromGamepad: true, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fgHwnd, bluetooth: isBt,
             battery: s.EffectiveBattery, charging: s.EffectiveCharging);
     }
 
     internal void ToggleRadialOverlay(bool fromGamepad)
     {
-        if (Busy || radial == null) return;
-        if (radial.IsOpen)
+        if (Busy || quitting) return;
+        var r = EnsureRadial();
+        if (r.IsOpen)
         {
-            radial.Close();
+            r.Close();
             return;
         }
         CancelModeCandidate();
         var s = CurrentStatusSnapshot;
         var target = radialTarget = active ?? Edited;
-        bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
-        var modes = ProtocolTheme.ModesFor(s.Model, target.Mode, isBt);
+        bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+        var effMode = target.ModeFor(isBt);
+        var modes = ProtocolTheme.ModesFor(s.Model, effMode, isBt);
         bool waiting = !Paused && !s.Connected;
-        int intensity = target.Mode == OutputMode.Direct ? target.Speaker : target.Rumble;
-        long epoch = engine?.BeginUiRadial(modes, target.Mode,
-            intensity < 0 ? 100 : intensity, target.Mode != OutputMode.Keyboard) ?? 1;
+        int intensity = effMode == OutputMode.Direct ? target.Speaker : target.Rumble;
+        long epoch = engine?.BeginUiRadial(modes, effMode,
+            intensity < 0 ? 100 : intensity, effMode != OutputMode.Keyboard) ?? 1;
         radialEpoch = epoch;
-        radial.Open(s.Model, target.Mode, target.Title, Paused, waiting, Manage, intensity,
+        r.Open(s.Model, effMode, target.Title, Paused, waiting, Manage, intensity,
             fromGamepad: fromGamepad, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fromGamepad ? GetForegroundWindow() : 0, bluetooth: isBt,
             battery: s.EffectiveBattery, charging: s.EffectiveCharging);
     }
 
     void TrayAction(int id)
     {
-        if (Busy && id != 3) return;
+        if (Busy && id is not (3 or 4)) return;
         switch (id)
         {
             case 0:
@@ -856,9 +914,10 @@ public partial class App : Application
         if (!silent)
         {
             var cur = active ?? Edited;
-            NotifyHud(Paused ? L.T("已暂停所有方案", "Output Paused") : L.F("已恢复 · {0}", "Resumed · {0}", ProtocolTheme.OutputFullName(cur.Mode)),
+            var curMode = ModeOf(cur);
+            NotifyHud(Paused ? L.T("已暂停所有方案", "Output Paused") : L.F("已恢复 · {0}", "Resumed · {0}", ProtocolTheme.OutputFullName(curMode)),
                 Paused ? L.T("实体手柄已暂时释放", "Physical controller released") : cur.Title,
-                modeOverride: cur.Mode);
+                modeOverride: curMode);
         }
     }
 
@@ -868,14 +927,15 @@ public partial class App : Application
     {
         if (Paused) return;
         var targetProfile = fromTray ? (active ?? Edited) : Edited;
+        var currentMode = ModeOf(targetProfile);
         string key = ModeCandidateController.KeyFor(targetProfile);
         long now = Environment.TickCount64;
-        var kind = ModeCandidate.StartOrStep(key, targetProfile.Mode, nextMode, now, ModeCandidateController.HoverDelayMs, fromTray, dir);
+        var kind = ModeCandidate.StartOrStep(key, currentMode, nextMode, now, ModeCandidateController.HoverDelayMs, fromTray, dir);
 
         if (kind == CandidateStepKind.RevertedToOrigin)
         {
             if (fromTray)
-                NotifyHud(L.F("已取消 · 保持 {0}", "Canceled · Keeping {0}", ProtocolTheme.OutputFullName(targetProfile.Mode)), targetProfile.Title, 1200, modeOverride: targetProfile.Mode);
+                NotifyHud(L.F("已取消 · 保持 {0}", "Canceled · Keeping {0}", ProtocolTheme.OutputFullName(currentMode)), targetProfile.Title, 1200, modeOverride: currentMode);
             quickView.OnCandidateCanceled();
             return;
         }
@@ -885,9 +945,9 @@ public partial class App : Application
             if (fromTray)
             {
                 var s = CurrentStatusSnapshot;
-                if (General.HudEnabled && hud != null)
+                if (General.HudEnabled)
                 {
-                    hud.Show(
+                    EnsureHud().Show(
                         $"{targetProfile.Title} → {ProtocolTheme.OutputFullName(nextMode)}",
                         L.T("1 秒后生效 · 滚回原模式可取消", "Applies in 1s · Scroll back to cancel"),
                         s.Model,
@@ -941,8 +1001,8 @@ public partial class App : Application
         if (steps == 0 || Busy || Paused || !General.TrayScroll) return;
         var s = CurrentStatusSnapshot;
         var targetProfile = active ?? Edited;
-        var baseMode = ModeCandidate.Active ? ModeCandidate.TargetMode : targetProfile.Mode;
-        bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+        bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+        var baseMode = ModeCandidate.Active ? ModeCandidate.TargetMode : targetProfile.ModeFor(isBt);
         var modes = ProtocolTheme.ModesFor(s.Model, baseMode, isBt);
         if (modes.Length == 0) return;
         int cur = Array.IndexOf(modes, baseMode);
@@ -966,7 +1026,7 @@ public partial class App : Application
         }
         else
         {
-            target.Mode = chosen;
+            target.SetModeFor(CurrentTransportIsBt, chosen);
             Change();
         }
         quickView?.RefreshCandidateVisuals();
@@ -978,9 +1038,10 @@ public partial class App : Application
         NotifyHud($"{target.Title} · {ProtocolTheme.OutputFullName(chosen)}", sub, modeOverride: chosen);
     }
 
-    internal void Mode(OutputMode mode)
+    internal void Mode(OutputMode mode, bool? bluetoothOverride = null)
     {
-        Edited.Mode = mode;
+        bool bt = bluetoothOverride ?? CurrentTransportIsBt;
+        Edited.SetModeFor(bt, mode);
         Draft.SyncLiveFieldsFrom(Edited);
         Change();
         if (Coordinator.IsCompanionVisible)
@@ -1133,9 +1194,10 @@ public partial class App : Application
         if (switchedAuto && lastHudActive != p)
         {
             lastHudActive = p;
-            NotifyHud($"{p.Title} · {ProtocolTheme.OutputFullName(p.Mode)}",
-                p.Mode == OutputMode.Direct ? L.T("自动切换 · 原生直连", "Auto-switched · Direct") : L.T("自动切换方案已生效", "Auto-switched profile"),
-                modeOverride: p.Mode);
+            var pMode = ModeOf(p);
+            NotifyHud($"{p.Title} · {ProtocolTheme.OutputFullName(pMode)}",
+                pMode == OutputMode.Direct ? L.T("自动切换 · 原生直连", "Auto-switched · Direct") : L.T("自动切换方案已生效", "Auto-switched profile"),
+                modeOverride: pMode);
         }
     }
 
@@ -1340,15 +1402,31 @@ public partial class App : Application
             }
         }
 
+        bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+        if (effBt != lastTransportBt)
+        {
+            bool prevBt = lastTransportBt == true;
+            bool curBt = effBt == true;
+            lastTransportBt = effBt;
+            if (prevBt != curBt)
+            {
+                CancelModeCandidate();
+                quickView.Sync();
+                companion.Sync();
+                if (Coordinator.IsCompanionVisible && companion.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
+                    companion.BuildEditor();
+            }
+        }
+
         if (!Testing)
         {
-            bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
-            var current = (s.Model, effBt, s.Released, s.Mode, s.Managed, Paused, active?.Mode, s.Warning.Length > 0);
+            var reqMode = active?.ModeFor(effBt == true);
+            var current = (s.Model, effBt, s.Released, s.Mode, s.Managed, Paused, reqMode, s.Warning.Length > 0);
             if (current != lastReport)
             {
                 lastReport = current;
                 string link = effBt == null ? "无" : effBt.Value ? "蓝牙" : "USB";
-                Log.Write($"设备={s.Model} 连接={link} 方案={active?.Mode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={Paused} {s.Warning}");
+                Log.Write($"设备={s.Model} 连接={link} 方案={reqMode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={Paused} {s.Warning}");
             }
             int effBat = s.EffectiveBattery;
             bool effChg = s.EffectiveCharging;
@@ -1389,9 +1467,11 @@ public partial class App : Application
         {
             var target = radialTarget ?? active ?? Edited;
             bool waiting = !Paused && !s.Connected;
-            int intensity = target.Mode == OutputMode.Direct ? target.Speaker : target.Rumble;
-            radial.SyncState(s.Model, target.Mode, target.Title, Paused, waiting, s.Managed, intensity,
-                s.EffectiveBattery, s.EffectiveCharging);
+            bool isBt = effBt == true;
+            var targetMode = target.ModeFor(isBt);
+            int intensity = targetMode == OutputMode.Direct ? target.Speaker : target.Rumble;
+            radial.SyncState(s.Model, targetMode, target.Title, Paused, waiting, s.Managed, intensity,
+                s.EffectiveBattery, s.EffectiveCharging, isBt);
         }
     }
 }

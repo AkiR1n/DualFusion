@@ -325,7 +325,8 @@ internal sealed class OverlayHud : IDisposable
             }
         }
         GetCursorPos(out var cursor);
-        return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea;
+        try { return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea; }
+        catch { return DisplayArea.Primary.WorkArea; }
     }
 
     void PositionOverlay()

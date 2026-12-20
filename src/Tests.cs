@@ -1122,6 +1122,56 @@ static class Tests
                         var xboxManual = new Profile { Mode = OutputMode.XInput, TriggerEffects = trigPair }.Effective(true, false, trigPair);
                         Check(ds5Native.Adaptive == null && ds5Over.Adaptive != null && xboxManual.Adaptive != null,
                               "DS5 defaults to native game trigger passthrough unless OverrideNativeTriggers is enabled");
+
+                        // Per-transport USB vs Bluetooth OutputMode persistence + atomic Effective.ForTransport resolution
+                        var split = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5, TriggerEffects = trigPair };
+                        Check(split.ModeFor(false) == OutputMode.Direct && split.ModeFor(true) == OutputMode.DS5,
+                              "ModeFor resolves independent USB Direct and Bluetooth DS5 slots");
+                        string splitJson = split.ToSingleJson();
+                        var splitRt = Profile.FromSingleJson(splitJson);
+                        Check(splitRt.Mode == OutputMode.Direct && splitRt.BluetoothMode == OutputMode.DS5 && splitRt.ContentEquals(split),
+                              "BluetoothMode round-trips cleanly through single-profile JSON");
+                        string defaultJson = new Profile { Mode = OutputMode.Direct }.ToSingleJson();
+                        Check(!defaultJson.Contains("BluetoothMode", StringComparison.Ordinal),
+                              "Unset BluetoothMode is omitted from JSON for backward compatibility");
+
+                        var effSplit = split.Effective(manage: true, paused: false, adaptive: trigPair);
+                        var usbResolved = effSplit.ForTransport(false);
+                        var btResolved = effSplit.ForTransport(true);
+                        Check(usbResolved.Mode == OutputMode.Direct && !usbResolved.Managed &&
+                              btResolved.Mode == OutputMode.DS5 && btResolved.Managed && btResolved.Adaptive == null,
+                              "Effective.ForTransport atomically restores Managed & native-trigger rules on BT while keeping USB Direct unmanaged");
+                        var btXbox = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.XInput, TriggerEffects = trigPair }
+                            .Effective(manage: true, paused: false, adaptive: trigPair).ForTransport(true);
+                        Check(btXbox.Mode == OutputMode.XInput && btXbox.Managed && btXbox.Adaptive != null,
+                              "Effective.ForTransport enables manual triggers & HidHide when BT slot is XInput");
+                        var pausedSplit = split.Effective(manage: true, paused: true, adaptive: trigPair).ForTransport(true);
+                        Check(pausedSplit.Mode == OutputMode.Direct && !pausedSplit.Managed,
+                              "Paused profile stays Direct & unmanaged on Bluetooth transport");
+
+                        var invalidBt = new Profile { BluetoothMode = (OutputMode)99 };
+                        bool rejectedBt = false;
+                        try { invalidBt.Validate(); } catch (InvalidDataException) { rejectedBt = true; }
+                        Check(rejectedBt, "Profile.Validate rejects undefined BluetoothMode");
+
+                        var bindSettings = new Settings { Profiles = [new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5 }] };
+                        int boundIdx = bindSettings.Bind(@"C:\Games\Test.exe");
+                        Check(bindSettings.Profiles[boundIdx].Mode == OutputMode.XInput && bindSettings.Profiles[boundIdx].BluetoothMode == null,
+                              "Settings.Bind clears BluetoothMode on newly bound game profiles");
+
+                        var draftSession = new ProfileDraftSession();
+                        var committedP = new Profile { Mode = OutputMode.Direct };
+                        draftSession.Bind(committedP);
+                        committedP.SetModeFor(true, OutputMode.DS5);
+                        draftSession.SyncLiveFieldsFrom(committedP);
+                        Check(draftSession.Working.BluetoothMode == OutputMode.DS5 && !draftSession.IsDirty,
+                              "ProfileDraftSession.SyncLiveFieldsFrom syncs BluetoothMode without marking draft dirty");
+
+                        // AudioGuard hardware VID/PID matching & DevNode extraction (independent of user-renamed speaker names)
+                        Check(AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_054C&PID_0CE6&MI_00\7&123456&0&0000")) &&
+                              AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_054C&PID_0DF2&MI_00\7&abcdef&0&0000")) &&
+                              !AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_045E&PID_028E\1234")),
+                              "AudioGuard identifies DualSense & Edge audio endpoints by Sony VID/PID regardless of friendly name");
                     }
                 }
             }

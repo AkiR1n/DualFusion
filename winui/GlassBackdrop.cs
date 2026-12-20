@@ -76,6 +76,9 @@ internal sealed class GlassBackdrop : IDisposable
     SystemBackdropConfiguration? config;
     bool disposed;
 
+    internal static bool IsWin11 { get; } = Environment.OSVersion.Version.Build >= 22000;
+    internal static readonly FontFamily IconFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
+
     internal GlassRole Role { get; }
     internal bool Supported { get; private set; }
     internal bool Dark { get; private set; }
@@ -91,7 +94,9 @@ internal sealed class GlassBackdrop : IDisposable
         window.Activated += OnWindowActivated;
         window.Closed += OnWindowClosed;
 
-        Attach(dark, level);
+        // Avoid creating DesktopAcrylicController on default Solid mode (faster startup & zero Win10 composition overhead).
+        if (level != GlassLevel.Solid)
+            Attach(dark, level);
     }
 
     void Attach(bool dark, GlassLevel level)
@@ -139,7 +144,16 @@ internal sealed class GlassBackdrop : IDisposable
         Level = level;
         if (disposed) return;
         ApplyChrome(WinRT.Interop.WindowNative.GetWindowHandle(window), dark, access.HighContrast);
-        if (!Supported || controller == null || config == null) return;
+        if (level == GlassLevel.Solid)
+        {
+            ReleaseController();
+            return;
+        }
+        if (!Supported || controller == null || config == null)
+        {
+            Attach(dark, level);
+            return;
+        }
         try
         {
             config.Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light;
@@ -262,13 +276,16 @@ internal sealed class GlassBackdrop : IDisposable
     }
 
     internal static Thickness WindowBorderThickness(bool highContrast, double scale) =>
-        highContrast ? HairlineThickness(scale) : new Thickness(0);
+        (highContrast || !IsWin11) ? HairlineThickness(scale) : new Thickness(0);
 
     internal static Brush? WindowBorderBrush(bool dark, bool highContrast)
     {
-        if (!highContrast) return null;
-        try { return (Brush)Application.Current.Resources["SystemControlForegroundBaseHighBrush"]; }
-        catch { return WindowHairlineBrush(dark); }
+        if (highContrast)
+        {
+            try { return (Brush)Application.Current.Resources["SystemControlForegroundBaseHighBrush"]; }
+            catch { return WindowHairlineBrush(dark); }
+        }
+        return IsWin11 ? null : WindowHairlineBrush(dark);
     }
 
     internal static CornerRadius WindowCornerRadius(double testingRadius = 8.0) =>
@@ -280,11 +297,11 @@ internal sealed class GlassBackdrop : IDisposable
         catch { return false; }
     }
 
-    // Native Windows 11 single 1-physical-pixel fallback hairline (used only for high-contrast/accessibility).
+    // Native single 1-physical-pixel hairline (used for High Contrast on Win11 and crisp window edge framing on Win10).
     internal static Brush WindowHairlineBrush(bool dark) =>
         new SolidColorBrush(dark
-            ? Color.FromArgb(0x18, 255, 255, 255)
-            : Color.FromArgb(0x16, 0, 0, 0));
+            ? Color.FromArgb(IsWin11 ? (byte)0x18 : (byte)0x2C, 255, 255, 255)
+            : Color.FromArgb(IsWin11 ? (byte)0x16 : (byte)0x28, 0, 0, 0));
 
     // Native Windows 11 subtle card border (Fluent 2 CardStrokeColorDefault).
     internal static Brush CardStroke(bool dark) =>
@@ -363,21 +380,24 @@ internal sealed class GlassBackdrop : IDisposable
         }
         catch { }
 
-        try
+        if (IsWin11)
         {
-            int pref = round ? 2 : 1; // DWMWCP_ROUND = 2, DWMWCP_DONOTROUND = 1
-            hrCorner = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref pref, sizeof(int));
-        }
-        catch { }
+            try
+            {
+                int pref = round ? 2 : 1; // DWMWCP_ROUND = 2, DWMWCP_DONOTROUND = 1
+                hrCorner = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref pref, sizeof(int));
+            }
+            catch { }
 
-        try
-        {
-            // Suppress Windows 11's default bright/accent DWM outer border on borderless acrylic flyouts;
-            // restore OS default border under High Contrast for accessibility.
-            int border = highContrast ? DwmwaColorDefault : DwmwaColorNone;
-            hrBorder = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref border, sizeof(int));
+            try
+            {
+                // Suppress Windows 11's default bright/accent DWM outer border on borderless acrylic flyouts;
+                // restore OS default border under High Contrast for accessibility.
+                int border = highContrast ? DwmwaColorDefault : DwmwaColorNone;
+                hrBorder = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref border, sizeof(int));
+            }
+            catch { }
         }
-        catch { }
 
         return $"style=0x{styleAfter:X} hrDark=0x{hrDark:X} hrCorner=0x{hrCorner:X} hrBorder=0x{hrBorder:X}";
     }

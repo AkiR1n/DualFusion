@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -17,8 +18,8 @@ public partial class App
     internal static bool? ParsePermission(string? value)=>value switch{
         "ask-admin"=>true,"standard"=>false,_=>null
     };
-    internal static bool AutoRequest(bool? preference,bool elevated,bool setup)=>
-        preference==true && !elevated && !setup;
+    internal static bool AutoRequest(bool? preference,bool elevated,bool setup,bool packaged=false)=>
+        preference==true && !elevated && !setup && !packaged;
 
     internal void SetPermission(bool value){
         if(!Testing){
@@ -50,8 +51,8 @@ public partial class App
     internal static string ResumeFlags(bool tray,bool settings,bool paused)=>
         (tray?" --tray":settings?" --permissions":"")+(paused?" --paused":"");
 
-    internal bool RequestAdmin(bool tray=false,bool settings=false){
-        if(Testing || VirtualSense.Elevated || quitting)return false;
+    internal async Task<bool> RequestAdminAsync(bool tray=false,bool settings=false){
+        if(Testing || VirtualSense.Elevated || quitting || StoreEnv.IsPackaged)return false;
         nint owner=quickWindow==null?0:Handle(settings && companionWindow!=null?companionWindow:quickWindow);
         try{
             if(dirty)Save();
@@ -59,26 +60,42 @@ public partial class App
             var ticket=Guid.NewGuid();
             using var ready=new EventWaitHandle(false,EventResetMode.ManualReset,ReadyName(ticket));
             using var user=System.Security.Principal.WindowsIdentity.GetCurrent();
+            string userSid=user.User?.Value??"";
             var start=new ProcessStartInfo(Environment.ProcessPath!,
-                $"--restart-admin {ticket:N} {Environment.ProcessId} {user.User?.Value}"+ResumeFlags(tray,settings,Paused)){
+                $"--restart-admin {ticket:N} {Environment.ProcessId} {userSid}"+ResumeFlags(tray,settings,Paused)){
                 UseShellExecute=true,Verb="runas",WorkingDirectory=AppContext.BaseDirectory,
-                ErrorDialogParentHandle=owner
+                ErrorDialogParentHandle=tray?0:owner
             };
-            using var child=Process.Start(start)??throw new IOException(L.T("无法启动管理员实例。","Failed to launch elevated instance."));
-            if(!ready.WaitOne(10000) || child.HasExited)throw new IOException(L.T("管理员实例未能启动，当前实例继续运行。","Elevated instance did not start; continuing normally."));
+            // Run both the UAC prompt wait (Process.Start with Verb="runas") and the child ready
+            // rendezvous off the UI thread so the main window and tray never freeze.
+            bool started=await Task.Run(()=>{
+                using var child=Process.Start(start)??throw new IOException(L.T("无法启动管理员实例。","Failed to launch elevated instance."));
+                long deadline=Environment.TickCount64+30_000;
+                while(Environment.TickCount64<deadline){
+                    if(ready.WaitOne(100))return !child.HasExited;
+                    if(child.HasExited)return false;
+                }
+                return ready.WaitOne(0) && !child.HasExited;
+            });
+            if(!started)throw new IOException(L.T("管理员实例未能启动，当前实例继续运行。","Elevated instance did not start; continuing normally."));
             Quit();
             return true;
         }catch(Win32Exception ex) when(ex.NativeErrorCode==1223){
             // Windows UAC was declined. Do not retry during this session.
         }catch(Exception ex){
             Log.Write("申请权限："+ex.Message);
-            if(!tray)Shell.MessageBox(owner,ex.Message,"DualFusion",48);
+            if(!tray){
+                var hostRoot=settings?companion?.XamlRoot:quickView?.XamlRoot;
+                var hostTheme=settings?(companion?.RequestedTheme??ElementTheme.Default):(quickView?.RequestedTheme??ElementTheme.Default);
+                if(hostRoot!=null)await ShowMessageAsync(hostRoot,hostTheme,"DualFusion",ex.Message);
+                else Shell.MessageBox(owner,ex.Message,"DualFusion",48);
+            }
         }
         return false;
     }
 
     void OfferPermission(FrameworkElement panel,Window host){
-        if(Testing || !permissionPending || Busy)return;
+        if(Testing || StoreEnv.IsPackaged || !permissionPending || Busy)return;
         if(!panel.IsLoaded){
             void Ready(object sender,RoutedEventArgs e){
                 panel.Loaded-=Ready;
@@ -93,7 +110,7 @@ public partial class App
         if(isCompanion)quickView.IsEnabled=false;else companion.IsEnabled=false;
         panel.DispatcherQueue.TryEnqueue(async ()=>{
             try{
-                if(AlwaysAdmin==true && !VirtualSense.Elevated)RequestAdmin(settings:isCompanion);
+                if(AlwaysAdmin==true && !VirtualSense.Elevated)await RequestAdminAsync(settings:isCompanion);
             }catch(Exception e){
                 Log.Write("启动权限："+e.Message);
                 if(panel.XamlRoot!=null)await ShowMessageAsync(panel.XamlRoot,panel.RequestedTheme,L.T("启动权限","Startup Privileges"),e.Message);
@@ -119,10 +136,10 @@ public sealed partial class Dashboard
                 CornerRadius=new(4),
                 FontSize=11.5
             };
-            elevateBtn.Click+=(_,_)=>{
+            elevateBtn.Click+=async (_,_)=>{
                 if(app.Busy)return;
                 app.Busy=true;
-                try{app.RequestAdmin(settings:true);}
+                try{await app.RequestAdminAsync(settings:true);}
                 finally{app.Busy=false;}
             };
             trailing=new StackPanel{

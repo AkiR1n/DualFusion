@@ -433,8 +433,10 @@ internal sealed class BluetoothPacer : IDisposable
         var opus200 = new byte[200];
         var scratch47 = new byte[47];
 
-        while (!stop.IsSet)
+        try
         {
+            while (!stop.IsSet)
+            {
             long now = Stopwatch.GetTimestamp();
             double remainMs = (nextTick - now) * 1000.0 / Stopwatch.Frequency;
             if (remainMs > 2.0)
@@ -499,7 +501,8 @@ internal sealed class BluetoothPacer : IDisposable
             if (!gotHap) Array.Clear(hap512);
             if (!gotAud) Array.Clear(aud512);
 
-            if (testHapticsTicksLeft > 0)
+            bool testingHaptics = testHapticsTicksLeft > 0;
+            if (testingHaptics)
             {
                 int rem = testHapticsTicksLeft--;
                 bool leftHalf = rem > 38;
@@ -529,7 +532,7 @@ internal sealed class BluetoothPacer : IDisposable
                 audioPeakPct = 60;
             }
 
-            int rumbleScale = testHapticsTicksLeft > 0 ? Math.Max(cfgRumblePct, 80) : cfgRumblePct;
+            int rumbleScale = testingHaptics ? Math.Max(cfgRumblePct, 80) : cfgRumblePct;
             bool hapNonSilent = gotHap && rumbleScale > 0 &&
                 DownsampleHaptics512To32(hap512, hap64, rumbleScale * 0.01, ref lpfL, ref lpfR);
             if (!hapNonSilent) Array.Clear(hap64);
@@ -608,6 +611,11 @@ internal sealed class BluetoothPacer : IDisposable
                 hapticPeakPct = 0;
                 audioPeakPct = 0;
             }
+            }
+        }
+        finally
+        {
+            if (disposed) CleanupPacerResources();
         }
     }
 
@@ -842,10 +850,15 @@ internal sealed class BluetoothPacer : IDisposable
                 : $"len={opusPacket.Length}";
             Log.Write($"蓝牙复合 DS5 收到首帧 0xD4 无线麦 Opus 包 ({hdr}, opus={opusPacket.Length}B, dec={(decoder.IsAvailable ? "ON" : "OFF")})");
         }
-        if (!IsMicDuplexActive || usbAudio?.Microphone == null || opusPacket.IsEmpty || !decoder.IsAvailable) return;
+        if (disposed || !IsMicDuplexActive || usbAudio?.Microphone == null || opusPacket.IsEmpty) return;
         try
         {
-            int decoded = decoder.Decode48kMono10ms(opusPacket, micMono480);
+            int decoded;
+            lock (decoderGate)
+            {
+                if (disposed || !decoder.IsAvailable) return;
+                decoded = decoder.Decode48kMono10ms(opusPacket, micMono480);
+            }
             if (decoded <= 0)
             {
                 micInfo = $"opus_decode=0 (in={opusPacket.Length}B)";
@@ -891,11 +904,21 @@ internal sealed class BluetoothPacer : IDisposable
         }
     }
 
+    readonly object decoderGate = new();
+    int resourcesCleaned;
+
+    void CleanupPacerResources()
+    {
+        if (Interlocked.Exchange(ref resourcesCleaned, 1) != 0) return;
+        if (ownsEncoder) { try { encoder.Dispose(); } catch { } }
+        try { stop.Dispose(); } catch { }
+    }
+
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
-        stop.Set();
+        try { stop.Set(); } catch { }
         if (usbAudio?.Output != null)
         {
             usbAudio.Output.FramesReceived -= OnUsbAudioFrames;
@@ -909,9 +932,15 @@ internal sealed class BluetoothPacer : IDisposable
         {
             usbAudio.ControlChanged -= OnAudioControlChanged;
         }
-        pacerThread.Join(500);
-        if (ownsEncoder) encoder.Dispose();
-        if (ownsDecoder) decoder.Dispose();
-        stop.Dispose();
+        lock (decoderGate)
+        {
+            if (ownsDecoder) { try { decoder.Dispose(); } catch { } }
+        }
+        // Only dispose encoder & stop immediately if pacerThread actually exited;
+        // otherwise RunLoop's finally cleans them up on exit to prevent native libopus use-after-free.
+        if (pacerThread.Join(1500))
+        {
+            CleanupPacerResources();
+        }
     }
 }

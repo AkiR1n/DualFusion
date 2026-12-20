@@ -55,6 +55,9 @@ internal sealed class Shell : IDisposable
     const uint WmTrayWheel = 0x8042;
     const uint GaRoot = 2;
     const int WheelDetent = 120;
+    const uint MsgfltAllow = 1;
+    const nint HwndBroadcast = 0xFFFF;
+    const uint AsfwAny = unchecked((uint)-1);
 
     [DllImport("comctl32.dll")] static extern bool SetWindowSubclass(nint h,Hook hook,nuint id,nuint data);
     [DllImport("comctl32.dll")] static extern bool RemoveWindowSubclass(nint h,Hook hook,nuint id);
@@ -80,10 +83,14 @@ internal sealed class Shell : IDisposable
     [DllImport("user32.dll")] static extern nint CallNextHookEx(nint hhk, int nCode, nint wParam, nint lParam);
     [DllImport("user32.dll")] static extern nint WindowFromPoint(PointInt32 point);
     [DllImport("user32.dll")] static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] static extern bool ChangeWindowMessageFilterEx(nint hwnd, uint message, uint action, nint pChangeFilterStruct);
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint dwProcessId);
+    static readonly uint WakeMessage = RegisterWindowMessage("DualFusion.Wake");
     readonly Hook hook;
     readonly LowLevelMouseProc mouseHookProc;
     readonly Action<int> dispatch;
     readonly uint recreated=RegisterWindowMessage("TaskbarCreated");
+    long lastWakeTick;
     Notice data;
     nint mouseHookHandle;
     WinRect cachedTrayRect;
@@ -117,10 +124,18 @@ internal sealed class Shell : IDisposable
         mouseHookProc=MouseWheelHook;
         dispatch=action;
         if(!SetWindowSubclass(hwnd,hook,1,0))throw new InvalidOperationException(L.T("托盘窗口初始化失败","Failed to initialize tray window"));
+        // Allow TaskbarCreated (Explorer restart) and single-instance wake messages across UIPI
+        // when DualFusion is running elevated while Explorer or a duplicate launch is Medium integrity.
+        if(recreated!=0)try{ChangeWindowMessageFilterEx(hwnd,recreated,MsgfltAllow,0);}catch{}
+        if(WakeMessage!=0)try{ChangeWindowMessageFilterEx(hwnd,WakeMessage,MsgfltAllow,0);}catch{}
         int pixels=(int)Math.Round(16*GetDpiForWindow(hwnd)/96d);
         data=new(){size=Marshal.SizeOf<Notice>(),hwnd=hwnd,id=1,flags=7,message=0x8041,
             icon=LoadImage(0,Icon,1,pixels,pixels,0x10),tip="DualFusion",info="",title=""};
         HasTray=Shell_NotifyIcon(0,ref data);
+    }
+    public static void WakeExisting(){
+        try{AllowSetForegroundWindow(AsfwAny);}catch{}
+        if(WakeMessage!=0)try{PostMessageW(HwndBroadcast,WakeMessage,0,0);}catch{}
     }
 
     public void SetTrayScrollEnabled(bool enabled)
@@ -238,6 +253,14 @@ internal sealed class Shell : IDisposable
             HasTray=Shell_NotifyIcon(0,ref data);
             trayRectValid=false;
         }
+        if(WakeMessage!=0 && msg==WakeMessage){
+            long now=Environment.TickCount64;
+            if(now-lastWakeTick>=150){
+                lastWakeTick=now;
+                dispatch(1);
+            }
+            return 0;
+        }
         if(msg==WmTrayWheel){
             int delta = unchecked((int)w);
             if(delta!=0){
@@ -285,7 +308,10 @@ internal sealed class Shell : IDisposable
         var app=window.AppWindow;
         var hwnd=WinRT.Interop.WindowNative.GetWindowHandle(window);
         GetCursorPos(out var point);
-        var a=DisplayArea.GetFromPoint(point,DisplayAreaFallback.Primary).WorkArea;
+        DisplayArea display;
+        try{display=DisplayArea.GetFromPoint(point,DisplayAreaFallback.Primary);}
+        catch{display=DisplayArea.Primary;}
+        var a=display.WorkArea;
         if(!test && !app.IsVisible)app.Move(new(a.X+5,a.Y+5));
         double scale=GetDpiForWindow(hwnd)/96d;
         int w=Math.Min(a.Width-16,(int)Math.Ceiling(width*scale));

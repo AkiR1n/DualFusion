@@ -260,6 +260,7 @@ internal static class Overclock
                 for (uint i = 0; SetupDiEnumDeviceInfo(present, i, ref dev); i++)
                 {
                     string id = GetInstanceId(present, ref dev);
+                    if (!Reports.IsPhysicalInstanceId(id)) continue;
                     if (IsDualSenseEdgeUsb(id)) edgeFound = true;
                     string svc = GetStringProperty(present, ref dev, SpdrpService);
                     if (!IsDualSenseUsbTarget(id, svc)) continue;
@@ -332,6 +333,7 @@ internal static class Overclock
             for (uint i = 0; SetupDiEnumDeviceInfo(set, i, ref dev); i++)
             {
                 string id = GetInstanceId(set, ref dev);
+                if (!Reports.IsPhysicalInstanceId(id)) continue;
                 string svc = GetStringProperty(set, ref dev, SpdrpService);
                 if (!IsDualSenseUsbTarget(id, svc)) continue;
 
@@ -382,6 +384,19 @@ internal static class Overclock
             }
 
             return L.F("已为 {0} 台 DualSense 开启 USB 1000 Hz 超频（HIDUSBF NoPatch · HVCI 兼容）。", "Enabled USB 1000 Hz overclock on {0} DualSense controller(s) (HIDUSBF NoPatch · HVCI compatible).", modified.Count);
+        }
+        catch
+        {
+            foreach (var rb in modified)
+            {
+                try
+                {
+                    var d = rb.Dev;
+                    RestoreDeviceEntry(set, ref d, rb.OldFilters, rb.OldInterval);
+                }
+                catch { }
+            }
+            throw;
         }
         finally { SetupDiDestroyDeviceInfoList(set); }
     }
@@ -435,6 +450,7 @@ internal static class Overclock
                     for (uint i = 0; SetupDiEnumDeviceInfo(present, i, ref dev); i++)
                     {
                         string id = GetInstanceId(present, ref dev);
+                        if (!Reports.IsPhysicalInstanceId(id)) continue;
                         string svc = GetStringProperty(present, ref dev, SpdrpService);
                         if (restartIds.Contains(id) && IsDualSenseUsbTarget(id, svc))
                             RestartDevice(present, ref dev);

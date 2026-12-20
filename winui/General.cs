@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Win32;
@@ -125,8 +126,7 @@ public partial class App
         catch(Exception ex){Log.Write("通用设置："+ex.GetType().Name);}
         L.Set(General.Language);
         if(StoreEnv.IsPackaged){
-            try{StartAtLogin=System.Threading.Tasks.Task.Run(StoreEnv.IsStartupTaskEnabledAsync).GetAwaiter().GetResult();}
-            catch(Exception ex){Log.Write("登录启动："+ex.GetType().Name);}
+            _ = RefreshPackagedLoginAsync();
             return;
         }
         if(!Installed)return;
@@ -135,12 +135,17 @@ public partial class App
             StartAtLogin=string.Equals(run?.GetValue(LoginName) as string,LoginCommand(Environment.ProcessPath!),StringComparison.OrdinalIgnoreCase);
         }catch(Exception ex){Log.Write("登录启动："+ex.GetType().Name);}
     }
+    async Task RefreshPackagedLoginAsync(){
+        try{
+            bool enabled=await StoreEnv.IsStartupTaskEnabledAsync().ConfigureAwait(false);
+            StartAtLogin=enabled;
+            var dq=quickWindow?.DispatcherQueue;
+            if(dq!=null)dq.TryEnqueue(()=>companion?.SyncLoginToggle());
+        }catch(Exception ex){Log.Write("登录启动："+ex.GetType().Name);}
+    }
     internal void SetLogin(bool enable){
         if(!Testing){
-            if(StoreEnv.IsPackaged){
-                StartAtLogin=System.Threading.Tasks.Task.Run(()=>StoreEnv.SetStartupTaskAsync(enable)).GetAwaiter().GetResult();
-                return;
-            }
+            if(StoreEnv.IsPackaged)throw new InvalidOperationException("Use SetLoginAsync for packaged apps.");
             if(!Installed)throw new InvalidOperationException(L.T("请先安装 DualFusion。","Please install DualFusion first."));
             using var run=Registry.CurrentUser.CreateSubKey(RunKey);
             string command=LoginCommand(Environment.ProcessPath!);
@@ -150,6 +155,13 @@ public partial class App
             else run.DeleteValue(LoginName,false);
         }
         StartAtLogin=enable;
+    }
+    internal async Task SetLoginAsync(bool enable){
+        if(Testing || !StoreEnv.IsPackaged){
+            SetLogin(enable);
+            return;
+        }
+        StartAtLogin=await StoreEnv.SetStartupTaskAsync(enable);
     }
     internal void SaveGeneral(GeneralOptions next){
         bool langChanged = next.Language != General.Language;
@@ -195,6 +207,13 @@ public partial class App
 public sealed partial class Dashboard
 {
     internal ToggleSwitch? LoginToggle,SilentToggle,AdminToggle,HudToggle,TrayScrollToggle;
+    bool syncingLoginToggle;
+    internal void SyncLoginToggle(){
+        if(LoginToggle==null || LoginToggle.IsOn==app.StartAtLogin)return;
+        syncingLoginToggle=true;
+        LoginToggle.IsOn=app.StartAtLogin;
+        syncingLoginToggle=false;
+    }
     internal PageComboBox? LanguageChoice;
     internal Button[] BindingButtons=new Button[Shortcut.Count];
     ToggleSwitch GeneralSwitch(string label,bool enabled,Action<bool> apply,Panel? host=null,int labelWidth=200){
@@ -214,7 +233,23 @@ public sealed partial class Dashboard
     }
     void GeneralPage(){
         SettingsSection(Page,L.T("启动与浮层","Startup & Overlays"));
-        LoginToggle=CreateBoundToggle(L.T("开机自启动","Run at login"),app.StartAtLogin,app.SetLogin);
+        if(StoreEnv.IsPackaged && !App.Testing){
+            var loginSw=new ToggleSwitch{IsOn=app.StartAtLogin,OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
+            Describe(loginSw,L.T("开机自启动","Run at login"));
+            bool rollbackLogin=false;
+            loginSw.Toggled+=async (_,_)=>{
+                if(rollbackLogin || syncingLoginToggle)return;
+                loginSw.IsEnabled=false;
+                try{await app.SetLoginAsync(loginSw.IsOn);}
+                catch(Exception ex){
+                    rollbackLogin=true;loginSw.IsOn=!loginSw.IsOn;rollbackLogin=false;
+                    await app.ShowMessageAsync(XamlRoot,RequestedTheme,L.T("无法保存设置","Cannot Save Setting"),ex.Message);
+                }finally{loginSw.IsEnabled=app.LoginAvailable;}
+            };
+            LoginToggle=loginSw;
+        }else{
+            LoginToggle=CreateBoundToggle(L.T("开机自启动","Run at login"),app.StartAtLogin,app.SetLogin);
+        }
         LoginToggle.IsEnabled=app.LoginAvailable;
         SilentToggle=CreateBoundToggle(L.T("启动静默至托盘","Start in tray"),app.General.Silent,v=>app.SaveGeneral(app.General with {Silent=v}));
         TrayScrollToggle=CreateBoundToggle(L.T("托盘滚轮切模式","Tray scroll"),app.General.TrayScroll,v=>app.SaveGeneral(app.General with {TrayScroll=v}));
@@ -286,8 +321,10 @@ public sealed partial class Dashboard
         var radialIcon=KeyVisual.RadialWheelIcon(13.5);
         radialIcon.Opacity=0.82;
         var radialRow=MakeInlineRowIcon(radialIcon,L.T("呼出轮盘","Radial trigger"),null,radialTrailing,compact:true);
-        var permRow=BuildPermissionInlineRow();
-        Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow,permRow));
+        if(StoreEnv.IsPackaged)
+            Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow));
+        else
+            Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow,BuildPermissionInlineRow()));
 
         SettingsSection(Page,L.T("全局快捷键","Global Hotkeys"));
         var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=3};

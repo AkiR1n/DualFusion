@@ -37,7 +37,7 @@ public sealed partial class Dashboard
             VerticalContentAlignment=VerticalAlignment.Center,CornerRadius=new(4),FontSize=12,
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=4,Children={
                 new TextBlock{Text=caption,VerticalAlignment=VerticalAlignment.Center},
-                new FontIcon{Glyph="\uE8A7",FontSize=10,VerticalAlignment=VerticalAlignment.Center}}}};
+                new FontIcon{Glyph="\uE8A7",FontFamily=GlassBackdrop.IconFont,FontSize=10,VerticalAlignment=VerticalAlignment.Center}}}};
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link,caption);
         ToolTipService.SetToolTip(link,address);
         return link;
@@ -45,7 +45,7 @@ public sealed partial class Dashboard
     StackPanel SupportGroup(string title,string glyph,FrameworkElement? trailing=null){
         var group=new StackPanel{Spacing=7};
         var titleLeft=new StackPanel{Orientation=Orientation.Horizontal,Spacing=9,Children={
-            new FontIcon{Glyph=glyph,FontSize=16,VerticalAlignment=VerticalAlignment.Center},
+            new FontIcon{Glyph=glyph,FontFamily=GlassBackdrop.IconFont,FontSize=16,VerticalAlignment=VerticalAlignment.Center},
             new TextBlock{Text=title,FontSize=16,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center}}};
         if(trailing==null){
             group.Children.Add(titleLeft);
@@ -137,7 +137,7 @@ public sealed partial class Dashboard
             CornerRadius=new(4),
             FontSize=12,
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
-                new FontIcon{Glyph="\uE8B7",FontSize=12,VerticalAlignment=VerticalAlignment.Center},
+                new FontIcon{Glyph="\uE8B7",FontFamily=GlassBackdrop.IconFont,FontSize=12,VerticalAlignment=VerticalAlignment.Center},
                 new TextBlock{Text=L.T("目录","Folder"),VerticalAlignment=VerticalAlignment.Center}}}
         };
         ToolTipService.SetToolTip(folderBtn,L.T("打开配置与日志目录","Open config & logs folder"));
@@ -152,7 +152,7 @@ public sealed partial class Dashboard
             CornerRadius=new(4),
             FontSize=12,
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
-                new FontIcon{Glyph="\uE9D9",FontSize=12,VerticalAlignment=VerticalAlignment.Center},
+                new FontIcon{Glyph="\uE9D9",FontFamily=GlassBackdrop.IconFont,FontSize=12,VerticalAlignment=VerticalAlignment.Center},
                 new TextBlock{Text=L.T("硬件测试","HW Test"),VerticalAlignment=VerticalAlignment.Center}}}
         };
         ToolTipService.SetToolTip(telemetryBtn,L.T("打开硬件测试面板","Open hardware test panel"));
@@ -164,7 +164,7 @@ public sealed partial class Dashboard
             CornerRadius=new(4),
             FontSize=12,
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
-                new FontIcon{Glyph="\uE702",FontSize=12,VerticalAlignment=VerticalAlignment.Center},
+                new FontIcon{Glyph="\uE702",FontFamily=GlassBackdrop.IconFont,FontSize=12,VerticalAlignment=VerticalAlignment.Center},
                 new TextBlock{Text=L.T("蓝牙调试","BT Debug"),VerticalAlignment=VerticalAlignment.Center}}}
         };
         ToolTipService.SetToolTip(btDbgBtn,L.T("打开蓝牙触觉与音频实时调试面板","Open Bluetooth haptics & audio debug panel"));

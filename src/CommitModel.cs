@@ -305,6 +305,7 @@ internal sealed class ProfileDraftSession
     {
         if (!Matches(committed)) return;
         Baseline.Mode = Working.Mode = committed.Mode;
+        Baseline.BluetoothMode = Working.BluetoothMode = committed.BluetoothMode;
         Baseline.Rumble = Working.Rumble = committed.Rumble;
         Baseline.Light = Working.Light = committed.Light;
         Baseline.Speaker = Working.Speaker = committed.Speaker;

@@ -149,20 +149,55 @@ sealed record Profile
     public bool OverrideNativeTriggers { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public bool SupportsNativeTriggers => Mode is OutputMode.DS5 or OutputMode.DSE;
+    public bool SupportsNativeTriggersFor(bool bluetooth) => ModeFor(bluetooth) is OutputMode.DS5 or OutputMode.DSE;
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasResistance=>Adaptive is {Enabled:true} pair?
         pair.Left.Style!=TriggerStyle.Off || pair.Right.Style!=TriggerStyle.Off:Resistance!=0;
+    [System.Text.Json.Serialization.JsonIgnore] public bool HasEffectiveIntent { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public bool RawManaged { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public bool RawPaused { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public bool RawExclusive { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public TriggerPair? RawAdaptive { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public int RawResistance { get; init; }
+
     public Profile Effective(bool manage,bool paused,TriggerPair? adaptive=null){
-        if(paused)return new();
+        if(paused)return new(){HasEffectiveIntent=true,RawPaused=true};
         bool allowManualTriggers = Virtual && (!SupportsNativeTriggers || OverrideNativeTriggers);
         var pair=adaptive is {Enabled:true,Valid:true}?adaptive:TriggerEffects;
+        var validPair=pair is {Enabled:true,Valid:true}?pair:null;
         var output=Copy() with{
-            Adaptive=allowManualTriggers && pair is {Enabled:true,Valid:true}?pair:null,
+            HasEffectiveIntent=true,
+            RawManaged=manage,
+            RawPaused=false,
+            RawExclusive=Exclusive,
+            RawAdaptive=validPair,
+            RawResistance=Resistance,
+            Adaptive=allowManualTriggers?validPair:null,
             Resistance=allowManualTriggers?Resistance:0
         };
         if(!Virtual)return output with{Managed=false,Exclusive=false};
         return manage?output with{Managed=true,Exclusive=false}:output;
     }
+
+    // Atomically resolves Mode, Managed, Exclusive, Adaptive, and Resistance for the active physical transport (USB vs BT)
+    // so USB<->BT hot-swap transitions never suffer a 1-tick race or stale HidHide trigger.
+    public Profile ForTransport(bool bluetooth){
+        if(HasEffectiveIntent && RawPaused)return this;
+        var resolvedMode = ModeFor(bluetooth);
+        if(!HasEffectiveIntent)return resolvedMode == Mode ? this : this with{Mode=resolvedMode};
+        if(resolvedMode == Mode)return this;
+        bool isVirt = resolvedMode is not (OutputMode.Direct or OutputMode.Keyboard);
+        bool nativeTrig = resolvedMode is OutputMode.DS5 or OutputMode.DSE;
+        bool allowManualTriggers = isVirt && (!nativeTrig || OverrideNativeTriggers);
+        return this with{
+            Mode=resolvedMode,
+            Adaptive=allowManualTriggers?RawAdaptive:null,
+            Resistance=allowManualTriggers?RawResistance:0,
+            Managed=isVirt && RawManaged,
+            Exclusive=isVirt && !RawManaged && RawExclusive
+        };
+    }
+
     // Read the old bool, but only persist the unambiguous output mode.
     [System.Text.Json.Serialization.JsonIgnore]
     public bool Xbox { get=>Mode==OutputMode.XInput; set=>Mode=value?OutputMode.XInput:OutputMode.Direct; }
@@ -170,6 +205,13 @@ sealed record Profile
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public bool? LegacyXbox { get=>null; set { if(value is bool x)Xbox=x; } }
     public OutputMode Mode { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public OutputMode? BluetoothMode { get; set; }
+    public OutputMode ModeFor(bool bluetooth) => bluetooth ? (BluetoothMode ?? Mode) : Mode;
+    public void SetModeFor(bool bluetooth, OutputMode mode){
+        if(bluetooth)BluetoothMode=mode;
+        else Mode=mode;
+    }
     public bool Virtual => Mode is not (OutputMode.Direct or OutputMode.Keyboard);
     public string ModeName => Mode switch {OutputMode.Direct=>L.T("直连","Direct"),OutputMode.Keyboard=>L.T("键盘","Keyboard"),_=>Mode.ToString()};
     public int[] KeyboardKeys { get; set; } = new int[Sources.Length];
@@ -275,7 +317,7 @@ sealed record Profile
 
     public bool ContentEquals(Profile? other) =>
         other != null
-        && Exe == other.Exe && Name == other.Name && Mode == other.Mode
+        && Exe == other.Exe && Name == other.Name && Mode == other.Mode && BluetoothMode == other.BluetoothMode
         && Exclusive == other.Exclusive && WhileRunning == other.WhileRunning
         && Rumble == other.Rumble && Light == other.Light && Speaker == other.Speaker && MuteMic == other.MuteMic
         && BtAudio == other.BtAudio && AllowBtMic == other.AllowBtMic
@@ -362,7 +404,7 @@ sealed record Profile
         if (Name==null || Name.Length>MaxNameLength || Name.Any(char.IsControl))throw new InvalidDataException(L.T("方案名称无效","Invalid profile name"));
         Name=Name.Trim();
         HybridKeys ??= new int[Sources.Length];
-        if (!Enum.IsDefined(Mode) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
+        if (!Enum.IsDefined(Mode) || (BluetoothMode is OutputMode bm && !Enum.IsDefined(bm)) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
             || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick) || !Enum.IsDefined(BtAudio)
             || !Enum.IsDefined(GyroMode) || GyroKey is < 0 or > GyroKeyTouchRight
             || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
@@ -391,7 +433,7 @@ sealed class Settings
     public int Bind(string path){
         int index=Profiles.FindIndex(p=>p.Exe.Equals(path,StringComparison.OrdinalIgnoreCase));
         if(index<0){
-            Profiles.Add(Profiles[0].Copy() with{Exe=path,Name="",Xbox=true,WhileRunning=true,Guide=GuideMethod.Auto});
+            Profiles.Add(Profiles[0].Copy() with{Exe=path,Name="",Xbox=true,BluetoothMode=null,WhileRunning=true,Guide=GuideMethod.Auto});
             index=Profiles.Count-1;
         }
         Auto=true;

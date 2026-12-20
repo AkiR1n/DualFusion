@@ -467,8 +467,29 @@ public sealed partial class Dashboard
             refreshBtn.IsEnabled = false;
             try
             {
-                var h = await Task.Run(AudioGuard.Inspect);
-                if (!h.Found || !h.HasRender)
+                var h = await Task.Run(() => AudioGuard.Inspect(preferVirtual: false));
+                if (h.InspectFailed)
+                {
+                    statusLine.Text = L.T("无法读取音频设备状态", "Unable to inspect audio devices");
+                    detailLine.Text = L.T("请点击重试，或打开 Windows 声音控制面板手动检查。", "Click Refresh to retry, or open Windows Sound Control Panel.");
+                    detailLine.Visibility = Visibility.Visible;
+                    hijackBar.IsOpen = false; hijackBar.Visibility = Visibility.Collapsed;
+                }
+                else if (h.RenderState == EndpointState.Disabled)
+                {
+                    statusLine.Text = L.T("⚠ DualSense 扬声器已在 Windows 中被禁用", "⚠ DualSense speaker is disabled in Windows");
+                    detailLine.Text = L.T("请点击下方「打开 Windows 扬声器配置」→ 右键空白处勾选「显示禁用的设备」→ 启用 Wireless Controller。", "Click “Windows Sound” below → enable “Show Disabled Devices” → re-enable Wireless Controller.");
+                    detailLine.Visibility = Visibility.Visible;
+                    hijackBar.IsOpen = false; hijackBar.Visibility = Visibility.Collapsed;
+                }
+                else if (h.RenderState == EndpointState.Ambiguous)
+                {
+                    statusLine.Text = L.T("⚠ 检测到多个 DualSense 音频设备", "⚠ Multiple DualSense audio endpoints detected");
+                    detailLine.Text = L.T("请只保留一只手柄连接 USB 后重试。", "Connect only one DualSense controller over USB and retry.");
+                    detailLine.Visibility = Visibility.Visible;
+                    hijackBar.IsOpen = false; hijackBar.Visibility = Visibility.Collapsed;
+                }
+                else if (!h.Found || !h.HasRender)
                 {
                     statusLine.Text = L.T("未检测到 DualSense USB 音频设备", "DualSense USB audio device not found");
                     detailLine.Text = L.T("原生高精度触觉需要通过 USB 连接手柄；蓝牙模式下仅支持基础震动。", "Native high-definition haptics require a USB connection; Bluetooth supports basic rumble only.");
@@ -747,10 +768,11 @@ public sealed partial class Dashboard
     void MappingPage(Profile p)
     {
         var sources = Profile.Sources;
-        var targets = p.Mode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4
+        var effMode = app.ModeOf(p);
+        var targets = effMode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4
             ? (L.IsEnglish
-                ? new[] { "None", "× Cross", "○ Circle", "□ Square", "△ Triangle", "↑", "↓", "←", "→", p.Mode == OutputMode.DS4 ? "Share" : "Create", "Options", "L1", "R1", "L3", "R3", "L2", "R2", "PS" }
-                : new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", p.Mode == OutputMode.DS4 ? "Share" : "创建", p.Mode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" })
+                ? new[] { "None", "× Cross", "○ Circle", "□ Square", "△ Triangle", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "Create", "Options", "L1", "R1", "L3", "R3", "L2", "R2", "PS" }
+                : new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "创建", effMode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" })
             : Profile.Targets;
 
         int altCount = p.Alternate.Count(v => v >= 0);
@@ -1041,7 +1063,7 @@ public sealed partial class Dashboard
         MakeInlineRowIcon(
             string.IsNullOrEmpty(glyph)
                 ? null
-                : new FontIcon { Glyph = glyph, FontSize = 13.5, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center },
+                : new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = 13.5, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center },
             title, subtitle, trailing, compact);
 
     static Grid MakeInlineRowIcon(FrameworkElement? icon, string title, string? subtitle, FrameworkElement trailing, bool compact = false)
@@ -1104,7 +1126,7 @@ public sealed partial class Dashboard
         if (!string.IsNullOrEmpty(glyph))
         {
             grid.ColumnDefinitions.Add(new() { Width = new GridLength(18) });
-            var icon = new FontIcon { Glyph = glyph, FontSize = 14, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            var icon = new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = 14, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
             Grid.SetColumn(icon, col++);
             grid.Children.Add(icon);
         }
@@ -1260,7 +1282,8 @@ public sealed partial class Dashboard
             return;
         }
 
-        if (p.Mode == OutputMode.Direct && Route is not (CompanionRoute.Mapping or CompanionRoute.Axes))
+        var effMode = app.ModeOf(p);
+        if (effMode == OutputMode.Direct && Route is not (CompanionRoute.Mapping or CompanionRoute.Axes))
         {
             DirectGuardPage(p);
             Scroll.ChangeView(null, 0, null, true);
@@ -1268,9 +1291,9 @@ public sealed partial class Dashboard
             return;
         }
 
-        if (p.Mode == OutputMode.Direct && Route is CompanionRoute.Mapping or CompanionRoute.Axes)
+        if (effMode == OutputMode.Direct && Route is CompanionRoute.Mapping or CompanionRoute.Axes)
         {
-            bool btNow = app.CurrentStatusSnapshot.ProbedBluetooth || app.CurrentStatusSnapshot.Raw is { BT: true };
+            bool btNow = app.CurrentTransportIsBt;
             OutputMode switchTarget = btNow ? OutputMode.DS5 : OutputMode.XInput;
             var switchBtn = new Button
             {
@@ -1292,13 +1315,13 @@ public sealed partial class Dashboard
                 new Thickness(10, 6, 10, 6)));
         }
 
-        if (p.Mode == OutputMode.Keyboard || Route == CompanionRoute.KeyboardMapping)
+        if (effMode == OutputMode.Keyboard || Route == CompanionRoute.KeyboardMapping)
         {
             if (Route == CompanionRoute.Axes)
             {
                 Header(Page, L.T("扳机触发阈值", "Trigger Threshold"));
                 SliderRow(Page, L.T("扳机死区", "Trigger Deadzone"), 0, 90, draft.Trigger, v => draft.Trigger = v);
-                AddPreview(draft);
+                AddPreview(draft, OutputMode.Keyboard);
                 Hint(Page, L.T("预览仅显示扳机状态，点右下角「保存」生效。", "Preview shows live trigger bars. Click Save to apply."));
             }
             else
@@ -1334,7 +1357,7 @@ public sealed partial class Dashboard
             }
             Page.Children.Add(presets);
 
-            AddPreview(draft);
+            AddPreview(draft, effMode);
             Toggle(Page, L.T("反转右摇杆 Y 轴", "Invert Right Stick Y"), draft.Flip, v => { draft.Flip = v; AxisView?.Refresh(); });
             Toggle(Page, L.T("交换左右摇杆", "Swap Left & Right Sticks"), draft.Swap, v => { draft.Swap = v; AxisView?.Refresh(); });
         }
@@ -1473,7 +1496,7 @@ public sealed partial class Dashboard
             // Section 4: Mode-Aware Adaptive Triggers (Native Passthrough by default on DS5/DSE; full custom controls on Xbox/DS4)
             SettingsSection(Page, L.T("自适应扳机", "Adaptive Triggers"));
             var triggerStack = new StackPanel { Spacing = 8 };
-            if (draft.SupportsNativeTriggers)
+            if (draft.SupportsNativeTriggersFor(app.CurrentTransportIsBt))
             {
                 var overrideBody = new StackPanel { Spacing = 8, Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
                 var overrideToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
@@ -1613,7 +1636,7 @@ public sealed partial class Dashboard
             if (!VirtualSense.Elevated)
             {
                 if (!await Confirm(L.T("需要管理员权限", "Administrator Required"), L.T("配置 1000Hz 超频需要管理员权限，是否重启本程序？", "Configuring 1000Hz overclock requires Administrator privileges. Restart as admin?"))) return;
-                app.RequestAdmin(settings: true);
+                await app.RequestAdminAsync(settings: true);
                 return;
             }
             bool turningOn = latest?.FilterEnabled != true;

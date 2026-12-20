@@ -98,6 +98,17 @@ internal sealed class TrayCoordinator : IDisposable
     internal CompanionRoute CurrentRoute => currentRoute;
     internal bool CanGoBack => backRoute.HasValue;
     internal long LastDismissedTick => lastDismissedTick;
+    internal bool IsGroupForeground()
+    {
+        nint fg = GetForegroundWindow();
+        return fg != 0 && BelongsToGroup(fg);
+    }
+
+    static DisplayArea SafeDisplayArea(PointInt32 point)
+    {
+        try { return DisplayArea.GetFromPoint(point, DisplayAreaFallback.Primary); }
+        catch { return DisplayArea.Primary; }
+    }
 
     internal Func<bool>? IsModalBusy;
     internal Action? GroupDismissing;
@@ -336,28 +347,34 @@ internal sealed class TrayCoordinator : IDisposable
             return;
         }
 
-        RectInt32 work;
+        DisplayArea display;
         if (!preservePosition || !IsPrimaryVisible)
         {
             if (IsPrimaryVisible)
             {
                 var curPos = primary.AppWindow.Position;
                 var curSize = primary.AppWindow.Size;
-                work = DisplayArea.GetFromPoint(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2), DisplayAreaFallback.Primary).WorkArea;
+                display = SafeDisplayArea(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2));
             }
             else
             {
                 GetCursorPos(out var cursor);
-                work = DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea;
-                primary.AppWindow.Move(new PointInt32(work.X + 8, work.Y + 8));
+                display = SafeDisplayArea(cursor);
+                primary.AppWindow.Move(new PointInt32(display.WorkArea.X + 8, display.WorkArea.Y + 8));
             }
 
+            var work = display.WorkArea;
+            var outer = display.OuterBounds;
             double scale = Math.Max(1.0, GetDpiForWindow(primaryHwnd) / 96.0);
             int margin = (int)Math.Round(EdgeMarginDip * scale);
             int pw = Math.Min(Math.Max(160, work.Width - margin * 2), (int)Math.Ceiling(primaryWidthDip * scale));
             int ph = Math.Min(Math.Max(160, work.Height - margin * 2), (int)Math.Ceiling(primaryHeightDip * scale));
-            int px = work.X + work.Width - pw - margin;
-            int py = work.Y + work.Height - ph - margin;
+
+            // Support all 4 taskbar edges (Windows 10 allows top/left/right taskbars).
+            bool topTaskbar = work.Y > outer.Y;
+            bool leftTaskbar = work.X > outer.X;
+            int px = leftTaskbar ? work.X + margin : work.X + work.Width - pw - margin;
+            int py = topTaskbar ? work.Y + margin : work.Y + work.Height - ph - margin;
             primary.AppWindow.MoveAndResize(new RectInt32(px, py, pw, ph));
             return;
         }
@@ -365,7 +382,9 @@ internal sealed class TrayCoordinator : IDisposable
         {
             var curPos = primary.AppWindow.Position;
             var curSize = primary.AppWindow.Size;
-            work = DisplayArea.GetFromPoint(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2), DisplayAreaFallback.Primary).WorkArea;
+            display = SafeDisplayArea(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2));
+            var work = display.WorkArea;
+            var outer = display.OuterBounds;
             double sc = Math.Max(1.0, GetDpiForWindow(primaryHwnd) / 96.0);
             int marginPx = (int)Math.Round(EdgeMarginDip * sc);
             int maxW = Math.Max(160, work.Width - marginPx * 2);
@@ -373,8 +392,7 @@ internal sealed class TrayCoordinator : IDisposable
             int w = Math.Min(maxW, (int)Math.Ceiling(primaryWidthDip * sc));
             int h = Math.Min(maxH, (int)Math.Ceiling(primaryHeightDip * sc));
 
-            // Keep bottom edge anchored when growing/shrinking vertically, and keep right edge anchored
-            // when near the right half of the monitor (standard tray position).
+            bool topTaskbar = work.Y > outer.Y;
             int bottom = curPos.Y + curSize.Height;
             int right = curPos.X + curSize.Width;
             bool rightHalf = curPos.X + curSize.Width / 2 >= work.X + work.Width / 2;
@@ -383,7 +401,7 @@ internal sealed class TrayCoordinator : IDisposable
             int minY = work.Y + marginPx;
             int maxY = Math.Max(minY, work.Y + work.Height - h - marginPx);
             int x = Math.Clamp(rightHalf ? right - w : curPos.X, minX, maxX);
-            int y = Math.Clamp(bottom - h, minY, maxY);
+            int y = Math.Clamp(topTaskbar ? curPos.Y : bottom - h, minY, maxY);
             primary.AppWindow.MoveAndResize(new RectInt32(x, y, w, h));
         }
     }
@@ -399,7 +417,7 @@ internal sealed class TrayCoordinator : IDisposable
 
         var pPos = primary.AppWindow.Position;
         var pSize = primary.AppWindow.Size;
-        var work = DisplayArea.GetFromPoint(new PointInt32(pPos.X + pSize.Width / 2, pPos.Y + pSize.Height / 2), DisplayAreaFallback.Primary).WorkArea;
+        var work = SafeDisplayArea(new PointInt32(pPos.X + pSize.Width / 2, pPos.Y + pSize.Height / 2)).WorkArea;
 
         if (!IsCompanionVisible) companion.AppWindow.Move(new PointInt32(work.X + 8, work.Y + 8));
         double scale = Math.Max(1.0, GetDpiForWindow(companionHwnd) / 96.0);

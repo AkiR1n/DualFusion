@@ -221,7 +221,16 @@ public partial class App
 
         // ---- Permissions & ProtocolTheme ----
         Check(ParsePermission("ask-admin") == true && ParsePermission("standard") == false && ParsePermission("unexpected") == null, "startup preference validation");
-        Check(!AutoRequest(null, false, false) && AutoRequest(true, false, false) && !AutoRequest(true, true, false) && !AutoRequest(true, false, true), "admin startup guard");
+        Check(!AutoRequest(null, false, false) && AutoRequest(true, false, false) && !AutoRequest(true, true, false) && !AutoRequest(true, false, true) && !AutoRequest(true, false, false, packaged: true), "admin startup guard");
+        // Verify independent USB vs Bluetooth transport mode storage on Edited profile.
+        Mode(OutputMode.Direct, bluetoothOverride: false);
+        Mode(OutputMode.DS5, bluetoothOverride: true);
+        Check(Edited.Mode == OutputMode.Direct && Edited.BluetoothMode == OutputMode.DS5 &&
+              Edited.ModeFor(false) == OutputMode.Direct && Edited.ModeFor(true) == OutputMode.DS5, "independent USB and Bluetooth output modes");
+        Mode(OutputMode.XInput, bluetoothOverride: false);
+        Check(Edited.Mode == OutputMode.XInput && Edited.BluetoothMode == OutputMode.DS5 &&
+              Edited.ModeFor(false) == OutputMode.XInput && Edited.ModeFor(true) == OutputMode.DS5, "changing USB mode preserves independent Bluetooth mode");
+        Edited.BluetoothMode = null;
         Check(ResumeFlags(false, true, true) == " --permissions --paused" && ResumeFlags(true, false, false) == " --tray", "preserve pause and destination");
         Check(ProtocolTheme.TrayIconName(Demo with { Released = true, ProbedConnected = true }, false) == "DSE-Direct", "DSE direct tray icon state");
         Check(ProtocolTheme.TrayIconName(new Status("DualSense", Note: "直连") { Released = true, ProbedConnected = true }, false) == "Direct", "DS5 connected direct tray icon state");

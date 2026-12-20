@@ -177,8 +177,12 @@ internal sealed class QuickFlyout : UserControl
     long nextAudioCheckTick;
     long nextOcCheckTick;
     long lastAudioDeviceGen = -1;
+    static readonly int[] AudioRetryBackoffMs = [400, 800, 1500, 3000, 6000];
     int audioCheckSeq;
+    int audioRetryStep;
     bool checkingAudio;
+    bool pendingAudioRefresh;
+    bool audioPending = true;
     bool checkingOc;
     bool audioTestBusy;
     bool micToggleBusy;
@@ -193,7 +197,7 @@ internal sealed class QuickFlyout : UserControl
     OverclockHealth? lastOc;
 
     Profile Edited => app.Edited;
-    OutputMode CommittedMode => Edited.Mode;
+    OutputMode CommittedMode => app.ModeOf(Edited);
     internal bool OutputReady { get; private set; }
     internal int RailCount => activeModes.Length;
     internal bool IsRailVisible => railPanel.Opacity > 0.5;
@@ -894,7 +898,7 @@ internal sealed class QuickFlyout : UserControl
         directBtHapticsBtn.Click += (_, _) =>
         {
             app.CancelModeCandidate();
-            app.Mode(OutputMode.DS5);
+            app.Mode(OutputMode.DS5, bluetoothOverride: true);
             Sync();
         };
         directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 30, Margin = new Thickness(0, 2, 0, 2), Visibility = Visibility.Collapsed };
@@ -1433,6 +1437,7 @@ internal sealed class QuickFlyout : UserControl
         railFocused = false;
         UpdateRailVisibility();
         nextAudioCheckTick = 0;
+        audioRetryStep = 0;
         nextOcCheckTick = 0;
         Sync();
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
@@ -1670,7 +1675,12 @@ internal sealed class QuickFlyout : UserControl
 
     async Task OnDirectPrimaryActionAsync()
     {
-        if (!lastAudio.Found || lastAudio.RenderState == EndpointState.Missing)
+        if (audioPending)
+        {
+            RefreshAudioHealthAsync(force: true);
+            return;
+        }
+        if (lastAudio.RenderState == EndpointState.Disabled || !lastAudio.Found || lastAudio.RenderState == EndpointState.Missing)
         {
             OpenWindowsSound();
             return;
@@ -1854,17 +1864,34 @@ internal sealed class QuickFlyout : UserControl
 
     async void RefreshAudioHealthAsync(bool force = false)
     {
-        if (checkingAudio || App.Testing) return;
+        if (App.Testing) return;
+        if (checkingAudio)
+        {
+            pendingAudioRefresh = true;
+            return;
+        }
         checkingAudio = true;
+        pendingAudioRefresh = false;
         int seq = ++audioCheckSeq;
         long devGen = app.CurrentStatusSnapshot.DeviceGeneration;
+        bool shouldRetryFast = false;
         try
         {
-            var result = await Task.Run(AudioGuard.Inspect);
+            var result = await Task.Run(() => AudioGuard.Inspect(preferVirtual: false));
             if (seq != audioCheckSeq) return;
-            if (!force && devGen != app.CurrentStatusSnapshot.DeviceGeneration) return;
+            long liveGen = app.CurrentStatusSnapshot.DeviceGeneration;
+            if (!force && devGen != liveGen)
+            {
+                pendingAudioRefresh = true;
+                return;
+            }
             lastAudio = result;
-            lastAudioDeviceGen = devGen;
+            lastAudioDeviceGen = liveGen;
+            audioPending = false;
+            var snap = app.CurrentStatusSnapshot;
+            bool isBtNow = snap.Connected && (snap.Raw is Frame rf ? rf.BT : snap.ProbedBluetooth);
+            shouldRetryFast = snap.Connected && !isBtNow &&
+                (result.RenderState == EndpointState.Missing || result.InspectFailed);
             if (result.CaptureState == EndpointState.Unique && result.MicMuteValid)
                 app.engine?.SetMicLed(result.MicMuted);
             ApplyAudioHealth();
@@ -1877,8 +1904,28 @@ internal sealed class QuickFlyout : UserControl
                 syncing = false;
             }
         }
-        catch { }
-        finally { checkingAudio = false; }
+        catch { shouldRetryFast = true; }
+        finally
+        {
+            checkingAudio = false;
+            if (pendingAudioRefresh)
+            {
+                pendingAudioRefresh = false;
+                nextAudioCheckTick = 0;
+                RefreshAudioHealthAsync(force: true);
+            }
+            else if (shouldRetryFast)
+            {
+                int delay = AudioRetryBackoffMs[Math.Min(audioRetryStep, AudioRetryBackoffMs.Length - 1)];
+                audioRetryStep = Math.Min(audioRetryStep + 1, AudioRetryBackoffMs.Length - 1);
+                nextAudioCheckTick = Environment.TickCount64 + delay;
+            }
+            else
+            {
+                audioRetryStep = 0;
+                nextAudioCheckTick = Environment.TickCount64 + 6000;
+            }
+        }
     }
 
     void SetDirectActionMode(bool iconOnly, string labelOrGlyph, string tooltip, bool accent)
@@ -1910,11 +1957,23 @@ internal sealed class QuickFlyout : UserControl
             return;
         }
 
-        if (lastAudio.InspectFailed)
+        if (audioPending && !App.Testing)
+        {
+            ch4Dot.Background = new SolidColorBrush(ProtocolTheme.MutedGray);
+            ch4Text.Text = L.T("正在检查声音…", "Checking audio…");
+            SetDirectActionMode(iconOnly: true, "\uE72C", L.T("重新检测", "Re-check"), accent: false);
+        }
+        else if (lastAudio.InspectFailed)
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
             ch4Text.Text = L.T("无法读取声音设置", "Cannot read audio settings");
             SetDirectActionMode(iconOnly: false, L.T("重试", "Retry"), L.T("重新检测", "Re-check"), accent: false);
+        }
+        else if (lastAudio.RenderState == EndpointState.Disabled)
+        {
+            ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
+            ch4Text.Text = L.T("手柄扬声器已被系统禁用", "Controller speaker disabled");
+            SetDirectActionMode(iconOnly: false, L.T("去启用 ↗", "Enable ↗"), L.T("打开声音控制面板启用扬声器", "Open Sound Control Panel to enable"), accent: true);
         }
         else if (lastAudio.RenderState == EndpointState.Ambiguous)
         {
@@ -2141,7 +2200,7 @@ internal sealed class QuickFlyout : UserControl
         UpdateWindowTargetSize();
     }
 
-    (string Model, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
+    (string Model, bool Bt, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
     (string Rate, bool CanOc, bool OcOn, bool OcBusy, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
     (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
 
@@ -2162,11 +2221,11 @@ internal sealed class QuickFlyout : UserControl
         bool chg = !paused && connected && s.EffectiveCharging;
         Orb.Update(model, orbMode, paused, waiting, isDirectOrb, bat, chg, !paused && committed is not (OutputMode.Direct or OutputMode.Keyboard) && s.Managed, dark);
 
-        bool isBtEarly = s.Raw is Frame rf0 ? rf0.BT : s.ProbedBluetooth;
+        bool isBtEarly = connected && (s.Raw is Frame rf0 ? rf0.BT : s.ProbedBluetooth);
         var modes = ProtocolTheme.ModesFor(model, orbMode, isBtEarly);
         if (!ReferenceEquals(modes, activeModes)) RebuildProtocolRail(modes);
 
-        var visualKey = (model, orbMode, committed, paused, waiting, isDirectOrb, dark, glassLevel, accentColor);
+        var visualKey = (model, isBtEarly, orbMode, committed, paused, waiting, isDirectOrb, dark, glassLevel, accentColor);
         if (lastVisualKey != visualKey)
         {
             lastVisualKey = visualKey;
@@ -2387,6 +2446,8 @@ internal sealed class QuickFlyout : UserControl
         {
             lastAudioDeviceGen = s.DeviceGeneration;
             lastAudio = new(false, false, false, 0, 0, false, 0, false, false, false, false, "");
+            audioPending = connected && !isBt;
+            audioRetryStep = 0;
             nextAudioCheckTick = 0;
             nextOcCheckTick = 0;
             ApplyAudioHealth();
@@ -2394,11 +2455,10 @@ internal sealed class QuickFlyout : UserControl
         }
 
         bool needAudioRefresh = app.Coordinator?.IsPrimaryVisible == true && connected && !isBt &&
-            (committed == OutputMode.Direct ||
+            (audioPending || committed == OutputMode.Direct ||
              (lastAudio.RenderState == EndpointState.Missing && lastAudio.CaptureState == EndpointState.Missing));
-        if (needAudioRefresh && Environment.TickCount64 >= nextAudioCheckTick)
+        if (needAudioRefresh && !checkingAudio && Environment.TickCount64 >= nextAudioCheckTick)
         {
-            nextAudioCheckTick = Environment.TickCount64 + 6000;
             RefreshAudioHealthAsync();
         }
 

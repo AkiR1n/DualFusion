@@ -134,9 +134,10 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                     Components.Names[i].Name,Components.Names[i].Feature,State=value}));
                 Data("devices.json",Devices());
                 var f=Status.Raw;
+                bool effBt=f?.BT??Status.ProbedBluetooth;
                 Data("status.json",new{
                     Status.Model,Connection=Link,Status.Rate,FullReport=f?.Full,Battery=f?.Battery,Charging=f?.Charging,
-                    Paused,Manage,Status.Managed,Status.Released,Requested=Active.Mode,Actual,ActiveIndex,EditingIndex,
+                    Paused,Manage,Status.Managed,Status.Released,Requested=Active.ModeFor(effBt),UsbMode=Active.Mode,BluetoothMode=Active.BluetoothMode,Actual,ActiveIndex,EditingIndex,
                     GameBar,Auto,KeepRunning,AlwaysAdmin,Theme,Scale,Note=Mask(Status.Note),Warning=Mask(Status.Warning)});
                 Add("settings.json",SettingsJson!);
                 var logs=new Dictionary<string,string>();

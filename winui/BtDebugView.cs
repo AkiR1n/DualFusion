@@ -76,7 +76,7 @@ internal sealed class BtDebugView
         g.ColumnDefinitions.Add(new() { Width = new GridLength(36) });
 
         var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        left.Children.Add(new FontIcon { Glyph = glyph, FontSize = 12, Foreground = fill, VerticalAlignment = VerticalAlignment.Center });
+        left.Children.Add(new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = 12, Foreground = fill, VerticalAlignment = VerticalAlignment.Center });
         left.Children.Add(new TextBlock { Text = label, FontSize = 12, Opacity = 0.86, VerticalAlignment = VerticalAlignment.Center });
         g.Children.Add(left);
 
@@ -174,7 +174,7 @@ internal sealed class BtDebugView
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Children =
                 {
-                    new FontIcon { Glyph = glyph, FontSize = 12, VerticalAlignment = VerticalAlignment.Center },
+                    new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = 12, VerticalAlignment = VerticalAlignment.Center },
                     new TextBlock { Text = text, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center }
                 }
             };
@@ -215,7 +215,7 @@ internal sealed class BtDebugView
             if (App.Testing) return;
             _ = Task.Run(() =>
             {
-                try { using var ag = new AudioGuard(); ag.Apply(100, false); } catch { }
+                try { AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true); } catch { }
             });
             nextAudioPollTick = 0;
         });
@@ -309,13 +309,23 @@ internal sealed class BtDebugView
         {
             nextAudioPollTick = now + 2000;
             var targetVal = audioEpValText;
-            _ = Task.Run(AudioGuard.Inspect).ContinueWith(t =>
+            _ = Task.Run(() => AudioGuard.Inspect(preferVirtual: true)).ContinueWith(t =>
             {
                 if (t.Status != TaskStatus.RanToCompletion) return;
                 var h = t.Result;
                 host.DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (!h.Found || !h.HasRender)
+                    if (h.RenderState == EndpointState.Disabled)
+                    {
+                        targetVal.Text = L.T("已禁用", "Disabled");
+                        targetVal.Foreground = warnBrush;
+                    }
+                    else if (h.RenderState == EndpointState.Ambiguous)
+                    {
+                        targetVal.Text = L.T("多设备冲突", "Ambiguous");
+                        targetVal.Foreground = warnBrush;
+                    }
+                    else if (!h.Found || !h.HasRender)
                     {
                         targetVal.Text = L.T("未就绪", "Missing");
                         targetVal.Foreground = warnBrush;

@@ -288,24 +288,34 @@ static class Reports
             || key.Contains("ALKAID");
     }
 
-    // Follow the entire HID collection parent chain to its hardware root.
+    // Follow a devnode's parent chain to its hardware root.
     // Virtual personas (HIDMaestro / ViGEm / USBIP ROOT\USB\000x) spoof Sony VID/PID under USB\ROOT_HUB30,
     // so ALWAYS reject any ROOT\ ancestor and require a real PCI\ or ACPI\ hardware root.
+    public static bool IsPhysicalInstanceId(string instanceId)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId)) return false;
+        string self = instanceId.Trim().ToUpperInvariant();
+        if (IsVirtualBusId(self)) return false;
+        if (CM_Locate_DevNodeW(out var node, instanceId.Trim(), 0) != 0) return false;
+        var id = new System.Text.StringBuilder(512);
+        bool sawBus = self.StartsWith(@"USB\") || self.StartsWith(@"BTHENUM\") || self.StartsWith(@"BTHLEDEVICE\");
+        bool sawHardwareRoot = false;
+        for (int i = 0; i < 16 && CM_Get_Parent(out var parent, node, 0) == 0; i++)
+        {
+            node = parent;
+            if (CM_Get_Device_IDW(node, id, id.Capacity, 0) != 0) return false;
+            string key = id.ToString().ToUpperInvariant();
+            if (IsVirtualBusId(key)) return false;
+            if (key.StartsWith(@"USB\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\")) sawBus = true;
+            if (key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")) { sawHardwareRoot = true; break; }
+        }
+        return sawBus && sawHardwareRoot;
+    }
+
     public static bool IsPhysical(string path){
         var parts=path.Split('#');
         if(parts.Length<4)return false;
-        if(CM_Locate_DevNodeW(out var node,@"HID\"+parts[1]+@"\"+parts[2],0)!=0)return false;
-        var id=new System.Text.StringBuilder(512);
-        bool sawBus=false,sawHardwareRoot=false;
-        for(int i=0;i<16 && CM_Get_Parent(out var parent,node,0)==0;i++){
-            node=parent;
-            if(CM_Get_Device_IDW(node,id,id.Capacity,0)!=0)return false;
-            string key=id.ToString().ToUpperInvariant();
-            if(IsVirtualBusId(key))return false;
-            if(key.StartsWith(@"USB\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\"))sawBus=true;
-            if(key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")){sawHardwareRoot=true;break;}
-        }
-        return sawBus && sawHardwareRoot;
+        return IsPhysicalInstanceId(@"HID\"+parts[1]+@"\"+parts[2]);
     }
     [StructLayout(LayoutKind.Sequential)]
     struct PropertyKey {public Guid Format;public uint Key;}
@@ -332,6 +342,22 @@ static class Reports
         return p;
     }
 
+    public static bool HasPhysicalUsb()
+    {
+        try
+        {
+            foreach (var d in DeviceList.Local.GetHidDevices(0x054c))
+            {
+                if (d.ProductID is not (0x0ce6 or 0x0df2)) continue;
+                int len;
+                try { len = d.GetMaxInputReportLength(); } catch { continue; }
+                if (len == 64 && IsPhysical(d.DevicePath)) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     public static ProbedDevice ProbePhysical(string? preferredPath = null)
     {
         try
@@ -339,6 +365,7 @@ static class Reports
             string pref = NormalizeDevicePath(preferredPath);
             HidDevice? best = null;
             int bestLen = int.MaxValue;
+            bool bestIsPreferred = false;
             foreach (var d in DeviceList.Local.GetHidDevices(0x054c))
             {
                 if (d.ProductID is not (0x0ce6 or 0x0df2)) continue;
@@ -347,12 +374,15 @@ static class Reports
                 if (len < 64) continue;
                 if (!IsPhysical(d.DevicePath)) continue;
                 string norm = NormalizeDevicePath(d.DevicePath);
-                if (pref.Length > 0 && norm.Equals(pref, StringComparison.OrdinalIgnoreCase))
-                    return new(d.ProductID == 0x0df2 ? "DualSense Edge" : "DualSense", true, len > 64, norm);
-                if (len < bestLen)
+                bool isPref = pref.Length > 0 && norm.Equals(pref, StringComparison.OrdinalIgnoreCase);
+                // Wired USB (64B) ALWAYS preempts Bluetooth (>64B) so plugging in a cable switches immediately.
+                if (isPref && len == 64)
+                    return new(d.ProductID == 0x0df2 ? "DualSense Edge" : "DualSense", true, false, norm);
+                if (len < bestLen || (len == bestLen && isPref && !bestIsPreferred))
                 {
                     best = d;
                     bestLen = len;
+                    bestIsPreferred = isPref;
                 }
             }
             if (best == null) return new("", false, false, "");
@@ -403,20 +433,21 @@ sealed class InputStream : IDisposable
         if(exclusive!=null)HidD_GetFeature(exclusive.SafeFileHandle,buf,buf.Length);
         else try{shared!.GetFeature(buf);}catch(IOException){}
     }
-    System.Threading.CancellationTokenSource timeout=new();
+    System.Threading.CancellationTokenSource readTimeout = new();
+    System.Threading.CancellationTokenSource writeTimeout = new();
     public int Read(byte[] data,int wait=450){
         if(shared!=null){
             if(shared.ReadTimeout!=wait)shared.ReadTimeout=wait;
             return shared.Read(data,0,data.Length);
         }
-        timeout.CancelAfter(wait);
-        try{return exclusive!.ReadAsync(data.AsMemory(),timeout.Token).AsTask().GetAwaiter().GetResult();}
-        catch(OperationCanceledException) when(timeout.IsCancellationRequested){
+        readTimeout.CancelAfter(wait);
+        try{return exclusive!.ReadAsync(data.AsMemory(),readTimeout.Token).AsTask().GetAwaiter().GetResult();}
+        catch(OperationCanceledException) when(readTimeout.IsCancellationRequested){
             throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
         }finally{
-            if(!timeout.TryReset()){
-                timeout.Dispose();
-                timeout=new();
+            if(!readTimeout.TryReset()){
+                readTimeout.Dispose();
+                readTimeout=new();
             }
         }
     }
@@ -425,12 +456,22 @@ sealed class InputStream : IDisposable
         lock (writeGate)
         {
             if(shared!=null){shared.Write(data,0,count);return;}
-            timeout.CancelAfter(150);
-            exclusive!.WriteAsync(data.AsMemory(0,count),timeout.Token).AsTask().GetAwaiter().GetResult();
-            timeout.CancelAfter(-1);
+            writeTimeout.CancelAfter(150);
+            try{exclusive!.WriteAsync(data.AsMemory(0,count),writeTimeout.Token).AsTask().GetAwaiter().GetResult();}
+            finally{
+                if(!writeTimeout.TryReset()){
+                    writeTimeout.Dispose();
+                    writeTimeout=new();
+                }
+            }
         }
     }
-    public void Dispose(){shared?.Dispose();exclusive?.Dispose();timeout.Dispose();}
+    public void Dispose(){
+        shared?.Dispose();
+        exclusive?.Dispose();
+        readTimeout.Dispose();
+        lock (writeGate) { writeTimeout.Dispose(); }
+    }
 }
 
 interface ITarget:IDisposable

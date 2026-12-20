@@ -303,8 +303,9 @@ public sealed partial class Dashboard : UserControl
         navigating = true;
         Route = route;
 
-        bool isMappingPair = (route is CompanionRoute.Mapping or CompanionRoute.Axes) && Edited.Mode != OutputMode.Keyboard;
-        bool isKbdPair = route == CompanionRoute.KeyboardMapping || (route == CompanionRoute.Axes && Edited.Mode == OutputMode.Keyboard);
+        var editedMode = app.ModeOf(Edited);
+        bool isMappingPair = (route is CompanionRoute.Mapping or CompanionRoute.Axes) && editedMode != OutputMode.Keyboard;
+        bool isKbdPair = route == CompanionRoute.KeyboardMapping || (route == CompanionRoute.Axes && editedMode == OutputMode.Keyboard);
         bool isTelemetry = route == CompanionRoute.Telemetry;
         bool isSettings = route is CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
             or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug or CompanionRoute.SettingsAbout;
@@ -361,7 +362,7 @@ public sealed partial class Dashboard : UserControl
     {
         var route = tab switch
         {
-            0 => Edited.Mode == OutputMode.Keyboard ? CompanionRoute.KeyboardMapping : CompanionRoute.Mapping,
+            0 => app.ModeOf(Edited) == OutputMode.Keyboard ? CompanionRoute.KeyboardMapping : CompanionRoute.Mapping,
             1 => CompanionRoute.Axes,
             2 => CompanionRoute.Feel,
             4 => CompanionRoute.SettingsDrivers,
@@ -379,7 +380,7 @@ public sealed partial class Dashboard : UserControl
         RouteTitle.Text = Route switch
         {
             CompanionRoute.Profiles => L.T("自动方案与游戏绑定", "Game Profiles"),
-            CompanionRoute.Mapping or CompanionRoute.Axes => Edited.Mode == OutputMode.Keyboard ? L.T("键鼠映射与扳机", "Keyboard & Mouse") : L.T("按键与摇杆配置", "Buttons & Sticks"),
+            CompanionRoute.Mapping or CompanionRoute.Axes => app.ModeOf(Edited) == OutputMode.Keyboard ? L.T("键鼠映射与扳机", "Keyboard & Mouse") : L.T("按键与摇杆配置", "Buttons & Sticks"),
             CompanionRoute.Feel => L.T("高级手感与反馈", "Feel, Touchpad & Gyro"),
             CompanionRoute.KeyboardMapping => L.T("键鼠映射配置", "Keyboard & Mouse"),
             CompanionRoute.Telemetry => L.T("硬件测试", "Hardware Test"),
@@ -394,7 +395,7 @@ public sealed partial class Dashboard : UserControl
         {
             CompanionRoute.Profiles => L.F("{0} 个方案 · {1}", "{0} profile(s) · {1}", app.Config.Profiles.Count, app.Config.Auto ? L.T("自动切换已开", "Auto-switch on") : L.T("自动切换已关", "Auto-switch off")),
             CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping
-                => $"{Edited.Title} · {ProtocolTheme.OutputFullName(Edited.Mode)}",
+                => $"{Edited.Title} · {ProtocolTheme.OutputFullName(app.ModeOf(Edited))}",
             CompanionRoute.Telemetry => string.IsNullOrEmpty(CurrentModelName)
                 ? L.T("摇杆、扳机、链路与按键实时检测", "Sticks, triggers, link & button tests")
                 : L.F("{0} · 摇杆、扳机、链路与按键实时检测", "{0} · Sticks, triggers, link & button tests", CurrentModelName),
@@ -476,7 +477,9 @@ public sealed partial class Dashboard : UserControl
                 app.Reload(idx);
                 app.Change();
                 BuildEditor();
-                app.NotifyHud(L.F("已绑定「{0}」", "Bound “{0}”", app.Config.Profiles[idx].Title), ProtocolTheme.OutputFullName(app.Config.Profiles[idx].Mode), modeOverride: app.Config.Profiles[idx].Mode);
+                var boundProfile = app.Config.Profiles[idx];
+                var boundMode = app.ModeOf(boundProfile);
+                app.NotifyHud(L.F("已绑定「{0}」", "Bound “{0}”", boundProfile.Title), ProtocolTheme.OutputFullName(boundMode), modeOverride: boundMode);
             };
             Grid.SetColumn(quickBtn, 1);
             quickRow.Children.Add(quickBtn);
@@ -499,12 +502,13 @@ public sealed partial class Dashboard : UserControl
             bool selected = idx == app.index;
             bool isLive = p == app.active;
             bool isPreviewing = selected && app.PreviewingProfile;
-            var modeColor = ProtocolTheme.OutputColor(p.Mode, model, false, false);
+            var effMode = app.ModeOf(p);
+            var modeColor = ProtocolTheme.OutputColor(effMode, model, false, false);
 
             var iconImg = idx > 0 ? ExeIcon.Get(p.Exe, large: true) : null;
             FrameworkElement iconEl = iconImg != null
                 ? new Image { Source = iconImg, Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center }
-                : new FontIcon { Glyph = idx == 0 ? "\uE774" : "\uE7FC", FontSize = 16, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+                : new FontIcon { Glyph = idx == 0 ? "\uE774" : "\uE7FC", FontFamily = GlassBackdrop.IconFont, FontSize = 16, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
 
             var iconBox = new Border
             {
@@ -542,11 +546,14 @@ public sealed partial class Dashboard : UserControl
 
             var subLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
             var swatch = new ProtocolSwatch(10, directBandWidth: 1.9, withGlint: false) { VerticalAlignment = VerticalAlignment.Center };
-            swatch.Update(p.Mode, model, isDark);
+            swatch.Update(effMode, model, isDark);
             subLine.Children.Add(swatch);
+            string modeLabel = p.BluetoothMode is { } btMode && btMode != p.Mode
+                ? $"USB {ProtocolTheme.OutputShortName(p.Mode)} · {L.T("蓝牙", "BT")} {ProtocolTheme.OutputShortName(btMode)}"
+                : ProtocolTheme.OutputShortName(p.Mode);
             string subInfo = idx == 0
-                ? $"{ProtocolTheme.OutputShortName(p.Mode)} · {L.T("默认", "Default")}"
-                : $"{ProtocolTheme.OutputShortName(p.Mode)} · {((p.WhileRunning ?? app.Config.KeepRunning) ? L.T("运行期间", "While running") : L.T("仅前台", "Foreground only"))}";
+                ? $"{modeLabel} · {L.T("默认", "Default")}"
+                : $"{modeLabel} · {((p.WhileRunning ?? app.Config.KeepRunning) ? L.T("运行期间", "While running") : L.T("仅前台", "Foreground only"))}";
             subLine.Children.Add(new TextBlock { Text = subInfo, FontSize = 11.5, Opacity = 0.68, TextTrimming = TextTrimming.CharacterEllipsis });
 
             var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center, Children = { nameLine, subLine } };
@@ -560,7 +567,7 @@ public sealed partial class Dashboard : UserControl
                 Padding = new Thickness(0),
                 CornerRadius = new CornerRadius(6),
                 Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-                Content = new FontIcon { Glyph = "\uE712", FontSize = 13 },
+                Content = new FontIcon { Glyph = "\uE712", FontFamily = GlassBackdrop.IconFont, FontSize = 13 },
                 Flyout = moreMenu
             };
             Describe(moreBtn, L.F("更多操作 · {0}", "More actions · {0}", p.Title));
@@ -646,7 +653,10 @@ public sealed partial class Dashboard : UserControl
             {
                 if (j == idx) continue;
                 var src = app.Config.Profiles[j];
-                var item = new MenuFlyoutItem { Text = $"{src.Title} ({ProtocolTheme.OutputShortName(src.Mode)})" };
+                string srcModes = src.BluetoothMode is { } sbt && sbt != src.Mode
+                    ? $"USB {ProtocolTheme.OutputShortName(src.Mode)} / {L.T("蓝牙", "BT")} {ProtocolTheme.OutputShortName(sbt)}"
+                    : ProtocolTheme.OutputShortName(src.Mode);
+                var item = new MenuFlyoutItem { Text = $"{src.Title} ({srcModes})" };
                 item.Click += async (_, _) => await Guard(async () =>
                 {
                     if (!await Confirm(L.T("复制参数", "Copy Settings"), L.F("将「{0}」的映射、摇杆、反馈与输出模式复制到「{1}」？", "Copy mappings, sticks, feedback, and output mode from “{0}” to “{1}”?", src.Title, p.Title))) return;
@@ -700,7 +710,7 @@ public sealed partial class Dashboard : UserControl
     async Task ResetCurrentProfileAsync()
     {
         if (!await Confirm(L.T("恢复默认", "Reset Profile"), L.T("保留名称、输出模式和绑定，恢复当前方案的所有参数？", "Reset all settings in this profile while keeping its name, output mode, and game binding?"))) return;
-        app.Config.Profiles[app.index] = new() { Exe = Edited.Exe, Name = Edited.Name, Mode = Edited.Mode, WhileRunning = Edited.WhileRunning };
+        app.Config.Profiles[app.index] = new() { Exe = Edited.Exe, Name = Edited.Name, Mode = Edited.Mode, BluetoothMode = Edited.BluetoothMode, WhileRunning = Edited.WhileRunning };
         app.Reload(app.index);
         app.Change();
     }

@@ -783,13 +783,15 @@ internal sealed class RadialOverlay : IDisposable
         bool managed,
         int intensity,
         int battery = -1,
-        bool charging = false)
+        bool charging = false,
+        bool bluetooth = false)
     {
         string nextModel = model ?? "";
         string nextProfile = string.IsNullOrWhiteSpace(profileName) ? "" : profileName;
         int nextIntensity = currentMode == OutputMode.Direct ? Math.Clamp(intensity, -1, 100) : Math.Clamp(intensity, 0, 100);
         int nextBattery = battery < 0 ? -1 : Math.Clamp(battery, 0, 100);
-        OutputMode nextPreview = IsOpen ? previewMode : currentMode;
+        bool transportFlipped = this.bluetoothMode != bluetooth;
+        OutputMode nextPreview = (IsOpen && !transportFlipped) ? previewMode : currentMode;
 
         if (this.model == nextModel &&
             this.currentMode == currentMode &&
@@ -800,12 +802,14 @@ internal sealed class RadialOverlay : IDisposable
             this.managed == managed &&
             this.intensity == nextIntensity &&
             this.battery == nextBattery &&
-            this.charging == charging)
+            this.charging == charging &&
+            !transportFlipped)
         {
             return;
         }
 
         this.model = nextModel;
+        this.bluetoothMode = bluetooth;
         this.currentMode = currentMode;
         this.previewMode = nextPreview;
         this.profileName = nextProfile;
@@ -1508,7 +1512,8 @@ internal sealed class RadialOverlay : IDisposable
             }
         }
         GetCursorPos(out var cursor);
-        return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea;
+        try { return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea; }
+        catch { return DisplayArea.Primary.WorkArea; }
     }
 
     void PositionOverlay(nint targetHwnd)

@@ -148,7 +148,7 @@ internal sealed class TelemetryView
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-            Content = new FontIcon { Glyph = "\uE72C", FontSize = 12 }
+            Content = new FontIcon { Glyph = "\uE72C", FontFamily = GlassBackdrop.IconFont, FontSize = 12 }
         };
         ToolTipService.SetToolTip(btn, L.T("清空本次测控采样", "Reset telemetry samples"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, L.T("重置采样", "Reset telemetry"));
@@ -544,8 +544,8 @@ internal sealed class TelemetryView
         }
         void AddRumbleItem(string label, int mask)
         {
-            var mi = new MenuFlyoutItem { Text = label, Icon = new FontIcon { Glyph = "\uE877" } };
-            mi.Click += (_, _) =>
+            var mi = new MenuFlyoutItem { Text = label, Icon = new FontIcon { Glyph = "\uE877", FontFamily = GlassBackdrop.IconFont } };
+            mi.Click += async (_, _) =>
             {
                 if (app.engine is { Current: { Virtual: true, Raw: not null } } eng && !app.Paused && eng.Desired.Virtual)
                 {
@@ -560,8 +560,9 @@ internal sealed class TelemetryView
                 }
                 else if (app.engine is { Current: { Released: true, ProbedConnected: true, ProbedBluetooth: false } } && !App.Testing)
                 {
-                    ShowTempFooter(L.T("正在触发直连触觉测试…", "Testing direct USB haptics…"));
-                    _ = System.Threading.Tasks.Task.Run(AudioGuard.PlayQuadHapticsTest);
+                    ShowTempFooter(L.T("正在触发直连触觉测试…", "Testing direct USB haptics…"), 3000);
+                    try { ShowTempFooter(await System.Threading.Tasks.Task.Run(AudioGuard.PlayQuadHapticsTest)); }
+                    catch (Exception ex) { ShowTempFooter(L.T("触觉测试失败：", "Haptics test failed: ") + ex.Message); }
                 }
                 else
                 {
@@ -574,7 +575,7 @@ internal sealed class TelemetryView
         AddRumbleItem(L.T("右侧震动", "Right Rumble"), 0x0075);
         AddRumbleItem(L.T("双侧震动", "Both Motors"), 0x6565);
         outTestMenu.Items.Add(new MenuFlyoutSeparator());
-        var chimeItem = new MenuFlyoutItem { Text = L.T("扬声器试听", "Speaker Chime"), Icon = new FontIcon { Glyph = "\uE767" } };
+        var chimeItem = new MenuFlyoutItem { Text = L.T("扬声器试听", "Speaker Chime"), Icon = new FontIcon { Glyph = "\uE767", FontFamily = GlassBackdrop.IconFont } };
         chimeItem.Click += async (_, _) =>
         {
             if (App.Testing) return;

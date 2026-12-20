@@ -208,7 +208,9 @@ public sealed partial class Dashboard
             if(name.Contains(" & ") || name.Contains(" Bold") || name.Contains(" Italic") || name.StartsWith("@"))continue;
             list.Add(name);
         }
-        list.UnionWith(new[]{"Microsoft YaHei UI","Microsoft YaHei","Segoe UI","Segoe UI Variable","SimSun","SimHei"});
+        list.UnionWith(GlassBackdrop.IsWin11
+            ? new[]{"Microsoft YaHei UI","Microsoft YaHei","Segoe UI","Segoe UI Variable","SimSun","SimHei"}
+            : new[]{"Microsoft YaHei UI","Microsoft YaHei","Segoe UI","SimSun","SimHei"});
         return list.ToArray();
     }
     internal static readonly string[] PictureTypes=[".jpg",".jpeg",".png",".bmp",".webp"];

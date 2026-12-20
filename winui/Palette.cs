@@ -129,7 +129,7 @@ public sealed partial class Dashboard
         var custom=new Button{Content=swatch,Height=32,Padding=new(6,0,6,0),CornerRadius=new(4)};
         ToolTipService.SetToolTip(custom,L.T("选择自定义主题色","Pick custom accent color"));
         var trailing=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={choice,custom}};
-        SettingsRow(Page,"\uE2B1",L.T("主题色","Accent color"),null,trailing,minHeight:42);
+        SettingsRow(Page,"\uE790",L.T("主题色","Accent color"),null,trailing,minHeight:42);
         choice.SelectionChanged+=async (_,_)=>{
             if(choice.SelectedIndex<0)return;
             look.Palette=choice.SelectedIndex;app.ApplyAppearance();await app.RefreshPalette();

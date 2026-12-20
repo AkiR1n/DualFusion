@@ -443,7 +443,9 @@ sealed class Engine : IDisposable
                 }
                 if(Restart)failedExclusive=null;
                 Restart=false;
-                var initial=Desired;
+                var rawInitial=Desired;
+                var probe=Reports.ProbePhysical(lastSelectedPath);
+                var initial=rawInitial.ForTransport(probe.Bluetooth);
                 if(filter.Active)filter.Release(cycleOnRelease: initial.Mode == OutputMode.Direct);
                 if(initial.Mode==OutputMode.Direct){
                     using var directAudio=new AudioGuard();
@@ -452,15 +454,29 @@ sealed class Engine : IDisposable
                     int lastSpeaker = initial.Speaker;
                     bool lastMuteMic = initial.MuteMic;
                     string directWarning="";
-                    var probe=Reports.ProbePhysical(lastSelectedPath);
+                    int directAudioRetryStep = 0;
+                    long nextDirectAudioRetry = 0;
                     void ApplyDirectAudio(Profile prof){
                         if(probe.Bluetooth || (prof.Speaker<0 && !prof.MuteMic)){
                             directAudio.Dispose();
                             directWarning="";
+                            directAudioRetryStep=0;
+                            nextDirectAudioRetry=0;
                             return;
                         }
-                        try{directAudio.Apply(prof);directWarning="";}
-                        catch(Exception e){directWarning=L.T("音频：","Audio: ")+e.Message;Log.Write(e.Message);}
+                        try{
+                            directAudio.Apply(prof);
+                            directWarning="";
+                            directAudioRetryStep=0;
+                            nextDirectAudioRetry=0;
+                        }
+                        catch(Exception e){
+                            directWarning=L.T("音频：","Audio: ")+e.Message;
+                            int delayMs = directAudioRetryStep switch { 0 => 600, 1 => 1200, 2 => 2500, _ => 5000 };
+                            directAudioRetryStep = Math.Min(directAudioRetryStep + 1, 3);
+                            nextDirectAudioRetry = Environment.TickCount64 + delayMs;
+                            Log.Write(e.Message);
+                        }
                     }
                     if (probe.Path != lastSelectedPath)
                     {
@@ -607,6 +623,7 @@ sealed class Engine : IDisposable
                         DevicePath = probe.Path
                     };
 
+                    var lastRawProfile = rawInitial;
                     var currentProfile = initial;
                     Current = BuildDirectStatus(currentProfile);
                     var monoClock = Stopwatch.StartNew();
@@ -614,7 +631,10 @@ sealed class Engine : IDisposable
                     long nextUiPublish = startTick + 250;
 
                     while(!Restart && !stop.WaitOne(0)){
-                        var desired = Desired;
+                        var rawDesired = Desired;
+                        Profile desired = ReferenceEquals(rawDesired, lastRawProfile)
+                            ? currentProfile
+                            : rawDesired.ForTransport(probe.Bluetooth);
                         if (desired.Mode != OutputMode.Direct) break;
 
                         // Apply live C-tier audio updates in place without restarting Direct loop or Raw Input receiver.
@@ -637,15 +657,23 @@ sealed class Engine : IDisposable
                             directLoadActive = wantDirectLoad;
                             Reports.TryWriteTriggerLoad(probe.Path, directLoadActive, probe.Bluetooth);
                         }
-                        if (!ReferenceEquals(desired, currentProfile))
+                        if (!ReferenceEquals(rawDesired, lastRawProfile))
                         {
                             bool audioChanged = desired.Speaker != lastSpeaker || desired.MuteMic != lastMuteMic;
                             if (desired.MuteMic != lastMuteMic) directAudio.ClearManualMicOverride();
+                            lastRawProfile = rawDesired;
                             currentProfile = desired;
                             lastSpeaker = desired.Speaker;
                             lastMuteMic = desired.MuteMic;
                             if (audioChanged && probe.Connected)
+                            {
+                                directAudioRetryStep = 0;
                                 ApplyDirectAudio(currentProfile);
+                            }
+                        }
+                        else if (probe.Connected && !probe.Bluetooth && nextDirectAudioRetry > 0 && Environment.TickCount64 >= nextDirectAudioRetry)
+                        {
+                            ApplyDirectAudio(currentProfile);
                         }
 
                         long tick = Environment.TickCount64;
@@ -746,8 +774,16 @@ sealed class Engine : IDisposable
                             }
                             if (updated != probe)
                             {
+                                bool btFlipped = updated.Bluetooth != probe.Bluetooth;
                                 probe = updated;
                                 forcePublish = true;
+                                if (btFlipped)
+                                {
+                                    var nextForTransport = Desired.ForTransport(probe.Bluetooth);
+                                    if (nextForTransport.Mode != OutputMode.Direct) break;
+                                    lastRawProfile = Desired;
+                                    currentProfile = nextForTransport;
+                                }
                             }
                         }
 
@@ -763,7 +799,10 @@ sealed class Engine : IDisposable
                 rawReceiver.Stop();
                 passiveHid.Stop();
                 var d=Reports.Find();
-                if(!ReferenceEquals(initial,Desired))continue;
+                if(!ReferenceEquals(rawInitial,Desired))continue;
+                bool devBt = d.GetMaxInputReportLength() > 64;
+                initial = rawInitial.ForTransport(devBt);
+                if(initial.Mode == OutputMode.Direct) continue;
                 string preFilterWarning = "";
                 if(initial.Virtual && initial.Managed){
                     try{
@@ -788,15 +827,15 @@ sealed class Engine : IDisposable
                     lastSelectedPath = activePath;
                     Interlocked.Increment(ref deviceGenCounter);
                 }
-                bool request=initial.Virtual && initial.Exclusive && initial!=failedExclusive;
+                bool request=initial.Virtual && initial.Exclusive && !ReferenceEquals(rawInitial, failedExclusive);
                 using var s=new InputStream(d,request,true);
                 try{
-                    if(initial.Mode==OutputMode.Keyboard)KeyboardSession(d,s,initial,rawReceiver);
+                    if(initial.Mode==OutputMode.Keyboard)KeyboardSession(d,s,rawInitial,initial,rawReceiver);
                     else Session(d,s,request,rawReceiver,preFilterWarning);
                 }finally{
                     rawReceiver.Stop();
                     passiveHid.Stop();
-                    bool goingDirect = Desired.Mode == OutputMode.Direct;
+                    bool goingDirect = Desired.ForTransport(devBt).Mode == OutputMode.Direct || (devBt && Reports.HasPhysicalUsb());
                     try{ObserveInput?.Invoke(new(null));}finally{filter.Release(cycleOnRelease: goingDirect);}
                 }
             }catch(Exception e){
@@ -813,7 +852,7 @@ sealed class Engine : IDisposable
         try{filter.Dispose();}catch(Exception e){Log.Write(e.Message);}
     }
 
-    void KeyboardSession(HidDevice d,InputStream stream,Profile initialProfile,GameBarInput rawReceiver){
+    void KeyboardSession(HidDevice d,InputStream stream,Profile rawInitialProfile,Profile initialProfile,GameBarInput rawReceiver){
         using var keys=new KeyboardOutput();
         using var mouse=new MouseOutput();
         using var audio=new AudioGuard();
@@ -822,7 +861,9 @@ sealed class Engine : IDisposable
         var rawBatch=new List<GameBarInput.RawFrame>(32);
         var kbClock=Stopwatch.StartNew();
         long kbPrevTicks=0;
+        var lastRawDesired = rawInitialProfile;
         var p = initialProfile;
+        long nextUsbPreemptCheck = Environment.TickCount64 + 1000;
         long seenMicGen = Interlocked.Read(ref manualMicGen);
         long seenLedGen = -1;
         long devGen = Interlocked.Read(ref deviceGenCounter);
@@ -927,8 +968,18 @@ sealed class Engine : IDisposable
         }
         try{
         while(!Restart && !stop.WaitOne(0)){
-            var desired = Desired;
+            var rawDesired = Desired;
+            Profile desired = ReferenceEquals(rawDesired, lastRawDesired) ? p : rawDesired.ForTransport(bt);
             if (desired.Mode != OutputMode.Keyboard) break;
+            if (bt && Environment.TickCount64 >= nextUsbPreemptCheck)
+            {
+                nextUsbPreemptCheck = Environment.TickCount64 + 1000;
+                if (Reports.HasPhysicalUsb())
+                {
+                    Log.Write("键盘模式（蓝牙）· 检测到 USB 有线接入，立即切换至有线模式");
+                    break;
+                }
+            }
             long curMicGen = Interlocked.Read(ref manualMicGen);
             if (curMicGen != seenMicGen)
             {
@@ -945,7 +996,7 @@ sealed class Engine : IDisposable
                     catch { }
                 }
             }
-            if (!ReferenceEquals(desired, p))
+            if (!ReferenceEquals(rawDesired, lastRawDesired))
             {
                 bool keysChanged = !desired.SameMappingAs(p) || desired.Exe != p.Exe;
                 if (keysChanged)
@@ -964,13 +1015,14 @@ sealed class Engine : IDisposable
                         catch (Exception e) { audioWarning = L.T("音频：", "Audio: ") + e.Message; Log.Write(e.Message); }
                     }
                 }
+                lastRawDesired = rawDesired;
                 p = desired;
                 pid = -1;
             }
             if(useRawInput){
                 int got=rawReceiver.DrainFrames(16,rawBatch,out bool devChanged);
                 var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
-                if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
+                if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
                 long tick=Environment.TickCount64;
                 if(got>0){
                     lastRawRxTick=tick;
@@ -980,7 +1032,7 @@ sealed class Engine : IDisposable
                     kbPrevTicks=kbTicks;
                     double perFrame=totalElapsed/rawBatch.Count;
                     for(int i=0;i<rawBatch.Count;i++){
-                        if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
+                        if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
                         ProcessFrame(rawBatch[i].Frame,perFrame,received);
                     }
                 }else{
@@ -1018,7 +1070,7 @@ sealed class Engine : IDisposable
             }
             var rxAt=ObserveInput==null?default:DateTimeOffset.UtcNow;
             if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
-            if(Restart || stop.WaitOne(0) || Desired.Mode != OutputMode.Keyboard)break;
+            if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
             if(!Frame.Parse(raw.AsSpan(0,len),out var frame)){
                 if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
@@ -1046,6 +1098,17 @@ sealed class Engine : IDisposable
         var sanitizedRaw=new byte[size];
         bool bt=size>64;
         Profile? last=null;
+        Profile? lastRawDesired=null;
+        Profile cachedDesired=new();
+        Profile ResolveDesired(){
+            var rawD=Desired;
+            if(!ReferenceEquals(rawD,lastRawDesired)){
+                lastRawDesired=rawD;
+                cachedDesired=rawD.ForTransport(bt);
+            }
+            return cachedDesired;
+        }
+        long nextUsbPreemptCheck=Environment.TickCount64+1000;
         Profile effective=new();
         long checkFilter=0;
         string filterWarning=initialFilterWarning;
@@ -1103,11 +1166,19 @@ sealed class Engine : IDisposable
             while(!Restart && !stop.WaitOne(0)){
                 // A foreground change can interrupt a pending HID read before the UI
                 // receives IsInputRedirectedChanged. Keep the virtual slot across it.
-                if(!Desired.Virtual)break;
+                var loopDesired=ResolveDesired();
+                if(!loopDesired.Virtual)break;
+                if(bt && Environment.TickCount64>=nextUsbPreemptCheck){
+                    nextUsbPreemptCheck=Environment.TickCount64+1000;
+                    if(Reports.HasPhysicalUsb()){
+                        Log.Write("蓝牙虚拟模式 · 检测到 USB 有线接入，立即切换至有线模式");
+                        break;
+                    }
+                }
                 // If user turns HidHide ON mid-session while not yet cloaked, restart session cleanly so Run()
                 // engages HidHide and cycles the HID node to sever pre-existing Steam/game handles immediately!
-                if(Desired.Managed && !filter.Active && string.IsNullOrEmpty(filterWarning) && last!=null)break;
-                bool xbox=target is Xbox || Desired.Xbox;
+                if(loopDesired.Managed && !filter.Active && string.IsNullOrEmpty(filterWarning) && last!=null)break;
+                bool xbox=target is Xbox || loopDesired.Xbox;
                 if(rawInput && !rawForHidStall && (!xbox || !GameBarFocused)){
                     rawReceiver.Stop();
                     rawInput=false;
@@ -1199,7 +1270,7 @@ sealed class Engine : IDisposable
                 quietSince=-1;
                 zeroedOnQuiet=false;
                 var received=ObserveInput==null?default:DateTimeOffset.UtcNow;
-                if(!Desired.Virtual || Restart || stop.WaitOne(0))break;
+                if(!ResolveDesired().Virtual || Restart || stop.WaitOne(0))break;
                 if(fromOverlay && !rawForHidStall && !GameBarFocused)continue;
                 if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
                 // M3d: Strip 0xD4 wireless microphone Opus uplink frames BEFORE Frame.Parse so sticks/buttons are never corrupted.
@@ -1222,8 +1293,8 @@ sealed class Engine : IDisposable
                 invalid=0;error="";
                 var now=clock.ElapsedMilliseconds;
                 var wallNow=Environment.TickCount64;
-                var desired=Desired;
-                if(!desired.Virtual || request!=(desired.Exclusive && desired!=failedExclusive))break;
+                var desired=ResolveDesired();
+                if(!desired.Virtual || request!=(desired.Exclusive && !ReferenceEquals(lastRawDesired, failedExclusive)))break;
                 long curMicGen = Interlocked.Read(ref manualMicGen);
                 if (curMicGen != seenMicGen)
                 {
@@ -1285,11 +1356,13 @@ sealed class Engine : IDisposable
                                         vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
                                         btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
                                         Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");
-                                        // Ensure the newly mounted virtual 4ch USB audio endpoint is unmuted at 100% so Windows WASAPI
-                                        // never zeros out ch3/ch4 HD haptics before HIDMaestro receives them (speaker volume is scaled inside BluetoothPacer).
+                                        // Ensure the newly mounted virtual 4ch USB audio endpoint is unmuted at 100% persistently
+                                        // (do NOT use `using var ag = new AudioGuard()`, whose Dispose reverts the volume back!).
+                                        var capturedPacer = btPacer;
                                         ThreadPool.QueueUserWorkItem(_ => {
                                             Thread.Sleep(700);
-                                            try { using var ag = new AudioGuard(); ag.Apply(100, false); } catch { }
+                                            if (ReferenceEquals(activeBtPacer, capturedPacer))
+                                                AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true);
                                         });
                                     }else if(bt){
                                         warning = L.T("蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless full features");
@@ -1309,7 +1382,7 @@ sealed class Engine : IDisposable
                                     warning=e is IOException?e.Message:L.F("{0} 启动失败，请检查 {1} · {2}","{0} failed to start; check {1} · {2}",
                                         desired.ModeName, desired.Mode is OutputMode.DS4 or OutputMode.XInput?"ViGEmBus":"HIDMaestro", e.GetType().Name);
                                     Log.Write(e.ToString());
-                                    if(stream.Locked){failedExclusive=desired;return;}
+                                    if(stream.Locked){failedExclusive=lastRawDesired;return;}
                                 }
                             }
                         }

@@ -10,8 +10,8 @@ namespace DualFusion;
 public sealed partial class Dashboard
 {
     internal AxisPreview? AxisView;
-    void AddPreview(Profile p){
-        AxisView=new AxisPreview(p,()=>app.Triggers);
+    void AddPreview(Profile p, OutputMode? modeOverride = null){
+        AxisView=new AxisPreview(p,()=>app.Triggers,modeOverride);
         Page.Children.Add(new Border{Style=(Style)Resources["Card"],Child=AxisView});
     }
 }
@@ -50,8 +50,8 @@ internal sealed class AxisPreview : StackPanel
         c.Children.Add(dot);
         return dot;
     }
-    internal AxisPreview(Profile p,Func<TriggerPair?>? triggerSource=null){
-        profile=p;this.triggerSource=triggerSource;keyboard=p.Mode==OutputMode.Keyboard;Spacing=6;
+    internal AxisPreview(Profile p,Func<TriggerPair?>? triggerSource=null,OutputMode? modeOverride=null){
+        profile=p;this.triggerSource=triggerSource;keyboard=(modeOverride??p.Mode)==OutputMode.Keyboard;Spacing=6;
         ink=new SolidColorBrush();
         colors=[new SolidColorBrush(),new SolidColorBrush()];
         void Theme(){

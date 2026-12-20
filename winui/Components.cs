@@ -131,7 +131,7 @@ public sealed partial class Dashboard
             Height=24,Padding=new(8,0,8,0),CornerRadius=new(4),FontSize=11.5,
             Style=(Style)Application.Current.Resources["SubtleButtonStyle"],
             Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5,Children={
-                new FontIcon{Glyph="\uE72C",FontSize=11,VerticalAlignment=VerticalAlignment.Center},
+                new FontIcon{Glyph="\uE72C",FontFamily=GlassBackdrop.IconFont,FontSize=11,VerticalAlignment=VerticalAlignment.Center},
                 new TextBlock{Text=L.T("刷新","Refresh"),VerticalAlignment=VerticalAlignment.Center}}}
         };
         refresh.Click+=(_,_)=>RefreshComponents(true);
