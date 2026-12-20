@@ -22,7 +22,8 @@ internal static class StoreEnv
     internal const string UsbipDriverUrl = "https://github.com/vadimgrn/usbip-win2/releases/latest";
     internal const string HidUsbfUrl = "https://github.com/LordOfMice/hidusbf";
     internal const string PrivacyPolicyUrl = "https://github.com/AkiR1n/DualFusion/blob/main/PRIVACY.md";
-    internal const string StoreUpdatesUri = "ms-windows-store://downloadsandupdates";
+    internal const string StoreProductId = "9N495BC83M6W";
+    internal const string StoreUpdatesUri = "ms-windows-store://pdp/?ProductId=9N495BC83M6W";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     static extern int GetCurrentPackageFullName(ref int packageFullNameLength, char[]? packageFullName);
