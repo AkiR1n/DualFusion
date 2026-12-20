@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.Graphics;
 using Windows.System;
 using Windows.UI;
@@ -118,10 +119,10 @@ internal sealed class QuickFlyout : UserControl
     readonly StackPanel directSection;
     readonly StackPanel directUsbPanel;
     readonly Grid directBtRow;
-    readonly ProtocolSwatch directBtSwatch;
-    readonly TextBlock directBtTitleText;
-    readonly TextBlock directBtSubText;
-    readonly TextBlock directBtTagText;
+    readonly Border directBtStatusDot;
+    readonly TextBlock directBtOnlyText;
+    readonly Ellipse directBtBlueDot;
+    readonly TextBlock directBtBtnText;
     readonly Button directBtHapticsBtn;
     readonly Button directMapBtn;
     readonly TextBlock directMapBtnText;
@@ -880,68 +881,49 @@ internal sealed class QuickFlyout : UserControl
         dRow2.Children.Add(directFollowToggle);
 
         directUsbPanel = new StackPanel { Spacing = 11, Children = { dRow1, dRow2 } };
-        directBtSwatch = new ProtocolSwatch(13, directBandWidth: 2.0, withGlint: false)
+        directBtStatusDot = new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Center,
+            Width = 7,
+            Height = 7,
+            CornerRadius = new CornerRadius(3.5),
+            Background = new SolidColorBrush(ProtocolTheme.MutedGray),
             VerticalAlignment = VerticalAlignment.Center
         };
-        directBtTitleText = new TextBlock
+        directBtOnlyText = new TextBlock
         {
-            Text = L.T("无线全功能模式", "Wireless Full Mode"),
+            Text = L.T("蓝牙直连", "BT Direct"),
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        };
-        directBtSubText = new TextBlock
-        {
-            Text = L.T("启用高清触觉、自适应扳机与无线音频", "HD haptics, adaptive triggers & wireless audio"),
-            FontSize = 11,
-            Opacity = 0.64,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        };
-        var directBtTextCol = new StackPanel
-        {
-            Spacing = 1,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { directBtTitleText, directBtSubText }
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
-        directBtTagText = new TextBlock
+        directBtBlueDot = new Ellipse
         {
-            Text = "DS5",
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
+            Width = 8,
+            Height = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = new SolidColorBrush(ProtocolTheme.DS5)
+        };
+        directBtBtnText = new TextBlock
+        {
+            Text = L.T("全功能模式", "Full Mode"),
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var directBtTrail = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children =
-            {
-                directBtTagText,
-                new FontIcon { Glyph = "\uE76C", FontFamily = IconFont, FontSize = 10, Opacity = 0.56, VerticalAlignment = VerticalAlignment.Center }
-            }
-        };
-        var directBtContent = new Grid { ColumnSpacing = 8 };
-        directBtContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-        directBtContent.ColumnDefinitions.Add(new ColumnDefinition());
-        directBtContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        directBtContent.Children.Add(directBtSwatch);
-        Grid.SetColumn(directBtTextCol, 1);
-        Grid.SetColumn(directBtTrail, 2);
-        directBtContent.Children.Add(directBtTextCol);
-        directBtContent.Children.Add(directBtTrail);
-
         directBtHapticsBtn = new Button
         {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(10, 8, 8, 8),
-            MinHeight = 46,
-            CornerRadius = new CornerRadius(6),
+            Height = 28,
+            Padding = new Thickness(9, 0, 10, 0),
+            CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["DefaultButtonStyle"],
-            Content = directBtContent
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { directBtBlueDot, directBtBtnText }
+            }
         };
         AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
@@ -951,7 +933,14 @@ internal sealed class QuickFlyout : UserControl
             app.Mode(OutputMode.DS5, bluetoothOverride: true);
             Sync();
         };
-        directBtRow = new Grid { Margin = new Thickness(0, 1, 0, 1), Visibility = Visibility.Collapsed };
+        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 32, Margin = new Thickness(0, 2, 0, 2), Visibility = Visibility.Collapsed };
+        directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        directBtRow.ColumnDefinitions.Add(new ColumnDefinition());
+        directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        directBtRow.Children.Add(directBtStatusDot);
+        Grid.SetColumn(directBtOnlyText, 1);
+        Grid.SetColumn(directBtHapticsBtn, 2);
+        directBtRow.Children.Add(directBtOnlyText);
         directBtRow.Children.Add(directBtHapticsBtn);
 
         directMapBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12, FontWeight = FontWeights.Medium, Opacity = 0.86, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -1221,8 +1210,8 @@ internal sealed class QuickFlyout : UserControl
         AutomationProperties.SetName(directFollowToggle, L.T("切换音量跟随系统", "Toggle follow system volume"));
         ToolTipService.SetToolTip(directFollowToggle, L.T("跟随系统音量", "Follow system volume"));
         directVolLabel.Text = L.T("音量", "Volume");
-        directBtTitleText.Text = L.T("无线全功能模式", "Wireless Full Mode");
-        directBtSubText.Text = L.T("启用高清触觉、自适应扳机与无线音频", "HD haptics, adaptive triggers & wireless audio");
+        directBtOnlyText.Text = L.T("蓝牙直连", "BT Direct");
+        directBtBtnText.Text = L.T("全功能模式", "Full Mode");
         AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
@@ -2278,8 +2267,7 @@ internal sealed class QuickFlyout : UserControl
             lastVisualKey = visualKey;
             bloomLayer.Background = GlassBackdrop.ThemeAmbientBloom(accentColor, dark, paused || waiting);
             profileSwatch.Update(committed, model, dark);
-            directBtSwatch.Update(OutputMode.DS5, model, dark);
-            directBtTagText.Foreground = new SolidColorBrush(ProtocolTheme.OutputTextColor(OutputMode.DS5, model, false, false, dark));
+            directBtBlueDot.Fill = new SolidColorBrush(ProtocolTheme.OutputColor(OutputMode.DS5, model, false, false, dark));
 
             for (int i = 0; i < activeModes.Length; i++)
             {
