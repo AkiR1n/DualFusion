@@ -631,10 +631,11 @@ internal sealed class DualCircleOrb : Grid
     readonly TextBlock? batteryPercentText;
     readonly TextBlock? batteryAlertText;
     readonly XamlPath inBodyPath;
+    readonly XamlPath? inFullCirclePath;
     readonly XamlPath? inRimPath;
     readonly Ellipse? inHoverRing;
 
-    // Output orb + Direct center dot + Iris Bloom + Rumble Ripple + Hover/Scroll affordances
+    // Output orb + Direct center dot + GPU Iris Bloom host + Rumble Ripple + Hover/Scroll affordances
     readonly Ellipse? rumbleRippleEllipse;
     readonly Ellipse? outHoverRing;
     readonly XamlPath? outScrollHintPath;
@@ -642,6 +643,7 @@ internal sealed class DualCircleOrb : Grid
     readonly Ellipse? outDirectCenterDot;
     readonly XamlPath outBodyPath;
     readonly XamlPath? irisFillPath;
+    readonly Grid? gpuIrisHost;
     readonly XamlPath? outRimPath;
 
     // Dual-glyph rolling container (outgoing + incoming synchronously rolled in vertical travel direction)
@@ -653,31 +655,22 @@ internal sealed class DualCircleOrb : Grid
     readonly SolidColorBrush outGlyphBrush = new(Color.FromArgb(255, 255, 255, 255));
     readonly SolidColorBrush inGlyphBrush = new(Color.FromArgb(255, 255, 255, 255));
 
-    // Signature DualFusion Launch Intro layer (converge -> blue center bloom ripple -> spring split)
-    readonly Canvas? introLayer;
-    readonly Ellipse? introPulseRing, introRingA, introRingB;
-    readonly SolidColorBrush? introPulseBrush, introBrushA, introBrushB;
-    Microsoft.UI.Dispatching.DispatcherQueueTimer? introTimer;
-    long introStartMs;
+    // Pure-GPU DualFusion Launch Intro host (120/144Hz DWM compositor thread, zero layout passes)
+    readonly Grid? introHost;
+    int introGeneration;
     bool introActive;
 
-    // Smooth geometric pause separation (crescent heals smoothly into full circle!)
-    Microsoft.UI.Dispatching.DispatcherQueueTimer? pauseTimer;
+    // Pure-GPU Pause Separation state
     bool pauseTarget;
     double pauseProgress;
-    double pauseFromProgress;
-    long pauseStartMs;
     bool pauseInitialized;
 
-    // 60fps Iris Bloom + Dual-Glyph Roll timer
-    Microsoft.UI.Dispatching.DispatcherQueueTimer? sweepTimer;
-    bool sweepActive;
-    long sweepStartMs;
-    OutputMode sweepFromMode = OutputMode.Direct;
-    OutputMode sweepTargetMode = OutputMode.Direct;
-    int sweepDirection = 1;
+    // Pure-GPU Iris Bloom + Aperture + Dual-Glyph Roll state (zero CPU timer ticks!)
+    int gpuSweepGen;
+    bool gpuSweepActive;
+    OutputMode gpuSweepTarget = OutputMode.Direct;
 
-    // Pending / Mid-transition state (also drives --smoke deterministic midpoint capture)
+    // Deterministic mid-transition state (used by --smoke midpoint capture)
     bool pendingFillActive;
     OutputMode pendingFromMode = OutputMode.Direct;
     OutputMode pendingTargetMode = OutputMode.Direct;
@@ -825,6 +818,10 @@ internal sealed class DualCircleOrb : Grid
 
         if (size == OrbSize.Hero)
         {
+            // GPU-faded full-circle overlay for butter-smooth crescent healing on pause separation
+            inFullCirclePath = MakeFilledLayer();
+            inOrbGroup.Children.Add(inFullCirclePath);
+
             inRimPath = MakeStrokedLayer(1.1);
             inOrbGroup.Children.Add(inRimPath);
 
@@ -846,7 +843,7 @@ internal sealed class DualCircleOrb : Grid
             {
                 Fill = null,
                 StrokeThickness = 2.0,
-                Opacity = 0.0,
+                Visibility = Visibility.Collapsed,
                 IsHitTestVisible = false
             };
             outOrbGroup.Children.Add(rumbleRippleEllipse);
@@ -885,6 +882,14 @@ internal sealed class DualCircleOrb : Grid
             irisFillPath = MakeFilledLayer();
             irisFillPath.Visibility = Visibility.Collapsed;
             outOrbGroup.Children.Add(irisFillPath);
+
+            gpuIrisHost = new Grid
+            {
+                Width = canvasW,
+                Height = canvasH,
+                IsHitTestVisible = false
+            };
+            outOrbGroup.Children.Add(gpuIrisHost);
 
             outRimPath = MakeStrokedLayer(1.1);
             outOrbGroup.Children.Add(outRimPath);
@@ -927,23 +932,14 @@ internal sealed class DualCircleOrb : Grid
                 };
                 outOrbGroup.Children.Add(glyphClipHost);
 
-                // Signature DualFusion Launch Intro Layer
-                introPulseBrush = new SolidColorBrush(ProtocolTheme.DS5);
-                introBrushA = new SolidColorBrush(ProtocolTheme.DS5);
-                introBrushB = new SolidColorBrush(ProtocolTheme.DS5);
-                introPulseRing = new Ellipse { Fill = null, Stroke = introPulseBrush, StrokeThickness = 1.6, Opacity = 0.0, IsHitTestVisible = false };
-                introRingA = new Ellipse { Fill = null, Stroke = introBrushA, StrokeThickness = 5.4, IsHitTestVisible = false };
-                introRingB = new Ellipse { Fill = null, Stroke = introBrushB, StrokeThickness = 5.4, IsHitTestVisible = false };
-                introLayer = new Canvas
+                // Pure-GPU DualFusion Launch Intro Host
+                introHost = new Grid
                 {
                     Width = canvasW,
                     Height = canvasH,
-                    UseLayoutRounding = false,
-                    IsHitTestVisible = false,
-                    Visibility = Visibility.Collapsed,
-                    Children = { introPulseRing, introRingA, introRingB }
+                    IsHitTestVisible = false
                 };
-                stage.Children.Add(introLayer);
+                stage.Children.Add(introHost);
             }
             else
             {
@@ -1031,7 +1027,6 @@ internal sealed class DualCircleOrb : Grid
         }
         CancelFusionIntro();
         StopFastSweep(restoreVisual: false);
-        pauseTimer?.Stop();
         StopAllMotion();
     }
 
@@ -1259,7 +1254,7 @@ internal sealed class DualCircleOrb : Grid
         }
 
         bool structuralChange = this.dark != dark || this.paused != paused || this.waiting != waiting || this.model != nextModel;
-        if ((pendingFillActive || sweepActive) && structuralChange)
+        if ((pendingFillActive || gpuSweepActive) && structuralChange)
             StopFastSweep(restoreVisual: false);
 
         stateApplied = true;
@@ -1273,7 +1268,7 @@ internal sealed class DualCircleOrb : Grid
         this.managed = managed;
         this.dark = dark;
 
-        if (pendingFillActive)
+        if (pendingFillActive || gpuSweepActive)
         {
             if (size == OrbSize.Hero) UpdateTelemetryOnly();
             return;
@@ -1303,155 +1298,208 @@ internal sealed class DualCircleOrb : Grid
         : direct || mode == OutputMode.Direct ? OrbState.Direct
         : OrbState.Connected;
 
-    // ---- Signature DualFusion Launch Intro (Converge -> Blue Center Bloom Ripple -> Spring Split) ----
+    static CompositionLinearGradientBrush CreateCompositionCeramicBrush(
+        Compositor comp,
+        double cy,
+        double r,
+        Color top,
+        Color bottom,
+        out CompositionColorGradientStop topStop,
+        out CompositionColorGradientStop botStop)
+    {
+        var b = comp.CreateLinearGradientBrush();
+        b.MappingMode = CompositionMappingMode.Absolute;
+        b.StartPoint = new Vector2(0f, (float)(cy - r));
+        b.EndPoint = new Vector2(0f, (float)(cy + r));
+        topStop = comp.CreateColorGradientStop(0.0f, top);
+        botStop = comp.CreateColorGradientStop(1.0f, bottom);
+        b.ColorStops.Add(topStop);
+        b.ColorStops.Add(botStop);
+        return b;
+    }
+
+    // ---- Pure-GPU Signature DualFusion Launch Intro (144Hz DWM Compositor, Zero XAML Layout Passes) ----
     internal void PlayFusionIntro()
     {
-        if (size != OrbSize.Hero || App.Testing || introLayer == null || introRingA == null || introRingB == null ||
-            introBrushA == null || introBrushB == null || introPulseRing == null || introPulseBrush == null)
+        if (size != OrbSize.Hero || App.Testing || introHost == null)
             return;
         if (!UiSettings.AnimationsEnabled || AccessSettings.HighContrast) return;
 
         CancelFusionIntro();
         introActive = true;
-        introStartMs = Environment.TickCount64;
-        inOrbGroup.Opacity = 0.0;
-        outOrbGroup.Opacity = 0.0;
-        introLayer.Visibility = Visibility.Visible;
-        introLayer.Opacity = 1.0;
+        int myGen = ++introGeneration;
 
-        if (introTimer == null)
+        try
         {
-            introTimer = DispatcherQueue.CreateTimer();
-            introTimer.Interval = TimeSpan.FromMilliseconds(16);
-            introTimer.IsRepeating = true;
-            introTimer.Tick += (_, _) => StepFusionIntro();
+            var vHost = ElementCompositionPreview.GetElementVisual(introHost);
+            var comp = vHost.Compositor;
+
+            float midX = (float)((ix + ox) * 0.5);
+            float midY = (float)((iy + oy) * 0.5);
+            float hdx = (float)((ox - ix) * 0.5);
+            float hdy = (float)((oy - iy) * 0.5);
+            float ringR = (float)(orbR - directBandW * 0.5);
+
+            Color neutralRing = dark ? Color.FromArgb(215, 0x9B, 0xA3, 0xB4) : Color.FromArgb(210, 0x6A, 0x71, 0x80);
+            Color fusionBlue = dark ? ProtocolTheme.DS5 : ProtocolTheme.DS5Light;
+            Color finalIn = ProtocolTheme.InputColor(model, paused, waiting, dark);
+            Color finalOut = ProtocolTheme.OutputColor(mode, model, paused, waiting, dark);
+
+            var easeInOut = comp.CreateCubicBezierEasingFunction(new Vector2(0.45f, 0.05f), new Vector2(0.55f, 0.95f));
+            var easeOut = comp.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.88f), new Vector2(0.28f, 1.0f));
+            var easeBack = comp.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.28f), new Vector2(0.36f, 1.0f));
+            var totalDur = TimeSpan.FromMilliseconds(1040);
+
+            var rootVisual = comp.CreateShapeVisual();
+            rootVisual.Size = new Vector2((float)canvasW, (float)canvasH);
+
+            // Center pulse ring
+            var pulseGeo = comp.CreateEllipseGeometry();
+            pulseGeo.Center = new Vector2(midX, midY);
+            pulseGeo.Radius = new Vector2((float)orbR, (float)orbR);
+            var pulseBrush = comp.CreateColorBrush(Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+            var pulseShape = comp.CreateSpriteShape(pulseGeo);
+            pulseShape.StrokeBrush = pulseBrush;
+            pulseShape.StrokeThickness = 1.6f;
+
+            // Ring A (Input) & Ring B (Output)
+            var geoA = comp.CreateEllipseGeometry();
+            geoA.Radius = new Vector2(ringR, ringR);
+            var brushA = comp.CreateColorBrush(neutralRing);
+            var shapeA = comp.CreateSpriteShape(geoA);
+            shapeA.StrokeBrush = brushA;
+            shapeA.StrokeThickness = (float)directBandW;
+
+            var geoB = comp.CreateEllipseGeometry();
+            geoB.Radius = new Vector2(ringR, ringR);
+            var brushB = comp.CreateColorBrush(neutralRing);
+            var shapeB = comp.CreateSpriteShape(geoB);
+            shapeB.StrokeBrush = brushB;
+            shapeB.StrokeThickness = (float)directBandW;
+
+            rootVisual.Shapes.Add(pulseShape);
+            rootVisual.Shapes.Add(shapeA);
+            rootVisual.Shapes.Add(shapeB);
+            ElementCompositionPreview.SetElementChildVisual(introHost, rootVisual);
+
+            var vIn = ElementCompositionPreview.GetElementVisual(inOrbGroup);
+            var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
+            vIn.StopAnimation("Opacity");
+            vOut.StopAnimation("Opacity");
+            vIn.Opacity = 0f;
+            vOut.Opacity = 0f;
+
+            var batch = comp.CreateScopedBatch(CompositionBatchTypes.Animation);
+
+            // Positions: 0..0.36 converge -> 0.36..0.63 hold center -> 0.63..1.0 spring split
+            var offA = comp.CreateVector2KeyFrameAnimation();
+            offA.InsertKeyFrame(0.0f, new Vector2(midX - hdx * 1.40f, midY - hdy * 1.40f));
+            offA.InsertKeyFrame(0.36f, new Vector2(midX, midY), easeInOut);
+            offA.InsertKeyFrame(0.63f, new Vector2(midX, midY));
+            offA.InsertKeyFrame(1.0f, new Vector2((float)ix, (float)iy), easeBack);
+            offA.Duration = totalDur;
+            shapeA.StartAnimation("Offset", offA);
+
+            var offB = comp.CreateVector2KeyFrameAnimation();
+            offB.InsertKeyFrame(0.0f, new Vector2(midX + hdx * 1.40f, midY + hdy * 1.40f));
+            offB.InsertKeyFrame(0.36f, new Vector2(midX, midY), easeInOut);
+            offB.InsertKeyFrame(0.63f, new Vector2(midX, midY));
+            offB.InsertKeyFrame(1.0f, new Vector2((float)ox, (float)oy), easeBack);
+            offB.Duration = totalDur;
+            shapeB.StartAnimation("Offset", offB);
+
+            // Center bloom scale
+            var sc = comp.CreateVector2KeyFrameAnimation();
+            sc.InsertKeyFrame(0.0f, Vector2.One);
+            sc.InsertKeyFrame(0.36f, Vector2.One);
+            sc.InsertKeyFrame(0.50f, new Vector2(1.08f, 1.08f), easeOut);
+            sc.InsertKeyFrame(0.63f, Vector2.One, easeInOut);
+            sc.InsertKeyFrame(1.0f, Vector2.One);
+            sc.Duration = totalDur;
+            shapeA.StartAnimation("Scale", sc);
+            shapeB.StartAnimation("Scale", sc);
+
+            // Color transitions
+            var colAAnim = comp.CreateColorKeyFrameAnimation();
+            colAAnim.InsertKeyFrame(0.0f, neutralRing);
+            colAAnim.InsertKeyFrame(0.46f, fusionBlue, easeOut);
+            colAAnim.InsertKeyFrame(0.63f, fusionBlue);
+            colAAnim.InsertKeyFrame(1.0f, finalIn, easeOut);
+            colAAnim.Duration = totalDur;
+            brushA.StartAnimation("Color", colAAnim);
+
+            var colBAnim = comp.CreateColorKeyFrameAnimation();
+            colBAnim.InsertKeyFrame(0.0f, neutralRing);
+            colBAnim.InsertKeyFrame(0.46f, fusionBlue, easeOut);
+            colBAnim.InsertKeyFrame(0.63f, fusionBlue);
+            colBAnim.InsertKeyFrame(1.0f, finalOut, easeOut);
+            colBAnim.Duration = totalDur;
+            brushB.StartAnimation("Color", colBAnim);
+
+            // Expanding center pulse ring (0.36..0.68)
+            var pRad = comp.CreateVector2KeyFrameAnimation();
+            pRad.InsertKeyFrame(0.0f, new Vector2((float)orbR, (float)orbR));
+            pRad.InsertKeyFrame(0.36f, new Vector2((float)orbR, (float)orbR));
+            pRad.InsertKeyFrame(0.68f, new Vector2((float)(orbR + 23.0), (float)(orbR + 23.0)), easeOut);
+            pRad.InsertKeyFrame(1.0f, new Vector2((float)(orbR + 23.0), (float)(orbR + 23.0)));
+            pRad.Duration = totalDur;
+            pulseGeo.StartAnimation("Radius", pRad);
+
+            var pCol = comp.CreateColorKeyFrameAnimation();
+            pCol.InsertKeyFrame(0.0f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+            pCol.InsertKeyFrame(0.36f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+            pCol.InsertKeyFrame(0.40f, Color.FromArgb(145, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+            pCol.InsertKeyFrame(0.68f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B), easeOut);
+            pCol.InsertKeyFrame(1.0f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+            pCol.Duration = totalDur;
+            pulseBrush.StartAnimation("Color", pCol);
+
+            // Crossfade intro rings -> live orbs
+            var rootOp = comp.CreateScalarKeyFrameAnimation();
+            rootOp.InsertKeyFrame(0.0f, 0.0f);
+            rootOp.InsertKeyFrame(0.10f, 1.0f, easeOut);
+            rootOp.InsertKeyFrame(0.71f, 1.0f);
+            rootOp.InsertKeyFrame(1.0f, 0.0f, easeOut);
+            rootOp.Duration = totalDur;
+            rootVisual.StartAnimation("Opacity", rootOp);
+
+            var liveOp = comp.CreateScalarKeyFrameAnimation();
+            liveOp.InsertKeyFrame(0.0f, 0.0f);
+            liveOp.InsertKeyFrame(0.68f, 0.0f);
+            liveOp.InsertKeyFrame(1.0f, 1.0f, easeOut);
+            liveOp.Duration = totalDur;
+            vIn.StartAnimation("Opacity", liveOp);
+            vOut.StartAnimation("Opacity", liveOp);
+
+            batch.End();
+            batch.Completed += (_, _) =>
+            {
+                if (introGeneration != myGen) return;
+                CancelFusionIntro();
+            };
         }
-        StepFusionIntro();
-        introTimer.Start();
+        catch
+        {
+            CancelFusionIntro();
+        }
     }
 
     internal void CancelFusionIntro()
     {
+        introGeneration++;
         if (!introActive) return;
         introActive = false;
-        introTimer?.Stop();
-        if (introLayer != null) introLayer.Visibility = Visibility.Collapsed;
-        inOrbGroup.Opacity = 1.0;
-        outOrbGroup.Opacity = 1.0;
+        if (introHost != null)
+            ElementCompositionPreview.SetElementChildVisual(introHost, null);
+        var vIn = ElementCompositionPreview.GetElementVisual(inOrbGroup);
+        var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
+        vIn.StopAnimation("Opacity");
+        vOut.StopAnimation("Opacity");
+        vIn.Opacity = 1.0f;
+        vOut.Opacity = 1.0f;
     }
 
-    void StepFusionIntro()
-    {
-        if (!introActive || introLayer == null || introRingA == null || introRingB == null ||
-            introBrushA == null || introBrushB == null || introPulseRing == null || introPulseBrush == null)
-            return;
-
-        const double totalMs = 1080.0;
-        double elapsed = Environment.TickCount64 - introStartMs;
-        if (elapsed >= totalMs)
-        {
-            CancelFusionIntro();
-            return;
-        }
-
-        static double EaseInOut(double t) => t < 0.5 ? 2.0 * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 2.0) / 2.0;
-        static double EaseOut(double t) => 1.0 - Math.Pow(1.0 - t, 3.0);
-        static double EaseOutBack(double t)
-        {
-            const double c1 = 1.45;
-            const double c3 = c1 + 1.0;
-            return 1.0 + c3 * Math.Pow(t - 1.0, 3.0) + c1 * Math.Pow(t - 1.0, 2.0);
-        }
-
-        double midX = (ix + ox) * 0.5;
-        double midY = (iy + oy) * 0.5;
-        double halfDx = (ox - ix) * 0.5;
-        double halfDy = (oy - iy) * 0.5;
-
-        Color neutralRing = dark ? Color.FromArgb(215, 0x9B, 0xA3, 0xB4) : Color.FromArgb(210, 0x6A, 0x71, 0x80);
-        Color fusionBlue = dark ? ProtocolTheme.DS5 : ProtocolTheme.DS5Light;
-        Color finalIn = ProtocolTheme.InputColor(model, paused, waiting, dark);
-        Color finalOut = ProtocolTheme.OutputColor(mode, model, paused, waiting, dark);
-
-        double sepFactor;
-        double scaleBoost = 1.0;
-        Color colA, colB;
-        double ringAlpha = 1.0;
-        double liveAlpha = 0.0;
-        double pulseR = 0.0;
-        double pulseAlpha = 0.0;
-
-        if (elapsed < 380.0)
-        {
-            double t = EaseInOut(elapsed / 380.0);
-            sepFactor = 1.40 * (1.0 - t);
-            colA = ProtocolTheme.Mix(neutralRing, fusionBlue, t * 0.35);
-            colB = colA;
-            ringAlpha = Math.Min(1.0, elapsed / 100.0);
-        }
-        else if (elapsed < 660.0)
-        {
-            double t = (elapsed - 380.0) / 280.0;
-            sepFactor = 0.0;
-            scaleBoost = 1.0 + 0.08 * Math.Sin(t * Math.PI);
-            Color blue = ProtocolTheme.Mix(neutralRing, fusionBlue, 0.35 + 0.65 * EaseOut(Math.Min(1.0, t * 1.4)));
-            colA = blue;
-            colB = blue;
-            pulseR = orbR + t * 23.0;
-            pulseAlpha = 0.55 * (1.0 - t);
-        }
-        else
-        {
-            double raw = Math.Clamp((elapsed - 660.0) / (totalMs - 660.0), 0.0, 1.0);
-            sepFactor = EaseOutBack(raw);
-            colA = ProtocolTheme.Mix(fusionBlue, finalIn, raw);
-            colB = ProtocolTheme.Mix(fusionBlue, finalOut, raw);
-            liveAlpha = Math.Clamp((raw - 0.16) / 0.84, 0.0, 1.0);
-            ringAlpha = Math.Clamp(1.0 - (raw - 0.22) / 0.78, 0.0, 1.0);
-        }
-
-        double r = orbR * scaleBoost;
-        double diam = r * 2.0;
-        double ax = midX - halfDx * sepFactor;
-        double ay = midY - halfDy * sepFactor;
-        double bx = midX + halfDx * sepFactor;
-        double by = midY + halfDy * sepFactor;
-
-        if (pulseAlpha > 0.02)
-        {
-            introPulseRing.Visibility = Visibility.Visible;
-            introPulseRing.Width = pulseR * 2.0;
-            introPulseRing.Height = pulseR * 2.0;
-            Canvas.SetLeft(introPulseRing, midX - pulseR);
-            Canvas.SetTop(introPulseRing, midY - pulseR);
-            introPulseBrush.Color = fusionBlue;
-            introPulseRing.Opacity = pulseAlpha;
-        }
-        else
-        {
-            introPulseRing.Visibility = Visibility.Collapsed;
-        }
-
-        introRingA.Width = diam;
-        introRingA.Height = diam;
-        introRingA.StrokeThickness = directBandW;
-        Canvas.SetLeft(introRingA, ax - r);
-        Canvas.SetTop(introRingA, ay - r);
-        introBrushA.Color = colA;
-
-        introRingB.Width = diam;
-        introRingB.Height = diam;
-        introRingB.StrokeThickness = directBandW;
-        Canvas.SetLeft(introRingB, bx - r);
-        Canvas.SetTop(introRingB, by - r);
-        introBrushB.Color = colB;
-
-        introLayer.Opacity = ringAlpha;
-        inOrbGroup.Opacity = liveAlpha;
-        outOrbGroup.Opacity = liveAlpha;
-    }
-
-    // ---- Smooth Geometric Pause Separation (Crescent smoothly heals into full circle as orbs separate!) ----
+    // ---- Pure-GPU Smooth Pause Separation (144Hz DWM Compositor, Zero CPU Geometry Rebuild) ----
     void ApplyPauseSeparation(bool isPaused)
     {
         if (size != OrbSize.Hero) return;
@@ -1459,152 +1507,423 @@ internal sealed class DualCircleOrb : Grid
         bool firstInit = !pauseInitialized;
         pauseInitialized = true;
         pauseTarget = isPaused;
+        pauseProgress = isPaused ? 1.0 : 0.0;
 
-        if (firstInit || !MotionAllowed)
-        {
-            pauseTimer?.Stop();
-            pauseProgress = isPaused ? 1.0 : 0.0;
-            ApplyPauseFrame(pauseProgress);
-            return;
-        }
-
-        pauseFromProgress = pauseProgress;
-        pauseStartMs = Environment.TickCount64;
-        if (pauseTimer == null && DispatcherQueue != null)
-        {
-            pauseTimer = DispatcherQueue.CreateTimer();
-            pauseTimer.Interval = TimeSpan.FromMilliseconds(16);
-            pauseTimer.IsRepeating = true;
-            pauseTimer.Tick += (_, _) => OnPauseTimerTick();
-        }
-        pauseTimer?.Start();
-    }
-
-    void OnPauseTimerTick()
-    {
-        double raw = Math.Clamp((Environment.TickCount64 - pauseStartMs) / PauseSepDurationMs, 0.0, 1.0);
-        double eased = 1.0 - Math.Pow(1.0 - raw, 3.0);
-        double targetVal = pauseTarget ? 1.0 : 0.0;
-        pauseProgress = pauseFromProgress + (targetVal - pauseFromProgress) * eased;
-        ApplyPauseFrame(pauseProgress);
-
-        if (raw >= 1.0)
-        {
-            pauseProgress = targetVal;
-            ApplyPauseFrame(pauseProgress);
-            pauseTimer?.Stop();
-        }
-    }
-
-    void ApplyPauseFrame(double p)
-    {
-        if (size != OrbSize.Hero) return;
-        float dx = (float)(p * PauseSepDx);
-        float dy = (float)(p * PauseSepDy);
+        float dx = isPaused ? (float)PauseSepDx : 0f;
+        float dy = isPaused ? (float)PauseSepDy : 0f;
+        var targetIn = new Vector3(-dx, -dy, 0f);
+        var targetOut = new Vector3(dx, dy, 0f);
 
         ElementCompositionPreview.SetIsTranslationEnabled(inOrbGroup, true);
         ElementCompositionPreview.SetIsTranslationEnabled(outOrbGroup, true);
         var vIn = ElementCompositionPreview.GetElementVisual(inOrbGroup);
         var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-        vIn.StopAnimation("Translation");
-        vOut.StopAnimation("Translation");
-        vIn.Properties.InsertVector3("Translation", new Vector3(-dx, -dy, 0f));
-        vOut.Properties.InsertVector3("Translation", new Vector3(dx, dy, 0f));
+        var vFull = inFullCirclePath != null ? ElementCompositionPreview.GetElementVisual(inFullCirclePath) : null;
 
-        // Dynamically recompute crescent relative to current separation so the notch heals smoothly to a full circle!
-        if (!waiting)
+        if (firstInit || !MotionAllowed)
         {
-            if (p <= 0.001)
-                inBodyPath.Data = inCrescentGeo;
-            else if (p >= 0.999)
-                inBodyPath.Data = inFullCircleGeo;
+            vIn.StopAnimation("Translation");
+            vOut.StopAnimation("Translation");
+            vIn.Properties.InsertVector3("Translation", targetIn);
+            vOut.Properties.InsertVector3("Translation", targetOut);
+            if (inFullCirclePath != null && vFull != null)
+            {
+                vFull.StopAnimation("Opacity");
+                if (App.Testing)
+                    inFullCirclePath.Opacity = isPaused && !waiting ? 1.0 : 0.0;
+                else
+                {
+                    inFullCirclePath.Opacity = 1.0;
+                    vFull.Opacity = isPaused && !waiting ? 1.0f : 0.0f;
+                }
+            }
+            return;
+        }
+
+        if (inFullCirclePath != null) inFullCirclePath.Opacity = 1.0;
+
+        var comp = vIn.Compositor;
+        var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.20f, 0.88f), new Vector2(0.26f, 1.0f));
+        var dur = TimeSpan.FromMilliseconds(PauseSepDurationMs);
+
+        var animIn = comp.CreateVector3KeyFrameAnimation();
+        animIn.InsertKeyFrame(1.0f, targetIn, ease);
+        animIn.Duration = dur;
+
+        var animOut = comp.CreateVector3KeyFrameAnimation();
+        animOut.InsertKeyFrame(1.0f, targetOut, ease);
+        animOut.Duration = dur;
+
+        vIn.StartAnimation("Translation", animIn);
+        vOut.StartAnimation("Translation", animOut);
+
+        if (vFull != null && !waiting)
+        {
+            var op = comp.CreateScalarKeyFrameAnimation();
+            if (isPaused)
+            {
+                op.InsertKeyFrame(0.0f, 0.0f);
+                op.InsertKeyFrame(0.25f, 0.0f);
+                op.InsertKeyFrame(1.0f, 1.0f, ease);
+            }
             else
-                inBodyPath.Data = OrbGeometry.Crescent(ix, iy, orbR, ox + p * PauseSepDx * 2.0, oy + p * PauseSepDy * 2.0, cutR);
+            {
+                op.InsertKeyFrame(0.0f, 1.0f);
+                op.InsertKeyFrame(0.65f, 0.0f, ease);
+                op.InsertKeyFrame(1.0f, 0.0f);
+            }
+            op.Duration = dur;
+            vFull.StartAnimation("Opacity", op);
         }
     }
 
-    // ---- Scheme 1 Signature Motion: Iris Bloom + Dual-Glyph Synchronous Vertical Roll ----
+    // ---- Pure-GPU Iris Bloom + Aperture + Dual-Glyph Roll (144Hz Native DWM, Zero CPU Timer!) ----
     internal void TriggerModeSweep(OutputMode fromMode, OutputMode targetMode, int direction)
     {
-        if (size != OrbSize.Hero || fromMode == targetMode || paused || waiting)
+        if (size != OrbSize.Hero || fromMode == targetMode || paused || waiting || gpuIrisHost == null)
         {
             StopFastSweep(restoreVisual: false);
             return;
         }
         if (introActive) CancelFusionIntro();
+        if (pendingFillActive) ClearPendingFillInternal(restoreVisual: false);
 
-        OutputMode startMode = sweepActive ? sweepTargetMode : fromMode;
+        OutputMode startMode = gpuSweepActive ? gpuSweepTarget : fromMode;
         if (startMode == targetMode) startMode = fromMode;
 
-        sweepFromMode = startMode;
-        sweepTargetMode = targetMode;
-        sweepDirection = direction >= 0 ? 1 : -1;
-        sweepStartMs = Environment.TickCount64;
-        sweepActive = true;
+        int dir = direction >= 0 ? 1 : -1;
+        this.mode = targetMode;
+        this.direct = targetMode == OutputMode.Direct;
+        gpuSweepTarget = targetMode;
 
         if (!MotionAllowed)
         {
-            sweepActive = false;
-            this.mode = targetMode;
-            this.direct = targetMode == OutputMode.Direct;
-            ClearPendingFillInternal(restoreVisual: true);
+            StopFastSweep(restoreVisual: false);
+            lastPaletteKey = null;
+            ApplyAll(force: true);
             return;
         }
 
-        // Tactile micro-breath synchronized with iris bloom (1.0 -> 0.96 -> 1.0)
+        int myGen = ++gpuSweepGen;
+        gpuSweepActive = true;
+
+        bool fromDirect = startMode == OutputMode.Direct;
+        bool toDirect = targetMode == OutputMode.Direct;
+        var (fromTop, fromBot) = ProtocolTheme.OutputCeramicColors(startMode, model, false, false, dark);
+        var (toTop, toBot) = ProtocolTheme.OutputCeramicColors(targetMode, model, false, false, dark);
+
         try
         {
+            var hostVisual = ElementCompositionPreview.GetElementVisual(gpuIrisHost);
+            var comp = hostVisual.Compositor;
+            var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.88f), new Vector2(0.28f, 1.0f));
+            var dur = TimeSpan.FromMilliseconds(IrisSweepDurationMs);
+
+            // Prepare XAML base layer cleanly once (0 per-frame work!)
+            if (irisFillPath != null) irisFillPath.Visibility = Visibility.Collapsed;
+            if (outHoverRing != null) outHoverRing.Stroke = new SolidColorBrush(toTop);
+            if (outScrollHintPath != null) outScrollHintPath.Stroke = new SolidColorBrush(toTop);
+            if (rumbleRippleEllipse != null) rumbleRippleEllipse.Stroke = new SolidColorBrush(toTop);
+
+            var batch = comp.CreateScopedBatch(CompositionBatchTypes.Animation);
+
+            if (!fromDirect && !toDirect)
+            {
+                // Case 1: Solid -> Solid GPU Iris Bloom clipped cleanly to output circle
+                outBodyPath.Visibility = Visibility.Visible;
+                outBodyPath.Data = outSolidGeo;
+                outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, fromTop, fromBot);
+                SetCoaxialDirectVisuals(show: false, opacity: 0.0, hc: false);
+                if (outRimPath != null) outRimPath.Visibility = Visibility.Visible;
+
+                var clipGeo = comp.CreateEllipseGeometry();
+                clipGeo.Center = new Vector2((float)ox, (float)oy);
+                clipGeo.Radius = new Vector2((float)orbR, (float)orbR);
+
+                var container = comp.CreateContainerVisual();
+                container.Size = new Vector2((float)canvasW, (float)canvasH);
+                container.Clip = comp.CreateGeometricClip(clipGeo);
+
+                var shapeVis = comp.CreateShapeVisual();
+                shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
+                var irisGeo = comp.CreateEllipseGeometry();
+                irisGeo.Center = new Vector2((float)ox, (float)(oy - dir * orbR * 0.48));
+                irisGeo.Radius = Vector2.Zero;
+                var irisShape = comp.CreateSpriteShape(irisGeo);
+                irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
+                shapeVis.Shapes.Add(irisShape);
+                container.Children.InsertAtTop(shapeVis);
+                ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, container);
+
+                float maxR = (float)(orbR * 1.50);
+                var radAnim = comp.CreateVector2KeyFrameAnimation();
+                radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
+                radAnim.InsertKeyFrame(1.0f, new Vector2(maxR, maxR), ease);
+                radAnim.Duration = dur;
+                irisGeo.StartAnimation("Radius", radAnim);
+            }
+            else if (fromDirect && !toDirect)
+            {
+                // Case 2: Direct -> Solid GPU Center Iris Bloom
+                outBodyPath.Visibility = Visibility.Visible;
+                outBodyPath.Data = outDirectGeo;
+                outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, fromTop, fromBot);
+                SetCoaxialDirectVisuals(show: true, opacity: 1.0, hc: false);
+                AnimateDirectVisualsOpacity(comp, 1.0f, 0.0f, delayMs: 0, durMs: 135, ease);
+                if (outRimPath != null) outRimPath.Visibility = Visibility.Visible;
+
+                var shapeVis = comp.CreateShapeVisual();
+                shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
+                var irisGeo = comp.CreateEllipseGeometry();
+                irisGeo.Center = new Vector2((float)ox, (float)oy);
+                irisGeo.Radius = Vector2.Zero;
+                var irisShape = comp.CreateSpriteShape(irisGeo);
+                irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
+                shapeVis.Shapes.Add(irisShape);
+                ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, shapeVis);
+
+                var radAnim = comp.CreateVector2KeyFrameAnimation();
+                radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
+                radAnim.InsertKeyFrame(1.0f, new Vector2((float)orbR, (float)orbR), ease);
+                radAnim.Duration = dur;
+                irisGeo.StartAnimation("Radius", radAnim);
+            }
+            else
+            {
+                // Case 3: Solid -> Direct GPU Camera Aperture (StrokeThickness orbR -> directBandW, Radius orbR/2 -> orbR - directBandW/2)
+                // Keeps exact outer radius = orbR on every frame while opening a true Acrylic-transparent hole!
+                outBodyPath.Visibility = Visibility.Collapsed;
+                if (outRimPath != null) outRimPath.Visibility = Visibility.Collapsed;
+                SetCoaxialDirectVisuals(show: true, opacity: 1.0, hc: false);
+                AnimateDirectVisualsOpacity(comp, 0.0f, 1.0f, delayMs: 75, durMs: 165, ease);
+
+                var shapeVis = comp.CreateShapeVisual();
+                shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
+                var ringGeo = comp.CreateEllipseGeometry();
+                ringGeo.Center = new Vector2((float)ox, (float)oy);
+                float r0 = (float)(orbR * 0.5);
+                float r1 = (float)(orbR - directBandW * 0.5);
+                ringGeo.Radius = new Vector2(r0, r0);
+
+                var ringShape = comp.CreateSpriteShape(ringGeo);
+                ringShape.StrokeBrush = CreateCompositionCeramicBrush(comp, oy, orbR, fromTop, fromBot, out var stopTop, out var stopBot);
+                ringShape.StrokeThickness = (float)orbR;
+                shapeVis.Shapes.Add(ringShape);
+                ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, shapeVis);
+
+                var radAnim = comp.CreateVector2KeyFrameAnimation();
+                radAnim.InsertKeyFrame(0.0f, new Vector2(r0, r0));
+                radAnim.InsertKeyFrame(1.0f, new Vector2(r1, r1), ease);
+                radAnim.Duration = dur;
+                ringGeo.StartAnimation("Radius", radAnim);
+
+                var thickAnim = comp.CreateScalarKeyFrameAnimation();
+                thickAnim.InsertKeyFrame(0.0f, (float)orbR);
+                thickAnim.InsertKeyFrame(1.0f, (float)directBandW, ease);
+                thickAnim.Duration = dur;
+                ringShape.StartAnimation("StrokeThickness", thickAnim);
+
+                var cTopAnim = comp.CreateColorKeyFrameAnimation();
+                cTopAnim.InsertKeyFrame(0.0f, fromTop);
+                cTopAnim.InsertKeyFrame(1.0f, toTop, ease);
+                cTopAnim.Duration = dur;
+                stopTop.StartAnimation("Color", cTopAnim);
+
+                var cBotAnim = comp.CreateColorKeyFrameAnimation();
+                cBotAnim.InsertKeyFrame(0.0f, fromBot);
+                cBotAnim.InsertKeyFrame(1.0f, toBot, ease);
+                cBotAnim.Duration = dur;
+                stopBot.StartAnimation("Color", cBotAnim);
+            }
+
+            // GPU Dual-Glyph Synchronous Vertical Roll (runs in the same GPU batch!)
+            StartGpuDualGlyphRoll(comp, startMode, targetMode, dir, dur, ease);
+
+            // Tactile micro-breath synchronized with iris bloom (1.0 -> 0.96 -> 1.0)
             var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-            var comp = vOut.Compositor;
             vOut.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
-            var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
-            var scale = comp.CreateVector3KeyFrameAnimation();
-            scale.InsertKeyFrame(0.0f, Vector3.One);
-            scale.InsertKeyFrame(0.38f, new Vector3(0.955f, 0.955f, 1f), ease);
-            scale.InsertKeyFrame(1.0f, Vector3.One, ease);
-            scale.Duration = TimeSpan.FromMilliseconds(220);
-            vOut.StartAnimation("Scale", scale);
+            var scaleAnim = comp.CreateVector3KeyFrameAnimation();
+            scaleAnim.InsertKeyFrame(0.0f, Vector3.One);
+            scaleAnim.InsertKeyFrame(0.38f, new Vector3(0.96f, 0.96f, 1f), ease);
+            scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
+            scaleAnim.Duration = TimeSpan.FromMilliseconds(220);
+            vOut.StartAnimation("Scale", scaleAnim);
+
+            batch.End();
+            batch.Completed += (_, _) =>
+            {
+                if (gpuSweepGen != myGen) return;
+                FinishGpuSweep();
+            };
         }
-        catch { }
-
-        SetPendingFill(sweepFromMode, sweepTargetMode, sweepDirection, 0.04);
-
-        if (sweepTimer == null && DispatcherQueue != null)
+        catch
         {
-            sweepTimer = DispatcherQueue.CreateTimer();
-            sweepTimer.Interval = TimeSpan.FromMilliseconds(16);
-            sweepTimer.IsRepeating = true;
-            sweepTimer.Tick += (_, _) => OnFastSweepTick();
+            FinishGpuSweep();
         }
-        if (sweepTimer != null && !sweepTimer.IsRunning)
-            sweepTimer.Start();
     }
 
-    void OnFastSweepTick()
+    void AnimateDirectVisualsOpacity(Compositor comp, float from, float to, int delayMs, int durMs, CompositionEasingFunction ease)
     {
-        if (!sweepActive)
+        void Run(UIElement? el)
         {
-            sweepTimer?.Stop();
-            return;
+            if (el == null) return;
+            var v = ElementCompositionPreview.GetElementVisual(el);
+            v.StopAnimation("Opacity");
+            v.Opacity = from;
+            var a = comp.CreateScalarKeyFrameAnimation();
+            a.InsertKeyFrame(0.0f, from);
+            a.InsertKeyFrame(1.0f, to, ease);
+            if (delayMs > 0)
+            {
+                a.DelayTime = TimeSpan.FromMilliseconds(delayMs);
+                a.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+            }
+            a.Duration = TimeSpan.FromMilliseconds(durMs);
+            v.StartAnimation("Opacity", a);
         }
-        double raw = Math.Clamp((Environment.TickCount64 - sweepStartMs) / IrisSweepDurationMs, 0.0, 1.0);
-        if (raw >= 1.0)
+        Run(outDirectCoreFill);
+        Run(outDirectCenterDot);
+    }
+
+    void StartGpuDualGlyphRoll(Compositor comp, OutputMode fromMode, OutputMode toMode, int dir, TimeSpan dur, CompositionEasingFunction ease)
+    {
+        if (outGlyphLayer == null || outIncomingGlyphLayer == null) return;
+
+        bool hasFrom = fromMode != OutputMode.Direct && (outGlyphFills[(int)fromMode] != null || outGlyphStrokes[(int)fromMode] != null);
+        bool hasTo = toMode != OutputMode.Direct && (outIncomingGlyphFills[(int)toMode] != null || outIncomingGlyphStrokes[(int)toMode] != null);
+        float travel = (float)(dir * GlyphRollTravelDip);
+
+        if (hasFrom)
         {
-            sweepActive = false;
-            sweepTimer?.Stop();
-            this.mode = sweepTargetMode;
-            this.direct = sweepTargetMode == OutputMode.Direct;
-            ClearPendingFillInternal(restoreVisual: true);
-            return;
+            outGlyphBrush.Color = ProtocolTheme.OutputGlyphInk(fromMode, model, false, false, dark);
+            SetGlyphPair(outGlyphFillPath!, outGlyphStrokePath!, outGlyphFills[(int)fromMode], outGlyphStrokes[(int)fromMode], outGlyphBrush);
+            outGlyphLayer.Visibility = Visibility.Visible;
+            outGlyphLayer.Opacity = 1.0;
+
+            ElementCompositionPreview.SetIsTranslationEnabled(outGlyphLayer, true);
+            var v = ElementCompositionPreview.GetElementVisual(outGlyphLayer);
+            v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+            v.StopAnimation("Translation");
+            v.StopAnimation("Scale");
+            v.StopAnimation("Opacity");
+
+            var tr = comp.CreateVector3KeyFrameAnimation();
+            tr.InsertKeyFrame(0.0f, Vector3.Zero);
+            tr.InsertKeyFrame(0.52f, new Vector3(0f, travel, 0f), ease);
+            tr.Duration = dur;
+
+            var sc = comp.CreateVector3KeyFrameAnimation();
+            sc.InsertKeyFrame(0.0f, Vector3.One);
+            sc.InsertKeyFrame(0.52f, new Vector3(0.88f, 0.88f, 1f), ease);
+            sc.Duration = dur;
+
+            var op = comp.CreateScalarKeyFrameAnimation();
+            op.InsertKeyFrame(0.0f, 1.0f);
+            op.InsertKeyFrame(0.46f, 0.0f, ease);
+            op.InsertKeyFrame(1.0f, 0.0f);
+            op.Duration = dur;
+
+            v.StartAnimation("Translation", tr);
+            v.StartAnimation("Scale", sc);
+            v.StartAnimation("Opacity", op);
         }
-        SetPendingFill(sweepFromMode, sweepTargetMode, sweepDirection, raw);
+        else
+        {
+            outGlyphLayer.Visibility = Visibility.Collapsed;
+        }
+
+        if (hasTo)
+        {
+            inGlyphBrush.Color = ProtocolTheme.OutputGlyphInk(toMode, model, false, false, dark);
+            SetGlyphPair(outIncomingGlyphFillPath!, outIncomingGlyphStrokePath!, outIncomingGlyphFills[(int)toMode], outIncomingGlyphStrokes[(int)toMode], inGlyphBrush);
+            outIncomingGlyphLayer.Visibility = Visibility.Visible;
+            outIncomingGlyphLayer.Opacity = 1.0;
+
+            ElementCompositionPreview.SetIsTranslationEnabled(outIncomingGlyphLayer, true);
+            var v = ElementCompositionPreview.GetElementVisual(outIncomingGlyphLayer);
+            v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+            v.StopAnimation("Translation");
+            v.StopAnimation("Scale");
+            v.StopAnimation("Opacity");
+
+            var tr = comp.CreateVector3KeyFrameAnimation();
+            tr.InsertKeyFrame(0.0f, new Vector3(0f, -travel, 0f));
+            tr.InsertKeyFrame(0.22f, new Vector3(0f, -travel, 0f));
+            tr.InsertKeyFrame(1.0f, Vector3.Zero, ease);
+            tr.Duration = dur;
+
+            var sc = comp.CreateVector3KeyFrameAnimation();
+            sc.InsertKeyFrame(0.0f, new Vector3(0.86f, 0.86f, 1f));
+            sc.InsertKeyFrame(0.22f, new Vector3(0.86f, 0.86f, 1f));
+            sc.InsertKeyFrame(1.0f, Vector3.One, ease);
+            sc.Duration = dur;
+
+            var op = comp.CreateScalarKeyFrameAnimation();
+            op.InsertKeyFrame(0.0f, 0.0f);
+            op.InsertKeyFrame(0.22f, 0.0f);
+            op.InsertKeyFrame(1.0f, 1.0f, ease);
+            op.Duration = dur;
+
+            v.StartAnimation("Translation", tr);
+            v.StartAnimation("Scale", sc);
+            v.StartAnimation("Opacity", op);
+        }
+        else
+        {
+            outIncomingGlyphLayer.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    void FinishGpuSweep()
+    {
+        gpuSweepActive = false;
+        DetachGpuSweepVisuals();
+        lastPaletteKey = null;
+        ApplyAll(force: true);
+    }
+
+    void DetachGpuSweepVisuals()
+    {
+        if (gpuIrisHost != null)
+            ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, null);
+        outBodyPath.Visibility = Visibility.Visible;
+
+        void ResetDirectOp(UIElement? el)
+        {
+            if (el == null) return;
+            var v = ElementCompositionPreview.GetElementVisual(el);
+            v.StopAnimation("Opacity");
+            v.Opacity = 1.0f;
+        }
+        ResetDirectOp(outDirectCoreFill);
+        ResetDirectOp(outDirectCenterDot);
+
+        if (outGlyphLayer != null)
+        {
+            var v = ElementCompositionPreview.GetElementVisual(outGlyphLayer);
+            v.StopAnimation("Opacity");
+            v.Opacity = 1.0f;
+            SetLayerTransform(outGlyphLayer, 0f, 1f);
+            outGlyphLayer.Visibility = Visibility.Visible;
+            outGlyphLayer.Opacity = 1.0;
+        }
+        if (outIncomingGlyphLayer != null)
+        {
+            var v = ElementCompositionPreview.GetElementVisual(outIncomingGlyphLayer);
+            v.StopAnimation("Opacity");
+            v.Opacity = 0.0f;
+            SetLayerTransform(outIncomingGlyphLayer, 0f, 1f);
+            outIncomingGlyphLayer.Visibility = Visibility.Collapsed;
+        }
     }
 
     void StopFastSweep(bool restoreVisual)
     {
-        sweepActive = false;
-        sweepTimer?.Stop();
-        ClearPendingFillInternal(restoreVisual);
+        gpuSweepGen++;
+        bool wasGpu = gpuSweepActive;
+        gpuSweepActive = false;
+        if (wasGpu) DetachGpuSweepVisuals();
+        ClearPendingFillInternal(restoreVisual || wasGpu);
     }
 
     // Iris Bloom + Dual-Glyph Vertical Roll renderer (0..1 linear progress, eased internally; zero final-frame flash!)
@@ -1928,8 +2247,14 @@ internal sealed class DualCircleOrb : Grid
             Brush fg = (Brush)Application.Current.Resources["SystemControlForegroundBaseHighBrush"];
             Brush bg = (Brush)Application.Current.Resources["SystemControlBackgroundChromeMediumLowBrush"];
 
-            inBodyPath.Data = isWaiting ? inWaitingGeo : (isPaused && size == OrbSize.Hero && pauseProgress >= 0.99 ? inFullCircleGeo : inCrescentGeo);
+            inBodyPath.Data = isWaiting ? inWaitingGeo : inCrescentGeo;
             inBodyPath.Fill = fg;
+            if (inFullCirclePath != null)
+            {
+                inFullCirclePath.Data = inFullCircleGeo;
+                inFullCirclePath.Fill = fg;
+                inFullCirclePath.Visibility = isWaiting ? Visibility.Collapsed : Visibility.Visible;
+            }
             outBodyPath.Data = isWaiting ? outWaitingGeo : isDirect ? outDirectGeo : outSolidGeo;
             outBodyPath.Fill = fg;
             if (inRimPath != null) inRimPath.Visibility = Visibility.Collapsed;
@@ -1939,27 +2264,31 @@ internal sealed class DualCircleOrb : Grid
             return;
         }
 
-        // Input orb body
+        // Input orb body (+ GPU full-circle overlay for smooth pause crescent healing)
         if (isWaiting)
         {
             inBodyPath.Data = inWaitingGeo;
             inBodyPath.Fill = ProtocolTheme.CreateWaitingBandBrush(new Point(ix, iy), orbR, dark);
+            if (inFullCirclePath != null) inFullCirclePath.Visibility = Visibility.Collapsed;
         }
         else
         {
-            if (size == OrbSize.Hero)
+            var inBrush = CreateOrbCeramicBrush(iy, orbR, inTop, inBot);
+            inBodyPath.Data = inCrescentGeo;
+            inBodyPath.Fill = inBrush;
+            if (inFullCirclePath != null)
             {
-                inBodyPath.Data = pauseProgress <= 0.001
-                    ? inCrescentGeo
-                    : pauseProgress >= 0.999
-                        ? inFullCircleGeo
-                        : OrbGeometry.Crescent(ix, iy, orbR, ox + pauseProgress * PauseSepDx * 2.0, oy + pauseProgress * PauseSepDy * 2.0, cutR);
+                inFullCirclePath.Data = inFullCircleGeo;
+                inFullCirclePath.Fill = inBrush;
+                inFullCirclePath.Visibility = Visibility.Visible;
+                if (!MotionAllowed)
+                {
+                    var vFull = ElementCompositionPreview.GetElementVisual(inFullCirclePath);
+                    vFull.StopAnimation("Opacity");
+                    if (App.Testing) inFullCirclePath.Opacity = isPaused ? 1.0 : 0.0;
+                    else { inFullCirclePath.Opacity = 1.0; vFull.Opacity = isPaused ? 1.0f : 0.0f; }
+                }
             }
-            else
-            {
-                inBodyPath.Data = inCrescentGeo;
-            }
-            inBodyPath.Fill = CreateOrbCeramicBrush(iy, orbR, inTop, inBot);
         }
 
         // Output orb body + Coaxial Direct
@@ -2169,6 +2498,8 @@ internal sealed class DualCircleOrb : Grid
         if (rumbleRippleEllipse == null) return;
         try
         {
+            rumbleRippleEllipse.Visibility = Visibility.Visible;
+            rumbleRippleEllipse.Opacity = 1.0;
             var v = ElementCompositionPreview.GetElementVisual(rumbleRippleEllipse);
             var c = v.Compositor;
             float half = (float)(rumbleRippleEllipse.Width * 0.5);
@@ -2228,6 +2559,7 @@ internal sealed class DualCircleOrb : Grid
             rv.StopAnimation("Opacity");
             rv.Opacity = 0f;
             rv.Scale = Vector3.One;
+            rumbleRippleEllipse.Visibility = Visibility.Collapsed;
         }
     }
 

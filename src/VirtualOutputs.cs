@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Diagnostics;
 using System.Security.Principal;
@@ -37,12 +38,87 @@ static class SonyReport
         data[9]=(byte)(Special(o,touch)|(data[9]&(edge?0xf4:4)));
         data[10]=0;
     }
+
+    static void PackDs4TouchSlot(ReadOnlySpan<byte> ds5Slot4, Span<byte> ds4Slot4)
+    {
+        if (ds5Slot4.Length < 4 || (ds5Slot4[0] & 0x80) != 0)
+        {
+            ds4Slot4[0] = (byte)(0x80 | (ds5Slot4.Length > 0 ? (ds5Slot4[0] & 0x7F) : 0));
+            ds4Slot4[1] = 0;
+            ds4Slot4[2] = 0;
+            ds4Slot4[3] = 0;
+            return;
+        }
+        int x = Math.Clamp(ds5Slot4[1] | ((ds5Slot4[2] & 0x0F) << 8), 0, 1919);
+        int y5 = Math.Clamp((ds5Slot4[2] >> 4) | (ds5Slot4[3] << 4), 0, 1079);
+        // DualSense touchpad is 1920x1080 while DualShock 4 touchpad is 1920x943 (0..942).
+        int y4 = Math.Clamp((y5 * 942 + 539) / 1079, 0, 942);
+        ds4Slot4[0] = (byte)(ds5Slot4[0] & 0x7F);
+        ds4Slot4[1] = (byte)(x & 0xFF);
+        ds4Slot4[2] = (byte)(((x >> 8) & 0x0F) | ((y4 & 0x0F) << 4));
+        ds4Slot4[3] = (byte)((y4 >> 4) & 0xFF);
+    }
+
+    // Packs a 63-byte ViGEmBus DS4_REPORT_EX USB payload (sticks, triggers, buttons, 6-axis Gyro/Accel,
+    // 5.33us sensor timestamp, battery status, and 2-finger Touchpad coordinates scaled from DualSense).
+    public static void PackDs4Ex(Span<byte> dst63, Output o, ReadOnlySpan<byte> raw, byte counter, bool touch)
+    {
+        dst63.Clear();
+        dst63[0] = Axis(o.LX);
+        dst63[1] = Axis(-o.LY);
+        dst63[2] = Axis(o.RX);
+        dst63[3] = Axis(-o.RY);
+        ushort buttons = Buttons(o);
+        dst63[4] = (byte)buttons;
+        dst63[5] = (byte)(buttons >> 8);
+        dst63[6] = (byte)((Special(o, touch) & 0x03) | ((counter & 0x3F) << 2));
+        dst63[7] = o.LT;
+        dst63[8] = o.RT;
+
+        bool full = raw.Length == 64 || (raw.Length == 78 && raw[0] == 0x31);
+        if (full)
+        {
+            var body = raw.Slice(raw[0] == 0x31 ? 2 : 1, 63);
+            // DualSense SensorTimestamp (0.333us ticks) >> 4 = exact DS4 wTimestamp (5.333us ticks).
+            uint ds5Ts = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(27, 4));
+            BinaryPrimitives.WriteUInt16LittleEndian(dst63.Slice(9, 2), (ushort)(ds5Ts >> 4));
+            dst63[11] = 0x20; // nominal sensor temperature byte
+            // Copy 6-axis IMU directly (GyroX/Y/Z + AccelX/Y/Z: 12 bytes, identical Sony PlayStation frame).
+            body.Slice(15, 12).CopyTo(dst63.Slice(12, 12));
+            // Battery level (0..10) + cable bit (0x10 for wired USB or charging).
+            byte power = body[52];
+            int lvl = Math.Clamp(power & 0x0F, 0, 10);
+            bool cable = raw[0] != 0x31 || (power >> 4) == 1;
+            dst63[29] = (byte)((cable ? 0x10 : 0) | lvl);
+            // Active 2-finger touchpad packet
+            dst63[32] = 1;
+            dst63[33] = body[40]; // touch packet counter
+            PackDs4TouchSlot(body.Slice(32, 4), dst63.Slice(34, 4));
+            PackDs4TouchSlot(body.Slice(36, 4), dst63.Slice(38, 4));
+        }
+        else
+        {
+            dst63[11] = 0x20;
+            dst63[29] = 0x1B; // USB connected, full battery
+            dst63[32] = 1;
+            dst63[34] = 0x80;
+            dst63[38] = 0x80;
+        }
+        // Mark previous touch history slots inactive (bTouchPacketsN = 1).
+        dst63[43] = 0x80;
+        dst63[47] = 0x80;
+        dst63[52] = 0x80;
+        dst63[56] = 0x80;
+    }
 }
 
 sealed class DualShock : ITarget
 {
     readonly ViGEmClient client=new();
     readonly IDualShock4Controller pad;
+    readonly byte[] rawEx=new byte[63];
+    byte reportCounter;
+    bool useRawEx=true;
     volatile int motors;
     public int Motors=>motors;
     readonly Thread feedback;
@@ -69,6 +145,16 @@ sealed class DualShock : ITarget
         }catch{client.Dispose();throw;}
     }
     public void Submit(Output o,ReadOnlySpan<byte> raw=default,bool touch=false){
+        if(useRawEx){
+            try{
+                SonyReport.PackDs4Ex(rawEx,o,raw,reportCounter++,touch);
+                pad.SubmitRawReport(rawEx);
+                return;
+            }catch(Exception e){
+                useRawEx=false;
+                Log.Write("DS4 扩展报告回退基础模式（触控/陀螺仪需 ViGEmBus 1.17+）："+e.Message);
+            }
+        }
         pad.LeftThumbX=SonyReport.Axis(o.LX);pad.LeftThumbY=SonyReport.Axis(-o.LY);
         pad.RightThumbX=SonyReport.Axis(o.RX);pad.RightThumbY=SonyReport.Axis(-o.RY);
         pad.LeftTrigger=o.LT;pad.RightTrigger=o.RT;

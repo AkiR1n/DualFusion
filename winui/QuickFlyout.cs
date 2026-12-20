@@ -236,7 +236,7 @@ internal sealed class QuickFlyout : UserControl
         railHideTimer.Tick += (_, _) => UpdateRailVisibility();
 
         fillTimer = window.DispatcherQueue.CreateTimer();
-        fillTimer.Interval = TimeSpan.FromMilliseconds(16);
+        fillTimer.Interval = TimeSpan.FromMilliseconds(50);
         fillTimer.IsRepeating = true;
         fillTimer.Tick += (_, _) => OnFillTimerTick();
 
@@ -252,10 +252,11 @@ internal sealed class QuickFlyout : UserControl
             IsHitTestVisible = false
         };
 
-        // ---- Header (36 DIP) ----
+        // ---- Header (34 DIP, flush-aligned with body left edge and vertically centered with right controls) ----
         profileSwatch = new ProtocolSwatch(11, directBandWidth: 2.0, withGlint: false)
         {
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0.5, 0, 0)
         };
         profileNameText = new TextBlock
         {
@@ -271,25 +272,39 @@ internal sealed class QuickFlyout : UserControl
             Text = L.T("自动", "Auto"),
             FontSize = 10.5,
             Opacity = 0.62,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 1.5, 0, 0)
         };
         profileButton = new Button
         {
-            Padding = new Thickness(8, 4, 8, 4),
+            Height = 30,
             MinHeight = 30,
-            MaxWidth = 228,
+            MaxWidth = 234,
+            Padding = new Thickness(6, 0, 8, 0),
+            Margin = new Thickness(-6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
                 Children =
                 {
                     profileSwatch,
                     profileNameText,
                     profileAutoTag,
-                    new FontIcon { Glyph = "\uE70D", FontFamily = IconFont, FontSize = 9, Opacity = 0.60, VerticalAlignment = VerticalAlignment.Center }
+                    new FontIcon
+                    {
+                        Glyph = "\uE70D",
+                        FontFamily = IconFont,
+                        FontSize = 9,
+                        Opacity = 0.60,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 1.5, 0, 0)
+                    }
                 }
             }
         };

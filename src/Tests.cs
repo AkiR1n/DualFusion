@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -1213,6 +1214,41 @@ static class Tests
                         Check(Reports.TryPrepareUsbPassthroughBody47(usbOut, coalesced, 100) &&
                               usbOut[0] == 0x0C && usbOut[10] == 0x02 && usbOut[1] == 0x04 && usbOut[44] == 0xEE,
                               "Coalesced USB 0x02 trigger + RGB frames retain both payloads losslessly");
+
+                        // DS4_REPORT_EX 63-byte packing: 6-axis Gyro/Accel, 5.33us timestamp, and 2-finger scaled Touchpad
+                        var ds5Usb = new byte[64];
+                        ds5Usb[0] = 0x01;
+                        BinaryPrimitives.WriteInt16LittleEndian(ds5Usb.AsSpan(16, 2), -1234); // Pitch (GyroX)
+                        BinaryPrimitives.WriteInt16LittleEndian(ds5Usb.AsSpan(18, 2), 2345);  // Yaw   (GyroY)
+                        BinaryPrimitives.WriteInt16LittleEndian(ds5Usb.AsSpan(20, 2), -345);  // Roll  (GyroZ)
+                        BinaryPrimitives.WriteInt16LittleEndian(ds5Usb.AsSpan(22, 2), 120);   // AccelX
+                        BinaryPrimitives.WriteInt16LittleEndian(ds5Usb.AsSpan(24, 2), -240);  // AccelY
+                        BinaryPrimitives.WriteInt16LittleEndian(ds5Usb.AsSpan(26, 2), 8192);  // AccelZ
+                        BinaryPrimitives.WriteUInt32LittleEndian(ds5Usb.AsSpan(28, 4), 0x0001_2340u); // SensorTimestamp -> 0x1234
+                        // Finger 1 active: id=7, x=1919, y=1079 -> DS4 x=1919, y=942
+                        ds5Usb[33] = 7;
+                        ds5Usb[34] = (byte)(1919 & 0xFF);
+                        ds5Usb[35] = (byte)(((1919 >> 8) & 0x0F) | ((1079 & 0x0F) << 4));
+                        ds5Usb[36] = (byte)(1079 >> 4);
+                        // Finger 2 inactive: bit7=1, id=9
+                        ds5Usb[37] = 0x89;
+                        ds5Usb[41] = 42; // touch packet counter
+                        ds5Usb[53] = 0x18; // charging, level 8
+                        var ds4Ex = new byte[63];
+                        SonyReport.PackDs4Ex(ds4Ex, new Output(0, 128, 255, 0, 0, 0, 0), ds5Usb, counter: 15, touch: true);
+                        int ds4X1 = ds4Ex[35] | ((ds4Ex[36] & 0x0F) << 8);
+                        int ds4Y1 = (ds4Ex[36] >> 4) | (ds4Ex[37] << 4);
+                        Check(ds4Ex[6] == ((15 << 2) | 2) &&
+                              ds4Ex[7] == 128 && ds4Ex[8] == 255 &&
+                              BinaryPrimitives.ReadUInt16LittleEndian(ds4Ex.AsSpan(9, 2)) == 0x1234 &&
+                              BinaryPrimitives.ReadInt16LittleEndian(ds4Ex.AsSpan(12, 2)) == -1234 &&
+                              BinaryPrimitives.ReadInt16LittleEndian(ds4Ex.AsSpan(14, 2)) == 2345 &&
+                              BinaryPrimitives.ReadInt16LittleEndian(ds4Ex.AsSpan(16, 2)) == -345 &&
+                              BinaryPrimitives.ReadInt16LittleEndian(ds4Ex.AsSpan(22, 2)) == 8192 &&
+                              ds4Ex[29] == 0x18 && ds4Ex[32] == 1 && ds4Ex[33] == 42 &&
+                              ds4Ex[34] == 7 && ds4X1 == 1919 && ds4Y1 == 942 &&
+                              ds4Ex[38] == 0x89 && ds4Ex[43] == 0x80 && ds4Ex[52] == 0x80,
+                              $"DS4_REPORT_EX packs gyro/accel/timestamp/2-finger scaled touchpad (x={ds4X1}, y={ds4Y1})");
                     }
                 }
             }

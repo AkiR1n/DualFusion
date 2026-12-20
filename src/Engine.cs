@@ -1527,15 +1527,22 @@ sealed class Engine : IDisposable
                         !(p.Shift>0 && guarded.Held(p.Shift-1) && p.Alternate[17]>=0);
                     var sent=p.Xbox?GuideSwitch.Report(mapped,p.Guide):mapped;
                     ReadOnlySpan<byte> submitRaw = raw.AsSpan(0, len);
-                    bool suppressRawTouch = touchSuppressed || Mapper.UsesTouchClickAsMouse(p);
-                    if ((psSuppressed || suppressRawTouch) && !p.Xbox && len >= 12)
+                    bool suppressRawTouchClick = touchSuppressed || Mapper.UsesTouchClickAsMouse(p);
+                    bool suppressRawTouchFingers = touchSuppressed || p.TouchMouse;
+                    if ((psSuppressed || suppressRawTouchClick || suppressRawTouchFingers) && !p.Xbox && len >= 12)
                     {
                         raw.AsSpan(0, len).CopyTo(sanitizedRaw);
-                        int specialIdx = raw[0] == 0x31 ? 11 : 10;
+                        int bodyOffset = raw[0] == 0x31 ? 2 : 1;
+                        int specialIdx = bodyOffset + 9;
                         if (specialIdx < len)
                         {
                             if (psSuppressed) sanitizedRaw[specialIdx] &= unchecked((byte)~1);
-                            if (suppressRawTouch) sanitizedRaw[specialIdx] &= unchecked((byte)~2);
+                            if (suppressRawTouchClick) sanitizedRaw[specialIdx] &= unchecked((byte)~2);
+                        }
+                        if (suppressRawTouchFingers && bodyOffset + 36 < len)
+                        {
+                            sanitizedRaw[bodyOffset + 32] |= 0x80;
+                            sanitizedRaw[bodyOffset + 36] |= 0x80;
                         }
                         submitRaw = sanitizedRaw.AsSpan(0, len);
                     }
