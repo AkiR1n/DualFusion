@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -28,10 +29,14 @@ internal sealed class RadialOverlay : IDisposable
     const int WindowHeightDip = 364;
     const double WheelSize = 328;
     const double WheelCenter = 164;
-    const double OrbitRadius = 112;
-    const double CoreDiameter = 128;
-    const double CoreRadius = CoreDiameter * 0.5;
-    const double OrbButtonSize = 54;
+    const double SectorInnerRadius = 70;
+    const double SectorOuterRadius = 142;
+    const double SectorPopOut = 7.5;
+    const double SectorParallelHalfGap = 3.2;
+    const double SectorCornerRadius = 10.5;
+    const double SectorGlyphRadius = 107;
+    const double HubRadius = 60;
+    const double HubDiameter = HubRadius * 2;
     const double MeterSliderHeight = 196;
     const int GamepadIdleTimeoutMs = 12000;
 
@@ -108,16 +113,35 @@ internal sealed class RadialOverlay : IDisposable
 
     enum PsSymbol { Triangle, Square, Circle, Cross }
 
+    sealed class WheelHitOverlay : Grid
+    {
+        internal WheelHitOverlay(double size)
+        {
+            Width = size;
+            Height = size;
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        }
+
+        internal void SetHandCursor(bool hand)
+        {
+            try
+            {
+                ProtectedCursor = hand ? InputSystemCursor.Create(InputSystemCursorShape.Hand) : null;
+            }
+            catch { }
+        }
+    }
+
     sealed class ModeNode
     {
         internal required OutputMode Mode { get; init; }
         internal required double AngleDeg { get; init; }
-        internal required Button Button { get; init; }
+        internal required Canvas Layer { get; init; }
+        internal required XamlPath SectorPath { get; init; }
         internal required XamlPath GlyphFill { get; init; }
         internal required XamlPath GlyphStroke { get; init; }
-        internal required SolidColorBrush HoverBg { get; init; }
-        internal required SolidColorBrush HoverBorder { get; init; }
-        internal required SolidColorBrush PressedBg { get; init; }
+        internal required ScaleTransform GlyphScale { get; init; }
+        internal bool Popped { get; set; }
     }
 
     sealed class FaceActionButton
@@ -147,17 +171,18 @@ internal sealed class RadialOverlay : IDisposable
     readonly StackPanel leftColumn;
     bool syncingSlider;
 
-    // Center column: MD3E Expressive Fusion icon-only wheel
+    // Center column: Scheme A Segmented Donut Sectors Wheel (Tactile Jewel ceramic slices + sleek hub arc)
     readonly Canvas wheelCanvas;
-    readonly Ellipse orbitRing;
-    readonly Line fusionBridge;
-    readonly Ellipse fusionAnchorDot;
+    readonly Canvas sectorsHost;
     readonly Border coreBorder;
-    readonly DualCircleOrb coreOrb;
+    readonly Ellipse coreAccentDot;
     readonly TextBlock coreModeName;
     readonly TextBlock coreSubCaption;
+    readonly XamlPath hubDirectionArc;
+    readonly WheelHitOverlay wheelHitOverlay;
     readonly List<ModeNode> modeNodes = new();
     OutputMode[] activeModes = [];
+    OutputMode? pressedSectorMode;
 
     // Right column: R1 bumper cap + spacious PlayStation diamond (△ Pause, □ HidHide, ○ Exit, × Save)
     readonly Button remapBtn;
@@ -314,7 +339,7 @@ internal sealed class RadialOverlay : IDisposable
             Children = { meterIcon, meterSlider, meterReadout }
         };
 
-        // --- Center column: MD3E Expressive Fusion Icon-Only Wheel ---
+        // --- Center column: Scheme A Segmented Donut Sectors Wheel ---
         wheelCanvas = new Canvas
         {
             Width = WheelSize,
@@ -323,73 +348,79 @@ internal sealed class RadialOverlay : IDisposable
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // Soft tonal track behind the orbital nodes (MD3E fusion container, no noisy dashed guides)
-        double ringOuter = OrbitRadius + 29;
-        orbitRing = new Ellipse
+        sectorsHost = new Canvas
         {
-            Width = ringOuter * 2,
-            Height = ringOuter * 2,
-            StrokeThickness = 1.0,
+            Width = WheelSize,
+            Height = WheelSize,
+            UseLayoutRounding = false,
             IsHitTestVisible = false
         };
-        Canvas.SetLeft(orbitRing, WheelCenter - ringOuter);
-        Canvas.SetTop(orbitRing, WheelCenter - ringOuter);
+        wheelCanvas.Children.Add(sectorsHost);
 
-        // MD3E fusion connector bridge linking center hub smoothly to active preview node
-        fusionBridge = new Line
+        coreAccentDot = new Ellipse
         {
-            StrokeThickness = 22,
-            StrokeStartLineCap = PenLineCap.Round,
-            StrokeEndLineCap = PenLineCap.Round,
+            Width = 9,
+            Height = 9,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 4),
             IsHitTestVisible = false
         };
-
-        // Subtle inner indicator bead on the hub edge pointing toward preview node
-        fusionAnchorDot = new Ellipse
-        {
-            Width = 7,
-            Height = 7,
-            IsHitTestVisible = false
-        };
-
-        wheelCanvas.Children.Add(orbitRing);
-        wheelCanvas.Children.Add(fusionBridge);
-        wheelCanvas.Children.Add(fusionAnchorDot);
-
-        coreOrb = new DualCircleOrb(OrbSize.Core);
         coreModeName = new TextBlock
         {
-            FontSize = 13.5,
-            FontWeight = FontWeights.SemiBold,
+            FontSize = 15,
+            FontWeight = FontWeights.Bold,
             HorizontalAlignment = HorizontalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         coreSubCaption = new TextBlock
         {
-            FontSize = 10.5,
-            Opacity = 0.72,
-            MaxWidth = 108,
+            FontSize = 11,
+            Opacity = 0.62,
+            MaxWidth = 102,
             HorizontalAlignment = HorizontalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
 
         coreBorder = new Border
         {
-            Width = CoreDiameter,
-            Height = CoreDiameter,
-            CornerRadius = new CornerRadius(CoreRadius),
-            BorderThickness = new Thickness(1.5),
+            Width = HubDiameter,
+            Height = HubDiameter,
+            CornerRadius = new CornerRadius(HubRadius),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
             Child = new StackPanel
             {
-                Spacing = 2,
+                Spacing = 3,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Children = { coreOrb, coreModeName, coreSubCaption }
+                Children = { coreAccentDot, coreModeName, coreSubCaption }
             }
         };
-        Canvas.SetLeft(coreBorder, WheelCenter - CoreRadius);
-        Canvas.SetTop(coreBorder, WheelCenter - CoreRadius);
+        Canvas.SetLeft(coreBorder, WheelCenter - HubRadius);
+        Canvas.SetTop(coreBorder, WheelCenter - HubRadius);
         wheelCanvas.Children.Add(coreBorder);
+
+        hubDirectionArc = new XamlPath
+        {
+            Width = WheelSize,
+            Height = WheelSize,
+            Stretch = Stretch.None,
+            Fill = null,
+            StrokeThickness = 3.4,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            IsHitTestVisible = false
+        };
+        wheelCanvas.Children.Add(hubDirectionArc);
+
+        wheelHitOverlay = new WheelHitOverlay(WheelSize);
+        wheelHitOverlay.PointerMoved += OnWheelPointerMoved;
+        wheelHitOverlay.PointerExited += OnWheelPointerExited;
+        wheelHitOverlay.PointerPressed += OnWheelPointerPressed;
+        wheelHitOverlay.PointerReleased += OnWheelPointerReleased;
+        wheelHitOverlay.PointerCaptureLost += (_, _) => pressedSectorMode = null;
+        wheelHitOverlay.PointerWheelChanged += OnWheelPointerWheelChanged;
+        wheelCanvas.Children.Add(wheelHitOverlay);
 
         RebuildWheelNodes(ProtocolTheme.StandardModes);
 
@@ -1023,6 +1054,8 @@ internal sealed class RadialOverlay : IDisposable
     {
         IsOpen = false;
         pendingEntrance = false;
+        pressedSectorMode = null;
+        wheelHitOverlay.SetHandCursor(false);
         boundReducer = null;
         drainTimer.Stop();
         ResetVisualTransform();
@@ -1130,32 +1163,53 @@ internal sealed class RadialOverlay : IDisposable
     void RebuildWheelNodes(OutputMode[] modes)
     {
         if (ReferenceEquals(modes, activeModes)) return;
-        foreach (var node in modeNodes)
-            wheelCanvas.Children.Remove(node.Button);
+        sectorsHost.Children.Clear();
         modeNodes.Clear();
         activeModes = modes;
 
         double[] angles = modes.Length == 5 ? FiveModeAngles : FourModeAngles;
+        double halfSectorDeg = 180.0 / modes.Length;
+
         for (int i = 0; i < modes.Length; i++)
         {
             OutputMode m = modes[i];
             double angle = angles[i];
             double rad = angle * Math.PI / 180.0;
-            double cx = WheelCenter + OrbitRadius * Math.Cos(rad);
-            double cy = WheelCenter + OrbitRadius * Math.Sin(rad);
+            double gx = WheelCenter + SectorGlyphRadius * Math.Cos(rad);
+            double gy = WheelCenter + SectorGlyphRadius * Math.Sin(rad);
 
-            var iconCanvas = new Canvas
+            var sectorPath = new XamlPath
             {
-                Width = 30,
-                Height = 30,
+                Width = WheelSize,
+                Height = WheelSize,
+                Stretch = Stretch.None,
+                StrokeThickness = 1.1,
+                Data = OrbGeometry.AnnularSector(
+                    WheelCenter,
+                    WheelCenter,
+                    SectorInnerRadius,
+                    SectorOuterRadius,
+                    angle - halfSectorDeg,
+                    angle + halfSectorDeg,
+                    SectorCornerRadius,
+                    SectorParallelHalfGap),
+                IsHitTestVisible = false
+            };
+
+            var glyphScale = new ScaleTransform { ScaleX = 1.0, ScaleY = 1.0, CenterX = 17.0, CenterY = 17.0 };
+            var glyphCanvas = new Canvas
+            {
+                Width = 34,
+                Height = 34,
                 UseLayoutRounding = false,
+                RenderTransform = glyphScale,
                 IsHitTestVisible = false
             };
 
             var glyphFill = new XamlPath
             {
-                Width = 30,
-                Height = 30,
+                Width = 34,
+                Height = 34,
                 Stretch = Stretch.None,
                 StrokeThickness = 0,
                 Data = BuildNodeGlyphFill(m),
@@ -1163,72 +1217,150 @@ internal sealed class RadialOverlay : IDisposable
             };
             var glyphStroke = new XamlPath
             {
-                Width = 30,
-                Height = 30,
+                Width = 34,
+                Height = 34,
                 Stretch = Stretch.None,
-                StrokeThickness = 2.6,
+                StrokeThickness = 2.75,
                 StrokeLineJoin = PenLineJoin.Round,
                 Data = BuildNodeGlyphStroke(m),
                 IsHitTestVisible = false
             };
-            iconCanvas.Children.Add(glyphFill);
-            iconCanvas.Children.Add(glyphStroke);
+            glyphCanvas.Children.Add(glyphFill);
+            glyphCanvas.Children.Add(glyphStroke);
+            Canvas.SetLeft(glyphCanvas, gx - 17.0);
+            Canvas.SetTop(glyphCanvas, gy - 17.0);
 
-            var hoverBg = new SolidColorBrush(Color.FromArgb(56, 255, 255, 255));
-            var hoverBorder = new SolidColorBrush(Color.FromArgb(180, 255, 255, 255));
-            var pressedBg = new SolidColorBrush(Color.FromArgb(84, 255, 255, 255));
-
-            var btn = new Button
+            var layer = new Canvas
             {
-                Width = OrbButtonSize,
-                Height = OrbButtonSize,
-                MinWidth = 0,
-                MinHeight = 0,
-                Padding = new Thickness(0),
-                CornerRadius = new CornerRadius(OrbButtonSize * 0.5),
-                BorderThickness = new Thickness(1.5),
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Content = iconCanvas
+                Width = WheelSize,
+                Height = WheelSize,
+                UseLayoutRounding = false,
+                IsHitTestVisible = false,
+                Children = { sectorPath, glyphCanvas }
             };
-            AutomationProperties.SetName(btn, ProtocolTheme.OutputFullName(m));
-            ToolTipService.SetToolTip(btn, ProtocolTheme.OutputFullName(m));
-
-            btn.Resources["ButtonBackgroundPointerOver"] = hoverBg;
-            btn.Resources["ButtonBorderBrushPointerOver"] = hoverBorder;
-            btn.Resources["ButtonBackgroundPressed"] = pressedBg;
-            btn.Resources["ButtonBorderBrushPressed"] = hoverBorder;
-
-            OutputMode capturedMode = m;
-            btn.PointerEntered += (_, _) => { if (!gamepadMode) SetPreview(capturedMode); };
-            btn.Click += (_, _) => { if (!gamepadMode) ConfirmMode(capturedMode); };
-
-            Canvas.SetLeft(btn, cx - OrbButtonSize * 0.5);
-            Canvas.SetTop(btn, cy - OrbButtonSize * 0.5);
-            wheelCanvas.Children.Add(btn);
+            ElementCompositionPreview.SetIsTranslationEnabled(layer, true);
+            sectorsHost.Children.Add(layer);
 
             modeNodes.Add(new ModeNode
             {
                 Mode = m,
                 AngleDeg = angle,
-                Button = btn,
+                Layer = layer,
+                SectorPath = sectorPath,
                 GlyphFill = glyphFill,
                 GlyphStroke = glyphStroke,
-                HoverBg = hoverBg,
-                HoverBorder = hoverBorder,
-                PressedBg = pressedBg
+                GlyphScale = glyphScale
             });
         }
     }
 
+    ModeNode? HitTestSector(Point pt)
+    {
+        if (modeNodes.Count == 0) return null;
+        double dx = pt.X - WheelCenter;
+        double dy = pt.Y - WheelCenter;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+        if (dist < SectorInnerRadius - 4.0 || dist > SectorOuterRadius + SectorPopOut + 8.0)
+            return null;
+
+        double deg = Math.Atan2(dy, dx) * 180.0 / Math.PI;
+        ModeNode? best = null;
+        double bestDiff = double.MaxValue;
+        for (int i = 0; i < modeNodes.Count; i++)
+        {
+            double diff = Math.Abs((((deg - modeNodes[i].AngleDeg) + 540.0) % 360.0) - 180.0);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                best = modeNodes[i];
+            }
+        }
+        return best;
+    }
+
+    void OnWheelPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (gamepadMode) return;
+        var hit = HitTestSector(e.GetCurrentPoint(wheelHitOverlay).Position);
+        wheelHitOverlay.SetHandCursor(hit != null);
+        if (hit != null) SetPreview(hit.Mode);
+    }
+
+    void OnWheelPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        wheelHitOverlay.SetHandCursor(false);
+    }
+
+    void OnWheelPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (gamepadMode) return;
+        var pt = e.GetCurrentPoint(wheelHitOverlay);
+        if (!pt.Properties.IsLeftButtonPressed) return;
+        var hit = HitTestSector(pt.Position);
+        if (hit == null) return;
+        pressedSectorMode = hit.Mode;
+        SetPreview(hit.Mode);
+        wheelHitOverlay.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    void OnWheelPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (gamepadMode || !pressedSectorMode.HasValue) return;
+        var started = pressedSectorMode.Value;
+        pressedSectorMode = null;
+        wheelHitOverlay.ReleasePointerCapture(e.Pointer);
+        var hit = HitTestSector(e.GetCurrentPoint(wheelHitOverlay).Position);
+        if (hit != null && hit.Mode == started)
+        {
+            e.Handled = true;
+            ConfirmMode(started);
+        }
+    }
+
+    void OnWheelPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (gamepadMode) return;
+        int delta = e.GetCurrentPoint(wheelHitOverlay).Properties.MouseWheelDelta;
+        if (delta == 0) return;
+        e.Handled = true;
+        StepPreview(delta > 0 ? -1 : +1);
+    }
+
+    void ApplySectorPop(ModeNode node, bool popped, bool immediate)
+    {
+        if (node.Popped == popped && !immediate) return;
+        node.Popped = popped;
+
+        double rad = node.AngleDeg * Math.PI / 180.0;
+        var target = popped
+            ? new Vector3((float)(SectorPopOut * Math.Cos(rad)), (float)(SectorPopOut * Math.Sin(rad)), 0f)
+            : Vector3.Zero;
+
+        ElementCompositionPreview.SetIsTranslationEnabled(node.Layer, true);
+        var v = ElementCompositionPreview.GetElementVisual(node.Layer);
+        if (immediate || App.Testing || !UiSettings.AnimationsEnabled || !node.Layer.IsLoaded)
+        {
+            v.StopAnimation("Translation");
+            v.Properties.InsertVector3("Translation", target);
+            return;
+        }
+        var c = v.Compositor;
+        var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+        var anim = c.CreateVector3KeyFrameAnimation();
+        anim.InsertKeyFrame(1.0f, target, ease);
+        anim.Duration = TimeSpan.FromMilliseconds(165);
+        v.StartAnimation("Translation", anim);
+    }
+
     static PathGeometry? BuildNodeGlyphFill(OutputMode mode)
     {
-        var origin = new Point(15.0, 15.0);
+        var origin = new Point(17.0, 17.0);
         if (mode == OutputMode.Direct)
         {
             // Target/concentric ring + center dot (◎) so Direct is unmistakable from DS4's hollow circle (○) by shape too!
-            var geo = OrbGeometry.CircleBand(15.0, 15.0, 9.8, 6.7);
-            var dot = OrbGeometry.FullCircle(15.0, 15.0, 3.3, filled: true);
+            var geo = OrbGeometry.CircleBand(17.0, 17.0, 9.8, 6.7);
+            var dot = OrbGeometry.FullCircle(17.0, 17.0, 3.3, filled: true);
             while (dot.Figures.Count > 0)
             {
                 var f = dot.Figures[0];
@@ -1241,7 +1373,7 @@ internal sealed class RadialOverlay : IDisposable
     }
 
     static PathGeometry? BuildNodeGlyphStroke(OutputMode mode) =>
-        OrbGeometry.OutputGlyphStroke(mode, new Point(15.0, 15.0), isCore: false);
+        OrbGeometry.OutputGlyphStroke(mode, new Point(17.0, 17.0), isCore: false);
 
     void StepPreview(int delta)
     {
@@ -1281,54 +1413,33 @@ internal sealed class RadialOverlay : IDisposable
         // Theme-harmonized ambient wash (zero forced blue cast!)
         bloomLayer.Background = GlassBackdrop.ThemeAmbientBloom(accentColor, dark, paused);
 
-        // Soft neutral MD3E orbital ring container
-        orbitRing.Fill = new SolidColorBrush(dark
-            ? Color.FromArgb(14, 255, 255, 255)
-            : Color.FromArgb(18, 0, 0, 0));
-        orbitRing.Stroke = new SolidColorBrush(dark
-            ? Color.FromArgb(24, 255, 255, 255)
-            : Color.FromArgb(20, 0, 0, 0));
-
         var modes = ProtocolTheme.ModesFor(model, currentMode, bluetoothMode);
         if (!ReferenceEquals(modes, activeModes)) RebuildWheelNodes(modes);
 
         ModeNode? previewNode = modeNodes.Find(n => n.Mode == previewMode);
         if (previewNode != null)
         {
-            double rad = previewNode.AngleDeg * Math.PI / 180.0;
-            fusionBridge.Visibility = Visibility.Visible;
-            fusionBridge.X1 = WheelCenter + (CoreRadius + 1) * Math.Cos(rad);
-            fusionBridge.Y1 = WheelCenter + (CoreRadius + 1) * Math.Sin(rad);
-            fusionBridge.X2 = WheelCenter + (OrbitRadius - 8) * Math.Cos(rad);
-            fusionBridge.Y2 = WheelCenter + (OrbitRadius - 8) * Math.Sin(rad);
-            fusionBridge.Stroke = new SolidColorBrush(
-                ProtocolTheme.WithAlpha(previewColor, dark ? (byte)76 : (byte)56));
-
-            double dotR = CoreRadius + 1.5;
-            fusionAnchorDot.Visibility = Visibility.Visible;
-            fusionAnchorDot.Fill = new SolidColorBrush(previewColor);
-            Canvas.SetLeft(fusionAnchorDot, WheelCenter + dotR * Math.Cos(rad) - 3.5);
-            Canvas.SetTop(fusionAnchorDot, WheelCenter + dotR * Math.Sin(rad) - 3.5);
+            hubDirectionArc.Visibility = Visibility.Visible;
+            hubDirectionArc.Data = OrbGeometry.OpenArc(
+                new Point(WheelCenter, WheelCenter),
+                HubRadius,
+                previewNode.AngleDeg - 20.0,
+                40.0);
+            hubDirectionArc.Stroke = new SolidColorBrush(previewColor);
         }
         else
         {
-            fusionBridge.Visibility = Visibility.Collapsed;
-            fusionAnchorDot.Visibility = Visibility.Collapsed;
+            hubDirectionArc.Visibility = Visibility.Collapsed;
         }
 
-        // Center hub: clean neutral surface with tonal preview ring
+        // Center hub: clean neutral surface with accent dot + bold mode name + subtle game caption
         coreBorder.Background = new SolidColorBrush(dark
-            ? Color.FromArgb(228, 30, 30, 33)
-            : Color.FromArgb(238, 252, 252, 253));
-        coreBorder.BorderBrush = new SolidColorBrush(
-            ProtocolTheme.WithAlpha(previewColor, dark ? (byte)175 : (byte)165));
-        coreOrb.Update(
-            model,
-            previewMode,
-            paused,
-            waiting,
-            direct: previewMode == OutputMode.Direct,
-            dark: dark);
+            ? Color.FromArgb(242, 29, 30, 33)
+            : Color.FromArgb(246, 251, 251, 252));
+        coreBorder.BorderBrush = new SolidColorBrush(dark
+            ? Color.FromArgb(24, 255, 255, 255)
+            : Color.FromArgb(22, 0, 0, 0));
+        coreAccentDot.Fill = new SolidColorBrush(previewColor);
         coreModeName.Text = ProtocolTheme.OutputFullName(previewMode);
         coreModeName.Foreground = new SolidColorBrush(previewText);
         coreSubCaption.Text = gamepadMode && !stickArmed
@@ -1367,49 +1478,58 @@ internal sealed class RadialOverlay : IDisposable
             batteryRow.Visibility = Visibility.Collapsed;
         }
 
-        // MD3E Expressive Fusion icon-only orbital nodes:
-        // Active preview morphs from circle (27) to expressive squircle (17) with solid flat MD3E fill & deep AAA ink!
+        // Scheme A Segmented Donut Sectors (Tactile Jewel ceramic fills + radial 7.5 DIP pop-out)
+        var restFill = new SolidColorBrush(dark
+            ? Color.FromArgb(15, 255, 255, 255)
+            : Color.FromArgb(12, 0, 0, 0));
+        var restStroke = new SolidColorBrush(dark
+            ? Color.FromArgb(22, 255, 255, 255)
+            : Color.FromArgb(19, 0, 0, 0));
+
         foreach (var node in modeNodes)
         {
             Color nodeColor = ProtocolTheme.OutputColor(node.Mode, model, false, false, dark);
+            Color nodeReadable = ProtocolTheme.OutputTextColor(node.Mode, model, false, false, dark);
             Color inkOnFill = ProtocolTheme.OutputGlyphInk(node.Mode, model, false, false, dark);
             bool isPreview = node.Mode == previewMode;
             bool isCurrent = node.Mode == currentMode;
 
-            node.HoverBg.Color = isPreview
-                ? nodeColor
-                : ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)64 : (byte)42);
-            node.HoverBorder.Color = ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)220 : (byte)200);
-            node.PressedBg.Color = ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)120 : (byte)86);
+            ApplySectorPop(node, isPreview, immediate: !IsOpen);
 
             if (isPreview)
             {
-                node.Button.CornerRadius = new CornerRadius(17);
-                node.Button.Background = new SolidColorBrush(nodeColor);
-                node.Button.BorderBrush = new SolidColorBrush(nodeColor);
+                node.SectorPath.Fill = ProtocolTheme.CreateOutputCeramicBrush(node.Mode, model, false, false, dark);
+                node.SectorPath.Stroke = new SolidColorBrush(nodeColor);
+                node.SectorPath.StrokeThickness = 1.2;
                 var inkBrush = new SolidColorBrush(inkOnFill);
                 node.GlyphFill.Fill = inkBrush;
                 node.GlyphStroke.Stroke = inkBrush;
+                node.GlyphScale.ScaleX = 1.12;
+                node.GlyphScale.ScaleY = 1.12;
             }
             else if (isCurrent)
             {
-                node.Button.CornerRadius = new CornerRadius(OrbButtonSize * 0.5);
-                node.Button.Background = new SolidColorBrush(
-                    ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)36 : (byte)24));
-                node.Button.BorderBrush = new SolidColorBrush(
-                    ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)165 : (byte)155));
-                var tintBrush = new SolidColorBrush(nodeColor);
+                node.SectorPath.Fill = new SolidColorBrush(
+                    ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)42 : (byte)28));
+                node.SectorPath.Stroke = new SolidColorBrush(
+                    ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)150 : (byte)135));
+                node.SectorPath.StrokeThickness = 1.1;
+                var tintBrush = new SolidColorBrush(nodeReadable);
                 node.GlyphFill.Fill = tintBrush;
                 node.GlyphStroke.Stroke = tintBrush;
+                node.GlyphScale.ScaleX = 1.02;
+                node.GlyphScale.ScaleY = 1.02;
             }
             else
             {
-                node.Button.CornerRadius = new CornerRadius(OrbButtonSize * 0.5);
-                node.Button.Background = GlassBackdrop.CardFill(dark, level);
-                node.Button.BorderBrush = GlassBackdrop.CardStroke(dark);
-                var tintBrush = new SolidColorBrush(ProtocolTheme.WithAlpha(nodeColor, dark ? (byte)230 : (byte)225));
+                node.SectorPath.Fill = restFill;
+                node.SectorPath.Stroke = restStroke;
+                node.SectorPath.StrokeThickness = 1.0;
+                var tintBrush = new SolidColorBrush(ProtocolTheme.WithAlpha(nodeReadable, dark ? (byte)230 : (byte)228));
                 node.GlyphFill.Fill = tintBrush;
                 node.GlyphStroke.Stroke = tintBrush;
+                node.GlyphScale.ScaleX = 0.96;
+                node.GlyphScale.ScaleY = 0.96;
             }
         }
 

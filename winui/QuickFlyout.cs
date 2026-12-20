@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
@@ -8,6 +9,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -1617,6 +1619,21 @@ internal sealed class QuickFlyout : UserControl
         bool show = orbOutputHovered || railHovered || railFocused || app.ModeCandidate.Active;
         railPanel.Opacity = show ? 1.0 : 0.0;
         railPanel.IsHitTestVisible = show;
+        if (!App.Testing && railPanel.IsLoaded)
+        {
+            try
+            {
+                ElementCompositionPreview.SetIsTranslationEnabled(railPanel, true);
+                var v = ElementCompositionPreview.GetElementVisual(railPanel);
+                var comp = v.Compositor;
+                var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+                var anim = comp.CreateVector3KeyFrameAnimation();
+                anim.InsertKeyFrame(1.0f, new Vector3(show ? 0f : 6f, 0f, 0f), ease);
+                anim.Duration = TimeSpan.FromMilliseconds(160);
+                v.StartAnimation("Translation", anim);
+            }
+            catch { }
+        }
     }
 
     internal void OnPrimaryOpened()
@@ -1687,13 +1704,21 @@ internal sealed class QuickFlyout : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
                 Children = { ring, label }
             };
+            // Curved arc dock offsets hugging the right perimeter of the Output Orb (uniform pill width keeps the 5 swatches on a true circular arc).
+            double arcIndent = modes.Length == 5
+                ? i switch { 0 or 4 => 12.0, 1 or 3 => 4.0, _ => 0.0 }
+                : i == 0 || i == modes.Length - 1 ? 8.0 : 0.0;
+
             var btn = railButtons[i] = new Button
             {
-                Height = 27,
-                MinWidth = 68,
-                MinHeight = 27,
+                Width = 72,
+                Height = 26,
+                MinWidth = 72,
+                MinHeight = 26,
                 Padding = new Thickness(5, 0, 8, 0),
-                CornerRadius = new CornerRadius(13.5),
+                Margin = new Thickness(0, 0, arcIndent, 0),
+                CornerRadius = new CornerRadius(13),
+                HorizontalAlignment = HorizontalAlignment.Right,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
                 Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
                 Content = row
@@ -2440,19 +2465,23 @@ internal sealed class QuickFlyout : UserControl
             {
                 var m = activeModes[i];
                 bool selected = !paused && orbMode == m;
-                var c = m == OutputMode.Direct
-                    ? ProtocolTheme.InputColor(model, false, false, dark)
-                    : ProtocolTheme.OutputColor(m, model, false, false, dark);
+                var c = ProtocolTheme.OutputColor(m, model, false, false, dark);
                 railSwatches[i].Update(m, model, dark);
                 railRings[i].BorderBrush = selected
                     ? new SolidColorBrush(ProtocolTheme.WithAlpha(c, 228))
                     : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                railLabels[i].FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
                 if (selected)
+                {
+                    railButtons[i].Background = new SolidColorBrush(ProtocolTheme.WithAlpha(c, dark ? (byte)42 : (byte)28));
                     railLabels[i].Foreground = new SolidColorBrush(ProtocolTheme.OutputTextColor(m, model, false, false, dark));
+                }
                 else
+                {
+                    railButtons[i].ClearValue(Button.BackgroundProperty);
                     railLabels[i].ClearValue(TextBlock.ForegroundProperty);
-                railButtons[i].Opacity = selected ? 1.0 : 0.72;
+                }
+                railLabels[i].FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
+                railButtons[i].Opacity = selected ? 1.0 : 0.74;
             }
         }
 

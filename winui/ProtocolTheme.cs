@@ -22,47 +22,86 @@ internal enum GlassRole
 
 internal static class ProtocolTheme
 {
-    // Material Design 3 Expressive (MD3E) Flat / Soft-Matte Tonal Palette:
-    // Dark theme uses high-craft expressive pastel-tonal fills with deep harmonious glyph ink (WCAG AAA);
-    // Light theme uses balanced matte mid-tones with crisp white ink. Zero plastic gloss, zero harsh neon.
-    internal static readonly Color DS5 = Rgb(0x7A, 0xB5, 0xFF);
-    internal static readonly Color DS5Hi = Rgb(0xA6, 0xCE, 0xFF);
-    internal static readonly Color DS5Light = Rgb(0x3D, 0x82, 0xEB);
-    internal static readonly Color DS5DarkText = Rgb(0x25, 0x63, 0xC6);
-    internal static readonly Color DS5OnDark = Rgb(0x0A, 0x22, 0x46);
+    // Tactile Jewel (深韵外设烤漆) Palette:
+    // Balanced anodized matte hardware hues with subtle 2-stop vertical ceramic depth,
+    // crisp light-white glyph ink on both dark & light surfaces, and a dedicated cyan-teal
+    // hue for Direct mode so wired/BT DualSense never clashes with virtual DS5.
 
-    internal static readonly Color DSE = Rgb(0xC6, 0x9C, 0xFF);
-    internal static readonly Color DSEHi = Rgb(0xDC, 0xC0, 0xFF);
-    internal static readonly Color DSELight = Rgb(0x87, 0x58, 0xE8);
-    internal static readonly Color DSEDarkText = Rgb(0x6D, 0x3D, 0xCE);
-    internal static readonly Color DSEOnDark = Rgb(0x25, 0x0F, 0x4A);
+    // DualSense Input (Glacier Cobalt)
+    internal static readonly Color DS5 = Rgb(0x4B, 0x86, 0xF0);
+    internal static readonly Color DS5Bot = Rgb(0x31, 0x69, 0xD6);
+    internal static readonly Color DS5Hi = Rgb(0x79, 0xAC, 0xFF);
+    internal static readonly Color DS5Light = Rgb(0x3A, 0x75, 0xDE);
+    internal static readonly Color DS5LightBot = Rgb(0x25, 0x5C, 0xC2);
+    internal static readonly Color DS5DarkText = Rgb(0x25, 0x5C, 0xC2);
+    internal static readonly Color DS5OnDark = Rgb(0xF2, 0xF6, 0xFF);
 
-    internal static readonly Color XInput = Rgb(0x6D, 0xD5, 0x8C);
-    internal static readonly Color XInputHi = Rgb(0x9E, 0xE8, 0xB4);
-    internal static readonly Color XInputLight = Rgb(0x2A, 0x9D, 0x5C);
-    internal static readonly Color XInputDarkText = Rgb(0x1C, 0x7D, 0x46);
-    internal static readonly Color XInputOnDark = Rgb(0x07, 0x2B, 0x15);
+    // Virtual DualSense Output (Deep Indigo Cobalt — distinct from Input & Direct)
+    internal static readonly Color DS5Virtual = Rgb(0x5A, 0x7C, 0xEB);
+    internal static readonly Color DS5VirtualBot = Rgb(0x3E, 0x5F, 0xD1);
+    internal static readonly Color DS5VirtualHi = Rgb(0x84, 0xA4, 0xFF);
+    internal static readonly Color DS5VirtualLight = Rgb(0x45, 0x67, 0xD8);
+    internal static readonly Color DS5VirtualLightBot = Rgb(0x2E, 0x4F, 0xBD);
+    internal static readonly Color DS5VirtualDarkText = Rgb(0x2E, 0x4F, 0xBD);
 
-    internal static readonly Color DS4 = Rgb(0xFF, 0x8F, 0xA3);
-    internal static readonly Color DS4Hi = Rgb(0xFF, 0xB8, 0xC6);
-    internal static readonly Color DS4Light = Rgb(0xDC, 0x5D, 0x73);
-    internal static readonly Color DS4DarkText = Rgb(0xBF, 0x3E, 0x55);
-    internal static readonly Color DS4OnDark = Rgb(0x3D, 0x0B, 0x18);
+    // DualSense Edge (Obsidian Violet)
+    internal static readonly Color DSE = Rgb(0x99, 0x6B, 0xF0);
+    internal static readonly Color DSEBot = Rgb(0x7B, 0x4B, 0xD8);
+    internal static readonly Color DSEHi = Rgb(0xBA, 0x96, 0xFF);
+    internal static readonly Color DSELight = Rgb(0x85, 0x54, 0xE0);
+    internal static readonly Color DSELightBot = Rgb(0x69, 0x39, 0xC4);
+    internal static readonly Color DSEDarkText = Rgb(0x69, 0x39, 0xC4);
+    internal static readonly Color DSEOnDark = Rgb(0xF7, 0xF2, 0xFF);
 
-    internal static readonly Color Keyboard = Rgb(0xFF, 0xB8, 0x6B);
-    internal static readonly Color KeyboardHi = Rgb(0xFF, 0xD2, 0x9E);
-    internal static readonly Color KeyboardLight = Rgb(0xD9, 0x82, 0x2B);
-    internal static readonly Color KeyboardDarkText = Rgb(0xB3, 0x63, 0x12);
-    internal static readonly Color KeyboardOnDark = Rgb(0x38, 0x1C, 0x00);
+    // Native Direct (Aurora Cyan-Teal — cleanly separated from DS5 blue)
+    internal static readonly Color Direct = Rgb(0x31, 0xB5, 0xBC);
+    internal static readonly Color DirectBot = Rgb(0x1D, 0x92, 0x99);
+    internal static readonly Color DirectHi = Rgb(0x5A, 0xD3, 0xDA);
+    internal static readonly Color DirectLight = Rgb(0x18, 0x93, 0x9B);
+    internal static readonly Color DirectLightBot = Rgb(0x10, 0x77, 0x7E);
+    internal static readonly Color DirectDarkText = Rgb(0x10, 0x77, 0x7E);
+    internal static readonly Color DirectOnDark = Rgb(0xF0, 0xFE, 0xFF);
 
-    internal static readonly Color MutedGray = Rgb(0x8D, 0x91, 0x9B);
-    internal static readonly Color MutedGrayHi = Rgb(0xB4, 0xB8, 0xC2);
-    internal static readonly Color MutedGrayLight = Rgb(0x7B, 0x80, 0x8D);
-    internal static readonly Color MutedGrayDarkText = Rgb(0x5A, 0x60, 0x6D);
-    internal static readonly Color MutedOnDark = Rgb(0x1C, 0x1E, 0x24);
+    // Xbox 360 / XInput (Emerald Matte)
+    internal static readonly Color XInput = Rgb(0x37, 0xB3, 0x6A);
+    internal static readonly Color XInputBot = Rgb(0x24, 0x94, 0x52);
+    internal static readonly Color XInputHi = Rgb(0x5E, 0xD3, 0x8A);
+    internal static readonly Color XInputLight = Rgb(0x26, 0x94, 0x54);
+    internal static readonly Color XInputLightBot = Rgb(0x1A, 0x7A, 0x42);
+    internal static readonly Color XInputDarkText = Rgb(0x1A, 0x7A, 0x42);
+    internal static readonly Color XInputOnDark = Rgb(0xF4, 0xFF, 0xF7);
+
+    // DualShock 4 (Coral Carmine)
+    internal static readonly Color DS4 = Rgb(0xE2, 0x5D, 0x7B);
+    internal static readonly Color DS4Bot = Rgb(0xC4, 0x3E, 0x5C);
+    internal static readonly Color DS4Hi = Rgb(0xFA, 0x87, 0xA1);
+    internal static readonly Color DS4Light = Rgb(0xD1, 0x4B, 0x69);
+    internal static readonly Color DS4LightBot = Rgb(0xB3, 0x34, 0x51);
+    internal static readonly Color DS4DarkText = Rgb(0xB3, 0x34, 0x51);
+    internal static readonly Color DS4OnDark = Rgb(0xFF, 0xF2, 0xF5);
+
+    // Keyboard & Mouse (Warm Amber Enamel)
+    internal static readonly Color Keyboard = Rgb(0xE5, 0x92, 0x3A);
+    internal static readonly Color KeyboardBot = Rgb(0xC9, 0x75, 0x20);
+    internal static readonly Color KeyboardHi = Rgb(0xF7, 0xB2, 0x67);
+    internal static readonly Color KeyboardLight = Rgb(0xD4, 0x7D, 0x22);
+    internal static readonly Color KeyboardLightBot = Rgb(0xB8, 0x64, 0x11);
+    internal static readonly Color KeyboardDarkText = Rgb(0xB8, 0x64, 0x11);
+    internal static readonly Color KeyboardOnDark = Rgb(0xFF, 0xF9, 0xF0);
+
+    // Neutral Muted (Paused / Waiting)
+    internal static readonly Color MutedGray = Rgb(0x6B, 0x70, 0x7D);
+    internal static readonly Color MutedGrayBot = Rgb(0x54, 0x59, 0x65);
+    internal static readonly Color MutedGrayHi = Rgb(0xA0, 0xA6, 0xB4);
+    internal static readonly Color MutedGrayLight = Rgb(0x77, 0x7C, 0x8A);
+    internal static readonly Color MutedGrayLightBot = Rgb(0x5F, 0x64, 0x70);
+    internal static readonly Color MutedGrayDarkText = Rgb(0x54, 0x59, 0x65);
+    internal static readonly Color MutedOnDark = Rgb(0xE6, 0xE9, 0xF0);
 
     internal static readonly Color AmberWarn = Rgb(0xF5, 0xB4, 0x4C);
     internal static readonly Color AmberWarnDarkText = Rgb(0xB4, 0x5E, 0x09);
+    internal static readonly Color ChargeGreen = Rgb(0x5C, 0xE0, 0x92);
+    internal static readonly Color ChargeGreenLight = Rgb(0x1E, 0x8F, 0x50);
 
     internal static readonly Color DeepInk = Rgb(0x16, 0x17, 0x1B);
     internal static readonly Color ShadowInk = Rgb(0x0E, 0x0F, 0x12);
@@ -115,12 +154,33 @@ internal static class ProtocolTheme
     internal static bool IsEdge(string? model) =>
         !string.IsNullOrEmpty(model) && model.Contains("Edge", StringComparison.OrdinalIgnoreCase);
 
+    internal static (Color Top, Color Bottom) InputCeramicColors(string? model, bool paused, bool waiting, bool dark = true)
+    {
+        if (paused || waiting)
+            return dark ? (MutedGray, MutedGrayBot) : (MutedGrayLight, MutedGrayLightBot);
+        return IsEdge(model)
+            ? (dark ? (DSE, DSEBot) : (DSELight, DSELightBot))
+            : (dark ? (DS5, DS5Bot) : (DS5Light, DS5LightBot));
+    }
+
+    internal static (Color Top, Color Bottom) OutputCeramicColors(OutputMode mode, string? model, bool paused, bool waiting, bool dark = true)
+    {
+        if (paused || waiting)
+            return dark ? (MutedGray, MutedGrayBot) : (MutedGrayLight, MutedGrayLightBot);
+        return mode switch
+        {
+            OutputMode.XInput => dark ? (XInput, XInputBot) : (XInputLight, XInputLightBot),
+            OutputMode.Direct => dark ? (Direct, DirectBot) : (DirectLight, DirectLightBot),
+            OutputMode.Keyboard => dark ? (Keyboard, KeyboardBot) : (KeyboardLight, KeyboardLightBot),
+            OutputMode.DS4 => dark ? (DS4, DS4Bot) : (DS4Light, DS4LightBot),
+            OutputMode.DS5 => dark ? (DS5Virtual, DS5VirtualBot) : (DS5VirtualLight, DS5VirtualLightBot),
+            OutputMode.DSE => dark ? (DSE, DSEBot) : (DSELight, DSELightBot),
+            _ => dark ? (MutedGray, MutedGrayBot) : (MutedGrayLight, MutedGrayLightBot)
+        };
+    }
+
     internal static Color InputColor(string? model, bool paused, bool waiting, bool dark = true) =>
-        paused || waiting
-            ? (dark ? MutedGray : MutedGrayLight)
-            : IsEdge(model)
-                ? (dark ? DSE : DSELight)
-                : (dark ? DS5 : DS5Light);
+        InputCeramicColors(model, paused, waiting, dark).Top;
 
     internal static Color InputHiColor(string? model, bool paused, bool waiting) =>
         paused || waiting ? MutedGrayHi : IsEdge(model) ? DSEHi : DS5Hi;
@@ -129,24 +189,12 @@ internal static class ProtocolTheme
     {
         if (paused || waiting) return dark ? MutedGrayHi : MutedGrayDarkText;
         return IsEdge(model)
-            ? (dark ? DSE : DSEDarkText)
-            : (dark ? DS5 : DS5DarkText);
+            ? (dark ? DSEHi : DSEDarkText)
+            : (dark ? DS5Hi : DS5DarkText);
     }
 
-    internal static Color OutputColor(OutputMode mode, string? model, bool paused, bool waiting, bool dark = true)
-    {
-        if (paused || waiting) return dark ? MutedGray : MutedGrayLight;
-        return mode switch
-        {
-            OutputMode.XInput => dark ? XInput : XInputLight,
-            OutputMode.DS4 => dark ? DS4 : DS4Light,
-            OutputMode.DS5 => dark ? DS5 : DS5Light,
-            OutputMode.DSE => dark ? DSE : DSELight,
-            OutputMode.Keyboard => dark ? Keyboard : KeyboardLight,
-            OutputMode.Direct => InputColor(model, false, false, dark),
-            _ => dark ? MutedGray : MutedGrayLight
-        };
-    }
+    internal static Color OutputColor(OutputMode mode, string? model, bool paused, bool waiting, bool dark = true) =>
+        OutputCeramicColors(mode, model, paused, waiting, dark).Top;
 
     internal static Color OutputGlyphInk(OutputMode mode, string? model, bool paused, bool waiting, bool dark)
     {
@@ -155,11 +203,11 @@ internal static class ProtocolTheme
         return mode switch
         {
             OutputMode.XInput => XInputOnDark,
+            OutputMode.Direct => DirectOnDark,
+            OutputMode.Keyboard => KeyboardOnDark,
             OutputMode.DS4 => DS4OnDark,
             OutputMode.DS5 => DS5OnDark,
             OutputMode.DSE => DSEOnDark,
-            OutputMode.Keyboard => KeyboardOnDark,
-            OutputMode.Direct => IsEdge(model) ? DSEOnDark : DS5OnDark,
             _ => MutedOnDark
         };
     }
@@ -170,11 +218,11 @@ internal static class ProtocolTheme
         return mode switch
         {
             OutputMode.XInput => XInputHi,
-            OutputMode.DS4 => DS4Hi,
-            OutputMode.DS5 => DS5Hi,
-            OutputMode.DSE => DSEHi,
+            OutputMode.Direct => DirectHi,
             OutputMode.Keyboard => KeyboardHi,
-            OutputMode.Direct => InputHiColor(model, false, false),
+            OutputMode.DS4 => DS4Hi,
+            OutputMode.DS5 => DS5VirtualHi,
+            OutputMode.DSE => DSEHi,
             _ => MutedGrayHi
         };
     }
@@ -184,17 +232,41 @@ internal static class ProtocolTheme
         if (paused || waiting) return dark ? MutedGrayHi : MutedGrayDarkText;
         return mode switch
         {
-            OutputMode.XInput => dark ? XInput : XInputDarkText,
-            OutputMode.DS4 => dark ? DS4 : DS4DarkText,
-            OutputMode.DS5 => dark ? DS5 : DS5DarkText,
-            OutputMode.DSE => dark ? DSE : DSEDarkText,
-            OutputMode.Keyboard => dark ? Keyboard : KeyboardDarkText,
-            OutputMode.Direct => InputTextColor(model, false, false, dark),
+            OutputMode.XInput => dark ? XInputHi : XInputDarkText,
+            OutputMode.Direct => dark ? DirectHi : DirectDarkText,
+            OutputMode.Keyboard => dark ? KeyboardHi : KeyboardDarkText,
+            OutputMode.DS4 => dark ? DS4Hi : DS4DarkText,
+            OutputMode.DS5 => dark ? DS5VirtualHi : DS5VirtualDarkText,
+            OutputMode.DSE => dark ? DSEHi : DSEDarkText,
             _ => dark ? MutedGrayHi : MutedGrayDarkText
         };
     }
 
-    // ---- MD3E Flat / Soft-Matte Material Factories (Identical Resting & Melt Colors => Zero Flash) ----
+    // ---- Tactile Jewel Ceramic Material Factories (Zero Plastic Gloss, Identical Resting & Iris Colors) ----
+
+    internal static LinearGradientBrush CreateCeramicBrush(Color top, Color bottom)
+    {
+        var b = new LinearGradientBrush
+        {
+            StartPoint = new Point(0.5, 0.0),
+            EndPoint = new Point(0.5, 1.0)
+        };
+        b.GradientStops.Add(new GradientStop { Color = top, Offset = 0.0 });
+        b.GradientStops.Add(new GradientStop { Color = bottom, Offset = 1.0 });
+        return b;
+    }
+
+    internal static LinearGradientBrush CreateInputCeramicBrush(string? model, bool paused, bool waiting, bool dark)
+    {
+        var (top, bot) = InputCeramicColors(model, paused, waiting, dark);
+        return CreateCeramicBrush(top, bot);
+    }
+
+    internal static LinearGradientBrush CreateOutputCeramicBrush(OutputMode mode, string? model, bool paused, bool waiting, bool dark)
+    {
+        var (top, bot) = OutputCeramicColors(mode, model, paused, waiting, dark);
+        return CreateCeramicBrush(top, bot);
+    }
 
     internal static SolidColorBrush CreateFaceBrush(Point center, double radius, Color baseColor, bool paused, bool dark) =>
         new(paused ? (dark ? MutedGray : MutedGrayLight) : baseColor);
@@ -206,7 +278,7 @@ internal static class ProtocolTheme
         new(baseColor);
 
     internal static SolidColorBrush CreateWaitingBandBrush(Point center, double radius, bool dark) =>
-        new(dark ? Color.FromArgb(170, 0x9A, 0x9F, 0xAB) : Color.FromArgb(165, 0x73, 0x78, 0x86));
+        new(dark ? Color.FromArgb(170, 0x8A, 0x90, 0x9E) : Color.FromArgb(165, 0x6E, 0x74, 0x82));
 
     internal static SolidColorBrush CreateGlintBrush(Color hiColor, byte alpha) =>
         new(WithAlpha(Mix(hiColor, Rgb(255, 255, 255), 0.72), alpha));
