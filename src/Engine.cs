@@ -446,7 +446,9 @@ sealed class Engine : IDisposable
                 var rawInitial=Desired;
                 var probe=Reports.ProbePhysical(lastSelectedPath);
                 var initial=rawInitial.ForTransport(probe.Bluetooth);
-                if(filter.Active)filter.Release(cycleOnRelease: initial.Mode == OutputMode.Direct);
+                // Releasing virtual controllers already triggers DBT_DEVNODES_CHANGED; skipping CM_Disable_DevNode
+                // on release avoids the ~5.4s Windows PnP CR_REMOVE_VETOED (0x17) stall during Virtual -> Direct & USB preemption.
+                if(filter.Active)filter.Release(cycleOnRelease: false);
                 if(initial.Mode==OutputMode.Direct){
                     using var directAudio=new AudioGuard();
                     long seenMicGen = Interlocked.Read(ref manualMicGen);
@@ -471,11 +473,15 @@ sealed class Engine : IDisposable
                             nextDirectAudioRetry=0;
                         }
                         catch(Exception e){
-                            directWarning=L.T("音频：","Audio: ")+e.Message;
                             int delayMs = directAudioRetryStep switch { 0 => 600, 1 => 1200, 2 => 2500, _ => 5000 };
+                            // Windows USB Audio mounts ~1-2s after USB HID on fresh cable plug-in; suppress transient
+                            // "not found" warnings during the first two retries so plugging in USB never flashes false alarms.
+                            bool transientMount = directAudioRetryStep < 2 &&
+                                (e.Message.Contains("未找到") || e.Message.Contains("not found", StringComparison.OrdinalIgnoreCase));
+                            directWarning = transientMount ? "" : L.T("音频：","Audio: ")+e.Message;
                             directAudioRetryStep = Math.Min(directAudioRetryStep + 1, 3);
                             nextDirectAudioRetry = Environment.TickCount64 + delayMs;
-                            Log.Write(e.Message);
+                            if(!transientMount)Log.Write(e.Message);
                         }
                     }
                     if (probe.Path != lastSelectedPath)
