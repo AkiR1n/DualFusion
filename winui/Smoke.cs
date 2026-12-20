@@ -365,6 +365,25 @@ public partial class App
                 PassiveBattery = 78
             }, "");
             await Capture(quickView, "tray-direct" + (isDark ? "-dark" : ""));
+            if (isDark)
+            {
+                quickView.SetAudioHealthForTesting(new AudioHealth(
+                    Found: false, HasRender: false, HasCapture: false,
+                    Channels: 0, ChannelMask: 0, Quadraphonic: false,
+                    VolumePercent: 0, RenderMuted: false, MicMuted: false,
+                    DefaultRenderHijacked: false, DefaultCaptureHijacked: false,
+                    DeviceName: ""));
+                quickView.Render(new Status("DualSense", "直连", Rate: 250)
+                {
+                    Released = true,
+                    ProbedConnected = true,
+                    ProbedBluetooth = true,
+                    PassiveFresh = true,
+                    PassiveFull = true,
+                    PassiveBattery = 78
+                }, "");
+                await Capture(quickView, "tray-direct-bt-dark");
+            }
 
             // Scheme B: Radial Wheel Overlay capture (dark & light)
             radial!.Open(demoInput.Model, OutputMode.XInput, "极光远征", false, false, true, 80, fromGamepad: false, epoch: 20, battery: 78, charging: false);

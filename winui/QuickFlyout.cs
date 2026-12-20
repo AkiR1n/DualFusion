@@ -115,14 +115,14 @@ internal sealed class QuickFlyout : UserControl
     internal readonly Button FeelPopoutBtn;
     readonly TextBlock feelBtnText;
 
-    // Frameless Mode-Adaptive Inline Settings: Direct Mode (Unified 4-row rhythm)
+    // Frameless Mode-Adaptive Inline Settings: Direct Mode (USB 4-row / BT centered 2-row)
     readonly Grid directSection;
+    readonly Grid directUsbHost;
     readonly StackPanel directUsbPanel;
-    readonly StackPanel directBtPanel;
+    readonly StackPanel directBtHost;
     readonly Grid directBtRow;
     readonly Border directBtStatusDot;
     readonly TextBlock directBtOnlyText;
-    readonly TextBlock directBtNoteText;
     readonly Ellipse directBtBlueDot;
     readonly TextBlock directBtBtnText;
     readonly Button directBtHapticsBtn;
@@ -132,6 +132,10 @@ internal sealed class QuickFlyout : UserControl
     readonly TextBlock directMapBtnText;
     readonly Button directHwTestBtn;
     readonly TextBlock directHwTestBtnText;
+    readonly Button directBtMapBtn;
+    readonly TextBlock directBtMapBtnText;
+    readonly Button directBtHwTestBtn;
+    readonly TextBlock directBtHwTestBtnText;
     readonly MenuFlyout btAudioMenu;
     readonly ToggleMenuFlyoutItem btRouteSpeakerItem;
     readonly ToggleMenuFlyoutItem btRouteHeadphoneItem;
@@ -157,13 +161,12 @@ internal sealed class QuickFlyout : UserControl
 
     // Frameless Mode-Adaptive Inline Settings: Keyboard Mode (Unified 4-row rhythm)
     readonly Grid keyboardSection;
-    readonly TextBlock kbdTriggerInfo;
+    readonly TextBlock kbdStatusText;
     readonly Button kbdPresetBtn;
     readonly TextBlock kbdSpeedLabel;
     readonly PageSlider kbdSpeedSlider;
     readonly TextBlock kbdSpeedVal;
-    readonly Button kbdMicBtn;
-    readonly FontIcon kbdMicIcon;
+    readonly Button kbdSpeedResetBtn;
     readonly TextBlock kbdTouchLabel;
     readonly ToggleSwitch kbdTouchToggle;
     internal readonly Button KbdMappingPopoutBtn;
@@ -615,11 +618,13 @@ internal sealed class QuickFlyout : UserControl
         rumbleTestBtn = new Button
         {
             Width = 32,
-            Height = 30,
+            Height = 32,
             Padding = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-            Content = new FontIcon { Glyph = "\uE877", FontFamily = IconFont, FontSize = 13.5 }
+            Content = new FontIcon { Glyph = "\uE877", FontFamily = IconFont, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) }
         };
         AutomationProperties.SetName(rumbleTestBtn, L.T("振动测试", "Rumble test"));
         ToolTipService.SetToolTip(rumbleTestBtn, L.T("振动测试", "Rumble test"));
@@ -768,12 +773,14 @@ internal sealed class QuickFlyout : UserControl
         directPrimaryActionBtn = new Button
         {
             Width = 32,
-            Height = 30,
+            Height = 32,
             Padding = new Thickness(0),
             MinHeight = 30,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-            Content = new FontIcon { Glyph = "\uE877", FontFamily = IconFont, FontSize = 13.5 }
+            Content = new FontIcon { Glyph = "\uE877", FontFamily = IconFont, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) }
         };
         AutomationProperties.SetName(directPrimaryActionBtn, L.T("振动测试", "Rumble test"));
         ToolTipService.SetToolTip(directPrimaryActionBtn, L.T("振动测试", "Rumble test"));
@@ -803,12 +810,14 @@ internal sealed class QuickFlyout : UserControl
 
         directMoreBtn = new Button
         {
-            Width = 30,
-            Height = 30,
+            Width = 32,
+            Height = 32,
             Padding = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
-            Content = new FontIcon { Glyph = "\uE767", FontFamily = IconFont, FontSize = 13 },
+            Content = new FontIcon { Glyph = "\uE767", FontFamily = IconFont, FontSize = 13, VerticalAlignment = VerticalAlignment.Center },
             Flyout = directMoreMenu
         };
         AutomationProperties.SetName(directMoreBtn, L.T("更多声音选项", "More audio options"));
@@ -849,7 +858,9 @@ internal sealed class QuickFlyout : UserControl
         {
             Content = L.T("跟随系统", "Sync Sys"),
             Padding = new Thickness(9, 4, 9, 4),
-            MinHeight = 28,
+            Height = 28,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             FontSize = 11.5,
             CornerRadius = new CornerRadius(4)
         };
@@ -874,19 +885,8 @@ internal sealed class QuickFlyout : UserControl
             nextAudioCheckTick = Environment.TickCount64 + 350;
         };
 
-        var dRow2 = new Grid { ColumnSpacing = 7, MinHeight = 30 };
-        dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
-        dRow2.ColumnDefinitions.Add(new ColumnDefinition());
-        dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
-        dRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         directVolLabel = new TextBlock { Text = L.T("音量", "Volume"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
-        dRow2.Children.Add(directVolLabel);
-        Grid.SetColumn(directSpeakerSlider, 1);
-        Grid.SetColumn(directSpeakerVal, 2);
-        Grid.SetColumn(directFollowToggle, 3);
-        dRow2.Children.Add(directSpeakerSlider);
-        dRow2.Children.Add(directSpeakerVal);
-        dRow2.Children.Add(directFollowToggle);
+        var dRow2 = MakeSliderActionRow(directVolLabel, directSpeakerSlider, directSpeakerVal, directFollowToggle);
 
         directAutoMuteLabel = new TextBlock { Text = L.T("直连自动静音麦", "Auto-mute Mic"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         directAutoMuteToggle = new ToggleSwitch
@@ -948,6 +948,8 @@ internal sealed class QuickFlyout : UserControl
         {
             Height = 28,
             Padding = new Thickness(9, 0, 10, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["DefaultButtonStyle"],
             Content = new StackPanel
@@ -966,7 +968,7 @@ internal sealed class QuickFlyout : UserControl
             app.Mode(OutputMode.DS5, bluetoothOverride: true);
             Sync();
         };
-        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 30 };
+        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 32 };
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition());
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -976,66 +978,78 @@ internal sealed class QuickFlyout : UserControl
         directBtRow.Children.Add(directBtOnlyText);
         directBtRow.Children.Add(directBtHapticsBtn);
 
-        directBtNoteText = new TextBlock
+        (Button mapBtn, TextBlock mapText, Button hwBtn, TextBlock hwText, Grid row) MakeDirectActionBar()
         {
-            Text = L.T("仅基础输入与震动 · 切至全功能解锁高清触觉与无线音频", "Basic input & rumble · Full Mode unlocks HD haptics & audio"),
-            FontSize = 11.5,
-            Opacity = 0.58,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(15, 2, 2, 0)
-        };
-        directBtPanel = new StackPanel { Spacing = 4, Visibility = Visibility.Collapsed, Children = { directBtRow, directBtNoteText } };
+            var mt = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            var mb = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(10, 6, 8, 6),
+                MinHeight = 32,
+                CornerRadius = new CornerRadius(4),
+                Content = MakePopoutBtnContent("\uE765", mt)
+            };
+            AutomationProperties.SetName(mb, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
+            mb.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
 
-        directMapBtnText = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        directMapBtn = new Button
+            var ht = new TextBlock { Text = L.T("硬件测试", "HW Test"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            var hb = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(10, 6, 8, 6),
+                MinHeight = 32,
+                CornerRadius = new CornerRadius(4),
+                Content = MakePopoutBtnContent("\uE9D9", ht)
+            };
+            AutomationProperties.SetName(hb, L.T("打开硬件测试面板", "Open hardware test panel"));
+            hb.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
+
+            var bar = new Grid { ColumnSpacing = 8 };
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            bar.Children.Add(mb);
+            Grid.SetColumn(hb, 1);
+            bar.Children.Add(hb);
+            return (mb, mt, hb, ht, bar);
+        }
+
+        Grid dRow4, dBtRow4;
+        (directMapBtn, directMapBtnText, directHwTestBtn, directHwTestBtnText, dRow4) = MakeDirectActionBar();
+        (directBtMapBtn, directBtMapBtnText, directBtHwTestBtn, directBtHwTestBtnText, dBtRow4) = MakeDirectActionBar();
+
+        directUsbHost = MakeModeSection(directUsbPanel, dRow4);
+        directBtHost = new StackPanel
         {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(10, 6, 8, 6),
-            MinHeight = 32,
-            CornerRadius = new CornerRadius(4),
-            Content = MakePopoutBtnContent("\uE765", directMapBtnText)
+            Spacing = 14,
+            Padding = new Thickness(2, 4, 2, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            Children = { directBtRow, dBtRow4 }
         };
-        AutomationProperties.SetName(directMapBtn, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
-        directMapBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
-
-        directHwTestBtnText = new TextBlock { Text = L.T("硬件测试", "HW Test"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        directHwTestBtn = new Button
+        directSection = new Grid
         {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(10, 6, 8, 6),
-            MinHeight = 32,
-            CornerRadius = new CornerRadius(4),
-            Content = MakePopoutBtnContent("\uE9D9", directHwTestBtnText)
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Visibility = Visibility.Collapsed,
+            Children = { directUsbHost, directBtHost }
         };
-        AutomationProperties.SetName(directHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
-        directHwTestBtn.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
-
-        var dRow4 = new Grid { ColumnSpacing = 8 };
-        dRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
-        dRow4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        dRow4.Children.Add(directMapBtn);
-        Grid.SetColumn(directHwTestBtn, 1);
-        dRow4.Children.Add(directHwTestBtn);
-
-        var directTopHost = new Grid { Children = { directUsbPanel, directBtPanel } };
-        directSection = MakeModeSection(directTopHost, dRow4);
-        directSection.Visibility = Visibility.Collapsed;
 
         // ---- Frameless Section 3: Keyboard Mode (Unified 4-row rhythm) ----
-        kbdTriggerInfo = new TextBlock { Text = L.T("扳机触发死区 · 3%", "Trigger Deadzone · 3%"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        kbdStatusText = new TextBlock { Text = L.T("尚未配置键鼠", "No bindings yet"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         kbdPresetBtn = new Button
         {
             Content = L.T("桌面预设", "Desktop Preset"),
             Height = 28,
             Padding = new Thickness(9, 0, 9, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             FontSize = 11.5,
             Style = (Style)Application.Current.Resources["DefaultButtonStyle"]
         };
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
-        ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));
+        ToolTipService.SetToolTip(kbdPresetBtn, L.T("一键配置桌面键鼠（左转盘滚轮 · 右鼠标 · ×/R2 左键）", "Apply desktop mouse & keyboard preset"));
         kbdPresetBtn.Click += (_, _) =>
         {
             app.CancelModeCandidate();
@@ -1048,18 +1062,40 @@ internal sealed class QuickFlyout : UserControl
         var kRow1 = new Grid { ColumnSpacing = 8, MinHeight = 30 };
         kRow1.ColumnDefinitions.Add(new ColumnDefinition());
         kRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        kRow1.Children.Add(kbdTriggerInfo);
+        kRow1.Children.Add(kbdStatusText);
         Grid.SetColumn(kbdPresetBtn, 1);
         kRow1.Children.Add(kbdPresetBtn);
 
-        kbdSpeedLabel = new TextBlock { Text = L.T("指针", "Speed"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
+        kbdSpeedLabel = new TextBlock { Text = L.T("灵敏度", "Speed"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
         kbdSpeedSlider = new PageSlider { Minimum = 20, Maximum = 250, StepFrequency = 5, Value = 100, VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(kbdSpeedSlider, L.T("摇杆指针与滚轮速度", "Stick pointer & scroll speed"));
+        AutomationProperties.SetName(kbdSpeedSlider, L.T("摇杆鼠标与滚轮灵敏度", "Stick mouse & scroll sensitivity"));
         kbdSpeedVal = new TextBlock { Text = "100%", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+        kbdSpeedResetBtn = new Button
+        {
+            Width = 32,
+            Height = 32,
+            Padding = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(4),
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+            IsEnabled = false,
+            Content = new FontIcon { Glyph = "\uE72C", FontFamily = IconFont, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) }
+        };
+        AutomationProperties.SetName(kbdSpeedResetBtn, L.T("重置灵敏度为 100%", "Reset sensitivity to 100%"));
+        ToolTipService.SetToolTip(kbdSpeedResetBtn, L.T("重置为 100%", "Reset to 100%"));
+        kbdSpeedResetBtn.Click += (_, _) =>
+        {
+            Edited.KeyboardMouseSpeed = 100;
+            app.Draft.Bind(Edited);
+            app.ChangeLive();
+            Sync();
+        };
         kbdSpeedSlider.ValueChanged += (_, e) =>
         {
             int v = Math.Clamp((int)Math.Round(e.NewValue), 20, 250);
             kbdSpeedVal.Text = v + "%";
+            kbdSpeedResetBtn.IsEnabled = v != 100;
             if (!syncing && Edited.KeyboardMouseSpeed != v)
             {
                 Edited.KeyboardMouseSpeed = v;
@@ -1067,8 +1103,7 @@ internal sealed class QuickFlyout : UserControl
                 app.ChangeLive();
             }
         };
-        (kbdMicBtn, kbdMicIcon) = CreateMicIconButton();
-        var kRow2 = MakeSliderActionRow(kbdSpeedLabel, kbdSpeedSlider, kbdSpeedVal, kbdMicBtn);
+        var kRow2 = MakeSliderActionRow(kbdSpeedLabel, kbdSpeedSlider, kbdSpeedVal, kbdSpeedResetBtn);
 
         kbdTouchLabel = new TextBlock { Text = L.T("触控板鼠标", "Touchpad Mouse"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         kbdTouchToggle = new ToggleSwitch
@@ -1304,21 +1339,23 @@ internal sealed class QuickFlyout : UserControl
         directAutoMuteLabel.Text = L.T("直连自动静音麦", "Auto-mute Mic");
         AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
         directBtOnlyText.Text = L.T("蓝牙直连", "BT Direct");
-        directBtNoteText.Text = L.T("仅基础输入与震动 · 切至全功能解锁高清触觉与无线音频", "Basic input & rumble · Full Mode unlocks HD haptics & audio");
         directBtBtnText.Text = L.T("全功能模式", "Full Mode");
         AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
         btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
-        directMapBtnText.Text = L.T("按键与摇杆配置", "Buttons & Sticks");
-        directHwTestBtnText.Text = L.T("硬件测试", "HW Test");
+        directMapBtnText.Text = directBtMapBtnText.Text = L.T("按键与摇杆配置", "Buttons & Sticks");
+        directHwTestBtnText.Text = directBtHwTestBtnText.Text = L.T("硬件测试", "HW Test");
         AutomationProperties.SetName(directHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
+        AutomationProperties.SetName(directBtHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
         kbdPresetBtn.Content = L.T("桌面预设", "Desktop Preset");
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
-        ToolTipService.SetToolTip(kbdPresetBtn, L.T("桌面键鼠预设", "Desktop Mouse & Keyboard Preset"));
-        kbdSpeedLabel.Text = L.T("指针", "Speed");
-        AutomationProperties.SetName(kbdSpeedSlider, L.T("摇杆指针与滚轮速度", "Stick pointer & scroll speed"));
+        ToolTipService.SetToolTip(kbdPresetBtn, L.T("一键配置桌面键鼠（左转盘滚轮 · 右鼠标 · ×/R2 左键）", "Apply desktop mouse & keyboard preset"));
+        kbdSpeedLabel.Text = L.T("灵敏度", "Speed");
+        AutomationProperties.SetName(kbdSpeedSlider, L.T("摇杆鼠标与滚轮灵敏度", "Stick mouse & scroll sensitivity"));
+        AutomationProperties.SetName(kbdSpeedResetBtn, L.T("重置灵敏度为 100%", "Reset sensitivity to 100%"));
+        ToolTipService.SetToolTip(kbdSpeedResetBtn, L.T("重置为 100%", "Reset to 100%"));
         AutomationProperties.SetName(kbdTouchToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
         kbdPreviewBtnText.Text = L.T("扳机与预览", "Triggers");
         AutomationProperties.SetName(radialBtn, L.T("快捷轮盘", "Radial Menu"));
@@ -1469,11 +1506,15 @@ internal sealed class QuickFlyout : UserControl
 
     static Grid MakeSliderActionRow(TextBlock label, PageSlider slider, TextBlock valueText, FrameworkElement trailing)
     {
-        var row = new Grid { ColumnSpacing = 7, MinHeight = 30 };
+        var row = new Grid { ColumnSpacing = 7, MinHeight = 32 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
         row.ColumnDefinitions.Add(new ColumnDefinition());
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        label.VerticalAlignment = VerticalAlignment.Center;
+        slider.VerticalAlignment = VerticalAlignment.Center;
+        valueText.VerticalAlignment = VerticalAlignment.Center;
+        trailing.VerticalAlignment = VerticalAlignment.Center;
         row.Children.Add(label);
         Grid.SetColumn(slider, 1);
         Grid.SetColumn(valueText, 2);
@@ -1501,12 +1542,14 @@ internal sealed class QuickFlyout : UserControl
 
     (Button Button, FontIcon Icon) CreateMicIconButton()
     {
-        var icon = new FontIcon { Glyph = "\uE720", FontFamily = IconFont, FontSize = 13.5 };
+        var icon = new FontIcon { Glyph = "\uE720", FontFamily = IconFont, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) };
         var btn = new Button
         {
             Width = 32,
-            Height = 30,
+            Height = 32,
             Padding = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(4),
             Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Content = icon
@@ -2169,7 +2212,7 @@ internal sealed class QuickFlyout : UserControl
             : muted ? L.T("取消静音", "Unmute mic")
             : L.T("静音麦克风", "Mute mic");
 
-        foreach (var (btn, icon) in new[] { (virtualMicBtn, virtualMicIcon), (directMicBtn, directMicIcon), (kbdMicBtn, kbdMicIcon) })
+        foreach (var (btn, icon) in new[] { (virtualMicBtn, virtualMicIcon), (directMicBtn, directMicIcon) })
         {
             btn.IsEnabled = unique || App.Testing;
             icon.Glyph = glyph;
@@ -2320,6 +2363,7 @@ internal sealed class QuickFlyout : UserControl
         string mapBtnLabel = modKeys > 0 ? L.F("按键与摇杆 · {0} 改", "Mappings · {0}", modKeys) : L.T("按键与摇杆配置", "Buttons & Sticks");
         mappingBtnText.Text = mapBtnLabel;
         directMapBtnText.Text = mapBtnLabel;
+        directBtMapBtnText.Text = mapBtnLabel;
 
         static string StickShort(StickKeyboardMode m) => m switch
         {
@@ -2330,13 +2374,17 @@ internal sealed class QuickFlyout : UserControl
             StickKeyboardMode.WheelDial => L.T("转盘滚轮", "Rotary Dial"),
             _ => L.T("关", "Off")
         };
-        if (p.KeyboardLeftStick != StickKeyboardMode.Off || p.KeyboardRightStick != StickKeyboardMode.Off)
-            kbdTriggerInfo.Text = L.F("左: {0} · 右: {1}", "L: {0} · R: {1}", StickShort(p.KeyboardLeftStick), StickShort(p.KeyboardRightStick));
-        else
-            kbdTriggerInfo.Text = L.F("扳机死区 · {0}%", "Trigger Deadzone · {0}%", p.Trigger);
-        kbdSpeedSlider.Value = Math.Clamp(p.KeyboardMouseSpeed, 20, 250);
-        kbdSpeedVal.Text = p.KeyboardMouseSpeed + "%";
         int boundKeys = CountKeyboardBoundKeys(p);
+        if (p.KeyboardLeftStick != StickKeyboardMode.Off || p.KeyboardRightStick != StickKeyboardMode.Off)
+            kbdStatusText.Text = L.F("左 {0} · 右 {1}", "L {0} · R {1}", StickShort(p.KeyboardLeftStick), StickShort(p.KeyboardRightStick));
+        else if (boundKeys > 0)
+            kbdStatusText.Text = L.F("已绑定 {0} 个按键", "{0} key(s) bound", boundKeys);
+        else
+            kbdStatusText.Text = L.T("尚未配置键鼠", "No bindings yet");
+        int spd = Math.Clamp(p.KeyboardMouseSpeed, 20, 250);
+        kbdSpeedSlider.Value = spd;
+        kbdSpeedVal.Text = spd + "%";
+        kbdSpeedResetBtn.IsEnabled = spd != 100;
         kbdMapBtnText.Text = boundKeys > 0 ? L.F("键鼠映射 · {0} 键", "Bindings · {0}", boundKeys) : L.T("键鼠映射配置", "Key & Mouse Map");
         kbdPresetBtn.Style = (Style)Application.Current.Resources[!p.HasAnyKeyboardControl ? "AccentButtonStyle" : "DefaultButtonStyle"];
 
@@ -2554,8 +2602,8 @@ internal sealed class QuickFlyout : UserControl
                 previewStatusLine.Visibility = Visibility.Collapsed;
             }
 
-            directUsbPanel.Visibility = btNoUsbAudio ? Visibility.Collapsed : Visibility.Visible;
-            directBtPanel.Visibility = btNoUsbAudio ? Visibility.Visible : Visibility.Collapsed;
+            directUsbHost.Visibility = btNoUsbAudio ? Visibility.Collapsed : Visibility.Visible;
+            directBtHost.Visibility = btNoUsbAudio ? Visibility.Visible : Visibility.Collapsed;
             rumbleTestBtn.IsEnabled = canRumble;
 
             if (message != "")
