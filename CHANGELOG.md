@@ -1,5 +1,35 @@
 # 更新日志 · Changelog
 
+## 0.3.2
+
+全面修复启动卡顿与直连扬声器识别稳定性，新增 **有线 / 蓝牙独立输出模式保存与有线抢占**、**Windows 10 轻量兼容层**，并统一主面板各模式布局与视觉对齐。
+
+### 重点修复与新特性
+- **启动防卡顿 & 单实例即时唤醒**：
+  - 将 UAC 提权重启（`RequestAdminAsync`）与微软商店 `StartupTask` 全部异步化移出 UI 线程，彻底消除启动 10 秒卡顿与托盘无响应。
+  - 新增跨权限单实例唤醒：程序已在托盘静默运行或以管理员权限运行时，再次点击桌面/开始菜单图标直接唤出主面板，不再弹重复实例提示。
+  - `OverlayHud` 与 `RadialOverlay` 改为按需懒加载、默认实底模式不创建 `DesktopAcrylicController`、移除离屏副窗预热、`TaskbarCreated` 跨 UIPI 放行、启动阶段 HidHide 异常恢复非致命化，冷启动降至 1 秒内。
+- **有线 / 蓝牙独立保存输出模式 & 有线自动抢占**：
+  - 每个方案均支持分别记住有线模式（`Mode`）与蓝牙模式（`BluetoothMode`，例如蓝牙用全功能 DS5、插上有线自动切回原生直连）；插上有线立即抢占蓝牙切回有线模式，拔线无缝切回蓝牙模式；同时消除切回直连时 5.4 秒的 Windows PnP 热重载卡顿。
+  - 方案列表中当有线与蓝牙模式不同时自动展示双模式标签（如 `USB 直连 · 蓝牙 DS5`）。
+- **直连扬声器识别全面加固（`AudioGuard`）**：
+  - 优先按 Sony 硬件 VID/PID（`VID_054C&PID_0CE6/0DF2`）定位并严格隔离实体 USB 与虚拟 USB/IP 声卡端点，消除空字符串缓存污染。
+  - 新增「系统已禁用（`Disabled`）」端点识别与一键跳转 `mmsys.cpl`；修复设备插拔时的 6 秒刷新丢失竞态，改为退避快检（400→800→1500→3000→6000ms）并在插线前 2 秒静默等待 Windows 挂载音频端点，杜绝误闪警告。
+- **Windows 10（19041–19045）轻量兼容层**：
+  - 按系统构建号跳过 Win11 专属 DWM 圆角/边框属性与 `Segoe UI Variable`；Win10 下自动补 1px 细边窗框、支持四边任务栏锚定、替换 `U+E2B1` 为通用 `U+E790` 并统一 `FontIcon` 字体回退。
+- **主面板统一视觉打磨**：
+  - 虚拟 / 直连 / 键盘模式下方统一 4 行节奏与底栏锚定，消除滚动切换时的垂直跳动；蓝牙直连采用居中紧凑双行排布与右侧 `[🔵 全功能模式]` 按钮；键盘模式改用「键鼠状态 + 桌面预设」与「`灵敏度` 滑条 + 重置 100%」；修复滑条行右侧图标偏上的基线偏移。
+- **核心引擎与更新器加固**：读写超时 CTS 拆分、虚拟声卡 100% 音量持久生效、`libopus` 线程安全释放、超频过滤虚拟设备与多设备失败回滚、自更新网络瞬断自动恢复定时重试。
+
+### English
+Stability, dual-transport, and compatibility release **DualFusion 0.3.2**:
+- **Zero-Freeze Startup & Cross-UIPI Single-Instance Wake-Up**: moved UAC elevation (`RequestAdminAsync`) and MSIX `StartupTask` fully off the UI thread; launching DualFusion while already running in tray (including elevated) now immediately raises the existing flyout; lazy-created `OverlayHud` / `RadialOverlay`, skipped `DesktopAcrylicController` on default `Solid` mode, removed off-screen companion warmup, allowed `TaskbarCreated` across UIPI, and made startup HidHide recovery non-fatal.
+- **Per-Transport USB vs Bluetooth Modes & USB Preemption**: profiles remember USB (`Mode`) and Bluetooth (`BluetoothMode`) independently (e.g. Bluetooth Composite DS5 + Wired Direct); plugging in USB preempts Bluetooth immediately and unplugging restores BT mode seamlessly; eliminated the 5.4s PnP `CR_REMOVE_VETOED` stall when releasing HidHide back to Direct mode.
+- **Hardened `AudioGuard` Speaker Discovery**: matches Sony hardware VID/PID (`VID_054C&PID_0CE6/0DF2`) first with strict physical vs virtual USB/IP endpoint isolation, prevents empty-metadata cache poisoning, detects `Disabled` Windows audio endpoints with quick `mmsys.cpl` launch, fixes the 6s QuickFlyout refresh-drop race with fast backoff, and suppresses transient USB-mount false warnings.
+- **Windows 10 (19041–19045) Compatibility**: gates Win11-only DWM attributes and `Segoe UI Variable` on build ≥ 22000, adds crisp 1px window framing on Win10, supports all 4 taskbar edges, swaps `U+E2B1` to `U+E790`, and standardizes `FontIcon` fallbacks.
+- **Unified Main Flyout Layout**: anchored 32px dual action bar across all modes (no vertical jump when scrolling), compact centered Bluetooth Direct layout with right-aligned blue-dot `Full Mode` button, cleaner Keyboard mode (`Sensitivity` slider + 100% reset + binding status), and pixel-aligned slider row icons.
+- **Core Engine & Updater Fixes**: split `InputStream` read/write CTS, persistent virtual 4ch 100% audio volume, serialized native `libopus` teardown, virtual-device exclusion & rollback in `Overclock`, and transient-error retry recovery in `Updates`.
+
 ## 0.3.1
 
 为长按快捷轮盘新增彩色电量显示，并校准右侧键区与主轮盘的几何对齐。
