@@ -425,12 +425,16 @@ public partial class App
                 await Capture(companion, "companion-keyboard-dark");
                 Coordinator.CloseCompanion();
 
-                // Paused state (two orbs turn muted gray and pull apart cleanly!)
+                // Paused state (two orbs turn muted gray and pull apart cleanly; Direct preserves hollow ring + center dot!)
                 Paused = true;
                 Mode(OutputMode.XInput); Save();
                 quickView.Render(demoInput, "");
                 await Task.Delay(40);
                 await Capture(quickView, "tray-paused-dark");
+                Mode(OutputMode.Direct); Save();
+                quickView.Render(new Status("DualSense", "直连", Rate: 250) { Released = true, ProbedConnected = true, PassiveBattery = 78 }, "");
+                await Task.Delay(40);
+                await Capture(quickView, "tray-paused-direct-dark");
                 Paused = false;
 
                 // Waiting state

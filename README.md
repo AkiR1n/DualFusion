@@ -4,13 +4,13 @@
 
 # DualFusion
 
-面向 Windows 11 的 **DualSense / DualSense Edge** 多协议融合助手  
-高透亚克力托盘主控 · MD3E 双圆动效 · 游戏内无焦点轮盘 · 免关内存完整性 USB 1000Hz 超频 · 四声道触觉护航
+面向 Windows 10 / 11 的 **DualSense / DualSense Edge** 多协议融合助手  
+烤漆陶瓷双圆 · 纯 GPU 光圈虹膜动效 · 精密扇区轮盘 · 蓝牙全功能高清触觉与音频 · 免关内存完整性 USB 1000Hz 超频
 
 <p>
   <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
   <a href="https://apps.microsoft.com/detail/9N495BC83M6W"><img src="https://img.shields.io/badge/Microsoft%20Store-MSIX-0078D4?style=flat-square&logo=microsoftstore&logoColor=white" alt="Microsoft Store"></a>
-  <img src="https://img.shields.io/badge/Windows%2011-x64-2B2D31?style=flat-square" alt="Windows 11 x64">
+  <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-x64-2B2D31?style=flat-square" alt="Windows 10 and 11 x64">
   <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
   <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
 </p>
@@ -50,7 +50,7 @@
 | --- | --- |
 | **长按手柄静音键** | 在游戏上层呼出**无焦点快捷轮盘**（可在设置改为 `PS + 选项` 等组合） |
 | **短按手柄静音键** | **4ms 极速静音/取消静音**手柄麦克风，并同步手柄橙色指示灯 |
-| **滚轮滚动输出圆 / 托盘图标** | 170ms Win11 Fluent 扫色切模式，停顿确认并弹出轻量状态浮窗 |
+| **滚轮滚动输出圆 / 托盘图标** | 纯 GPU **光圈虹膜扩散 + 双符号滚动** 丝滑切模式，悬停展开弧形 5 档轨道直点秒切 |
 | **Xbox 360 模式按 PS 键** | 默认自动打开 **Xbox Game Bar**（支持 Game Bar 期间保持虚拟手柄不断连） |
 | **触控板与摇杆键鼠** | 单指光标（20%–250% 灵敏度+惯性）· 单/双指轻触与按压左右键 · 双指滚轮 · **摇杆/触控板转盘滚轮** · 一键桌面键鼠预设 |
 
@@ -62,23 +62,24 @@
 | --- | --- | --- | --- |
 | **原生直连（默认）** | 原生支持 DualSense 的 PC 游戏 | 完全释放 HID 零延迟，保留自适应扳机与声学触觉；提供四声道检测、振动测试与音量同步 | 无需额外驱动 |
 | **Xbox 360** | 仅支持 XInput 的绝大多数 PC 游戏 | 虚拟 Xbox 360 手柄，默认开启 PS 键呼出 Game Bar，内置摇杆死区/曲线/陀螺仪/组合键映射 | ViGEmBus + HidHide |
-| **DualShock 4** | 需要 PlayStation 键位提示的老游戏 | 虚拟 DS4 手柄，保留触控板与陀螺仪输入 | ViGEmBus + HidHide |
+| **DualShock 4** | 需要 PlayStation 键位提示的老游戏 | 虚拟 DS4 手柄，基于 `DS4_REPORT_EX` 完整透传**双指触控板与六轴陀螺仪** | ViGEmBus + HidHide |
 | **键盘（键鼠）** | 不支持手柄的老游戏 / 客厅躺平控桌面 | 一键桌面键鼠预设：左摇杆转盘滚轮、右摇杆鼠标、按键绑鼠标左/右/中键与键盘、触控板手势 | 无需额外驱动 |
-| **虚拟 DS5 / 蓝牙全功能** | 蓝牙无线高清触觉与音频 / Edge 降级兼容 | 蓝牙下完整支持四声道声学触觉（`0x32`）、原生 `libopus` 扬声器/耳机（`0x36`）、全双工无线麦（`0xD4`）与 PS5 级自适应扳机透传 | USB/IP + 管理员 |
+| **虚拟 DS5 / 蓝牙全功能** | 有线改键+原生扳机 / 蓝牙无线高清触觉与音频 | **有线**支持完整改键+游戏 `0x02` 自适应扳机/灯条透传；**蓝牙**完整支持四声道触觉（`0x32`）、`libopus` 扬声器/耳机（`0x36`）与全双工无线麦（`0xD4`） | HIDMaestro / USB/IP + 管理员 |
 
 ---
 
 ## 核心特性
 
-### 1. 高透亚克力双圆主控 & 融合动效
-- **无边框托盘即用**：点击托盘图标展开，中性亚克力与 Windows 系统主题色及明暗模式自动联动；非阻塞拖拽零卡死，配套侧窗平滑跟随。
-- **MD3E 扁平双圆状态语言**：左侧输入圆外环直接显示电量弧与百分比，右侧输出圆以扁平色板与符号区分协议；展开面板可播放**双环融合开启动画**（支持在「外观」开关控制），暂停时双球自动变灰并沿对角线拉开。
-- **双浮窗 7 方位自由定位**：状态切换提示浮窗与游戏内快捷轮盘均支持在「设置 → 外观」独立选择屏幕 7 方位（居中 / 四角 / 顶底居中），冷启动首次呼出即刻渲染且不抢游戏焦点。
+### 1. 烤漆陶瓷双圆主控 & 纯 GPU 融合动效
+- **无边框托盘即用（Win10 / Win11 兼容）**：冷启动 < 1 秒，单实例跨权限即时唤醒；默认跟随系统明暗主题与清爽实底（支持高透/极透亚克力），非阻塞拖拽零卡死，配套侧窗平滑跟随。
+- **Tactile Jewel 陶瓷双圆 & 弧形协议轨**：左侧输入圆外环显示电量弧与百分比，点击直达**硬件测试面板**；右侧输出圆以烤漆色阶与纯白符号区分协议（原生直连为独立极光青银圆环 + 圆点），悬停浮出弧形 5 档协议轨道。
+- **全链路纯 GPU 合成动效**：模式切换采用 `Microsoft.UI.Composition` 硬件加速的**光圈虹膜扩散 / 直连相机光圈开合 / 双符号上下滚动**，搭配震动脉冲波纹、双环启动融合动画与暂停对角线平滑分离。
+- **有线 / 蓝牙独立记模式 & 双浮窗 7 方位定位**：每个方案分别记忆有线与蓝牙输出模式（例如蓝牙全功能 DS5 + 插线自动抢占切回原生直连）；状态浮窗与快捷轮盘均支持屏幕 7 方位独立定位。
 
-### 2. 游戏内无焦点快捷轮盘
+### 2. 游戏内无焦点精密扇区轮盘
 - **左摇杆**：原生 WinUI 垂直滑块实时调节震动强度 / 直连扬声器音量。
-- **右摇杆**：MD3E 纯图标融合圆盘选模式（直连 `◎` / DS4 `○` / Xbox `A` / 键盘 `K`），松手确认。
-- **右侧键簇**：`△` 暂停/恢复 · `□` HidHide 隐藏实体手柄 · `×` 为当前前台游戏一键保存方案 · `R1` 快捷改键 · `○` 退出。
+- **右摇杆**：**五扇区精密圆环切片**选模式（Xbox `A` / 直连 `◎` / 键盘 `K` / DS4 `○` / DS5 `△`），选中扇片径向弹出并配内环方向短色弧，余光盲操极清晰，松手确认。
+- **右侧键簇 & 电量**：`R1` 快捷改键 · `△` 暂停/恢复 · `□` HidHide 隐藏实体手柄 · `×` 为当前前台游戏一键保存方案 · `○` 退出，底部对称展示彩色电量图标与百分比。
 - **标准权限 / UIPI 兜底**：直连模式下若标准用户权限被管理员前台窗口拦截 `WM_INPUT`，自动启用只读共享 HID 兜底监听（零独占、零特征写入，不干扰原生游戏）。
 
 ### 3. 原生直连护航、4ms 硬件静音 & USB 1000Hz 超频
@@ -130,7 +131,7 @@ dotnet publish winui -c Release -o release --no-restore
 
 详见 [发布与双版本维护指南](docs/RELEASING.md) 与 [Microsoft Store 上架文档](docs/MICROSOFT-STORE.md)。
 
-运行自动化验证（342 项核心单测 + 85 项 WinUI 冒烟与零滚动检验）：
+运行自动化验证（核心单测 + 118 项 WinUI 冒烟与零滚动检验）：
 
 ```powershell
 .\release\DualFusion.exe --test

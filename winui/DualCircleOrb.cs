@@ -2236,6 +2236,7 @@ internal sealed class DualCircleOrb : Grid
         bool isPaused = state == OrbState.Paused;
         bool isWaiting = state == OrbState.Waiting;
         bool isDirect = state == OrbState.Direct;
+        bool isDirectShape = !isWaiting && (isDirect || direct || mode == OutputMode.Direct);
 
         var (inTop, inBot) = ProtocolTheme.InputCeramicColors(model, isPaused, isWaiting, dark);
         var (outTop, outBot) = ProtocolTheme.OutputCeramicColors(mode, model, isPaused, isWaiting, dark);
@@ -2255,11 +2256,11 @@ internal sealed class DualCircleOrb : Grid
                 inFullCirclePath.Fill = fg;
                 inFullCirclePath.Visibility = isWaiting ? Visibility.Collapsed : Visibility.Visible;
             }
-            outBodyPath.Data = isWaiting ? outWaitingGeo : isDirect ? outDirectGeo : outSolidGeo;
+            outBodyPath.Data = isWaiting ? outWaitingGeo : isDirectShape ? outDirectGeo : outSolidGeo;
             outBodyPath.Fill = fg;
             if (inRimPath != null) inRimPath.Visibility = Visibility.Collapsed;
             if (outRimPath != null) outRimPath.Visibility = Visibility.Collapsed;
-            SetCoaxialDirectVisuals(show: isDirect, opacity: 1.0, hc: true);
+            SetCoaxialDirectVisuals(show: isDirectShape, opacity: 1.0, hc: true);
             ApplyRestingGlyphs(state, bg);
             return;
         }
@@ -2291,14 +2292,14 @@ internal sealed class DualCircleOrb : Grid
             }
         }
 
-        // Output orb body + Coaxial Direct
+        // Output orb body + Direct ring (preserves hollow ring + center dot shape when paused in Direct mode!)
         if (isWaiting)
         {
             outBodyPath.Data = outWaitingGeo;
             outBodyPath.Fill = ProtocolTheme.CreateWaitingBandBrush(new Point(ox, oy), orbR, dark);
             SetCoaxialDirectVisuals(show: false, opacity: 0.0, hc: false);
         }
-        else if (isDirect)
+        else if (isDirectShape)
         {
             outBodyPath.Data = outDirectGeo;
             outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, outTop, outBot);
@@ -2325,7 +2326,7 @@ internal sealed class DualCircleOrb : Grid
             if (outRimPath != null)
             {
                 outRimPath.Stroke = rimBrush;
-                outRimPath.Visibility = !isWaiting && !isDirect ? Visibility.Visible : Visibility.Collapsed;
+                outRimPath.Visibility = !isWaiting && !isDirectShape ? Visibility.Visible : Visibility.Collapsed;
             }
             if (inHoverRing != null) inHoverRing.Stroke = new SolidColorBrush(inTop);
             if (outHoverRing != null) outHoverRing.Stroke = new SolidColorBrush(outTop);

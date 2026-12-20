@@ -1,5 +1,35 @@
 # 更新日志 · Changelog
 
+## 0.4.0
+
+里程碑级视觉、动效与协议大升级：推出 **全新 Tactile Jewel 烤漆双圆与纯 GPU 光圈虹膜动效**、**精密五扇区游戏内轮盘**、**有线全协议 5 模式虚拟 DS5（含游戏 `0x02` 反馈/自适应扳机透传）**，并补齐 **虚拟 DS4 完整双指触控板与六轴陀螺仪透传**。
+
+### 新特性与重构
+- **全新 Tactile Jewel 鲜活烤漆配色与陶瓷双圆主控**：
+  - 全局升级为鲜活烤漆 2 段垂直陶瓷色阶 + 纯净浅白符号；**原生直连**独立为极光青银（外环 + 居中实心圆点），彻底与虚拟 DS5 钴蓝区分；暂停时两球平滑分离并保持各模式形态一致（直连保持灰色空心圆环 + 圆点）。
+  - **纯 GPU `Microsoft.UI.Composition` 动效引擎**：将模式切换（**光圈虹膜扩散** / 实心↔直连**相机光圈透明开合** / **双符号同步上下滚动**）、暂停平滑分离补圆、震动波纹扩散与启动双环融合动画全部移至 DWM GPU 合成线程，零 UI 线程掉帧。
+  - **弧形协议轨道托盘 & 顶栏像素对齐**：悬停右球浮出的 5 档模式胶囊按圆弧曲线等宽排布并平滑滑入；校准左上角「全局默认」按钮与下方控件严格左缘齐平、垂直居中。
+- **全新长按快捷轮盘主圆（精密扇区切片轮盘）**：
+  - 用数学等宽平行缝隙的 5 块圆弧扇片替代旧版多层套圆与粗条连线；右摇杆推向或鼠标悬停任意扇片时，扇片沿径向弹出并染上烤漆陶瓷色，中心圆盘配紧贴内沿的方向短色弧与清晰模式/游戏名，支持极坐标精准点选与滚轮切档。
+- **有线标准版 DualSense 全协议 5 模式 & USB `0x02` 完整透传**：
+  - 统一有线 DualSense、蓝牙 DualSense 与 DualSense Edge 为完整 5 模式（`Xbox / 直连 / 键盘 / DS4 / DS5`）。
+  - 有线虚拟 DS5 模式下在享受完整按键/摇杆/曲线/连发/Rapid Trigger 映射的同时，无损合并透传游戏的 USB `0x02` 震动、自适应扳机、RGB 灯条与玩家指示灯（保留用户手动覆盖与静音灯状态）。
+- **虚拟 DS4 完整双指触控板与六轴陀螺仪（`DS4_REPORT_EX`）**：
+  - 虚拟 DS4 输出升级为 63 字节 ViGEm `DS4_REPORT_EX` 扩展报告，完整转发六轴陀螺仪/加速度计、5.33µs 传感器时间戳（精确转换 DualSense 3 MHz 时钟）与双指触控板坐标（`1920×1080` 等比无损缩放至 DS4 `1920×943`）；开启触控板鼠标时自动屏蔽原生触点防双输入，旧版 ViGEmBus (<1.17) 自动无感回退基础模式。
+
+### English
+Major visual, motion, and protocol milestone **DualFusion 0.4.0**:
+- **Vivid Tactile Jewel Palette & Pure-GPU Ceramic Dual-Orb**:
+  - Upgraded the entire palette to vivid 2-stop vertical ceramic tones with crisp light-white glyph ink and a dedicated luminous cyan-teal ring + center dot for Native Direct (eliminating the DS5 vs Direct blue clash); pausing preserves the hollow Direct ring silhouette consistently across modes.
+  - Rewrote mode-switch (**Iris Bloom**, Acrylic-transparent **Camera Aperture** for Solid↔Direct, and synchronous **Dual-Glyph Vertical Roll**), pause separation, revived **Rumble Ripple**, and launch fusion intro onto pure GPU `Microsoft.UI.Composition` animations for silky native refresh-rate motion with zero UI-thread stutter.
+  - Upgraded the hover protocol rail to a uniform-width **Curved Arc Dock** hugging the output orb and aligned the top-left profile button flush with body controls.
+- **Segmented Donut Sector Radial Wheel (Scheme A)**:
+  - Replaced the legacy nested rings and thick connector bar with 5 rounded annular sectors featuring exact uniform parallel gaps, radial pop-out on preview, ceramic fills, an inner-hub directional arc, and polar pointer/scroll hit-testing.
+- **Wired 5-Mode Virtual DS5 & Lossless USB `0x02` Passthrough**:
+  - Unified wired DualSense, Bluetooth DualSense, and DualSense Edge on the full 5-mode rail (`Xbox / Direct / Keyboard / DS4 / DS5`); wired Virtual DS5 now losslessly coalesces and forwards game USB `0x02` rumble, adaptive triggers, RGB lightbar, and player LEDs while honoring user remapping and overrides.
+- **Virtual DS4 Full 2-Finger Touchpad & 6-Axis IMU (`DS4_REPORT_EX`)**:
+  - Upgraded `DualShock` output to 63-byte ViGEm `DS4_REPORT_EX` raw reports with full 6-axis Gyro/Accel, exact 5.33µs timestamp conversion (`ds5Ts >> 4`), and 2-finger Touchpad passthrough scaled cleanly to DS4 `1920×943` (with automatic suppression when Touchpad Mouse is active and safe fallback on legacy ViGEmBus <1.17).
+
 ## 0.3.2
 
 全面修复启动卡顿与直连扬声器识别稳定性，新增 **有线 / 蓝牙独立输出模式保存与有线抢占**、**Windows 10 轻量兼容层**，并统一主面板各模式布局与视觉对齐。
