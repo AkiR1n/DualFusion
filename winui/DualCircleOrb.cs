@@ -634,12 +634,11 @@ internal sealed class DualCircleOrb : Grid
     readonly XamlPath? inRimPath;
     readonly Ellipse? inHoverRing;
 
-    // Output orb + coaxial Direct + Iris Bloom + Rumble Ripple + Hover/Scroll affordances
+    // Output orb + Direct center dot + Iris Bloom + Rumble Ripple + Hover/Scroll affordances
     readonly Ellipse? rumbleRippleEllipse;
     readonly Ellipse? outHoverRing;
     readonly XamlPath? outScrollHintPath;
     readonly Ellipse? outDirectCoreFill;
-    readonly Ellipse? outDirectInnerRing;
     readonly Ellipse? outDirectCenterDot;
     readonly XamlPath outBodyPath;
     readonly XamlPath? irisFillPath;
@@ -870,21 +869,9 @@ internal sealed class DualCircleOrb : Grid
 
         if (size != OrbSize.Mini)
         {
-            // Coaxial Direct subtle tinted core + concentric inner ring + center dot
+            // Direct mode: clean translucent tinted core + single crisp center dot (no faint inner ring)
             outDirectCoreFill = new Ellipse { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
             outOrbGroup.Children.Add(outDirectCoreFill);
-
-            if (size == OrbSize.Hero)
-            {
-                outDirectInnerRing = new Ellipse
-                {
-                    Fill = null,
-                    StrokeThickness = 1.25,
-                    IsHitTestVisible = false,
-                    Visibility = Visibility.Collapsed
-                };
-                outOrbGroup.Children.Add(outDirectInnerRing);
-            }
 
             outDirectCenterDot = new Ellipse { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
             outOrbGroup.Children.Add(outDirectCenterDot);
@@ -1124,17 +1111,9 @@ internal sealed class DualCircleOrb : Grid
                 Canvas.SetLeft(outDirectCoreFill, ox - coreR);
                 Canvas.SetTop(outDirectCoreFill, oy - coreR);
             }
-            if (outDirectInnerRing != null)
-            {
-                double innerR = Math.Max(4.0, orbR - 8.6);
-                outDirectInnerRing.Width = innerR * 2.0;
-                outDirectInnerRing.Height = innerR * 2.0;
-                Canvas.SetLeft(outDirectInnerRing, ox - innerR);
-                Canvas.SetTop(outDirectInnerRing, oy - innerR);
-            }
             if (outDirectCenterDot != null)
             {
-                double dotR = size == OrbSize.Hero ? 3.4 : 2.1;
+                double dotR = size == OrbSize.Hero ? 4.4 : 2.3;
                 outDirectCenterDot.Width = dotR * 2.0;
                 outDirectCenterDot.Height = dotR * 2.0;
                 Canvas.SetLeft(outDirectCenterDot, ox - dotR);
@@ -1864,11 +1843,10 @@ internal sealed class DualCircleOrb : Grid
 
     void SetCoaxialDirectVisuals(bool show, double opacity, bool hc)
     {
-        if (outDirectCoreFill == null && outDirectInnerRing == null && outDirectCenterDot == null) return;
+        if (outDirectCoreFill == null && outDirectCenterDot == null) return;
         if (!show || opacity <= 0.01)
         {
             if (outDirectCoreFill != null) outDirectCoreFill.Visibility = Visibility.Collapsed;
-            if (outDirectInnerRing != null) outDirectInnerRing.Visibility = Visibility.Collapsed;
             if (outDirectCenterDot != null) outDirectCenterDot.Visibility = Visibility.Collapsed;
             return;
         }
@@ -1878,17 +1856,9 @@ internal sealed class DualCircleOrb : Grid
         {
             outDirectCoreFill.Fill = hc
                 ? new SolidColorBrush(Color.FromArgb(0, 0, 0, 0))
-                : new SolidColorBrush(ProtocolTheme.WithAlpha(directCol, dark ? (byte)26 : (byte)22));
+                : new SolidColorBrush(ProtocolTheme.WithAlpha(directCol, dark ? (byte)22 : (byte)18));
             outDirectCoreFill.Opacity = opacity;
             outDirectCoreFill.Visibility = hc ? Visibility.Collapsed : Visibility.Visible;
-        }
-        if (outDirectInnerRing != null)
-        {
-            outDirectInnerRing.Stroke = hc
-                ? (Brush)Application.Current.Resources["SystemControlForegroundBaseHighBrush"]
-                : new SolidColorBrush(ProtocolTheme.WithAlpha(directCol, dark ? (byte)92 : (byte)80));
-            outDirectInnerRing.Opacity = opacity;
-            outDirectInnerRing.Visibility = Visibility.Visible;
         }
         if (outDirectCenterDot != null)
         {

@@ -22,72 +22,72 @@ internal enum GlassRole
 
 internal static class ProtocolTheme
 {
-    // Tactile Jewel (深韵外设烤漆) Palette:
-    // Balanced anodized matte hardware hues with subtle 2-stop vertical ceramic depth,
+    // Tactile Jewel Vivid (鲜活外设烤漆) Palette:
+    // Clean, vivid anodized hardware hues with subtle 2-stop vertical ceramic depth,
     // crisp light-white glyph ink on both dark & light surfaces, and a dedicated cyan-teal
     // hue for Direct mode so wired/BT DualSense never clashes with virtual DS5.
 
-    // DualSense Input (Glacier Cobalt)
-    internal static readonly Color DS5 = Rgb(0x4B, 0x86, 0xF0);
-    internal static readonly Color DS5Bot = Rgb(0x31, 0x69, 0xD6);
-    internal static readonly Color DS5Hi = Rgb(0x79, 0xAC, 0xFF);
-    internal static readonly Color DS5Light = Rgb(0x3A, 0x75, 0xDE);
-    internal static readonly Color DS5LightBot = Rgb(0x25, 0x5C, 0xC2);
-    internal static readonly Color DS5DarkText = Rgb(0x25, 0x5C, 0xC2);
-    internal static readonly Color DS5OnDark = Rgb(0xF2, 0xF6, 0xFF);
+    // DualSense Input (Vibrant Cobalt Blue)
+    internal static readonly Color DS5 = Rgb(0x55, 0x9B, 0xFF);
+    internal static readonly Color DS5Bot = Rgb(0x35, 0x77, 0xF0);
+    internal static readonly Color DS5Hi = Rgb(0x80, 0xB6, 0xFF);
+    internal static readonly Color DS5Light = Rgb(0x3E, 0x83, 0xF5);
+    internal static readonly Color DS5LightBot = Rgb(0x25, 0x65, 0xDB);
+    internal static readonly Color DS5DarkText = Rgb(0x25, 0x65, 0xDB);
+    internal static readonly Color DS5OnDark = Rgb(0xF5, 0xF9, 0xFF);
 
-    // Virtual DualSense Output (Deep Indigo Cobalt — distinct from Input & Direct)
-    internal static readonly Color DS5Virtual = Rgb(0x5A, 0x7C, 0xEB);
-    internal static readonly Color DS5VirtualBot = Rgb(0x3E, 0x5F, 0xD1);
-    internal static readonly Color DS5VirtualHi = Rgb(0x84, 0xA4, 0xFF);
-    internal static readonly Color DS5VirtualLight = Rgb(0x45, 0x67, 0xD8);
-    internal static readonly Color DS5VirtualLightBot = Rgb(0x2E, 0x4F, 0xBD);
-    internal static readonly Color DS5VirtualDarkText = Rgb(0x2E, 0x4F, 0xBD);
+    // Virtual DualSense Output (Vivid Indigo-Azure — distinct from Input & Direct)
+    internal static readonly Color DS5Virtual = Rgb(0x66, 0x8E, 0xFF);
+    internal static readonly Color DS5VirtualBot = Rgb(0x43, 0x6C, 0xF0);
+    internal static readonly Color DS5VirtualHi = Rgb(0x8E, 0xB0, 0xFF);
+    internal static readonly Color DS5VirtualLight = Rgb(0x4D, 0x75, 0xF2);
+    internal static readonly Color DS5VirtualLightBot = Rgb(0x31, 0x58, 0xDA);
+    internal static readonly Color DS5VirtualDarkText = Rgb(0x31, 0x58, 0xDA);
 
-    // DualSense Edge (Obsidian Violet)
-    internal static readonly Color DSE = Rgb(0x99, 0x6B, 0xF0);
-    internal static readonly Color DSEBot = Rgb(0x7B, 0x4B, 0xD8);
-    internal static readonly Color DSEHi = Rgb(0xBA, 0x96, 0xFF);
-    internal static readonly Color DSELight = Rgb(0x85, 0x54, 0xE0);
-    internal static readonly Color DSELightBot = Rgb(0x69, 0x39, 0xC4);
-    internal static readonly Color DSEDarkText = Rgb(0x69, 0x39, 0xC4);
-    internal static readonly Color DSEOnDark = Rgb(0xF7, 0xF2, 0xFF);
+    // DualSense Edge (Vibrant Orchid Violet)
+    internal static readonly Color DSE = Rgb(0xAC, 0x7B, 0xFF);
+    internal static readonly Color DSEBot = Rgb(0x89, 0x52, 0xF2);
+    internal static readonly Color DSEHi = Rgb(0xC6, 0xA3, 0xFF);
+    internal static readonly Color DSELight = Rgb(0x94, 0x5C, 0xF2);
+    internal static readonly Color DSELightBot = Rgb(0x75, 0x3E, 0xD9);
+    internal static readonly Color DSEDarkText = Rgb(0x75, 0x3E, 0xD9);
+    internal static readonly Color DSEOnDark = Rgb(0xF9, 0xF5, 0xFF);
 
-    // Native Direct (Aurora Cyan-Teal — cleanly separated from DS5 blue)
-    internal static readonly Color Direct = Rgb(0x31, 0xB5, 0xBC);
-    internal static readonly Color DirectBot = Rgb(0x1D, 0x92, 0x99);
-    internal static readonly Color DirectHi = Rgb(0x5A, 0xD3, 0xDA);
-    internal static readonly Color DirectLight = Rgb(0x18, 0x93, 0x9B);
-    internal static readonly Color DirectLightBot = Rgb(0x10, 0x77, 0x7E);
-    internal static readonly Color DirectDarkText = Rgb(0x10, 0x77, 0x7E);
-    internal static readonly Color DirectOnDark = Rgb(0xF0, 0xFE, 0xFF);
+    // Native Direct (Luminous Aurora Cyan-Teal — cleanly separated from DS5 blue)
+    internal static readonly Color Direct = Rgb(0x30, 0xD0, 0xD6);
+    internal static readonly Color DirectBot = Rgb(0x19, 0xA8, 0xB2);
+    internal static readonly Color DirectHi = Rgb(0x5C, 0xE3, 0xE8);
+    internal static readonly Color DirectLight = Rgb(0x15, 0xAA, 0xB3);
+    internal static readonly Color DirectLightBot = Rgb(0x0C, 0x89, 0x92);
+    internal static readonly Color DirectDarkText = Rgb(0x0C, 0x89, 0x92);
+    internal static readonly Color DirectOnDark = Rgb(0xF2, 0xFF, 0xFF);
 
-    // Xbox 360 / XInput (Emerald Matte)
-    internal static readonly Color XInput = Rgb(0x37, 0xB3, 0x6A);
-    internal static readonly Color XInputBot = Rgb(0x24, 0x94, 0x52);
-    internal static readonly Color XInputHi = Rgb(0x5E, 0xD3, 0x8A);
-    internal static readonly Color XInputLight = Rgb(0x26, 0x94, 0x54);
-    internal static readonly Color XInputLightBot = Rgb(0x1A, 0x7A, 0x42);
-    internal static readonly Color XInputDarkText = Rgb(0x1A, 0x7A, 0x42);
-    internal static readonly Color XInputOnDark = Rgb(0xF4, 0xFF, 0xF7);
+    // Xbox 360 / XInput (Vibrant Emerald)
+    internal static readonly Color XInput = Rgb(0x38, 0xCC, 0x73);
+    internal static readonly Color XInputBot = Rgb(0x22, 0xA8, 0x58);
+    internal static readonly Color XInputHi = Rgb(0x60, 0xDF, 0x92);
+    internal static readonly Color XInputLight = Rgb(0x24, 0xA8, 0x5B);
+    internal static readonly Color XInputLightBot = Rgb(0x17, 0x8A, 0x47);
+    internal static readonly Color XInputDarkText = Rgb(0x17, 0x8A, 0x47);
+    internal static readonly Color XInputOnDark = Rgb(0xF5, 0xFF, 0xF8);
 
-    // DualShock 4 (Coral Carmine)
-    internal static readonly Color DS4 = Rgb(0xE2, 0x5D, 0x7B);
-    internal static readonly Color DS4Bot = Rgb(0xC4, 0x3E, 0x5C);
-    internal static readonly Color DS4Hi = Rgb(0xFA, 0x87, 0xA1);
-    internal static readonly Color DS4Light = Rgb(0xD1, 0x4B, 0x69);
-    internal static readonly Color DS4LightBot = Rgb(0xB3, 0x34, 0x51);
-    internal static readonly Color DS4DarkText = Rgb(0xB3, 0x34, 0x51);
-    internal static readonly Color DS4OnDark = Rgb(0xFF, 0xF2, 0xF5);
+    // DualShock 4 (Vibrant Rose-Coral)
+    internal static readonly Color DS4 = Rgb(0xF7, 0x65, 0x89);
+    internal static readonly Color DS4Bot = Rgb(0xDC, 0x42, 0x69);
+    internal static readonly Color DS4Hi = Rgb(0xFF, 0x8C, 0xA8);
+    internal static readonly Color DS4Light = Rgb(0xE5, 0x4E, 0x73);
+    internal static readonly Color DS4LightBot = Rgb(0xC6, 0x33, 0x58);
+    internal static readonly Color DS4DarkText = Rgb(0xC6, 0x33, 0x58);
+    internal static readonly Color DS4OnDark = Rgb(0xFF, 0xF4, 0xF7);
 
-    // Keyboard & Mouse (Warm Amber Enamel)
-    internal static readonly Color Keyboard = Rgb(0xE5, 0x92, 0x3A);
-    internal static readonly Color KeyboardBot = Rgb(0xC9, 0x75, 0x20);
-    internal static readonly Color KeyboardHi = Rgb(0xF7, 0xB2, 0x67);
-    internal static readonly Color KeyboardLight = Rgb(0xD4, 0x7D, 0x22);
-    internal static readonly Color KeyboardLightBot = Rgb(0xB8, 0x64, 0x11);
-    internal static readonly Color KeyboardDarkText = Rgb(0xB8, 0x64, 0x11);
-    internal static readonly Color KeyboardOnDark = Rgb(0xFF, 0xF9, 0xF0);
+    // Keyboard & Mouse (Vibrant Warm Tangerine)
+    internal static readonly Color Keyboard = Rgb(0xFF, 0xA2, 0x3D);
+    internal static readonly Color KeyboardBot = Rgb(0xE3, 0x7F, 0x1C);
+    internal static readonly Color KeyboardHi = Rgb(0xFF, 0xBC, 0x70);
+    internal static readonly Color KeyboardLight = Rgb(0xEB, 0x88, 0x1E);
+    internal static readonly Color KeyboardLightBot = Rgb(0xCA, 0x6D, 0x0E);
+    internal static readonly Color KeyboardDarkText = Rgb(0xCA, 0x6D, 0x0E);
+    internal static readonly Color KeyboardOnDark = Rgb(0xFF, 0xFA, 0xF2);
 
     // Neutral Muted (Paused / Waiting)
     internal static readonly Color MutedGray = Rgb(0x6B, 0x70, 0x7D);
