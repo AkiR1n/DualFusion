@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,16 +30,26 @@ internal static class Program
         {
             return Tests.Run(args[0]);
         }
-        StartUi();
+        var startupSw = Stopwatch.StartNew();
+        if (HeadlessHost.TryRun(args, startupSw, out var handoff))
+        {
+            if (handoff == null || handoff.ShouldQuit)
+                return Environment.ExitCode;
+            StartUi(handoff);
+            return Environment.ExitCode;
+        }
+        StartUi(null);
         return Environment.ExitCode;
     }
-    static void StartUi()
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void StartUi(HandoffState? handoff)
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Application.Start(_ =>
         {
             SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
-            new App();
+            new App(handoff);
         });
     }
 }
@@ -51,8 +62,10 @@ public partial class App : Application
     internal static string FileInApp(string name) => Path.Combine(AppContext.BaseDirectory, name);
     internal static bool Testing { get; } = Environment.GetCommandLineArgs().Contains("--smoke");
 
+    readonly HandoffState? initialHandoff;
     Mutex? mutex;
     EventWaitHandle? updateRequest;
+    ForegroundMonitor? foregroundMonitor;
     bool trayLaunch;
     internal Settings Config = new();
     internal Engine? engine;
@@ -67,20 +80,19 @@ public partial class App : Application
 
     internal int index;
     internal QuickFlyout quickView = null!;
-    internal Dashboard companion = null!;
-    internal Window quickWindow = null!, companionWindow = null!;
+    internal Dashboard? companion;
+    internal Window quickWindow = null!;
+    internal Window? companionWindow;
     internal TrayCoordinator Coordinator = null!;
     internal OverlayHud? hud;
     internal RadialOverlay? radial;
     Shell? shell;
     DispatcherQueueTimer? timer;
+    bool timerFast = true;
+    long hiddenSinceTick;
+    bool idleGcDone;
     bool quitting, dirty, dark;
-    long nextFocus, nextInfo, saveAt, nextRunScan;
-    int focusPolling;
-    int bgFocusReady;
-    volatile string bgForegroundPath = "";
-    volatile bool bgGameBar;
-    volatile HashSet<string> bgRunningPaths = new(StringComparer.OrdinalIgnoreCase);
+    long nextInfo, saveAt, nextProcessSweep;
     string focused = "", conflict = "", saveError = "", startupWarning = "";
     internal string Audio = "";
     internal string Recent { get; private set; } = "";
@@ -88,6 +100,7 @@ public partial class App : Application
     bool lowBatteryNotified;
     bool? lastTransportBt;
     Profile? lastHudActive;
+    (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTrayTipKey;
 
     internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? Demo : new Status());
     internal bool CurrentTransportIsBt
@@ -139,27 +152,24 @@ public partial class App : Application
         }
         Manage = value;
         if (!value) startupWarning = "";
-        Apply(true); RefreshViews(); companion.BuildEditor();
+        Apply(true); RefreshViews(); companion?.BuildEditor();
     }
 
     void Observe(string path)
     {
         focused = path;
         if (Settings.IsOverlay(path)) return;
-        if (path.Length == 0) return;
-        string name = Path.GetFileName(path);
-        if (name.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("StartMenuExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("DualFusion.exe", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("DualFusion.exe", StringComparison.OrdinalIgnoreCase)) return;
+        if (CoreRuntime.IsShellOrSelfExe(path)) return;
         Recent = path;
     }
 
     string ThemeFile => Path.Combine(Settings.Folder, "appearance.txt");
 
-    public App()
+    public App() : this(null) { }
+
+    internal App(HandoffState? handoff)
     {
+        initialHandoff = handoff;
         InitializeComponent();
         UnhandledException += (_, e) => { Report(e.Exception); };
     }
@@ -278,103 +288,123 @@ public partial class App : Application
         var startupSw = Stopwatch.StartNew();
         var command = Environment.GetCommandLineArgs();
         string mode = command.Skip(1).FirstOrDefault() ?? "";
-        if (string.IsNullOrEmpty(mode) && StoreEnv.IsPackaged)
-        {
-            try
-            {
-                var act = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
-                if (act.Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.StartupTask)
-                    mode = "--login";
-            }
-            catch { }
-        }
+        if (string.IsNullOrEmpty(mode) && StoreEnv.IsPackaged && CoreRuntime.IsPackagedStartupActivation())
+            mode = "--login";
         bool restart = mode == "--restart-admin";
         bool explicitBackground = mode is "--tray" or "--login" || (restart && command.Contains("--tray"));
         trayLaunch = mode == "--tray" || (restart && command.Contains("--tray"));
         try
         {
-            if (mode == "--install-sony")
+            if (initialHandoff != null)
             {
-                if (StoreEnv.IsStoreBuild) { Exit(); return; }
-                if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装驱动需要管理员权限。", "Administrator privileges are required to install the driver."), "DualFusion", 48); Exit(); return; }
-                if (Shell.MessageBox(0, L.T("安装 HIDMaestro 2.4.2 的虚拟手柄驱动和本机受信任签名证书？此操作会更改 Windows 驱动和证书存储，仅虚拟 DS5 需要。", "Install the HIDMaestro 2.4.2 virtual controller driver and local signing certificate? Only needed for Virtual DS5."), L.T("确认安装驱动", "Install Driver"), 0x134) == 6)
-                {
-                    using var ctx = new HIDMaestro.HMContext();
-                    ctx.InstallDriver();
-                    Shell.MessageBox(0, L.T("驱动已安装。使用虚拟 DS5 时，请在软件设置 → 通用中申请管理员权限。", "Driver installed. Enable Run as Admin in Settings → General to use Virtual DS5."), "DualFusion", 64);
-                }
-                Exit(); return;
+                // Phase 3 seamless handoff from zero-WinUI HeadlessHost: adopt all live resources without disconnecting controller!
+                var h = initialHandoff;
+                mutex = h.Mutex;
+                updateRequest = h.UpdateRequest;
+                engine = h.Engine;
+                shell = h.Shell;
+                foregroundMonitor = h.Foreground;
+                Config = h.Config;
+                General = h.General;
+                Triggers = h.Triggers;
+                AlwaysAdmin = h.AlwaysAdmin;
+                permissionPending = h.PermissionPending;
+                Manage = h.Manage;
+                Paused = h.Paused;
+                active = h.Active;
+                focused = h.Focused;
+                Recent = h.Recent;
+                startupWarning = h.StartupWarning;
+                lowBatteryNotified = h.LowBatteryNotified;
+                lastTransportBt = h.LastTransportBt;
+                trayLaunch = true;
+                LoadLoginState();
+                StartUpdates();
             }
-            if (mode == "--install-usbip")
+            else
             {
-                if (StoreEnv.IsStoreBuild) { Exit(); return; }
-                if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Administrator privileges are required to install the USB/IP wireless haptics driver."), "DualFusion", 48); Exit(); return; }
-                if (Shell.MessageBox(0, L.T("安装微软签名的 USB/IP 复合设备驱动（用于蓝牙完整声学触觉、自适应扳机与手柄音频）？", "Install the Microsoft-signed USB/IP composite driver for Bluetooth HD haptics, adaptive triggers, and audio?"), L.T("确认安装无线触觉驱动", "Install Wireless Haptics Driver"), 0x134) == 6)
+                if (mode == "--install-sony")
                 {
-                    VirtualSense.InstallUsbip();
-                    Shell.MessageBox(0, L.T("无线触觉驱动（USB/IP）已安装。", "Wireless haptics driver (USB/IP) installed."), "DualFusion", 64);
-                }
-                Exit(); return;
-            }
-            if (mode is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
-            {
-                Environment.ExitCode = Tests.Run(mode); Exit(); return;
-            }
-            if (!Testing)
-            {
-                if (restart) AwaitPrevious(command);
-                LoadGeneral();
-                trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
-                bool owner;
-                try
-                {
-                    mutex = new Mutex(true, @"Local\DualFusion.Desktop", out owner);
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    // Existing elevated DualFusion instance holds the session mutex.
-                    owner = false;
-                }
-                if (!owner)
-                {
-                    if (!explicitBackground)
+                    if (StoreEnv.IsStoreBuild) { Exit(); return; }
+                    if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装驱动需要管理员权限。", "Administrator privileges are required to install the driver."), "DualFusion", 48); Exit(); return; }
+                    if (Shell.MessageBox(0, L.T("安装 HIDMaestro 2.4.2 的虚拟手柄驱动和本机受信任签名证书？此操作会更改 Windows 驱动和证书存储，仅虚拟 DS5 需要。", "Install the HIDMaestro 2.4.2 virtual controller driver and local signing certificate? Only needed for Virtual DS5."), L.T("确认安装驱动", "Install Driver"), 0x134) == 6)
                     {
-                        Shell.WakeExisting();
-                        Environment.ExitCode = 0;
-                    }
-                    else
-                    {
-                        Environment.ExitCode = 32;
+                        using var ctx = new HIDMaestro.HMContext();
+                        ctx.InstallDriver();
+                        Shell.MessageBox(0, L.T("驱动已安装。使用虚拟 DS5 时，请在软件设置 → 通用中申请管理员权限。", "Driver installed. Enable Run as Admin in Settings → General to use Virtual DS5."), "DualFusion", 64);
                     }
                     Exit(); return;
                 }
-                Paused = (trayLaunch || restart) && command.Contains("--paused");
-                try { if (File.Exists(PermissionFile)) AlwaysAdmin = ParsePermission(File.ReadAllText(PermissionFile)); }
-                catch (IOException e) { Log.Write(e.Message); }
-                bool setup = trayLaunch && command.Contains("--setup-start");
-                bool elevated = VirtualSense.Elevated;
-                permissionPending = setup && AlwaysAdmin == true && !elevated && !StoreEnv.IsPackaged;
-                if (AutoRequest(AlwaysAdmin, elevated, setup, StoreEnv.IsPackaged) && await RequestAdminAsync(trayLaunch)) return;
-                bool recovered = await Task.Run(() => Takeover.Recover());
-                if (!recovered)
+                if (mode == "--install-usbip")
                 {
-                    startupWarning = L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
-                    Log.Write("启动警告：" + startupWarning);
+                    if (StoreEnv.IsStoreBuild) { Exit(); return; }
+                    if (!VirtualSense.Elevated) { Shell.MessageBox(0, L.T("安装无线触觉驱动（USB/IP）需要管理员权限。", "Administrator privileges are required to install the USB/IP wireless haptics driver."), "DualFusion", 48); Exit(); return; }
+                    if (Shell.MessageBox(0, L.T("安装微软签名的 USB/IP 复合设备驱动（用于蓝牙完整声学触觉、自适应扳机与手柄音频）？", "Install the Microsoft-signed USB/IP composite driver for Bluetooth HD haptics, adaptive triggers, and audio?"), L.T("确认安装无线触觉驱动", "Install Wireless Haptics Driver"), 0x134) == 6)
+                    {
+                        VirtualSense.InstallUsbip();
+                        Shell.MessageBox(0, L.T("无线触觉驱动（USB/IP）已安装。", "Wireless haptics driver (USB/IP) installed."), "DualFusion", 64);
+                    }
+                    Exit(); return;
                 }
-                Manage = File.Exists(Takeover.Preference);
-                Config = Settings.Load(Settings.FileName);
-                LoadTriggers();
-                StartUpdates();
-                engine = new(autoStart: false) { RadialMode = General.RadialTrigger };
+                if (mode is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
+                {
+                    Environment.ExitCode = Tests.Run(mode); Exit(); return;
+                }
+                if (!Testing)
+                {
+                    if (restart) AwaitPrevious(command);
+                    LoadGeneral();
+                    trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
+                    bool owner;
+                    try
+                    {
+                        mutex = new Mutex(true, @"Local\DualFusion.Desktop", out owner);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Existing elevated DualFusion instance holds the session mutex.
+                        owner = false;
+                    }
+                    if (!owner)
+                    {
+                        if (!explicitBackground)
+                        {
+                            Shell.WakeExisting();
+                            Environment.ExitCode = 0;
+                        }
+                        else
+                        {
+                            Environment.ExitCode = 32;
+                        }
+                        Exit(); return;
+                    }
+                    Paused = (trayLaunch || restart) && command.Contains("--paused");
+                    AlwaysAdmin = CoreRuntime.LoadPermission();
+                    bool setup = trayLaunch && command.Contains("--setup-start");
+                    bool elevated = VirtualSense.Elevated;
+                    permissionPending = setup && AlwaysAdmin == true && !elevated && !StoreEnv.IsPackaged;
+                    if (AutoRequest(AlwaysAdmin, elevated, setup, StoreEnv.IsPackaged) && await RequestAdminAsync(trayLaunch)) return;
+                    bool recovered = await Task.Run(() => Takeover.Recover());
+                    if (!recovered)
+                    {
+                        startupWarning = L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
+                        Log.Write("启动警告：" + startupWarning);
+                    }
+                    Manage = File.Exists(Takeover.Preference);
+                    Config = Settings.Load(Settings.FileName);
+                    LoadTriggers();
+                    StartUpdates();
+                    engine = new(autoStart: false) { RadialMode = General.RadialTrigger, IsPaused = Paused };
+                }
             }
 
             dark = RequestedTheme == ApplicationTheme.Dark;
             if (!Testing && File.Exists(ThemeFile)) dark = File.ReadAllText(ThemeFile) == "dark";
             LoadAppearance();
 
+            // Phase 2: Create ONLY primary quickWindow eagerly; companionWindow (Dashboard) is created lazily on first open!
             quickWindow = CreateQuickWindow();
-            companionWindow = CreateCompanionWindow();
-            Coordinator = new TrayCoordinator(quickWindow, companionWindow)
+            Coordinator = new TrayCoordinator(quickWindow, EnsureCompanionWindow)
             {
                 IsModalBusy = () => Busy,
                 GroupDeactivated = () =>
@@ -395,11 +425,11 @@ public partial class App : Application
                 },
                 RouteChanged = route =>
                 {
-                    companion.ShowRoute(route);
+                    companion?.ShowRoute(route);
                     quickView.HighlightActiveRoute(route);
                     if (engine != null)
                     {
-                        bool diag = !Paused && Coordinator.IsCompanionVisible && route == CompanionRoute.Telemetry;
+                        bool diag = !Paused && Coordinator.IsCompanionVisible && companion?.Route == CompanionRoute.Telemetry;
                         engine.DiagnosticsRequested = diag;
                         engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
                         if (!diag) System.Threading.Interlocked.Exchange(ref engine.TriggerLoadTestUntil, 0);
@@ -410,12 +440,15 @@ public partial class App : Application
                 {
                     if (engine != null)
                     {
-                        bool diag = visible && !Paused && Coordinator.IsCompanionVisible && companion.Route == CompanionRoute.Telemetry;
+                        bool diag = visible && !Paused && Coordinator.IsCompanionVisible && companion?.Route == CompanionRoute.Telemetry;
                         engine.DiagnosticsRequested = diag;
                         engine.TelemetryRequested = visible && !Paused;
                     }
                     if (visible)
                     {
+                        EnsureFastTimer();
+                        hiddenSinceTick = 0;
+                        idleGcDone = false;
                         quickView.OnPrimaryOpened();
                         if (General.LaunchAnimation)
                             quickView.Orb.PlayFusionIntro();
@@ -434,59 +467,101 @@ public partial class App : Application
                 engine.RadialCloseRequested = epoch => quickWindow.DispatcherQueue.TryEnqueue(() => radial?.Close(epoch));
                 engine.RadialWakeUi = () => quickWindow.DispatcherQueue.TryEnqueue(() => radial?.WakeFromReducer());
                 engine.PhysicalMicTapRequested = () => quickWindow.DispatcherQueue.TryEnqueue(() => OnPhysicalMicButtonTappedAsync());
-                engine.Start();
-                if (!Testing)
+                if (initialHandoff == null)
                 {
-                    _ = Task.Run(() =>
+                    engine.Start();
+                    if (!Testing)
                     {
-                        var h = AudioGuard.Inspect();
-                        if (h.CaptureState == EndpointState.Unique && h.MicMuteValid)
-                            engine?.SetMicLed(h.MicMuted);
-                    });
+                        _ = Task.Run(() =>
+                        {
+                            var h = AudioGuard.Inspect();
+                            if (h.CaptureState == EndpointState.Unique && h.MicMuteValid)
+                                engine?.SetMicLed(h.MicMuted);
+                        });
+                    }
                 }
             }
 
             SetTheme(dark, false);
-            Reload(0);
+            int initialIdx = active != null ? Math.Max(0, Config.Profiles.IndexOf(active)) : 0;
+            Reload(initialIdx);
             if (Testing)
             {
                 EnsureHud();
                 EnsureRadial();
-                shell = new(Handle(quickWindow), _ => { });
+                shell = new(_ => { }, testing: true);
                 RegisterShortcuts();
                 await Smoke(); Quit(); return;
             }
-            Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
-            shell = new(Handle(quickWindow), id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)));
-            shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
-            shell.SetTrayScrollEnabled(General.TrayScroll);
+
+            if (shell != null)
+            {
+                shell.RebindDispatch(id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)));
+                shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
+                shell.SetTrayScrollEnabled(General.TrayScroll);
+            }
+            else
+            {
+                Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
+                shell = new(id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)), testing: false);
+                shell.DeviceChanged += () => engine?.NotifyDeviceChange();
+                shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
+                shell.SetTrayScrollEnabled(General.TrayScroll);
+                RegisterShortcuts();
+            }
+
             if (!shell.HasTray)
             {
                 try { quickWindow.AppWindow.IsShownInSwitchers = true; } catch (NotImplementedException) { }
             }
-            RegisterShortcuts();
+
+            // Phase 1: Win32 SetWinEventHook foreground monitor replaces 240 ms / 700 ms polling.
+            foregroundMonitor ??= new ForegroundMonitor();
+            foregroundMonitor.ForegroundChanged += path => quickWindow.DispatcherQueue.TryEnqueue(() => OnForegroundChanged(path));
+
             timer = quickWindow.DispatcherQueue.CreateTimer();
             timer.Interval = TimeSpan.FromMilliseconds(40);
+            timerFast = true;
             timer.Tick += (_, _) => Tick();
             timer.Start();
+
             try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged += BarChanged; } catch (Exception) { }
-            Observe(Native.Foreground());
-            Apply(true);
-            bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
-            if (firstLaunch) trayLaunch = false;
-            if (restart && command.Contains("--permissions"))
+            if (initialHandoff == null)
             {
-                ShowQuick();
-                OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+                Observe(foregroundMonitor.CurrentPath);
+                foregroundMonitor.SweepMissingWatchPaths(Config, Environment.TickCount64, force: true);
+                Apply(true);
             }
-            else if (!trayLaunch || !shell.HasTray)
+            else if (engine != null)
             {
-                ShowQuick();
+                engine.GameBarFocused = Settings.IsOverlay(focused) || BarInput();
             }
-            Tick();
-            updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId);
-            ScheduleBackgroundWarmup();
-            Log.Write($"DualFusion 启动完成，总耗时={startupSw.ElapsedMilliseconds}ms，托盘={shell.HasTray}，静默={trayLaunch}");
+
+            if (initialHandoff != null)
+            {
+                ExecuteHandoffAction(initialHandoff);
+                Tick();
+                ScheduleBackgroundWarmup();
+                Log.Write($"DualFusion WinUI 按需接管完成，动作={initialHandoff.Action}，WinUI 唤醒耗时={startupSw.ElapsedMilliseconds}ms");
+            }
+            else
+            {
+                bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
+                if (firstLaunch) trayLaunch = false;
+                if (restart && command.Contains("--permissions"))
+                {
+                    ShowQuick();
+                    OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+                }
+                else if (!trayLaunch || !shell.HasTray)
+                {
+                    ShowQuick();
+                }
+                Tick();
+                updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId);
+                ScheduleBackgroundWarmup();
+                Log.Write($"DualFusion 启动完成，总耗时={startupSw.ElapsedMilliseconds}ms，托盘={shell.HasTray}，静默={trayLaunch}");
+            }
         }
         catch (Exception ex)
         {
@@ -494,6 +569,53 @@ public partial class App : Application
             if (!Testing && !trayLaunch) Shell.MessageBox(0, ex.Message, "DualFusion", 16);
             Quit(); Environment.ExitCode = 1;
         }
+    }
+
+    void ExecuteHandoffAction(HandoffState h)
+    {
+        switch (h.Action)
+        {
+            case HandoffActionKind.ShowQuick:
+                ShowQuick();
+                break;
+            case HandoffActionKind.OpenCompanion:
+                ShowQuick();
+                OpenCompanion(h.ActionRoute, toggleIfSame: false);
+                break;
+            case HandoffActionKind.OpenRadialFromGamepad:
+                OpenRadialFromGamepad(h.RadialEpoch);
+                break;
+            case HandoffActionKind.ToggleRadial:
+                ToggleRadialOverlay(fromGamepad: false);
+                break;
+            case HandoffActionKind.NotifyHud:
+                NotifyHud(h.HudTitle, h.HudSubtitle, h.HudDurationMs, h.HudModeOverride);
+                break;
+            case HandoffActionKind.StepTrayScroll:
+                OnTrayIconScrolled(h.TrayScrollSteps);
+                break;
+        }
+    }
+
+    void EnsureFastTimer()
+    {
+        if (timer != null && !timerFast)
+        {
+            timerFast = true;
+            timer.Interval = TimeSpan.FromMilliseconds(40);
+        }
+    }
+
+    void OnForegroundChanged(string path)
+    {
+        if (quitting || Testing) return;
+        bool opening = engine != null && Interlocked.Read(ref engine.GuideUntil) > Environment.TickCount64;
+        bool bar = Settings.IsOverlay(path);
+        if (engine != null && bar) engine.GameBarFocused = true;
+        else if (engine != null && !BarInput()) engine.GameBarFocused = false;
+        string before = focused;
+        Observe(bar || (opening && (path == "" || Path.GetFileName(path).Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase))) ? "GameBar.exe" : path);
+        if (active == null || before != focused || foregroundMonitor?.HasAnyRunning == true) Apply();
     }
 
     void ScheduleBackgroundWarmup()
@@ -534,6 +656,21 @@ public partial class App : Application
             if (!Busy) HideQuick();
         };
         return window;
+    }
+
+    Window EnsureCompanionWindow()
+    {
+        if (companionWindow != null) return companionWindow;
+        companionWindow = CreateCompanionWindow();
+        if (companion != null)
+        {
+            companion.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
+            var family = Look.Font == "" ? FontFamily.XamlAutoFontFamily : new FontFamily(Look.Font);
+            var brush = ThemeSurface.Panel(Look, dark, BackgroundPhoto != null);
+            companion.ApplyLook(Look, dark, BackgroundPhoto, family, brush);
+            companion.Sync();
+        }
+        return companionWindow;
     }
 
     Window CreateCompanionWindow()
@@ -633,7 +770,7 @@ public partial class App : Application
             if (Paused) Paused = false;
             target.SetModeFor(CurrentTransportIsBt, mode);
             Change();
-            if (companion.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
+            if (companion?.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
                 companion.BuildEditor();
             NotifyHud($"{target.Title} · {ProtocolTheme.OutputFullName(mode)}",
                 mode == OutputMode.Direct ? L.T("已切换至原生直连", "Switched to Direct mode") : (Manage ? L.T("已生效 · 实体手柄已隐藏", "Active · Physical hidden") : L.T("切换已生效", "Mode active")),
@@ -730,6 +867,7 @@ public partial class App : Application
             engine?.RejectRadialOpen(epoch);
             return;
         }
+        EnsureFastTimer();
         var r = EnsureRadial();
         CancelModeCandidate();
         if (r.IsOpen)
@@ -765,6 +903,7 @@ public partial class App : Application
     internal void ToggleRadialOverlay(bool fromGamepad)
     {
         if (Busy || quitting) return;
+        EnsureFastTimer();
         var r = EnsureRadial();
         if (r.IsOpen)
         {
@@ -814,6 +953,7 @@ public partial class App : Application
     internal void ShowQuick()
     {
         if (Busy) return;
+        EnsureFastTimer();
         nextInfo = 0;
         Coordinator.ShowPrimary(activate: true);
         Dashboard.Rise(quickView);
@@ -823,9 +963,10 @@ public partial class App : Application
     internal void OpenCompanion(CompanionRoute route, bool toggleIfSame = true, CompanionRoute? returnTo = null)
     {
         if (Busy) return;
+        EnsureFastTimer();
         nextInfo = 0;
         Coordinator.OpenRoute(route, toggleIfSame, returnTo);
-        if (Coordinator.IsCompanionVisible)
+        if (Coordinator.IsCompanionVisible && companion != null && companionWindow != null)
         {
             companion.PrepareEditor();
             OfferPermission(companion, companionWindow);
@@ -847,7 +988,7 @@ public partial class App : Application
         updateRequest?.Dispose(); updateRequest = null;
         SaveAppearance();
         if (!Testing) try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged -= BarChanged; } catch (Exception) { }
-        timer?.Stop(); shell?.Dispose(); engine?.Dispose();
+        timer?.Stop(); foregroundMonitor?.Dispose(); shell?.Dispose(); engine?.Dispose();
         if (dirty) Save();
         hud?.Dispose();
         radial?.Dispose();
@@ -863,9 +1004,9 @@ public partial class App : Application
     {
         dark = value;
         quickView.RequestedTheme = value ? ElementTheme.Dark : ElementTheme.Light;
-        companion.RequestedTheme = value ? ElementTheme.Dark : ElementTheme.Light;
+        if (companion != null) companion.RequestedTheme = value ? ElementTheme.Dark : ElementTheme.Light;
         ApplyAppearance(save);
-        if (save && companion.Tab == 6) companion.BuildEditor();
+        if (save && companion?.Tab == 6) companion.BuildEditor();
         if (save && !Testing) try
         {
             Directory.CreateDirectory(Settings.Folder);
@@ -926,6 +1067,7 @@ public partial class App : Application
     internal void StepModeCandidate(OutputMode nextMode, int dir, bool fromTray)
     {
         if (Paused) return;
+        EnsureFastTimer();
         var targetProfile = fromTray ? (active ?? Edited) : Edited;
         var currentMode = ModeOf(targetProfile);
         string key = ModeCandidateController.KeyFor(targetProfile);
@@ -1044,7 +1186,7 @@ public partial class App : Application
         Edited.SetModeFor(bt, mode);
         Draft.SyncLiveFieldsFrom(Edited);
         Change();
-        if (Coordinator.IsCompanionVisible)
+        if (Coordinator.IsCompanionVisible && companion != null)
         {
             if (mode == OutputMode.Direct && companion.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping)
                 Coordinator.CloseCompanion();
@@ -1094,7 +1236,7 @@ public partial class App : Application
         companion?.RefreshDraftFooter();
     }
 
-    internal void RefreshViews() { quickView.Sync(); companion.Sync(); }
+    internal void RefreshViews() { quickView.Sync(); companion?.Sync(); }
 
     void QueueSave()
     {
@@ -1110,7 +1252,7 @@ public partial class App : Application
         QueueSave();
         Apply(true);
         quickView.Sync();
-        companion.Sync();
+        companion?.Sync();
     }
 
     readonly TelemetryCollector fallbackTelemetry = new();
@@ -1160,8 +1302,15 @@ public partial class App : Application
 
     void BarChanged(object? sender, object? args)
     {
-        if (engine != null) engine.GameBarFocused = BarInput();
-        Interlocked.Exchange(ref nextFocus, 0);
+        bool bar = BarInput();
+        if (engine != null) engine.GameBarFocused = bar;
+        quickWindow?.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (quitting || Testing) return;
+            if (bar) Observe("GameBar.exe");
+            else if (foregroundMonitor != null) Observe(foregroundMonitor.RefreshForegroundNow());
+            Apply();
+        });
     }
 
     static bool BarInput()
@@ -1202,60 +1351,7 @@ public partial class App : Application
     }
 
     bool IsPathRunningCached(string path) =>
-        !string.IsNullOrEmpty(path) && bgRunningPaths.Contains(path);
-
-    void TriggerBackgroundFocusPoll(bool scanProcesses)
-    {
-        if (Testing || quitting) return;
-        if (Interlocked.CompareExchange(ref focusPolling, 1, 0) != 0) return;
-
-        string[] watchPaths = scanProcesses
-            ? Config.Profiles
-                .Where(p => !string.IsNullOrEmpty(p.Exe) && (p.WhileRunning ?? Config.KeepRunning))
-                .Select(p => p.Exe)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray()
-            : [];
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                string path = Native.Foreground();
-                bool bar = Settings.IsOverlay(path) || BarInput();
-                if (scanProcesses)
-                {
-                    var running = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var wp in watchPaths)
-                    {
-                        if (RunningPath(wp)) running.Add(wp);
-                    }
-                    bgRunningPaths = running;
-                }
-                bgForegroundPath = path;
-                bgGameBar = bar;
-                Volatile.Write(ref bgFocusReady, 1);
-            }
-            catch { }
-            finally { Interlocked.Exchange(ref focusPolling, 0); }
-        });
-    }
-
-    static bool RunningPath(string path)
-    {
-        var ps = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path));
-        try
-        {
-            foreach (var proc in ps) try
-            {
-                if (string.Equals(Native.ImagePath(proc.Id), path, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            catch (System.ComponentModel.Win32Exception) { }
-            catch (InvalidOperationException) { }
-            return false;
-        }
-        finally { foreach (var proc in ps) proc.Dispose(); }
-    }
+        foregroundMonitor?.IsRunning(path) == true;
 
     static bool Running(string name)
     {
@@ -1328,7 +1424,7 @@ public partial class App : Application
         if (engine != null)
         {
             engine.IsPaused = Paused;
-            bool diag = !Paused && Coordinator.IsCompanionVisible && companion.Route == CompanionRoute.Telemetry;
+            bool diag = !Paused && Coordinator.IsCompanionVisible && companion?.Route == CompanionRoute.Telemetry;
             engine.DiagnosticsRequested = diag;
             engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
         }
@@ -1350,25 +1446,23 @@ public partial class App : Application
         if (themeDue > 0 && now >= themeDue) SaveAppearance();
         if (dirty && now >= saveAt) Save();
         bool opening = engine != null && Interlocked.Read(ref engine.GuideUntil) > now;
-        if (!Testing)
+        if (!Testing && foregroundMonitor != null)
         {
-            if (Volatile.Read(ref bgFocusReady) != 0)
+            // Lightweight O(tracked) SYNCHRONIZE handle exit check (0.001 ms) + slow 5 s missing-game sweep only if needed.
+            if (now >= nextProcessSweep)
             {
-                Volatile.Write(ref bgFocusReady, 0);
-                string before = focused;
-                string path = bgForegroundPath;
-                bool bar = bgGameBar;
-                if (engine != null) engine.GameBarFocused = bar;
-                Observe(bar || (opening && (path == "" || Path.GetFileName(path).Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase))) ? "GameBar.exe" : path);
-                if (active == null || before != focused || bgRunningPaths.Count > 0) Apply();
+                nextProcessSweep = now + 1000;
+                if (foregroundMonitor.SweepMissingWatchPaths(Config, now))
+                    Apply();
             }
-            long interval = opening || engine?.GameBarFocused == true ? 100 : 240;
-            if (now >= Interlocked.Read(ref nextFocus))
+            else if (foregroundMonitor.PruneExitedTracked())
             {
-                Interlocked.Exchange(ref nextFocus, now + interval);
-                bool scanProcs = now >= nextRunScan;
-                if (scanProcs) nextRunScan = now + 700;
-                TriggerBackgroundFocusPoll(scanProcs);
+                Apply();
+            }
+            if (opening || !foregroundMonitor.HookInstalled)
+            {
+                string fg = foregroundMonitor.RefreshForegroundNow();
+                if (fg != focused) OnForegroundChanged(fg);
             }
         }
 
@@ -1378,25 +1472,49 @@ public partial class App : Application
         bool wheelOpen = radial?.IsOpen == true;
         bool visible = quick || comp || wheelOpen;
 
+        // Phase 1: Adaptive UI timer cadence — 40 ms (25 Hz) when visible/active, 250 ms (4 Hz) when hidden in tray.
+        bool needFast = visible || ModeCandidate.Active || logging || opening;
+        if (timer != null && needFast != timerFast)
+        {
+            timerFast = needFast;
+            timer.Interval = TimeSpan.FromMilliseconds(needFast ? 40 : 250);
+        }
+
+        // Phase 2: Gentle non-blocking GC once hidden continuously for 3 minutes (never interrupts open responsiveness).
+        if (visible || ModeCandidate.Active)
+        {
+            hiddenSinceTick = 0;
+            idleGcDone = false;
+        }
+        else if (!Testing)
+        {
+            if (hiddenSinceTick == 0) hiddenSinceTick = now;
+            else if (!idleGcDone && now - hiddenSinceTick >= 180_000)
+            {
+                idleGcDone = true;
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+            }
+        }
+
         if (now >= nextInfo)
         {
             if (!Testing && visible) _ = RefreshPalette();
-            nextInfo = now + 3000;
+            nextInfo = now + (visible ? 3000 : 15_000);
             if (!Testing)
             {
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        bool sysDisabled = GuideSwitch.SystemEnabled() == false;
-                        if (engine != null) engine.UseGameBarShortcut = sysDisabled;
-                    }
-                    catch { }
-                });
                 if (visible)
                 {
-                    bool diagTab = comp && companion.Route is CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug;
-                    if (comp && companion.Route == CompanionRoute.SettingsDrivers) companion.RefreshComponents();
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            bool sysDisabled = GuideSwitch.SystemEnabled() == false;
+                            if (engine != null) engine.UseGameBarShortcut = sysDisabled;
+                        }
+                        catch { }
+                    });
+                    bool diagTab = comp && companion?.Route is CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug;
+                    if (comp && companion?.Route == CompanionRoute.SettingsDrivers) companion.RefreshComponents();
                     RefreshDiagnosticsAsync(s.Xbox, diagTab);
                 }
             }
@@ -1412,8 +1530,8 @@ public partial class App : Application
             {
                 CancelModeCandidate();
                 quickView.Sync();
-                companion.Sync();
-                if (Coordinator.IsCompanionVisible && companion.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
+                companion?.Sync();
+                if (Coordinator.IsCompanionVisible && companion?.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
                     companion.BuildEditor();
             }
         }
@@ -1444,25 +1562,24 @@ public partial class App : Application
             }
         }
 
-        string trayState = ProtocolTheme.TrayIconName(s, Paused);
+        string trayState = CoreRuntime.TrayIconName(s, Paused);
         shell?.SetTrayIcon(trayState);
 
-        // Omit volatile live Hz jitter from the taskbar tooltip so Shell_NotifyIconW IPC only fires on real state transitions!
-        string linkInfo = s.Connected
-            ? $"{(s.Raw is Frame tf ? (tf.BT ? L.T("蓝牙", "BT") : "USB") : s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB")}{(s.EffectiveBattery >= 0 ? L.F(" · 约 {0}%", " · ~{0}%", s.EffectiveBattery) : "")}"
-            : L.T("等待连接", "Waiting");
-        string topTip = !s.Connected
-            ? $"DualFusion · {(Paused ? L.T("已暂停", "Paused") : s.DisplayNote)}"
-            : $"{s.Model} ({linkInfo}) → {(Paused ? L.T("已暂停", "Paused") : ProtocolTheme.OutputShortName(s.Released ? OutputMode.Direct : s.Mode))}";
-        string botTip = L.F("方案：{0}{1}", "Profile: {0}{1}", (active ?? Edited).Title, s.Managed ? L.T(" · 实体手柄已隐藏", " · Physical hidden") : "");
-        shell?.Tip(topTip + "\n" + botTip);
+        // Dirty-gated tray tooltip: 0 string allocations and 0 Shell_NotifyIcon IPC calls when state is unchanged!
+        var tipProf = active ?? Edited;
+        var tipKey = (s.Connected, s.Model, effBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, Paused, tipProf.Title, s.Connected ? "" : s.DisplayNote);
+        if (tipKey != lastTrayTipKey)
+        {
+            lastTrayTipKey = tipKey;
+            shell?.Tip(CoreRuntime.FormatTrayTooltip(s, tipProf, Paused));
+        }
 
-        UpdateLog(comp && companion.Route is CompanionRoute.Log or CompanionRoute.SettingsDebug);
+        UpdateLog(comp && companion?.Route is CompanionRoute.Log or CompanionRoute.SettingsDebug);
         if (!Testing) ScheduleUpdates(now);
         if (!visible) return;
         string alert = CurrentWarningText;
         if (quick) quickView.Render(s, alert);
-        if (comp) companion.Render(s, alert);
+        if (comp) companion?.Render(s, alert);
         if (wheelOpen && radial != null)
         {
             var target = radialTarget ?? active ?? Edited;

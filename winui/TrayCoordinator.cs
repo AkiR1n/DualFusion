@@ -69,9 +69,10 @@ internal sealed class TrayCoordinator : IDisposable
     static extern uint GetDpiForWindow(nint hwnd);
 
     readonly Window primary;
-    readonly Window companion;
+    readonly Func<Window> companionFactory;
+    Window? companion;
     readonly nint primaryHwnd;
-    readonly nint companionHwnd;
+    nint companionHwnd;
     readonly DispatcherQueue dispatcher;
     readonly DispatcherQueueTimer recheckTimer;
 
@@ -93,8 +94,9 @@ internal sealed class TrayCoordinator : IDisposable
 
     internal bool IsPinned => pinned;
     internal bool IsPrimaryVisible => primary.AppWindow.IsVisible;
-    internal bool IsCompanionVisible => companion.AppWindow.IsVisible;
+    internal bool IsCompanionVisible => companion?.AppWindow.IsVisible == true;
     internal bool IsAnyVisible => IsPrimaryVisible || IsCompanionVisible;
+    internal bool HasCompanion => companion != null;
     internal CompanionRoute CurrentRoute => currentRoute;
     internal bool CanGoBack => backRoute.HasValue;
     internal long LastDismissedTick => lastDismissedTick;
@@ -116,12 +118,11 @@ internal sealed class TrayCoordinator : IDisposable
     internal Action<CompanionRoute>? RouteChanged;
     internal Action<bool>? VisibilityChanged;
 
-    internal TrayCoordinator(Window primaryWindow, Window companionWindow)
+    internal TrayCoordinator(Window primaryWindow, Func<Window> getCompanionWindow)
     {
         primary = primaryWindow;
-        companion = companionWindow;
+        companionFactory = getCompanionWindow;
         primaryHwnd = WinRT.Interop.WindowNative.GetWindowHandle(primary);
-        companionHwnd = WinRT.Interop.WindowNative.GetWindowHandle(companion);
         dispatcher = primary.DispatcherQueue;
 
         recheckTimer = dispatcher.CreateTimer();
@@ -134,11 +135,20 @@ internal sealed class TrayCoordinator : IDisposable
             if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
             else CancelDismissCheck();
         };
+    }
+
+    Window EnsureCompanionWindow()
+    {
+        if (companion != null) return companion;
+        companion = companionFactory();
+        companionHwnd = WinRT.Interop.WindowNative.GetWindowHandle(companion);
+        if (pinned && companion.AppWindow.Presenter is OverlappedPresenter p2) p2.IsAlwaysOnTop = true;
         companion.Activated += (_, e) =>
         {
             if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
             else CancelDismissCheck();
         };
+        return companion;
     }
 
     internal void EnsureOwnerLink()
@@ -174,7 +184,7 @@ internal sealed class TrayCoordinator : IDisposable
     {
         pinned = value;
         if (primary.AppWindow.Presenter is OverlappedPresenter p1) p1.IsAlwaysOnTop = value;
-        if (companion.AppWindow.Presenter is OverlappedPresenter p2) p2.IsAlwaysOnTop = value;
+        if (companion?.AppWindow.Presenter is OverlappedPresenter p2) p2.IsAlwaysOnTop = value;
         if (!value && IsAnyVisible) ScheduleDismissCheck();
     }
 
@@ -237,18 +247,19 @@ internal sealed class TrayCoordinator : IDisposable
         using var _ = BeginTransfer();
         try
         {
+            var cwWin = EnsureCompanionWindow();
             double scale = Math.Max(1.0, GetDpiForWindow(companionHwnd) / 96.0);
             int cw = (int)Math.Ceiling(CompanionWidthDip * scale);
             int ch = (int)Math.Ceiling(CompanionHeightDip * scale);
             EnsureOwnerLink();
             prepareTemplates?.Invoke();
-            companion.AppWindow.MoveAndResize(new RectInt32(-32000, -32000, cw, ch));
-            companion.AppWindow.Show(false);
+            cwWin.AppWindow.MoveAndResize(new RectInt32(-32000, -32000, cw, ch));
+            cwWin.AppWindow.Show(false);
             GlassBackdrop.ApplyChrome(companionHwnd, darkChrome, GlassBackdrop.IsHighContrast());
             dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
             {
                 if (disposed || currentRoute != CompanionRoute.None) return;
-                try { companion.AppWindow.Hide(); } catch { }
+                try { cwWin.AppWindow.Hide(); } catch { }
                 clearTemplates?.Invoke();
             });
         }
@@ -277,6 +288,7 @@ internal sealed class TrayCoordinator : IDisposable
             GlassBackdrop.ApplyChrome(primaryHwnd, darkChrome, GlassBackdrop.IsHighContrast());
         }
 
+        var cwWin = EnsureCompanionWindow();
         EnsureOwnerLink();
         companionWarmed = true;
         backRoute = returnTo;
@@ -284,11 +296,11 @@ internal sealed class TrayCoordinator : IDisposable
         RouteChanged?.Invoke(route);
 
         PlaceCompanion();
-        companion.AppWindow.Show(!App.Testing);
+        cwWin.AppWindow.Show(!App.Testing);
         GlassBackdrop.ApplyChrome(companionHwnd, darkChrome, GlassBackdrop.IsHighContrast());
         if (!App.Testing)
         {
-            companion.Activate();
+            cwWin.Activate();
             Shell.SetForegroundWindow(companionHwnd);
         }
     }
@@ -307,7 +319,7 @@ internal sealed class TrayCoordinator : IDisposable
         using var _ = BeginTransfer();
         backRoute = null;
         currentRoute = CompanionRoute.None;
-        try { companion.AppWindow.Hide(); } catch { }
+        try { companion?.AppWindow.Hide(); } catch { }
         RouteChanged?.Invoke(CompanionRoute.None);
 
         if (restorePrimaryFocus && IsPrimaryVisible && !App.Testing)
@@ -327,7 +339,7 @@ internal sealed class TrayCoordinator : IDisposable
         GroupDismissing?.Invoke();
         backRoute = null;
         currentRoute = CompanionRoute.None;
-        try { companion.AppWindow.Hide(); } catch { }
+        try { companion?.AppWindow.Hide(); } catch { }
         try { primary.AppWindow.Hide(); } catch { }
         RouteChanged?.Invoke(CompanionRoute.None);
         VisibilityChanged?.Invoke(false);
@@ -408,6 +420,7 @@ internal sealed class TrayCoordinator : IDisposable
 
     void PlaceCompanion()
     {
+        if (companion == null) return;
         if (App.Testing)
         {
             double testScale = Math.Max(1.0, GetDpiForWindow(companionHwnd) / 96.0);
@@ -472,7 +485,7 @@ internal sealed class TrayCoordinator : IDisposable
             return;
 
         // Keep open while any non-tooltip Flyout / ComboBox / ContentDialog popup is open in either XamlRoot.
-        if (HasOpenPopup(primary.Content?.XamlRoot) || HasOpenPopup(companion.Content?.XamlRoot))
+        if (HasOpenPopup(primary.Content?.XamlRoot) || HasOpenPopup(companion?.Content?.XamlRoot))
             return;
 
         nint fg = GetForegroundWindow();
@@ -502,7 +515,7 @@ internal sealed class TrayCoordinator : IDisposable
         if (root == 0) root = hwnd;
         for (int depth = 0; depth < 8 && root != 0; depth++)
         {
-            if (root == primaryHwnd || root == companionHwnd) return true;
+            if (root == primaryHwnd || (companionHwnd != 0 && root == companionHwnd)) return true;
             root = GetWindow(root, GwOwner);
         }
         return false;

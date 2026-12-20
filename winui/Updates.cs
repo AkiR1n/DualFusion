@@ -289,7 +289,7 @@ public partial class App
     }
     internal static bool SafeToRestart(bool visible,bool busy,bool hasApp,bool connected,bool paused,bool direct)=>
         !visible && !busy && !hasApp && !connected && (paused || direct);
-    bool Idle()=>SafeToRestart(quickWindow.AppWindow.IsVisible || companionWindow.AppWindow.IsVisible ||
+    bool Idle()=>SafeToRestart(quickWindow.AppWindow.IsVisible || companionWindow?.AppWindow.IsVisible==true ||
         radial?.IsOpen==true,Busy || dirty || Draft.IsDirty || ModeCandidate.Active || quitting || permissionPending,
         active?.Exe!="",engine?.Current.Connected==true,Paused,engine?.Current.Released==true);
     void ScheduleUpdates(long now){
@@ -317,7 +317,7 @@ public partial class App
         string? path=null;
         try{
             if(!install){
-                UpdateStatus=L.T("正在检查…","Checking…");companion.RefreshUpdate();
+                UpdateStatus=L.T("正在检查…","Checking…");companion?.RefreshUpdate();
                 Available=null;
                 var apiUri=new Uri(Release.Api+(Updates.Preview?"?per_page=100":"/latest"));
                 var routes=MirrorUrl.CheckRoutes(Updates,apiUri);
@@ -336,7 +336,7 @@ public partial class App
                         lastErr=ex;
                         Log.Write($"检查更新经由 {label} 失败，自动回退下一线路：{ex.GetType().Name} {ex.Message}");
                         UpdateStatus=L.F("镜像检查失败，正在尝试 {0}…","Mirror failed, trying {0}…",routes[r+1].Label);
-                        companion.RefreshUpdate();
+                        companion?.RefreshUpdate();
                     }
                 }
                 if(lastErr!=null)throw lastErr;
@@ -353,16 +353,16 @@ public partial class App
             Exception? dlErr=null;
             for(int r=0;r<dlRoutes.Length;r++){
                 var (routeUrl,mirrorHost,label)=dlRoutes[r];
-                UpdateStatus=L.F("正在通过 {0} 下载 {1}…","Downloading {1} via {0}…",label,release.Version);companion.RefreshUpdate();
+                UpdateStatus=L.F("正在通过 {0} 下载 {1}…","Downloading {1} via {0}…",label,release.Version);companion?.RefreshUpdate();
                 void ReportProgress(long got,long total){
                     if(quitting || total<=0)return;
                     double mbGot=got/1048576.0,mbTotal=total/1048576.0;
                     int pct=(int)Math.Clamp(got*100L/total,0,100);
                     string status=L.F("正在下载 {0:0.0} / {1:0.0} MB ({2}%) · {3}","Downloading {0:0.0} / {1:0.0} MB ({2}%) · {3}",mbGot,mbTotal,pct,label);
-                    companion.DispatcherQueue.TryEnqueue(()=>{
+                    quickWindow.DispatcherQueue.TryEnqueue(()=>{
                         if(!Updating || UpdateInstalling || quitting)return;
                         UpdateStatus=status;
-                        companion.RefreshUpdate();
+                        companion?.RefreshUpdate();
                     });
                 }
                 try{
@@ -375,12 +375,12 @@ public partial class App
                     dlErr=ex;
                     Log.Write($"更新下载经由 {label} 失败，自动切换 {dlRoutes[r+1].Label}：{ex.GetType().Name} {ex.Message}");
                     UpdateStatus=L.F("{0} 下载失败，正在切换 {1}…","{0} failed, switching to {1}…",label,dlRoutes[r+1].Label);
-                    companion.RefreshUpdate();
+                    companion?.RefreshUpdate();
                     await Task.Delay(500,job.Token);
                 }
             }
             if(dlErr!=null || path==null)throw dlErr??new HttpRequestException("Download failed");
-            UpdateStatus=L.T("正在校验安装包…","Verifying installer checksum…");companion.RefreshUpdate();
+            UpdateStatus=L.T("正在校验安装包…","Verifying installer checksum…");companion?.RefreshUpdate();
             using var guard=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
             var digest=await SHA256.HashDataAsync(guard,job.Token);
             if(!Convert.ToHexString(digest).Equals(release.Hash,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException();
@@ -392,7 +392,7 @@ public partial class App
             if(!background && Busy){UpdateStatus=L.T("请先关闭对话框，再重新安装","Close open dialogs and retry install");return;}
             autoHandoff=background;
             UpdateInstalling=true;
-            UpdateStatus=L.T("正在安装并重启…","Installing & restarting…");companion.RefreshUpdate();
+            UpdateStatus=L.T("正在安装并重启…","Installing & restarting…");companion?.RefreshUpdate();
             using var setup=Process.Start(new ProcessStartInfo(path,"/S"){UseShellExecute=false,WorkingDirectory=Release.Cache})!;
             guard.Dispose();
             await setup.WaitForExitAsync();
@@ -421,7 +421,7 @@ public partial class App
         }finally{
             if(path!=null)try{File.Delete(path);}catch(Exception){}
             updateJob=null;Updating=false;UpdateInstalling=false;updateUserCanceled=false;autoHandoff=false;
-            if(!quitting)companion.RefreshUpdate();
+            if(!quitting)companion?.RefreshUpdate();
         }
     }
 }

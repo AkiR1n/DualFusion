@@ -1,8 +1,10 @@
 using System;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using HIDMaestro;
+using Microsoft.Win32.SafeHandles;
 
 namespace DualFusion;
 
@@ -52,6 +54,48 @@ internal sealed class BluetoothPacer : IDisposable
     public const byte MinAudioBufferDepth = 0x50;       // 80 frames for smooth Opus speaker/headset playback
     public const byte MicSubpacketTag = 0xD4;
 
+    // Win10 1803+ high-resolution waitable timer (~0.3 ms wake precision, zero busy-spin, zero global timer penalty).
+    sealed class HighResTimerWaitHandle : WaitHandle
+    {
+        const uint CreateWaitableTimerHighResolution = 0x00000002;
+        const uint TimerAllAccess = 0x001F0003;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeWaitHandle CreateWaitableTimerExW(nint lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetWaitableTimer(SafeWaitHandle hTimer, in long pDueTime, int lPeriod, nint pfnCompletionRoutine, nint lpArgToCompletionRoutine, bool fResume);
+
+        public bool IsHighResolution { get; }
+
+        HighResTimerWaitHandle(SafeWaitHandle handle, bool highRes)
+        {
+            SafeWaitHandle = handle;
+            IsHighResolution = highRes;
+        }
+
+        public static HighResTimerWaitHandle? TryCreate()
+        {
+            try
+            {
+                var h = CreateWaitableTimerExW(0, null, CreateWaitableTimerHighResolution, TimerAllAccess);
+                if (!h.IsInvalid) return new HighResTimerWaitHandle(h, highRes: true);
+                h.Dispose();
+                var fallback = CreateWaitableTimerExW(0, null, 0, TimerAllAccess);
+                if (!fallback.IsInvalid) return new HighResTimerWaitHandle(fallback, highRes: false);
+                fallback.Dispose();
+            }
+            catch { }
+            return null;
+        }
+
+        public bool ArmRelativeMs(double delayMs)
+        {
+            long due100ns = -Math.Max(1000L, (long)(delayMs * 10_000.0));
+            return SetWaitableTimer(SafeWaitHandle, in due100ns, 0, 0, 0, false);
+        }
+    }
+
     readonly InputStream stream;
     readonly HMUsbAudio? usbAudio;
     readonly IOpusFrameEncoder encoder;
@@ -63,7 +107,9 @@ internal sealed class BluetoothPacer : IDisposable
     readonly short[] micMono480 = new short[OpusInputFrames];
     readonly byte[] micPcmBuf = new byte[OpusInputFrames * 2 * 2]; // up to 480 stereo 16-bit LE frames (1920 bytes)
     readonly Thread pacerThread;
-    readonly ManualResetEventSlim stop = new(false);
+    readonly ManualResetEvent stop = new(false);
+    readonly AutoResetEvent wakeEvent = new(false);
+    readonly HighResTimerWaitHandle? waitTimer;
 
     // Lock-free SPSC stereo PCM rings (16-bit interleaved L/R, capacity 8192 stereo frames = ~170 ms)
     const int RingFrames = 8192;
@@ -103,16 +149,42 @@ internal sealed class BluetoothPacer : IDisposable
     // 2nd-order Butterworth LPF state (fc = 1150 Hz @ 48 kHz) for stereo HD haptics decimation
     BiquadState lpfL, lpfR;
 
-    // Live diagnostics counters
+    // Live diagnostics counters (raw values stored lock-free; strings formatted lazily only in GetDebugSnapshot)
     long hid02Count, audioChunks, packets31, packets32, packets36, writeErrors, micPackets, micDecoded;
+    long lastHid02Packed;
     volatile int lastAudioChannels, hapticPeakPct, audioPeakPct, micPeakPct;
-    volatile string lastHid02 = "--";
+    volatile int micDiagCh, micDiagRate, micDiagGainPct;
     volatile string lastWriteError = "";
-    volatile string micInfo = "--";
+    volatile string micInfoOverride = "";
     int loggedFirstHidOut, loggedFirstAudioOut, loggedFirstWriteErr, loggedFirstMicIn, loggedFirstOther31;
     int seqBt; // Single unified monotonic 4-bit BT output sequence across 0x31 / 0x32 / 0x33 / 0x36!
     int silentTicks;
-    bool disposed;
+    volatile bool disposed;
+
+    void SignalWake()
+    {
+        if (disposed) return;
+        try { wakeEvent.Set(); } catch { }
+    }
+
+    static string FormatPackedHid02(long packed)
+    {
+        if (packed == 0) return "--";
+        byte f0 = (byte)(packed & 0xFF);
+        byte rTrig = (byte)((packed >> 8) & 0xFF);
+        byte lTrig = (byte)((packed >> 16) & 0xFF);
+        byte m0 = (byte)((packed >> 24) & 0xFF);
+        byte m1 = (byte)((packed >> 32) & 0xFF);
+        return $"f0=0x{f0:X2} R={rTrig:X2} L={lTrig:X2} m={m0},{m1}";
+    }
+
+    string FormatMicInfo()
+    {
+        string ov = micInfoOverride;
+        if (ov.Length > 0) return ov;
+        int ch = micDiagCh;
+        return ch > 0 ? $"{ch}ch {micDiagRate}Hz · gain={micDiagGainPct}%" : "--";
+    }
 
     public bool IsOpusAvailable => encoder.IsAvailable;
     public bool IsAudioStreaming => audioStreaming;
@@ -131,6 +203,7 @@ internal sealed class BluetoothPacer : IDisposable
         ownsDecoder = customDecoder == null;
         btWriteLen = Math.Max(WindowsBtOutputPadLen, stream.MaxOutputReportLength);
         txBuf = new byte[btWriteLen];
+        waitTimer = HighResTimerWaitHandle.TryCreate();
 
         if (usbAudio?.Output != null)
         {
@@ -169,7 +242,7 @@ internal sealed class BluetoothPacer : IDisposable
         AllowBtMic: cfgAllowBtMic,
         MicStreaming: micStreaming,
         Hid02Count: Interlocked.Read(ref hid02Count),
-        LastHid02: lastHid02,
+        LastHid02: FormatPackedHid02(Interlocked.Read(ref lastHid02Packed)),
         AudioChunks: Interlocked.Read(ref audioChunks),
         AudioChannels: lastAudioChannels,
         HapticPeakPct: hapticPeakPct,
@@ -177,7 +250,7 @@ internal sealed class BluetoothPacer : IDisposable
         MicPackets: Interlocked.Read(ref micPackets),
         MicDecoded: Interlocked.Read(ref micDecoded),
         MicPeakPct: micPeakPct,
-        MicInfo: micInfo,
+        MicInfo: FormatMicInfo(),
         Packets31: Interlocked.Read(ref packets31),
         Packets32: Interlocked.Read(ref packets32),
         Packets36: Interlocked.Read(ref packets36),
@@ -188,23 +261,27 @@ internal sealed class BluetoothPacer : IDisposable
     {
         testPhaseHap = 0;
         testHapticsTicksLeft = Math.Clamp(durationMs / 10, 10, 300);
+        SignalWake();
     }
 
     public void InjectSpeakerTest(int durationMs = 800)
     {
         testPhaseAud = 0;
         testSpeakerTicksLeft = Math.Clamp(durationMs / 10, 10, 300);
+        SignalWake();
     }
 
     public void InjectTriggerTest(int durationMs = 2500)
     {
         testTriggerTicksLeft = Math.Clamp(durationMs / 10, 40, 400);
+        SignalWake();
     }
 
     public void ForceVoiceCoilInit()
     {
         voiceCoilActive = false;
         needVoiceCoilInit = true;
+        SignalWake();
     }
 
     public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted)
@@ -217,7 +294,10 @@ internal sealed class BluetoothPacer : IDisposable
         cfgAllowBtMic = p.AllowBtMic;
         cfgHidHideActive = hidHideActive;
         if (routeOrVolChanged && (voiceCoilActive || IsMicDuplexActive))
+        {
             needVoiceCoilInit = true;
+            SignalWake();
+        }
     }
 
     // Losslessly merges an incoming 47-byte common state body into an accumulated pending body so back-to-back
@@ -257,15 +337,16 @@ internal sealed class BluetoothPacer : IDisposable
         }
     }
 
-    public void EnqueueStatePassthrough(byte[] usbBody47)
+    public void EnqueueStatePassthrough(ReadOnlySpan<byte> usbBody47)
     {
         if (disposed || usbBody47.Length < 4) return;
         Interlocked.Increment(ref hid02Count);
         byte rTrig = usbBody47.Length > 10 ? usbBody47[10] : (byte)0;
         byte lTrig = usbBody47.Length > 21 ? usbBody47[21] : (byte)0;
-        lastHid02 = $"f0=0x{usbBody47[0]:X2} R={rTrig:X2} L={lTrig:X2} m={usbBody47[2]},{usbBody47[3]}";
+        long packed = usbBody47[0] | ((long)rTrig << 8) | ((long)lTrig << 16) | ((long)usbBody47[2] << 24) | ((long)usbBody47[3] << 32) | (1L << 40);
+        Interlocked.Exchange(ref lastHid02Packed, packed);
         if (Interlocked.Exchange(ref loggedFirstHidOut, 1) == 0)
-            Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 ({lastHid02})");
+            Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 ({FormatPackedHid02(packed)})");
         if ((usbBody47[0] & 0x03) != 0 && (usbBody47[2] != 0 || usbBody47[3] != 0))
             voiceCoilActive = false;
 
@@ -279,24 +360,30 @@ internal sealed class BluetoothPacer : IDisposable
             MergeStateBody47(pendingBody47, prepared);
             hasPendingState = true;
         }
+        SignalWake();
     }
 
-    public void EnqueueCustomState31(byte[] btReport78)
+    public void EnqueueCustomState31(ReadOnlySpan<byte> btReport78)
     {
         if (disposed || btReport78.Length < 50) return;
-        var body = btReport78.AsSpan(3, 47);
+        var body = btReport78.Slice(3, 47);
         lock (stateGate)
         {
             if (!hasPendingState) Array.Clear(pendingBody47);
             MergeStateBody47(pendingBody47, body);
             hasPendingState = true;
         }
+        SignalWake();
     }
 
     void OnOutputStreamingChanged(HMAudioOutput sender, bool streaming)
     {
         audioStreaming = streaming;
-        if (streaming) needVoiceCoilInit = true;
+        if (streaming)
+        {
+            needVoiceCoilInit = true;
+            SignalWake();
+        }
     }
 
     void OnMicStreamingChanged(HMMicrophoneInput sender, bool streaming)
@@ -305,6 +392,7 @@ internal sealed class BluetoothPacer : IDisposable
         if (streaming)
         {
             needVoiceCoilInit = true;
+            SignalWake();
             Log.Write($"蓝牙复合 DS5 虚拟麦克风开始录音 ({sender.Channels}ch {sender.SampleRateHz}Hz, AllowBtMic={cfgAllowBtMic}, HidHide={cfgHidHideActive})");
         }
         else
@@ -346,6 +434,7 @@ internal sealed class BluetoothPacer : IDisposable
         {
             needVoiceCoilInit = true;
         }
+        SignalWake();
     }
 
     // Receives 4-channel 16-bit LE 48 kHz PCM from HIDMaestro's virtual DualSense USB Audio endpoint:
@@ -402,6 +491,7 @@ internal sealed class BluetoothPacer : IDisposable
         if (hasHaptics) hapticPeakPct = Math.Clamp(peakH * 100 / 32767, 0, 100);
         Volatile.Write(ref audWrite, aw);
         if (hasHaptics) Volatile.Write(ref hapWrite, hw);
+        if (peakA > 16 || peakH > 16) SignalWake();
     }
 
     void SafeWrite(byte[] data, int count, ref long counter)
@@ -417,7 +507,7 @@ internal sealed class BluetoothPacer : IDisposable
             lastWriteError = $"{ex.GetType().Name}: {ex.Message} (id=0x{data[0]:X2} len={count})";
             if (Interlocked.Exchange(ref loggedFirstWriteErr, 1) == 0)
                 Log.Write("蓝牙起搏写入失败：" + lastWriteError);
-            stop.Wait(20);
+            stop.WaitOne(20);
         }
     }
 
@@ -432,25 +522,40 @@ internal sealed class BluetoothPacer : IDisposable
         var hap64 = new byte[HapticOutFrames * 2];
         var opus200 = new byte[200];
         var scratch47 = new byte[47];
+        WaitHandle[] idleWaits = [stop, wakeEvent];
+        WaitHandle[]? tickWaits = waitTimer != null ? [stop, waitTimer] : null;
+        bool idleSleep = false;
 
         try
         {
-            while (!stop.IsSet)
+            while (!stop.WaitOne(0))
             {
-            long now = Stopwatch.GetTimestamp();
-            double remainMs = (nextTick - now) * 1000.0 / Stopwatch.Frequency;
-            if (remainMs > 2.0)
+            if (idleSleep)
             {
-                stop.Wait((int)(remainMs - 1.5));
-                continue;
+                if (WaitHandle.WaitAny(idleWaits, 5000) == 0) break;
+                idleSleep = false;
+                nextTick = Stopwatch.GetTimestamp();
             }
-            if (remainMs > 0.05)
+            else
             {
-                Thread.SpinWait(64);
-                continue;
+                long now = Stopwatch.GetTimestamp();
+                double remainMs = (nextTick - now) * 1000.0 / Stopwatch.Frequency;
+                if (remainMs > 0.2)
+                {
+                    if (waitTimer != null && tickWaits != null && waitTimer.ArmRelativeMs(remainMs))
+                    {
+                        if (WaitHandle.WaitAny(tickWaits) == 0) break;
+                    }
+                    else
+                    {
+                        int sleepMs = Math.Max(1, (int)Math.Floor(remainMs));
+                        if (stop.WaitOne(sleepMs)) break;
+                    }
+                    continue;
+                }
+                nextTick += (long)Math.Round(tickTicks);
+                if (now - nextTick > tickTicks * 4) nextTick = now + (long)Math.Round(tickTicks);
             }
-            nextTick += (long)Math.Round(tickTicks);
-            if (now - nextTick > tickTicks * 4) nextTick = now + (long)Math.Round(tickTicks);
 
             // 1. Drain losslessly coalesced game 0x02 / custom 0x31 state (triggers, lightbar, LEDs, classic rumble)
             bool hasState = false;
@@ -595,8 +700,8 @@ internal sealed class BluetoothPacer : IDisposable
             }
             else if (hasState)
             {
-                var statePkt = Reports.MakeBtState31(seqBt++, tickState47);
-                SafeWrite(statePkt, statePkt.Length, ref packets31);
+                int stateLen = Reports.WriteBtState31(txBuf, seqBt++, tickState47);
+                SafeWrite(txBuf, stateLen, ref packets31);
             }
             else if (silentTicks < 12 && (packets32 > 0 || packets36 > 0))
             {
@@ -606,10 +711,23 @@ internal sealed class BluetoothPacer : IDisposable
                 BuildReport32(txBuf, ref seqBt, hap64, duplexMic: false);
                 SafeWrite(txBuf, btWriteLen, ref packets32);
             }
-            else if (hapticPeakPct > 0 && !gotHap)
+            else
             {
-                hapticPeakPct = 0;
-                audioPeakPct = 0;
+                if (hapticPeakPct > 0 && !gotHap)
+                {
+                    hapticPeakPct = 0;
+                    audioPeakPct = 0;
+                }
+                // Enter zero-CPU event-driven sleep once silent, with instant wake on new audio/haptics/state/mic.
+                if (!audioStreaming && !duplexMic && !needVoiceCoilInit &&
+                    testHapticsTicksLeft == 0 && testSpeakerTicksLeft == 0 && testTriggerTicksLeft == 0 &&
+                    Volatile.Read(ref hapWrite) == Volatile.Read(ref hapRead) &&
+                    Volatile.Read(ref audWrite) == Volatile.Read(ref audRead))
+                {
+                    bool pendingNow;
+                    lock (stateGate) pendingNow = hasPendingState;
+                    if (!pendingNow) idleSleep = true;
+                }
             }
             }
         }
@@ -835,7 +953,7 @@ internal sealed class BluetoothPacer : IDisposable
         if (Interlocked.Exchange(ref loggedFirstOther31, 1) == 0)
         {
             string hdr = $"{rawBtInput[0]:X2} {rawBtInput[1]:X2} {rawBtInput[2]:X2} {rawBtInput[3]:X2} {rawBtInput[4]:X2} {rawBtInput[5]:X2} (len={rawBtInput.Length})";
-            micInfo = "other31: " + hdr;
+            micInfoOverride = "other31: " + hdr;
             Log.Write("蓝牙收到非手柄 0x31 帧：" + hdr);
         }
     }
@@ -861,7 +979,7 @@ internal sealed class BluetoothPacer : IDisposable
             }
             if (decoded <= 0)
             {
-                micInfo = $"opus_decode=0 (in={opusPacket.Length}B)";
+                micInfoOverride = $"opus_decode=0 (in={opusPacket.Length}B)";
                 return;
             }
             Interlocked.Increment(ref micDecoded);
@@ -895,12 +1013,15 @@ internal sealed class BluetoothPacer : IDisposable
                 }
             }
             micPeakPct = Math.Clamp(peak * 100 / 32767, 0, 100);
-            micInfo = $"{outCh}ch {usbAudio.Microphone.SampleRateHz}Hz · gain={(effMuted ? 0 : micPct)}%";
+            micDiagCh = outCh;
+            micDiagRate = usbAudio.Microphone.SampleRateHz;
+            micDiagGainPct = effMuted ? 0 : micPct;
+            if (micInfoOverride.Length > 0) micInfoOverride = "";
             usbAudio.Microphone.Submit(dst);
         }
         catch (Exception ex)
         {
-            micInfo = $"ERR: {ex.GetType().Name}: {ex.Message}";
+            micInfoOverride = $"ERR: {ex.GetType().Name}: {ex.Message}";
         }
     }
 
@@ -911,6 +1032,8 @@ internal sealed class BluetoothPacer : IDisposable
     {
         if (Interlocked.Exchange(ref resourcesCleaned, 1) != 0) return;
         if (ownsEncoder) { try { encoder.Dispose(); } catch { } }
+        try { waitTimer?.Dispose(); } catch { }
+        try { wakeEvent.Dispose(); } catch { }
         try { stop.Dispose(); } catch { }
     }
 

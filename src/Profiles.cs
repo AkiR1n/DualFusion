@@ -47,6 +47,8 @@ sealed class RadialDetector
     bool waitFullRelease;
     RadialTrigger? lastTrigger;
 
+    public bool IsHolding => heldSince >= 0;
+
     public bool Update(Frame f, RadialTrigger trigger, long nowMs)
     {
         if (lastTrigger != trigger)

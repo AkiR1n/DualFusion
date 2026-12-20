@@ -676,6 +676,21 @@ static class Tests
                 red.Drain(actions);
                 Check(wakes==1 && actions.Count<=32 && actions.Count>0 && actions[^1].Intensity>50,"RadialReducer left stick adjusts intensity with coalesced 1000Hz wakes");
 
+                // UI-driven mouse/keyboard hover SyncPreview must stay sticky across Drain() without snapping back,
+                // while an active right-stick tilt still wins over SyncPreview.
+                red.Begin(95,ds5Modes,OutputMode.Direct,80,true,0,3500);
+                red.Feed(neutral,3500,out _);
+                red.Feed(neutral,3570,out _);
+                red.SyncPreview(95,OutputMode.DS5);
+                actions.Clear();
+                var syncedSnap=red.Drain(actions);
+                Check(syncedSnap.PreviewMode==OutputMode.DS5,"RadialReducer SyncPreview persists across Drain (no mouse hover flicker)");
+                red.SyncPreview(94,OutputMode.XInput);
+                Check(red.Snapshot().PreviewMode==OutputMode.DS5,"RadialReducer SyncPreview ignores stale epoch");
+                red.Feed(neutral with{RX=245,RY=128},3580,out _); // tilt right stick -> Direct
+                red.SyncPreview(95,OutputMode.Keyboard);
+                Check(red.Snapshot().PreviewMode==OutputMode.Direct,"RadialReducer SyncPreview does not clobber active right-stick tilt");
+
                 // Batched RAWHID packet with 3 USB 64-byte reports where chord occurs only in report #2
                 var batch=new byte[8+64*3];
                 System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(batch.AsSpan(0,4),64);
@@ -1249,6 +1264,86 @@ static class Tests
                               ds4Ex[34] == 7 && ds4X1 == 1919 && ds4Y1 == 942 &&
                               ds4Ex[38] == 0x89 && ds4Ex[43] == 0x80 && ds4Ex[52] == 0x80,
                               $"DS4_REPORT_EX packs gyro/accel/timestamp/2-finger scaled touchpad (x={ds4X1}, y={ds4Y1})");
+
+                        // Phase 1+2 performance primitives: zero-alloc Reports.WriteTo / WriteUsbState02 / WriteBtState31
+                        var refProf = new Profile { Rumble = 80, Light = 2, Resistance = 2 };
+                        var refUsb = Reports.Make(false, 5, refProf, 0x7050, light: true, triggers: true, vibration: true, micLed: true, micMuted: true);
+                        var spanUsb = new byte[48];
+                        int spanUsbLen = Reports.WriteTo(spanUsb, false, 5, refProf, 0x7050, light: true, triggers: true, vibration: true, micLed: true, micMuted: true);
+                        Check(spanUsbLen == 48 && spanUsb.SequenceEqual(refUsb), "Reports.WriteTo USB matches Reports.Make byte-for-byte");
+
+                        var refBt = Reports.Make(true, 7, refProf, 0x4030, light: true, triggers: true, vibration: true);
+                        var spanBt = new byte[78];
+                        int spanBtLen = Reports.WriteTo(spanBt, true, 7, refProf, 0x4030, light: true, triggers: true, vibration: true);
+                        Check(spanBtLen == 78 && spanBt.SequenceEqual(refBt), "Reports.WriteTo BT matches Reports.Make byte-for-byte with CRC");
+
+                        var state02Ref = Reports.MakeUsbState02(onlyRgb);
+                        var state02Buf = new byte[48];
+                        Check(Reports.WriteUsbState02(state02Buf, onlyRgb) == 48 && state02Buf.SequenceEqual(state02Ref),
+                              "Reports.WriteUsbState02 matches MakeUsbState02 byte-for-byte");
+
+                        var state31Ref = Reports.MakeBtState31(9, onlyRgb);
+                        var state31Buf = new byte[78];
+                        Check(Reports.WriteBtState31(state31Buf, 9, onlyRgb) == 78 && state31Buf.SequenceEqual(state31Ref),
+                              "Reports.WriteBtState31 matches MakeBtState31 byte-for-byte");
+
+                        // GetRawInputBuffer x64 aligned binary walker (2 packets back-to-back with padding alignment)
+                        int hdr = IntPtr.Size == 8 ? 24 : 16;
+                        int block1Size = hdr + 8 + 64; // 96 on x64 (already 8-byte aligned)
+                        int block2Size = hdr + 8 + 10; // 42 on x64 -> next aligned offset = 48
+                        int block1Stride = (block1Size + IntPtr.Size - 1) & ~(IntPtr.Size - 1);
+                        int block2Stride = (block2Size + IntPtr.Size - 1) & ~(IntPtr.Size - 1);
+                        var rawBatchBuf = new byte[block1Stride + block2Stride];
+                        // Packet 1: USB 64-byte DualSense report (LX=200)
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(0, 4), 2u); // RIM_TYPEHID
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(4, 4), (uint)block1Size);
+                        if (IntPtr.Size == 8) BinaryPrimitives.WriteInt64LittleEndian(rawBatchBuf.AsSpan(8, 8), 0x1111);
+                        else BinaryPrimitives.WriteInt32LittleEndian(rawBatchBuf.AsSpan(8, 4), 0x1111);
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(hdr, 4), 64u);
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(hdr + 4, 4), 1u);
+                        rawBatchBuf[hdr + 8] = 0x01;
+                        rawBatchBuf[hdr + 8 + 1] = 200;
+                        rawBatchBuf[hdr + 8 + 2] = 128;
+                        rawBatchBuf[hdr + 8 + 3] = 128;
+                        rawBatchBuf[hdr + 8 + 4] = 128;
+                        rawBatchBuf[hdr + 8 + 8] = 8;
+                        // Packet 2: 10-byte BT brief DualSense report (LX=42)
+                        int off2 = block1Stride;
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(off2, 4), 2u);
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(off2 + 4, 4), (uint)block2Size);
+                        if (IntPtr.Size == 8) BinaryPrimitives.WriteInt64LittleEndian(rawBatchBuf.AsSpan(off2 + 8, 8), 0x2222);
+                        else BinaryPrimitives.WriteInt32LittleEndian(rawBatchBuf.AsSpan(off2 + 8, 4), 0x2222);
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(off2 + hdr, 4), 10u);
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawBatchBuf.AsSpan(off2 + hdr + 4, 4), 1u);
+                        rawBatchBuf[off2 + hdr + 8] = 0x01;
+                        rawBatchBuf[off2 + hdr + 8 + 1] = 42;
+                        rawBatchBuf[off2 + hdr + 8 + 2] = 128;
+                        rawBatchBuf[off2 + hdr + 8 + 3] = 128;
+                        rawBatchBuf[off2 + hdr + 8 + 4] = 128;
+                        rawBatchBuf[off2 + hdr + 8 + 5] = 8;
+                        var parsedRawBatch = new List<GameBarInput.RawFrame>();
+                        int parsedCount = GameBarInput.ExtractBufferedRawInput(
+                            rawBatchBuf, 2,
+                            dev => dev == 0x1111 ? "usb-path" : dev == 0x2222 ? "bt-path" : null,
+                            parsedRawBatch, hdr);
+                        Check(parsedCount == 2 && parsedRawBatch.Count == 2 &&
+                              parsedRawBatch[0].DevicePath == "usb-path" && parsedRawBatch[0].Frame.LX == 200 &&
+                              parsedRawBatch[1].DevicePath == "bt-path" && parsedRawBatch[1].Frame.LX == 42,
+                              "GetRawInputBuffer aligned multi-packet walker extracts both USB and BT frames");
+
+                        // RadialDetector.IsHolding & MuteTapDetector.IsHolding adaptive fast-path triggers
+                        var rdHold = new RadialDetector();
+                        var mtHold = new MuteTapDetector();
+                        var neutralF = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 100, false, true, false);
+                        var muteF = neutralF with { Bits = 1 << 18 };
+                        mtHold.Update(neutralF, RadialTrigger.MuteHold, true, 100);
+                        Check(!rdHold.IsHolding && !mtHold.IsHolding, "detectors idle before mute press");
+                        rdHold.Update(muteF, RadialTrigger.MuteHold, 200);
+                        mtHold.Update(muteF, RadialTrigger.MuteHold, true, 200);
+                        Check(rdHold.IsHolding && mtHold.IsHolding, "detectors flag IsHolding immediately on Mute press for 0ms fast-path");
+                        rdHold.Update(neutralF, RadialTrigger.MuteHold, 300);
+                        bool tapFired = mtHold.Update(neutralF, RadialTrigger.MuteHold, true, 300);
+                        Check(tapFired && !rdHold.IsHolding && !mtHold.IsHolding, "detectors return to idle immediately on release");
                     }
                 }
             }

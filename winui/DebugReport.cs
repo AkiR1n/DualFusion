@@ -23,7 +23,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
         IgnoreReadOnlyProperties=false,
         Converters={new JsonStringEnumConverter()}};
     static readonly JsonSerializerOptions Line=new(Json){WriteIndented=false};
-    internal static string Version=>System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(App).Assembly)?.InformationalVersion.Split('+')[0]??typeof(App).Assembly.GetName().Version!.ToString(3);
+    internal static string Version=>System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(CoreRuntime).Assembly)?.InformationalVersion.Split('+')[0]??typeof(CoreRuntime).Assembly.GetName().Version!.ToString(3);
     static string WindowsBuild(){
         var version=Environment.OSVersion.Version;
         var name=version.Build>=22000?"Windows 11":"Windows 10";

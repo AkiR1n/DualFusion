@@ -851,6 +851,7 @@ internal sealed class RadialOverlay : IDisposable
         this.battery = nextBattery;
         this.charging = charging;
 
+        if (transportFlipped) boundReducer?.SyncPreview(activeEpoch, nextPreview);
         boundReducer?.SyncIntensity(nextIntensity < 0 ? 100 : nextIntensity, currentMode != OutputMode.Keyboard);
         RefreshVisuals();
     }
@@ -1138,6 +1139,7 @@ internal sealed class RadialOverlay : IDisposable
         int next = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
         if (next == intensity) return;
         intensity = next;
+        boundReducer?.SyncIntensity(intensity, currentMode != OutputMode.Keyboard);
         meterReadout.Text = intensity + "%";
         IntensityChanged?.Invoke(activeEpoch, intensity);
     }
@@ -1149,6 +1151,7 @@ internal sealed class RadialOverlay : IDisposable
         int next = Math.Clamp(baseVal + delta, 0, 100);
         if (next == intensity) return;
         intensity = next;
+        boundReducer?.SyncIntensity(intensity, currentMode != OutputMode.Keyboard);
         UpdateMeterVisual();
         IntensityChanged?.Invoke(activeEpoch, intensity);
     }
@@ -1157,6 +1160,7 @@ internal sealed class RadialOverlay : IDisposable
     {
         if (previewMode == next) return;
         previewMode = next;
+        boundReducer?.SyncPreview(activeEpoch, next);
         RefreshVisuals();
     }
 
@@ -1445,7 +1449,9 @@ internal sealed class RadialOverlay : IDisposable
         coreSubCaption.Text = gamepadMode && !stickArmed
             ? L.T("右摇杆回中选模式", "Center R-Stick first")
             : previewMode != currentMode
-                ? L.T("松开右摇杆确认", "Release R-Stick to apply")
+                ? (gamepadMode
+                    ? L.T("松开右摇杆确认", "Release R-Stick to apply")
+                    : L.T("点击确认切换", "Click to switch"))
                 : string.IsNullOrEmpty(profileName) ? L.T("全局默认", "Global Default") : L.ProfileName(profileName);
 
         // Bottom-right colored battery icon + percentage

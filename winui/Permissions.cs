@@ -107,7 +107,7 @@ public partial class App
         permissionPending=false;
         bool isCompanion=host==companionWindow;
         Busy=true;
-        if(isCompanion)quickView.IsEnabled=false;else companion.IsEnabled=false;
+        if(isCompanion)quickView.IsEnabled=false;else if(companion!=null)companion.IsEnabled=false;
         panel.DispatcherQueue.TryEnqueue(async ()=>{
             try{
                 if(AlwaysAdmin==true && !VirtualSense.Elevated)await RequestAdminAsync(settings:isCompanion);
@@ -116,7 +116,7 @@ public partial class App
                 if(panel.XamlRoot!=null)await ShowMessageAsync(panel.XamlRoot,panel.RequestedTheme,L.T("启动权限","Startup Privileges"),e.Message);
             }finally{
                 Busy=false;
-                if(!quitting){quickView.IsEnabled=true;companion.IsEnabled=true;}
+                if(!quitting){quickView.IsEnabled=true;if(companion!=null)companion.IsEnabled=true;}
             }
         });
     }

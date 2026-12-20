@@ -22,12 +22,13 @@ static class Reports
         foreach(byte b in bytes)Add(b);
         return ~c;
     }
-    public static byte[] Make(bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false)
+    public static int WriteTo(Span<byte> data,bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false)
     {
-        byte[] data=new byte[bt?78:48];
+        int len=bt?78:48;
+        data[..len].Clear();
         data[0]=(byte)(bt?0x31:2);
         if(bt){data[1]=(byte)(seq<<4);data[2]=0x10;}
-        var b=data.AsSpan(bt?3:1);
+        var b=data.Slice(bt?3:1,len-(bt?3:1));
         if(vibration){
             b[0]|=3;
             b[2]=(byte)((motors&255)*p.Rumble/100);
@@ -56,7 +57,14 @@ static class Reports
                 b[44]=(byte)r;b[45]=(byte)g;b[46]=(byte)blue;
             }
         }
-        if(bt)BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74),Crc(0xa2,data.AsSpan(0,74)));
+        if(bt)BinaryPrimitives.WriteUInt32LittleEndian(data.Slice(74,4),Crc(0xa2,data[..74]));
+        return len;
+    }
+
+    public static byte[] Make(bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false)
+    {
+        byte[] data=new byte[bt?78:48];
+        WriteTo(data,bt,seq,p,motors,light,triggers,vibration,micLed,micMuted);
         return data;
     }
 
@@ -144,24 +152,38 @@ static class Reports
         return dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0;
     }
 
+    public static int WriteUsbState02(Span<byte> dst48, ReadOnlySpan<byte> body47)
+    {
+        dst48[..48].Clear();
+        dst48[0] = 0x02;
+        int copyLen = Math.Min(47, body47.Length);
+        body47[..copyLen].CopyTo(dst48.Slice(1, 47));
+        return 48;
+    }
+
     public static byte[] MakeUsbState02(ReadOnlySpan<byte> body47)
     {
         var data = new byte[48];
-        data[0] = 0x02;
-        int copyLen = Math.Min(47, body47.Length);
-        body47[..copyLen].CopyTo(data.AsSpan(1));
+        WriteUsbState02(data, body47);
         return data;
+    }
+
+    public static int WriteBtState31(Span<byte> dst78, int seq, ReadOnlySpan<byte> body47)
+    {
+        dst78[..78].Clear();
+        dst78[0] = 0x31;
+        dst78[1] = (byte)((seq & 0x0F) << 4);
+        dst78[2] = 0x10;
+        int copyLen = Math.Min(47, body47.Length);
+        body47[..copyLen].CopyTo(dst78.Slice(3, 47));
+        BinaryPrimitives.WriteUInt32LittleEndian(dst78.Slice(74, 4), Crc(0xa2, dst78[..74]));
+        return 78;
     }
 
     public static byte[] MakeBtState31(int seq, ReadOnlySpan<byte> body47)
     {
         var data = new byte[78];
-        data[0] = 0x31;
-        data[1] = (byte)((seq & 0x0F) << 4);
-        data[2] = 0x10;
-        int copyLen = Math.Min(47, body47.Length);
-        body47[..copyLen].CopyTo(data.AsSpan(3));
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(74), Crc(0xa2, data.AsSpan(0, 74)));
+        WriteBtState31(data, seq, body47);
         return data;
     }
 

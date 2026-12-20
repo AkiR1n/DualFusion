@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace DualFusion;
 
@@ -50,6 +52,7 @@ sealed class GameBarInput : IDisposable
     [DllImport("user32.dll")] static extern nint DefWindowProcW(nint hwnd, uint msg, nuint w, nint l);
     [DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjectsEx(uint count, nint handles, uint timeout, uint mask, uint flags);
     [DllImport("user32.dll")] static extern uint GetRawInputData(nint handle, uint command, [Out] byte[]? data, ref uint size, uint header);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint GetRawInputBuffer([Out] byte[]? data, ref uint size, uint header);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern uint GetRawInputDeviceInfoW(nint handle, uint command, StringBuilder? name, ref uint length);
     [DllImport("user32.dll")]
@@ -65,6 +68,7 @@ sealed class GameBarInput : IDisposable
     const uint RidiDeviceInfo = 0x2000000B;
     const uint RimTypeHid = 2;
     const uint MaxPacketBytes = 65536;
+    const int ErrorInsufficientBuffer = 122;
 
     static readonly int HeaderSize = Marshal.SizeOf<RawInputHeader>();
 
@@ -73,6 +77,7 @@ sealed class GameBarInput : IDisposable
     readonly Dictionary<nint, string?> verifiedPaths = new();
     readonly HashSet<string> loggedRejects = new(StringComparer.OrdinalIgnoreCase);
     byte[] buffer = new byte[4096];
+    byte[] batchBuf = new byte[16384];
     string targetPath;
     nint window;
     bool registered;
@@ -234,6 +239,46 @@ sealed class GameBarInput : IDisposable
         return added;
     }
 
+    // Parses a contiguous Win32 GetRawInputBuffer payload (aligned via NEXTRAWINPUTBLOCK on x64/x86).
+    // Exposed as internal static so unit tests verify binary walking without live hardware.
+    internal static int ExtractBufferedRawInput(
+        ReadOnlySpan<byte> rawBuffer,
+        int packetCount,
+        Func<nint, string?> resolvePath,
+        List<RawFrame> dest,
+        int headerSize = 0)
+    {
+        int hdr = headerSize > 0 ? headerSize : HeaderSize;
+        int align = IntPtr.Size;
+        int offset = 0;
+        int added = 0;
+        for (int i = 0; i < packetCount && offset + hdr <= rawBuffer.Length; i++)
+        {
+            uint dwType = BinaryPrimitives.ReadUInt32LittleEndian(rawBuffer.Slice(offset, 4));
+            uint dwSize = BinaryPrimitives.ReadUInt32LittleEndian(rawBuffer.Slice(offset + 4, 4));
+            if (dwSize < (uint)hdr || offset + (long)dwSize > rawBuffer.Length)
+                break;
+
+            if (dwType == RimTypeHid && dwSize >= (uint)(hdr + 8))
+            {
+                nint dev = align == 8
+                    ? (nint)BinaryPrimitives.ReadInt64LittleEndian(rawBuffer.Slice(offset + 8, 8))
+                    : (nint)BinaryPrimitives.ReadInt32LittleEndian(rawBuffer.Slice(offset + 8, 4));
+                string? path = resolvePath(dev);
+                if (path != null)
+                {
+                    added += ExtractFrames(rawBuffer.Slice(offset + hdr, (int)dwSize - hdr), path, dest);
+                }
+            }
+
+            // NEXTRAWINPUTBLOCK aligns each block to pointer size (8 bytes on x64).
+            int step = (int)(((ulong)dwSize + (ulong)(align - 1)) & ~(ulong)(align - 1));
+            if (step <= 0) break;
+            offset += step;
+        }
+        return added;
+    }
+
     bool TryReadRawInput(nint lParam, out int totalBytes, out string devicePath)
     {
         totalBytes = 0;
@@ -299,7 +344,9 @@ sealed class GameBarInput : IDisposable
         return n;
     }
 
-    // Bounded passive frame pump for Direct / Paused modes with verified per-device paths.
+    // Batched passive frame pump for Direct / Paused modes with verified per-device paths.
+    // Uses Win32 GetRawInputBuffer to dequeue all pending WM_INPUT packets in a single kernel transition
+    // (1 syscall per batch instead of 4 syscalls per packet), dramatically cutting kernel CPU at 1000 Hz.
     public int DrainFrames(int waitMs, List<RawFrame> dest, out bool deviceChanged)
     {
         dest.Clear();
@@ -308,17 +355,61 @@ sealed class GameBarInput : IDisposable
 
         bool gotAny = false;
         bool changed = false;
+
         void DrainQueued()
         {
-            int guard = 0;
-            while (guard++ < 128 && PeekMessageW(out var m, window, 0, 0, 1))
+            // 1. Dequeue any pending device arrival/removal notifications first (GetRawInputBuffer only reads WM_INPUT).
+            int devGuard = 0;
+            while (devGuard++ < 32 && PeekMessageW(out var dm, window, WmInputDeviceChange, WmInputDeviceChange, 1))
+            {
+                verifiedPaths.Clear();
+                changed = true;
+                DefWindowProcW(dm.Hwnd, dm.Id, dm.WParam, dm.LParam);
+            }
+
+            // 2. Batch-dequeue all queued WM_INPUT messages via GetRawInputBuffer (single syscall per chunk).
+            int batchGuard = 0;
+            bool fallbackNeeded = false;
+            while (batchGuard++ < 8)
+            {
+                uint cbSize = (uint)batchBuf.Length;
+                uint count = GetRawInputBuffer(batchBuf, ref cbSize, (uint)HeaderSize);
+                if (count == 0)
+                    break;
+                if (count == uint.MaxValue)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == ErrorInsufficientBuffer && batchBuf.Length < MaxPacketBytes)
+                    {
+                        uint needed = 0;
+                        GetRawInputBuffer(null, ref needed, (uint)HeaderSize);
+                        int nextLen = Math.Min((int)MaxPacketBytes, Math.Max(batchBuf.Length * 2, (int)needed * 8));
+                        if (nextLen > batchBuf.Length)
+                        {
+                            batchBuf = new byte[nextLen];
+                            continue;
+                        }
+                    }
+                    fallbackNeeded = true;
+                    break;
+                }
+                if (ExtractBufferedRawInput(batchBuf.AsSpan(0, (int)cbSize), (int)count, ResolveVerifiedPath, dest) > 0)
+                    gotAny = true;
+                // Stop once a chunk wasn't near capacity or we collected plenty of frames for one pass.
+                if (dest.Count >= 128)
+                    break;
+            }
+
+            // 3. Drain any non-input messages (and fallback if GetRawInputBuffer was rejected).
+            int msgGuard = 0;
+            while (msgGuard++ < 64 && PeekMessageW(out var m, window, 0, 0, 1))
             {
                 if (m.Id == WmInputDeviceChange)
                 {
                     verifiedPaths.Clear();
                     changed = true;
                 }
-                else if (m.Id == WmInput && TryReadRawInput(m.LParam, out int total, out string path))
+                else if (fallbackNeeded && m.Id == WmInput && TryReadRawInput(m.LParam, out int total, out string path))
                 {
                     if (ExtractFrames(buffer.AsSpan(HeaderSize, total - HeaderSize), path, dest) > 0)
                         gotAny = true;
@@ -340,53 +431,109 @@ sealed class GameBarInput : IDisposable
     public void Dispose() => Stop();
 }
 
-// Read-only shared HID fallback listener for Direct mode when WM_INPUT (RIDEV_INPUTSINK) is blocked
-// (e.g., standard-user DualFusion while an elevated window/game holds focus under Windows UIPI).
-// Opens strictly GENERIC_READ + FILE_SHARE_READ|FILE_SHARE_WRITE without writing output or feature reports,
-// so native DualSense games and BT simple/full report modes are never disturbed.
+// Zero-allocation read-only shared HID fallback listener for Direct mode when WM_INPUT (RIDEV_INPUTSINK)
+// is blocked (e.g., standard-user DualFusion while an elevated window/game holds focus under Windows UIPI).
+// Uses direct Win32 Overlapped ReadFile with a pinned buffer + 64-report kernel ring buffer so 1000 Hz
+// polling allocates 0 bytes/sec and triggers 0 IOCP ThreadPool wakeups.
 sealed class PassiveHidReader : IDisposable
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+    static extern SafeFileHandle CreateFileW(
         string path, uint access, uint share, nint attr, uint mode, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(
+        SafeFileHandle hFile, nint lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, nint lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetOverlappedResult(
+        SafeFileHandle hFile, nint lpOverlapped, out uint lpNumberOfBytesTransferred, bool bWait);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CancelIoEx(SafeFileHandle hFile, nint lpOverlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeWaitHandle CreateEventW(nint lpEventAttributes, bool bManualReset, bool bInitialState, string? lpName);
+
+    [DllImport("kernel32.dll")]
+    static extern bool ResetEvent(SafeWaitHandle hEvent);
+
+    [DllImport("kernel32.dll")]
+    static extern uint WaitForSingleObject(SafeWaitHandle hHandle, uint dwMilliseconds);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    static extern bool HidD_SetNumInputBuffers(SafeFileHandle hidDeviceObject, uint numberBuffers);
 
     const uint GenericRead = 0x80000000u;
     const uint FileShareReadWrite = 3u;
     const uint OpenExisting = 3u;
     const uint FileFlagOverlapped = 0x40000000u;
+    const int ErrorIoPending = 997;
+    const uint WaitObject0 = 0u;
 
-    FileStream? stream;
+    SafeFileHandle? handle;
+    SafeWaitHandle? ioEvent;
+    nint overlappedPtr;
+    byte[]? readBuf;
+    GCHandle bufPin;
+    nint bufPtr;
+    int reportLen;
+    bool ioPending;
     string activePath = "";
-    byte[] readBuf = new byte[78];
-    System.Threading.Tasks.Task<int>? pendingRead;
     long backoffUntil;
 
-    public bool IsActive => stream != null;
+    public bool IsActive => handle != null && !handle.IsInvalid;
     public string ActivePath => activePath;
 
     public bool TryEnsure(string devicePath, bool isBluetooth, long nowTick)
     {
+        if (handle != null && !handle.IsInvalid &&
+            activePath.Length > 0 &&
+            (ReferenceEquals(devicePath, activePath) || devicePath.Equals(activePath, StringComparison.OrdinalIgnoreCase)))
+            return true;
+
         string norm = Reports.NormalizeDevicePath(devicePath);
         if (norm.Length == 0) { Stop(); return false; }
-        if (stream != null && norm.Equals(activePath, StringComparison.OrdinalIgnoreCase))
+        if (handle != null && !handle.IsInvalid && norm.Equals(activePath, StringComparison.OrdinalIgnoreCase))
             return true;
+
         Stop();
         if (nowTick < backoffUntil) return false;
 
         try
         {
-            var handle = CreateFileW(norm, GenericRead, FileShareReadWrite, 0, OpenExisting, FileFlagOverlapped, 0);
-            if (handle.IsInvalid)
+            var h = CreateFileW(norm, GenericRead, FileShareReadWrite, 0, OpenExisting, FileFlagOverlapped, 0);
+            if (h.IsInvalid)
             {
-                handle.Dispose();
+                h.Dispose();
                 backoffUntil = nowTick + 2000;
                 return false;
             }
-            int reportLen = isBluetooth ? 78 : 64;
-            if (readBuf.Length != reportLen) readBuf = new byte[reportLen];
-            stream = new FileStream(handle, System.IO.FileAccess.Read, bufferSize: reportLen, isAsync: true);
+            // Give the HID class driver a 64-report kernel ring so 16 ms batch draining never drops 1000 Hz packets.
+            try { HidD_SetNumInputBuffers(h, 64); } catch { }
+
+            var ev = CreateEventW(0, bManualReset: true, bInitialState: false, null);
+            if (ev.IsInvalid)
+            {
+                ev.Dispose();
+                h.Dispose();
+                backoffUntil = nowTick + 2000;
+                return false;
+            }
+
+            reportLen = isBluetooth ? 78 : 64;
+            readBuf = new byte[reportLen];
+            bufPin = GCHandle.Alloc(readBuf, GCHandleType.Pinned);
+            bufPtr = bufPin.AddrOfPinnedObject();
+
+            int ovSize = Marshal.SizeOf<NativeOverlapped>();
+            overlappedPtr = Marshal.AllocHGlobal(ovSize);
+            Marshal.StructureToPtr(new NativeOverlapped { EventHandle = ev.DangerousGetHandle() }, overlappedPtr, false);
+
+            handle = h;
+            ioEvent = ev;
             activePath = norm;
-            pendingRead = stream.ReadAsync(readBuf, 0, readBuf.Length);
+            ioPending = false;
             return true;
         }
         catch
@@ -397,29 +544,82 @@ sealed class PassiveHidReader : IDisposable
         }
     }
 
+    bool TryIssueRead(out uint syncBytes)
+    {
+        syncBytes = 0;
+        if (handle == null || ioEvent == null || overlappedPtr == 0) return false;
+        ResetEvent(ioEvent);
+        Marshal.StructureToPtr(new NativeOverlapped { EventHandle = ioEvent.DangerousGetHandle() }, overlappedPtr, false);
+        if (ReadFile(handle, bufPtr, (uint)reportLen, out syncBytes, overlappedPtr))
+        {
+            ioPending = false;
+            return true;
+        }
+        int err = Marshal.GetLastWin32Error();
+        if (err == ErrorIoPending)
+        {
+            ioPending = true;
+            return true;
+        }
+        return false;
+    }
+
     public int DrainFrames(int waitMs, List<GameBarInput.RawFrame> dest)
     {
         dest.Clear();
-        if (stream == null || pendingRead == null) return 0;
+        if (handle == null || handle.IsInvalid || ioEvent == null || readBuf == null) return 0;
 
         try
         {
-            if (!pendingRead.IsCompleted && waitMs > 0)
-                pendingRead.Wait(waitMs);
-
             int guard = 0;
-            while (stream != null && pendingRead != null && pendingRead.IsCompleted && guard++ < 24)
+            while (guard++ < 64 && handle != null && !handle.IsInvalid)
             {
-                int n = pendingRead.GetAwaiter().GetResult();
-                if (n <= 0)
+                if (ioPending)
+                {
+                    uint wait = guard == 1 && waitMs > 0 ? (uint)waitMs : 0u;
+                    if (WaitForSingleObject(ioEvent, wait) != WaitObject0)
+                        break;
+                    if (!GetOverlappedResult(handle, overlappedPtr, out uint got, bWait: false))
+                    {
+                        Stop();
+                        backoffUntil = Environment.TickCount64 + 1500;
+                        break;
+                    }
+                    ioPending = false;
+                    if (got > 0 && Frame.Parse(readBuf.AsSpan(0, (int)Math.Min(got, (uint)readBuf.Length)), out var frame))
+                        dest.Add(new GameBarInput.RawFrame(frame, activePath));
+                    continue;
+                }
+
+                if (!TryIssueRead(out uint syncGot))
                 {
                     Stop();
                     backoffUntil = Environment.TickCount64 + 1500;
                     break;
                 }
-                if (Frame.Parse(readBuf.AsSpan(0, n), out var frame))
-                    dest.Add(new GameBarInput.RawFrame(frame, activePath));
-                pendingRead = stream.ReadAsync(readBuf, 0, readBuf.Length);
+                if (ioPending)
+                {
+                    // Newly issued async read; if caller allowed waiting and we got nothing yet, wait once.
+                    if (dest.Count == 0 && waitMs > 0 && guard == 1)
+                    {
+                        if (WaitForSingleObject(ioEvent, (uint)waitMs) == WaitObject0)
+                        {
+                            if (!GetOverlappedResult(handle, overlappedPtr, out uint got, bWait: false))
+                            {
+                                Stop();
+                                backoffUntil = Environment.TickCount64 + 1500;
+                                break;
+                            }
+                            ioPending = false;
+                            if (got > 0 && Frame.Parse(readBuf.AsSpan(0, (int)Math.Min(got, (uint)readBuf.Length)), out var frame))
+                                dest.Add(new GameBarInput.RawFrame(frame, activePath));
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if (syncGot > 0 && Frame.Parse(readBuf.AsSpan(0, (int)Math.Min(syncGot, (uint)readBuf.Length)), out var syncFrame))
+                    dest.Add(new GameBarInput.RawFrame(syncFrame, activePath));
             }
             return dest.Count;
         }
@@ -433,13 +633,38 @@ sealed class PassiveHidReader : IDisposable
 
     public void Stop()
     {
-        var s = stream;
-        stream = null;
-        pendingRead = null;
+        var h = handle;
+        handle = null;
         activePath = "";
-        if (s != null)
+        if (h != null)
         {
-            try { s.Dispose(); } catch { }
+            if (ioPending && overlappedPtr != 0 && !h.IsInvalid)
+            {
+                try
+                {
+                    if (CancelIoEx(h, overlappedPtr))
+                        GetOverlappedResult(h, overlappedPtr, out _, bWait: true);
+                }
+                catch { }
+            }
+            ioPending = false;
+            try { h.Dispose(); } catch { }
+        }
+        if (overlappedPtr != 0)
+        {
+            Marshal.FreeHGlobal(overlappedPtr);
+            overlappedPtr = 0;
+        }
+        if (bufPin.IsAllocated)
+        {
+            bufPin.Free();
+            bufPtr = 0;
+        }
+        readBuf = null;
+        if (ioEvent != null)
+        {
+            try { ioEvent.Dispose(); } catch { }
+            ioEvent = null;
         }
     }
 

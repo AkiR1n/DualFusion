@@ -736,7 +736,7 @@ internal sealed class QuickFlyout : UserControl
             Edited.TouchMouse = TouchMouseToggle.IsOn;
             app.Draft.Bind(Edited);
             app.ChangeLive();
-            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion.BuildEditor();
+            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion?.BuildEditor();
             Sync();
         };
         var vRow3 = new Grid { ColumnSpacing = 8, MinHeight = 28 };
@@ -1139,7 +1139,7 @@ internal sealed class QuickFlyout : UserControl
             Edited.TouchMouse = kbdTouchToggle.IsOn;
             app.Draft.Bind(Edited);
             app.ChangeLive();
-            if (app.Coordinator.CurrentRoute is CompanionRoute.KeyboardMapping or CompanionRoute.Feel) app.companion.BuildEditor();
+            if (app.Coordinator.CurrentRoute is CompanionRoute.KeyboardMapping or CompanionRoute.Feel) app.companion?.BuildEditor();
             Sync();
         };
         var kRow3 = new Grid { ColumnSpacing = 8, MinHeight = 28 };

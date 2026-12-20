@@ -72,7 +72,7 @@ public partial class App
         Observe("");
         Observe(@"C:\Windows\explorer.exe");
         Check(Recent.EndsWith("Game.exe") && !RecentIsForeground, "recent app survives tray focus");
-        Check(companion.Route == CompanionRoute.None && companion.MappingTiles == null, "defer hidden companion editor");
+        Check(companion == null && !Coordinator.HasCompanion, "defer hidden companion window and editor");
 
         // ---- Tray-First Primary Popover (Zero Logging When Primary Alone Is Open) ----
         ShowQuick(); Tick();
@@ -82,16 +82,16 @@ public partial class App
         TrayAction(0); Check(!Coordinator.IsPrimaryVisible, "tray hide");
         TrayAction(0); Check(Coordinator.IsPrimaryVisible, "tray restore");
 
-        // ---- Unified 5-Mode Protocol Order (Xbox / Direct / Keyboard / DS4 / DS5) across DS5 USB, DS5 BT & DSE ----
+        // ---- Unified 5-Mode Protocol Order (Xbox / Direct / DS5 / Keyboard / DS4) across DS5 USB, DS5 BT & DSE ----
         var ds5Modes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: false);
         var ds5BtModes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: true);
         var dseModes = ProtocolTheme.ModesFor("DualSense Edge", OutputMode.Direct, bluetooth: false);
-        Check(ds5Modes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4, OutputMode.DS5]),
-            "DS5 USB mode order includes DS5: Xbox -> Direct -> Keyboard -> DS4 -> DS5");
-        Check(ds5BtModes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4, OutputMode.DS5]),
-            "DS5 Bluetooth mode order is Xbox -> Direct -> Keyboard -> DS4 -> DS5");
-        Check(dseModes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4, OutputMode.DS5]),
-            "DSE mode order is Xbox -> Direct -> Keyboard -> DS4 -> DS5");
+        Check(ds5Modes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.DS5, OutputMode.Keyboard, OutputMode.DS4]),
+            "DS5 USB mode order is Xbox -> Direct -> DS5 -> Keyboard -> DS4");
+        Check(ds5BtModes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.DS5, OutputMode.Keyboard, OutputMode.DS4]),
+            "DS5 Bluetooth mode order is Xbox -> Direct -> DS5 -> Keyboard -> DS4");
+        Check(dseModes.SequenceEqual([OutputMode.XInput, OutputMode.Direct, OutputMode.DS5, OutputMode.Keyboard, OutputMode.DS4]),
+            "DSE mode order is Xbox -> Direct -> DS5 -> Keyboard -> DS4");
 
         // ---- Scheme B: Polar Radial Wheel Overlay (Right Stick Mode, Left Stick Intensity, △/□/×/R1/○) ----
         radial!.Open("DualSense", OutputMode.XInput, "艾尔登法环", false, false, true, 80, fromGamepad: true, epoch: 10);
@@ -108,12 +108,12 @@ public partial class App
         Check(radial.PreviewMode == OutputMode.XInput, "radial DS5 right stick up selects XInput");
         radial.FeedGamepad(Demo.Raw!.Value with { RX = 245, RY = 92 }, 1095); // Upper-right -> Direct (-18°)
         Check(radial.PreviewMode == OutputMode.Direct, "radial DS5 right stick upper-right selects Direct");
-        radial.FeedGamepad(Demo.Raw!.Value with { RX = 200, RY = 230 }, 1105); // Lower-right -> Keyboard (54°)
-        Check(radial.PreviewMode == OutputMode.Keyboard, "radial DS5 right stick lower-right selects Keyboard");
-        radial.FeedGamepad(Demo.Raw!.Value with { RX = 50, RY = 230 }, 1115); // Lower-left -> DS4 (126°)
-        Check(radial.PreviewMode == OutputMode.DS4, "radial DS5 right stick lower-left selects DS4");
-        radial.FeedGamepad(Demo.Raw!.Value with { RX = 10, RY = 92 }, 1125); // Upper-left -> DS5 (-162°)
-        Check(radial.PreviewMode == OutputMode.DS5, "radial DS5 right stick upper-left selects DS5");
+        radial.FeedGamepad(Demo.Raw!.Value with { RX = 200, RY = 230 }, 1105); // Lower-right -> DS5 (54°)
+        Check(radial.PreviewMode == OutputMode.DS5, "radial DS5 right stick lower-right selects DS5");
+        radial.FeedGamepad(Demo.Raw!.Value with { RX = 50, RY = 230 }, 1115); // Lower-left -> Keyboard (126°)
+        Check(radial.PreviewMode == OutputMode.Keyboard, "radial DS5 right stick lower-left selects Keyboard");
+        radial.FeedGamepad(Demo.Raw!.Value with { RX = 10, RY = 92 }, 1125); // Upper-left -> DS4 (-162°)
+        Check(radial.PreviewMode == OutputMode.DS4, "radial DS5 right stick upper-left selects DS4");
         radial.Close();
         Check(!radial.IsOpen, "radial overlay close (DS5)");
 
@@ -126,10 +126,10 @@ public partial class App
         radial.FeedGamepad(Demo.Raw!.Value, 2070);
         radial.FeedGamepad(Demo.Raw!.Value with { RX = 128, RY = 10 }, 2080); // Up -> Xbox (-90°)
         Check(radial.PreviewMode == OutputMode.XInput, "radial DSE right stick up selects XInput");
-        radial.FeedGamepad(Demo.Raw!.Value with { RX = 200, RY = 230 }, 2090); // Lower-right -> Keyboard (54°)
-        Check(radial.PreviewMode == OutputMode.Keyboard, "radial DSE right stick lower-right selects Keyboard");
-        radial.FeedGamepad(Demo.Raw!.Value with { RX = 50, RY = 230 }, 2100); // Lower-left -> DS4 (126°)
-        Check(radial.PreviewMode == OutputMode.DS4, "radial DSE right stick lower-left selects DS4");
+        radial.FeedGamepad(Demo.Raw!.Value with { RX = 200, RY = 230 }, 2090); // Lower-right -> DS5 (54°)
+        Check(radial.PreviewMode == OutputMode.DS5, "radial DSE right stick lower-right selects DS5");
+        radial.FeedGamepad(Demo.Raw!.Value with { RX = 50, RY = 230 }, 2100); // Lower-left -> Keyboard (126°)
+        Check(radial.PreviewMode == OutputMode.Keyboard, "radial DSE right stick lower-left selects Keyboard");
         ToggleRadialOverlay(fromGamepad: false);
         Check(!radial.IsOpen, "radial overlay close (DSE)");
 
@@ -144,7 +144,8 @@ public partial class App
         OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
         Tick();
         await Task.Delay(250);
-        Check(Coordinator.IsPrimaryVisible && Coordinator.IsCompanionVisible && companion.MappingTiles != null && !logging, "mapping popout materializes tiles without input logging");
+        Check(Coordinator.IsPrimaryVisible && Coordinator.IsCompanionVisible && companion != null && companion.MappingTiles != null && !logging, "mapping popout materializes tiles without input logging");
+        if (companion == null) throw new Exception("companion not materialized");
 
         OpenCompanion(CompanionRoute.Log, toggleIfSame: false);
         Tick();
@@ -399,7 +400,7 @@ public partial class App
 
             if (isDark)
             {
-                // Standard DS5 connected -> unified 5-mode labeled rail (Xbox / 直连 / 键盘 / DS4 / DS5) + inline 1000Hz overclock
+                // Standard DS5 connected -> unified 5-mode labeled rail (Xbox / 直连 / DS5 / 键盘 / DS4) + inline 1000Hz overclock
                 Mode(OutputMode.XInput); Save();
                 var ds5Input = demoInput with { Model = "DualSense", Rate = 250 };
                 quickView.SetRailRevealForTesting(true);

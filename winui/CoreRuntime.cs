@@ -1,0 +1,248 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace DualFusion;
+
+// Pure-C# / Win32 runtime helpers with ZERO WinUI / WinRT type references.
+// Shared cleanly by both HeadlessHost (pre-WinUI silent tray) and App (full WinUI)
+// so JIT-compiling HeadlessHost never loads Microsoft.WinUI.dll, Microsoft.UI.Xaml.dll, or D3D11.
+internal static class CoreRuntime
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetCurrentPackageFullName(ref int packageFullNameLength, char[]? packageFullName);
+
+    static readonly Lazy<bool> PackagedLazy = new(() =>
+    {
+        try
+        {
+            int len = 0;
+            return GetCurrentPackageFullName(ref len, null) == 122 && len > 0;
+        }
+        catch { return false; }
+    });
+
+    internal static bool IsPackaged => PackagedLazy.Value;
+    internal static bool IsStoreBuild =>
+#if DUALFUSION_STORE
+        true;
+#else
+        IsPackaged;
+#endif
+
+    internal static string GeneralFile => Path.Combine(Settings.Folder, "general.json");
+    internal static string TriggerFile => Path.Combine(Settings.Folder, "adaptive-triggers.json");
+    internal static string PermissionFile => Path.Combine(Settings.Folder, "startup-permission.txt");
+
+    internal static bool IsInstalled => string.Equals(
+        Environment.ProcessPath,
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "DualFusion", "DualFusion.exe"),
+        StringComparison.OrdinalIgnoreCase);
+
+    internal static bool StartInTray(string mode, bool silent, bool forced) =>
+        forced || (mode is "" or "--login" && silent);
+
+    internal static bool? ParsePermission(string? value) => value switch
+    {
+        "ask-admin" => true,
+        "standard" => false,
+        _ => null
+    };
+
+    internal static bool AutoRequest(bool? preference, bool elevated, bool setup, bool packaged = false) =>
+        preference == true && !elevated && !setup && !packaged;
+
+    internal static string ResumeFlags(bool tray, bool settings, bool paused) =>
+        (tray ? " --tray" : settings ? " --permissions" : "") + (paused ? " --paused" : "");
+
+    internal static string ReadyName(Guid ticket) => @"Local\DualFusion.Relaunch." + ticket.ToString("N");
+
+    internal static GeneralOptions LoadGeneralOptions()
+    {
+        var opts = new GeneralOptions();
+        try
+        {
+            if (File.Exists(GeneralFile))
+                opts = GeneralOptions.Parse(File.ReadAllText(GeneralFile));
+        }
+        catch (Exception ex) { Log.Write("通用设置：" + ex.GetType().Name); }
+        L.Set(opts.Language);
+        return opts;
+    }
+
+    internal static TriggerPair LoadTriggers()
+    {
+        try
+        {
+            if (File.Exists(TriggerFile))
+                return TriggerPair.Parse(File.ReadAllText(TriggerFile));
+        }
+        catch (Exception e) { Log.Write("扳机设置：" + e.Message); }
+        return TriggerPair.Default;
+    }
+
+    internal static bool? LoadPermission()
+    {
+        try
+        {
+            if (File.Exists(PermissionFile))
+                return ParsePermission(File.ReadAllText(PermissionFile));
+        }
+        catch (IOException e) { Log.Write(e.Message); }
+        return null;
+    }
+
+    internal static void AwaitPrevious(string[] args)
+    {
+        int baseIdx = args.Length > 0 && args[0] == "--restart-admin" ? 1 : 2;
+        if (!VirtualSense.Elevated || args.Length < baseIdx + 2 || !Guid.TryParseExact(args[baseIdx], "N", out var ticket)
+            || !int.TryParse(args[baseIdx + 1], out int pid))
+            throw new InvalidOperationException(L.T("重启参数无效。", "Invalid restart parameters."));
+        using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (args.Length < baseIdx + 3 || user.User?.Value != args[baseIdx + 2])
+            throw new InvalidOperationException(L.T("请使用同一 Windows 账户。", "Please use the same Windows account."));
+        using var previous = Process.GetProcessById(pid);
+        using var current = Process.GetCurrentProcess();
+        if (previous.SessionId != current.SessionId ||
+            !string.Equals(previous.MainModule?.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(L.T("无法确认原程序。", "Could not verify previous instance."));
+        using var ready = EventWaitHandle.OpenExisting(ReadyName(ticket));
+        ready.Set();
+        if (!previous.WaitForExit(15000))
+            throw new TimeoutException(L.T("原程序尚未退出，已取消重启。", "Previous instance did not exit in time; restart canceled."));
+    }
+
+    internal static bool TryRequestAdminSync(bool tray, bool paused)
+    {
+        if (VirtualSense.Elevated || IsPackaged) return false;
+        try
+        {
+            var ticket = Guid.NewGuid();
+            using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyName(ticket));
+            using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
+            string userSid = user.User?.Value ?? "";
+            var start = new ProcessStartInfo(Environment.ProcessPath!,
+                $"--restart-admin {ticket:N} {Environment.ProcessId} {userSid}" + ResumeFlags(tray, false, paused))
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WorkingDirectory = AppContext.BaseDirectory,
+                ErrorDialogParentHandle = 0
+            };
+            using var child = Process.Start(start);
+            if (child == null) return false;
+            long deadline = Environment.TickCount64 + 30_000;
+            while (Environment.TickCount64 < deadline)
+            {
+                if (ready.WaitOne(100)) return !child.HasExited;
+                if (child.HasExited) return false;
+            }
+            return ready.WaitOne(0) && !child.HasExited;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            // UAC declined: continue running non-elevated.
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Log.Write("静默申请权限：" + ex.Message);
+            return false;
+        }
+    }
+
+    internal static bool IsEdge(string? model) =>
+        !string.IsNullOrEmpty(model) && model.Contains("Edge", StringComparison.OrdinalIgnoreCase);
+
+    internal static readonly OutputMode[] StandardModes =
+    [
+        OutputMode.XInput,
+        OutputMode.Direct,
+        OutputMode.DS5,
+        OutputMode.Keyboard,
+        OutputMode.DS4
+    ];
+
+    internal static OutputMode[] ModesFor(string? model, OutputMode current = OutputMode.Direct, bool bluetooth = false) =>
+        StandardModes;
+
+    internal static string OutputShortName(OutputMode mode) => mode switch
+    {
+        OutputMode.XInput => "Xbox",
+        OutputMode.Direct => L.T("直连", "Direct"),
+        OutputMode.DS4 => "DS4",
+        OutputMode.DS5 => "DS5",
+        OutputMode.DSE => "DSE",
+        OutputMode.Keyboard => L.T("键盘", "Keys"),
+        _ => mode.ToString()
+    };
+
+    internal static string OutputFullName(OutputMode mode) => mode switch
+    {
+        OutputMode.XInput => "Xbox 360",
+        OutputMode.Direct => L.T("原生直连", "Direct"),
+        OutputMode.DS4 => "DualShock 4",
+        OutputMode.DS5 => "DualSense",
+        OutputMode.DSE => "DualSense Edge",
+        OutputMode.Keyboard => L.T("键盘模式", "Keyboard"),
+        _ => mode.ToString()
+    };
+
+    internal static string TrayIconName(Status s, bool paused)
+    {
+        if (paused) return "Paused";
+        if (!s.Connected) return "Waiting";
+        if (s.Released) return IsEdge(s.Model) ? "DSE-Direct" : "Direct";
+        if (s.Raw == null || s.Mode == OutputMode.Direct) return "Waiting";
+
+        string suffix = s.Mode switch
+        {
+            OutputMode.XInput => "XInput",
+            OutputMode.DS4 => "DS4",
+            OutputMode.DS5 => "DS5",
+            OutputMode.DSE => "DSE",
+            OutputMode.Keyboard => "Keyboard",
+            _ => ""
+        };
+        return suffix.Length == 0 ? "Waiting" : (IsEdge(s.Model) ? "DSE-" : "DS5-") + suffix;
+    }
+
+    internal static string FormatTrayTooltip(Status s, Profile targetProfile, bool paused)
+    {
+        string linkInfo = s.Connected
+            ? $"{(s.Raw is Frame tf ? (tf.BT ? L.T("蓝牙", "BT") : "USB") : s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB")}{(s.EffectiveBattery >= 0 ? L.F(" · 约 {0}%", " · ~{0}%", s.EffectiveBattery) : "")}"
+            : L.T("等待连接", "Waiting");
+        string topTip = !s.Connected
+            ? $"DualFusion · {(paused ? L.T("已暂停", "Paused") : s.DisplayNote)}"
+            : $"{s.Model} ({linkInfo}) → {(paused ? L.T("已暂停", "Paused") : OutputShortName(s.Released ? OutputMode.Direct : s.Mode))}";
+        string botTip = L.F("方案：{0}{1}", "Profile: {0}{1}", targetProfile.Title, s.Managed ? L.T(" · 实体手柄已隐藏", " · Physical hidden") : "");
+        return topTip + "\n" + botTip;
+    }
+
+    internal static bool IsShellOrSelfExe(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return true;
+        string name = Path.GetFileName(path);
+        return name.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("StartMenuExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("DualFusion.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Isolated WinAppSDK StartupTask check — only JIT-loaded when running as a packaged MSIX Store build.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static bool IsPackagedStartupActivation()
+    {
+        try
+        {
+            var act = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs();
+            return act.Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.StartupTask;
+        }
+        catch { return false; }
+    }
+}

@@ -180,7 +180,8 @@ sealed class VirtualSense : ITarget
     public int Motors=>motors;
     public bool IsComposite => composite;
     public HMUsbAudio? UsbAudio => composite ? pad.UsbAudio : null;
-    public event Action<byte[]>? FullOutputReceived;
+    public delegate void HidOutputHandler(ReadOnlySpan<byte> body47);
+    public event HidOutputHandler? FullOutputReceived;
 
     public static bool Elevated {
         get {using var id=WindowsIdentity.GetCurrent();return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);}
@@ -224,12 +225,7 @@ sealed class VirtualSense : ITarget
                 if(body.Length>=48 && body[0]==2)body=body[1..];
                 if(body.Length>=4 && (body[0]&3)!=0)motors=(body[3]<<8)|body[2];
                 if(body.Length>=4){
-                    var cb = FullOutputReceived;
-                    if(cb != null){
-                        var copy = new byte[47];
-                        body[..Math.Min(47, body.Length)].CopyTo(copy);
-                        cb(copy);
-                    }
+                    FullOutputReceived?.Invoke(body.Length > 47 ? body[..47] : body);
                 }
             };
             Submit(default);

@@ -1,5 +1,38 @@
 # 更新日志 · Changelog
 
+## 0.4.1
+
+全面性能与内存架构升级，推出 **零 WinUI 静默托盘启动**、**事件驱动引擎底座** 与 **全链路零分配热路径**，并优化 5 档输出顺序与鼠标呼出轮盘的悬停体验。
+
+### 性能与架构升级
+- **零 WinUI 静默托盘与按需无缝接管**：
+  - 开机自启或 `--tray` 静默模式运行于纯 Win32 宿主（`HeadlessHost`），**不加载 WinUI / D3D11 / DXGI 及显卡驱动 DLL**，托盘常驻内存降至 **~14 MB**（私有提交降 **88%**、线程数 `88 → 14`、句柄降 **73%**、冷启仅 `~0.34s`）。
+  - 托盘右键暂停/退出、游戏自动切方案与静音键开关麦全程零 UI 驻留；首次左键托盘、呼出轮盘、触发热键或二次启动时原地无缝接管至 WinUI（`~0.66s`），同进程无断连、HidHide 不抖动。
+- **事件驱动引擎与直连/蓝牙 CPU 降载（待机降 5–11 倍）**：
+  - 直连监听升级为 `GetRawInputBuffer` 批处理排空，只读共享 HID 兜底改用零分配 Win32 Overlapped `ReadFile`；直连与蓝牙空载巡检改为 `10s` 保底 + `WM_DEVICECHANGE` 秒级热插拔唤醒。
+  - 前台游戏检测切换为 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 与缓存进程句柄，彻底移除定时轮询与全系统进程枚举。
+  - 蓝牙发包器改用 `CreateWaitableTimerExW(HIGH_RESOLUTION)` 高精度定时器替代 `SpinWait` 忙等，并在无触觉/音频输出时自动进入零 CPU 空闲休眠。
+- **副窗口懒加载与热路径零分配**：
+  - 设置 / 映射 / 硬件测试 / 蓝牙调试侧栏延后到首次打开时按需实例化，关闭即卸载重型视图树；全部窗口隐藏后切为低频心跳并配合 3 分钟闲置非阻塞 GC。
+  - 重写 `Reports.WriteTo` / `WriteUsbState02` / `WriteBtState31`、虚拟输出 `0x02` `ReadOnlySpan<byte>` 回调与硬件测试画刷复用，大幅消除高频帧下的 GC 压力。
+
+### 交互优化与修复
+- **按使用频率重排 5 档模式顺序**：输出球右侧列表、滚轮切换、托盘滚轮与五扇区轮盘统一调整为 **`Xbox → 直连 → DS5 → 键盘 → DS4`**，三大常用手柄模式紧邻互切更顺手。
+- **修复鼠标呼出轮盘悬停闪烁**：鼠标悬停或滚轮/方向键预览模式时同步写回 `RadialReducer`（同时同步滑块强度），消除 16ms 状态回拉导致的悬停闪烁；鼠标模式下圆心副文案精准提示「点击确认切换」。
+
+### English
+Major performance & memory architecture release **DualFusion 0.4.1**:
+- **Zero-WinUI Silent Tray & Seamless On-Demand Handoff**:
+  - Login/tray startup now runs on a pure Win32 `HeadlessHost` without loading WinUI, D3D11, DXGI, or GPU driver DLLs — cutting idle tray Private Working Set to **~14 MB** (**-88%** private commit, **88 → 14** threads, **-73%** handles, **~0.34s** cold boot).
+  - Profile auto-switching, mute-tap mic control, and tray pause/exit stay completely headless; the first UI interaction (tray click, radial menu, hotkey, or second launch) seamlessly hands off the live `Engine`, `Shell`, and `ForegroundMonitor` into WinUI (`~0.66s`, zero disconnect).
+- **Event-Driven Core & 5×–11× Lower Idle CPU**:
+  - Upgraded Direct-mode listening to batched `GetRawInputBuffer` and zero-alloc overlapped Win32 `ReadFile`, replaced periodic foreground/process polling with `SetWinEventHook` + cached PID handles + `WM_DEVICECHANGE` hotplug wake, and moved `BluetoothPacer` onto `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` with zero-CPU idle sleep.
+- **Lazy Companion & Zero-Alloc Hot Paths**:
+  - Deferred `Dashboard` creation until first open with view-tree teardown on close, adaptive UI timer cadence (`40ms` active / `250ms` hidden), dirty-gated tray tooltips, gentle idle GC, and `Span`-based report writers / `0x02` callbacks.
+- **Interaction Polish & Bug Fixes**:
+  - Reordered the unified 5-mode rail, scroll cycle, and radial wheel by usage frequency to **`Xbox → Direct → DS5 → Keyboard → DS4`**.
+  - Fixed 60Hz hover flicker when opening the radial wheel with the mouse by syncing UI preview/intensity changes back to `RadialReducer` (`SyncPreview`), and updated the mouse-mode center prompt to *"Click to switch"*.
+
 ## 0.4.0
 
 里程碑级视觉、动效与协议大升级：推出 **全新 Tactile Jewel 烤漆双圆与纯 GPU 光圈虹膜动效**、**精密五扇区游戏内轮盘**、**有线全协议 5 模式虚拟 DS5（含游戏 `0x02` 反馈/自适应扳机透传）**，并补齐 **虚拟 DS4 完整双指触控板与六轴陀螺仪透传**。

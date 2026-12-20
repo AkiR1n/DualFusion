@@ -186,10 +186,11 @@ readonly record struct Operation(Frame? Raw,OutputMode Mode=OutputMode.Direct,Ou
 
 sealed class Engine : IDisposable
 {
-    const int RadialOpenAckTimeoutMs = 750;
+    const int RadialOpenAckTimeoutMs = 1500;
 
     readonly Thread worker;
     readonly ManualResetEvent stop=new(false);
+    readonly AutoResetEvent engineWake=new(false);
     readonly object radialGate=new();
     readonly RadialDetector radialDetector=new();
     readonly MuteTapDetector muteTap=new();
@@ -197,7 +198,12 @@ sealed class Engine : IDisposable
     public readonly RadialReducer Radial=new();
     public readonly TelemetryCollector Telemetry=new();
 
-    public volatile Profile Desired=new();
+    volatile Profile desiredProfile=new();
+    public Profile Desired
+    {
+        get => desiredProfile;
+        set { desiredProfile = value; Wake(); }
+    }
     public volatile Status Current=new();
     public volatile Action<Operation>? ObserveInput;
     public volatile RadialTrigger RadialMode=RadialTrigger.MuteHold;
@@ -205,10 +211,30 @@ sealed class Engine : IDisposable
     public volatile Action<long>? RadialCloseRequested;
     public volatile Action? RadialWakeUi;
     public volatile Action? PhysicalMicTapRequested;
-    public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,DiagnosticsRequested,IsPaused;
+    public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,IsPaused;
+    volatile bool diagnosticsRequested;
+    public bool DiagnosticsRequested
+    {
+        get => diagnosticsRequested;
+        set
+        {
+            if (diagnosticsRequested != value)
+            {
+                diagnosticsRequested = value;
+                if (value) Wake();
+            }
+        }
+    }
     public volatile bool GyroCalibrating,GyroCalibrated;
     public long TriggerLoadTestUntil;
+    int deviceChangeEpoch;
     volatile BluetoothPacer? activeBtPacer;
+    public void Wake() { try { engineWake.Set(); } catch { } }
+    public void NotifyDeviceChange()
+    {
+        Interlocked.Increment(ref deviceChangeEpoch);
+        Wake();
+    }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
     public void InjectBtHapticsTest(int durationMs = 800) => activeBtPacer?.InjectHapticsTest(durationMs);
     public void InjectBtSpeakerTest(int durationMs = 800) => activeBtPacer?.InjectSpeakerTest(durationMs);
@@ -217,6 +243,7 @@ sealed class Engine : IDisposable
     public void TestTriggerLoad(int durationMs = 2000)
     {
         Interlocked.Exchange(ref TriggerLoadTestUntil, Environment.TickCount64 + Math.Clamp(durationMs, 400, 5000));
+        Wake();
     }
 
     long radialEpochCounter;
@@ -239,7 +266,10 @@ sealed class Engine : IDisposable
         int next = muted ? 1 : 0;
         int prev = Interlocked.Exchange(ref desiredMicLed, next);
         if (!alreadyWritten && (force || prev != next))
+        {
             Interlocked.Increment(ref micLedGen);
+            Wake();
+        }
     }
 
     long suspendUntil;
@@ -247,6 +277,7 @@ sealed class Engine : IDisposable
     {
         Interlocked.Exchange(ref suspendUntil, Environment.TickCount64 + Math.Clamp(ms, 200, 5000));
         Restart = true;
+        Wake();
     }
     public volatile bool UseGameBarShortcut=GuideSwitch.SystemEnabled()==false;
     public long GuideUntil;
@@ -321,7 +352,12 @@ sealed class Engine : IDisposable
     }
     public void Dispose(){
         stop.Set();
-        if(!started || worker.Join(2500))stop.Dispose();
+        Wake();
+        if(!started || worker.Join(2500))
+        {
+            stop.Dispose();
+            engineWake.Dispose();
+        }
     }
 
     bool HandleRadialFrame(Frame f, long nowMs, out bool suppressed, out Frame guardedFrame, out bool psSuppressed, out bool touchSuppressed)
@@ -633,8 +669,10 @@ sealed class Engine : IDisposable
                     var currentProfile = initial;
                     Current = BuildDirectStatus(currentProfile);
                     var monoClock = Stopwatch.StartNew();
-                    long nextProbe = startTick + 1500;
+                    long nextProbe = startTick + 10_000;
                     long nextUiPublish = startTick + 250;
+                    int seenDevEpoch = Volatile.Read(ref deviceChangeEpoch);
+                    WaitHandle[] directWaits = [stop, engineWake];
 
                     while(!Restart && !stop.WaitOne(0)){
                         var rawDesired = Desired;
@@ -693,9 +731,13 @@ sealed class Engine : IDisposable
                         if (!wantTelem && (rateMeter.Fresh || rateMeter.Measuring))
                             rateMeter.Reset();
 
+                        // Adaptive cadence: 16 ms batched drain (~60 Hz) when idle in Direct mode (cuts idle CPU >20x),
+                        // immediately switching to 0 ms instant drain whenever Radial Wheel, Hardware Test, or Mute/chord press is active!
+                        bool wantFast = radialOpen || radialOpening || radialDetector.IsHolding || muteTap.IsHolding || DiagnosticsRequested || directLoadActive;
+
                         int rawCount = 0;
                         if (rawReceiver.IsActive)
-                            rawCount = rawReceiver.DrainFrames(passiveHid.IsActive ? 0 : 18, passiveBatch, out deviceChanged);
+                            rawCount = rawReceiver.DrainFrames(passiveHid.IsActive || !wantFast ? 0 : 12, passiveBatch, out deviceChanged);
 
                         if (rawCount > 0)
                         {
@@ -713,22 +755,20 @@ sealed class Engine : IDisposable
                                     loggedFallback = true;
                                     Log.Write("直连模式启用只读共享监听兜底（Raw Input 静默或受 UIPI 拦截）");
                                 }
-                                if (passiveHid.DrainFrames(12, passiveBatch) > 0)
+                                if (passiveHid.DrainFrames(wantFast ? 12 : 0, passiveBatch) > 0)
                                     ConsumePassiveBatch(wantRadial, wantTelem, wantMute, monoClock);
                                 else if (wantTelem)
                                     rateMeter.Tick(monoClock.ElapsedMilliseconds);
                             }
-                            else
+                            else if (wantTelem)
                             {
-                                if (wantTelem) rateMeter.Tick(monoClock.ElapsedMilliseconds);
-                                if (!rawReceiver.IsActive && stop.WaitOne(20)) break;
+                                rateMeter.Tick(monoClock.ElapsedMilliseconds);
                             }
                         }
                         else
                         {
                             if (!needPassive || !probe.Connected) passiveHid.Stop();
                             if (wantTelem) rateMeter.Tick(monoClock.ElapsedMilliseconds);
-                            if (!rawReceiver.IsActive && stop.WaitOne(25)) break;
                         }
 
                         tick = Environment.TickCount64;
@@ -737,11 +777,15 @@ sealed class Engine : IDisposable
                             lock (radialGate) radialOpening = false;
                         }
 
+                        int curDevEpoch = Volatile.Read(ref deviceChangeEpoch);
+                        bool externalDevChange = curDevEpoch != seenDevEpoch;
+                        if (externalDevChange) seenDevEpoch = curDevEpoch;
+
                         bool forcePublish = false;
-                        if (deviceChanged || tick >= nextProbe)
+                        if (deviceChanged || externalDevChange || tick >= nextProbe)
                         {
-                            nextProbe = tick + 1500;
-                            if (deviceChanged)
+                            nextProbe = tick + 10_000;
+                            if (deviceChanged || externalDevChange)
                             {
                                 retryStep = 0;
                                 nextRetryAt = 0;
@@ -795,8 +839,16 @@ sealed class Engine : IDisposable
 
                         if (forcePublish || tick >= nextUiPublish)
                         {
-                            nextUiPublish = tick + 250;
+                            nextUiPublish = tick + (wantTelem || radialOpen ? 250 : 500);
                             Current = BuildDirectStatus(currentProfile);
+                        }
+
+                        // Coalesce idle Direct-mode polling cleanly in the kernel (wakes immediately on stop/Desired/WM_DEVICECHANGE).
+                        bool wantFastAfter = radialOpen || radialOpening || radialDetector.IsHolding || muteTap.IsHolding || DiagnosticsRequested || directLoadActive;
+                        if (!wantFastAfter && !Restart)
+                        {
+                            int sleepMs = !needPassive ? 100 : !probe.Connected ? 60 : wantTelem ? 16 : 24;
+                            if (WaitHandle.WaitAny(directWaits, sleepMs) == 0) break;
                         }
                     }
                     passiveHid.Stop();
@@ -869,7 +921,8 @@ sealed class Engine : IDisposable
         long kbPrevTicks=0;
         var lastRawDesired = rawInitialProfile;
         var p = initialProfile;
-        long nextUsbPreemptCheck = Environment.TickCount64 + 1000;
+        long nextUsbPreemptCheck = Environment.TickCount64 + 10_000;
+        int kbSeenDevEpoch = Volatile.Read(ref deviceChangeEpoch);
         long seenMicGen = Interlocked.Read(ref manualMicGen);
         long seenLedGen = -1;
         long devGen = Interlocked.Read(ref deviceGenCounter);
@@ -977,13 +1030,18 @@ sealed class Engine : IDisposable
             var rawDesired = Desired;
             Profile desired = ReferenceEquals(rawDesired, lastRawDesired) ? p : rawDesired.ForTransport(bt);
             if (desired.Mode != OutputMode.Keyboard) break;
-            if (bt && Environment.TickCount64 >= nextUsbPreemptCheck)
+            if (bt)
             {
-                nextUsbPreemptCheck = Environment.TickCount64 + 1000;
-                if (Reports.HasPhysicalUsb())
+                int curEpoch = Volatile.Read(ref deviceChangeEpoch);
+                if (curEpoch != kbSeenDevEpoch || Environment.TickCount64 >= nextUsbPreemptCheck)
                 {
-                    Log.Write("键盘模式（蓝牙）· 检测到 USB 有线接入，立即切换至有线模式");
-                    break;
+                    kbSeenDevEpoch = curEpoch;
+                    nextUsbPreemptCheck = Environment.TickCount64 + 10_000;
+                    if (Reports.HasPhysicalUsb())
+                    {
+                        Log.Write("键盘模式（蓝牙）· 检测到 USB 有线接入，立即切换至有线模式");
+                        break;
+                    }
                 }
             }
             long curMicGen = Interlocked.Read(ref manualMicGen);
@@ -1114,7 +1172,9 @@ sealed class Engine : IDisposable
             }
             return cachedDesired;
         }
-        long nextUsbPreemptCheck=Environment.TickCount64+1000;
+        long nextUsbPreemptCheck=Environment.TickCount64+10_000;
+        int seenDevEpoch=Volatile.Read(ref deviceChangeEpoch);
+        var outBuf=new byte[bt?78:48];
         Profile effective=new();
         long checkFilter=0;
         string filterWarning=initialFilterWarning;
@@ -1129,7 +1189,7 @@ sealed class Engine : IDisposable
         bool direct02TouchedTriggers = false, direct02TouchedLight = false, direct02TouchedMotors = false;
         int direct02LoggedFirst = 0;
         long lastDirect02Write = -100;
-        void EnqueueDirect02(byte[] body47)
+        void EnqueueDirect02(ReadOnlySpan<byte> body47)
         {
             if (body47.Length < 4) return;
             if (Interlocked.Exchange(ref direct02LoggedFirst, 1) == 0)
@@ -1170,9 +1230,9 @@ sealed class Engine : IDisposable
         void Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false)
         {
             try{
-                var bytes=Reports.Make(bt,seq++,p,next,led,triggers,vib,micLed,micMuted);
-                if(btPacer!=null)btPacer.EnqueueCustomState31(bytes);
-                else stream.Write(bytes);
+                int n=Reports.WriteTo(outBuf,bt,seq++,p,next,led,triggers,vib,micLed,micMuted);
+                if(btPacer!=null)btPacer.EnqueueCustomState31(outBuf.AsSpan(0,n));
+                else stream.Write(outBuf,n);
                 motors=next;lit=p.Light!=0;resist=p.HasResistance;feedbackError=false;
             }catch(Exception e){
                 if(!feedbackError)Log.Write(e.Message);
@@ -1205,11 +1265,15 @@ sealed class Engine : IDisposable
                 // receives IsInputRedirectedChanged. Keep the virtual slot across it.
                 var loopDesired=ResolveDesired();
                 if(!loopDesired.Virtual)break;
-                if(bt && Environment.TickCount64>=nextUsbPreemptCheck){
-                    nextUsbPreemptCheck=Environment.TickCount64+1000;
-                    if(Reports.HasPhysicalUsb()){
-                        Log.Write("蓝牙虚拟模式 · 检测到 USB 有线接入，立即切换至有线模式");
-                        break;
+                if(bt){
+                    int curEpoch=Volatile.Read(ref deviceChangeEpoch);
+                    if(curEpoch!=seenDevEpoch || Environment.TickCount64>=nextUsbPreemptCheck){
+                        seenDevEpoch=curEpoch;
+                        nextUsbPreemptCheck=Environment.TickCount64+10_000;
+                        if(Reports.HasPhysicalUsb()){
+                            Log.Write("蓝牙虚拟模式 · 检测到 USB 有线接入，立即切换至有线模式");
+                            break;
+                        }
                     }
                 }
                 // If user turns HidHide ON mid-session while not yet cloaked, restart session cleanly so Run()
@@ -1606,8 +1670,8 @@ sealed class Engine : IDisposable
                                 overrideTriggers:overrideTrig,overrideLight:overrideLed,
                                 suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed)){
                                 try{
-                                    var pkt=bt?Reports.MakeBtState31(seq++,direct02Prepared):Reports.MakeUsbState02(direct02Prepared);
-                                    stream.Write(pkt);
+                                    int pktLen=bt?Reports.WriteBtState31(outBuf,seq++,direct02Prepared):Reports.WriteUsbState02(outBuf,direct02Prepared);
+                                    stream.Write(outBuf,pktLen);
                                     lastDirect02Write=now;
                                     feedbackError=false;
                                     if((direct02Prepared[0]&0x0C)!=0)direct02TouchedTriggers=true;

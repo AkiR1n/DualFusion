@@ -122,9 +122,10 @@ public partial class App
         forced || (mode is "" or "--login" && silent);
 
     void LoadGeneral(){
-        try{if(File.Exists(GeneralFile))General=GeneralOptions.Parse(File.ReadAllText(GeneralFile));}
-        catch(Exception ex){Log.Write("通用设置："+ex.GetType().Name);}
-        L.Set(General.Language);
+        General=CoreRuntime.LoadGeneralOptions();
+        LoadLoginState();
+    }
+    void LoadLoginState(){
         if(StoreEnv.IsPackaged){
             _ = RefreshPackagedLoginAsync();
             return;

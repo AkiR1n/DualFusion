@@ -294,6 +294,12 @@ public sealed partial class Dashboard : UserControl
             Route = CompanionRoute.None;
             TearDownEmbeddedLog();
             Page.Children.Clear();
+            TelemetryFooterActions.Children.Clear();
+            Telemetry = null;
+            BtDebug = null;
+            AxisView = null;
+            MappingTiles = null;
+            lastComponents = null;
             EditorPending = true;
             return;
         }

@@ -125,15 +125,15 @@ internal static class ProtocolTheme
     [
         OutputMode.XInput,
         OutputMode.Direct,
+        OutputMode.DS5,
         OutputMode.Keyboard,
-        OutputMode.DS4,
-        OutputMode.DS5
+        OutputMode.DS4
     ];
 
     internal static readonly OutputMode[] EdgeModes = StandardModes;
 
     // Unified 5-mode output rail across wired DualSense, Bluetooth DualSense, and DualSense Edge:
-    // Xbox / Direct / Keyboard / DS4 / DS5 (wired DS5 enables full remapping + native USB 0x02 passthrough).
+    // Xbox / Direct / DS5 / Keyboard / DS4 (ordered by usage frequency; wired DS5 enables full remapping + native USB 0x02 passthrough).
     internal static OutputMode[] ModesFor(string? model, OutputMode currentMode = OutputMode.Direct, bool bluetooth = false) =>
         StandardModes;
 

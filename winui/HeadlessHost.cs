@@ -1,0 +1,556 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DualFusion;
+
+internal enum HandoffActionKind
+{
+    None = 0,
+    ShowQuick = 1,
+    OpenCompanion = 2,
+    OpenRadialFromGamepad = 3,
+    ToggleRadial = 4,
+    NotifyHud = 5,
+    StepTrayScroll = 6
+}
+
+internal sealed class HandoffState
+{
+    internal required Mutex Mutex;
+    internal required EventWaitHandle UpdateRequest;
+    internal required Engine Engine;
+    internal required Shell Shell;
+    internal required ForegroundMonitor Foreground;
+    internal required Settings Config;
+    internal required GeneralOptions General;
+    internal required TriggerPair Triggers;
+    internal bool? AlwaysAdmin;
+    internal bool PermissionPending;
+    internal bool Manage;
+    internal bool Paused;
+    internal Profile? Active;
+    internal string Focused = "";
+    internal string Recent = "";
+    internal string StartupWarning = "";
+    internal bool LowBatteryNotified;
+    internal bool? LastTransportBt;
+    internal long StartupElapsedMs;
+
+    internal bool ShouldQuit;
+    internal HandoffActionKind Action;
+    internal CompanionRoute ActionRoute;
+    internal long RadialEpoch;
+    internal int TrayScrollSteps;
+    internal string HudTitle = "";
+    internal string HudSubtitle = "";
+    internal int HudDurationMs = 1800;
+    internal OutputMode? HudModeOverride;
+}
+
+// Phase 3: Pure-Win32 Zero-WinUI silent tray host.
+// On silent startup (--tray / --login / Store StartupTask), runs Engine + Win32 Shell tray +
+// SetWinEventHook foreground auto-switching + global hotkeys + mute-tap mic control WITHOUT
+// loading Microsoft.WinUI.dll, Microsoft.UI.Xaml.dll, D3D11, or GPU driver DLLs (~18-22 MB RAM, ~15 threads).
+// The instant any UI action is needed (tray click, Radial Wheel, Settings, HUD toast, Wake),
+// exits the Win32 GetMessage loop and hands all live resources seamlessly into WinUI App on the same STA thread.
+internal static class HeadlessHost
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Msg { public nint Hwnd; public uint Id; public nuint WParam; public nint LParam; public uint Time; public int X, Y; public uint Private; }
+
+    [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, nint hwnd, uint min, uint max);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(in Msg msg);
+    [DllImport("user32.dll")] static extern nint DispatchMessageW(in Msg msg);
+    [DllImport("user32.dll")] static extern void PostQuitMessage(int exitCode);
+
+    const int WakeRadialOpen = 1;
+    const int WakeMicTap = 2;
+
+    internal static bool TryRun(string[] args, Stopwatch startupSw, out HandoffState? handoff)
+    {
+        handoff = null;
+        string mode = args.FirstOrDefault() ?? "";
+        if (mode is "--smoke" or "--install-sony" or "--install-usbip" or "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
+            return false;
+
+        if (string.IsNullOrEmpty(mode) && CoreRuntime.IsPackaged && CoreRuntime.IsPackagedStartupActivation())
+            mode = "--login";
+
+        bool restart = mode == "--restart-admin";
+        bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray"));
+        bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray"));
+
+        // Ultra-fast duplicate-instance wake (<20 ms, zero WinUI load!) for non-restart launches.
+        if (!restart)
+        {
+            bool alreadyRunning = false;
+            try
+            {
+                if (Mutex.TryOpenExisting(@"Local\DualFusion.Desktop", out var existing))
+                {
+                    existing.Dispose();
+                    alreadyRunning = true;
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Elevated DualFusion instance already owns the session mutex.
+                alreadyRunning = true;
+            }
+            catch { }
+
+            if (alreadyRunning)
+            {
+                if (!explicitBackground)
+                {
+                    Shell.WakeExisting();
+                    Environment.ExitCode = 0;
+                }
+                else
+                {
+                    Environment.ExitCode = 32;
+                }
+                handoff = null;
+                return true;
+            }
+        }
+
+        var general = CoreRuntime.LoadGeneralOptions();
+        bool trayLaunch = CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
+        bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
+        if (firstLaunch || (restart && args.Contains("--permissions")) || !trayLaunch)
+            return false;
+
+        // ---- Enter pure-Win32 Zero-WinUI silent tray mode ----
+        Mutex? mutex = null;
+        Engine? engine = null;
+        Shell? shell = null;
+        ForegroundMonitor? fgMon = null;
+        EventWaitHandle? updateRequest = null;
+
+        try
+        {
+            if (restart) CoreRuntime.AwaitPrevious(args);
+
+            bool owner;
+            try { mutex = new Mutex(true, @"Local\DualFusion.Desktop", out owner); }
+            catch (UnauthorizedAccessException) { owner = false; }
+            if (!owner || mutex == null)
+            {
+                mutex?.Dispose();
+                if (!explicitBackground) { Shell.WakeExisting(); Environment.ExitCode = 0; }
+                else Environment.ExitCode = 32;
+                return true;
+            }
+            Mutex ownedMutex = mutex;
+
+            bool paused = (trayLaunch || restart) && args.Contains("--paused");
+            bool? alwaysAdmin = CoreRuntime.LoadPermission();
+            bool setup = trayLaunch && args.Contains("--setup-start");
+            bool elevated = VirtualSense.Elevated;
+            bool permissionPending = setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged;
+
+            if (CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged) &&
+                CoreRuntime.TryRequestAdminSync(tray: true, paused))
+            {
+                ownedMutex.Dispose();
+                Environment.ExitCode = 0;
+                return true;
+            }
+
+            bool recovered = Takeover.Recover();
+            string startupWarning = recovered ? "" : L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
+            if (!recovered) Log.Write("启动警告：" + startupWarning);
+
+            bool manage = File.Exists(Takeover.Preference);
+            var config = Settings.Load(Settings.FileName);
+            var triggers = CoreRuntime.LoadTriggers();
+            var modeCandidate = new ModeCandidateController();
+            Profile? active = null;
+            Profile? lastHudActive = null;
+            string focused = "";
+            string recent = "";
+            bool lowBatteryNotified = false;
+            bool? lastTransportBt = null;
+            long pendingRadialEpoch = 0;
+            bool micBusy = false;
+            bool loopExited = false;
+            bool wantQuit = false;
+            (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTipKey = null;
+            (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
+
+            var state = new HandoffState
+            {
+                Mutex = ownedMutex,
+                UpdateRequest = updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId),
+                Engine = engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, IsPaused = paused },
+                Shell = null!,
+                Foreground = fgMon = new ForegroundMonitor(),
+                Config = config,
+                General = general,
+                Triggers = triggers,
+                AlwaysAdmin = alwaysAdmin,
+                PermissionPending = permissionPending,
+                Manage = manage,
+                Paused = paused,
+                StartupWarning = startupWarning
+            };
+
+            void RequestUiHandoff(HandoffActionKind action, CompanionRoute route = CompanionRoute.None, long radialEpoch = 0,
+                string hudTitle = "", string hudSub = "", int hudMs = 1800, OutputMode? hudMode = null, int scrollSteps = 0)
+            {
+                if (loopExited) return;
+                loopExited = true;
+                state.Action = action;
+                state.ActionRoute = route;
+                state.RadialEpoch = radialEpoch;
+                state.HudTitle = hudTitle;
+                state.HudSubtitle = hudSub;
+                state.HudDurationMs = hudMs;
+                state.HudModeOverride = hudMode;
+                state.TrayScrollSteps = scrollSteps;
+                PostQuitMessage(0);
+            }
+
+            void RequestQuit()
+            {
+                if (loopExited) return;
+                loopExited = true;
+                wantQuit = true;
+                state.ShouldQuit = true;
+                PostQuitMessage(0);
+            }
+
+            bool CurrentTransportIsBt()
+            {
+                var s = engine.Current;
+                if (!s.Connected) return false;
+                return s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+            }
+
+            void ObservePath(string path)
+            {
+                focused = path;
+                if (Settings.IsOverlay(path) || CoreRuntime.IsShellOrSelfExe(path)) return;
+                recent = path;
+            }
+
+            void ApplyProfile(bool force = false)
+            {
+                var p = config.Resolve(focused, active, fgMon.IsRunning);
+                if (!force && p == active) return;
+                bool switchedAuto = !force && active != null && p != active;
+                engine.Desired = p.Effective(manage, paused, triggers);
+                active = p;
+                if (switchedAuto && lastHudActive != p)
+                {
+                    lastHudActive = p;
+                    if (general.HudEnabled)
+                    {
+                        var pMode = p.ModeFor(CurrentTransportIsBt());
+                        RequestUiHandoff(
+                            HandoffActionKind.NotifyHud,
+                            hudTitle: $"{p.Title} · {CoreRuntime.OutputFullName(pMode)}",
+                            hudSub: pMode == OutputMode.Direct ? L.T("自动切换 · 原生直连", "Auto-switched · Direct") : L.T("自动切换方案已生效", "Auto-switched profile"),
+                            hudMode: pMode);
+                    }
+                }
+            }
+
+            void HandleTrayAction(int id)
+            {
+                switch (id)
+                {
+                    case 0:
+                    case 1:
+                        RequestUiHandoff(HandoffActionKind.ShowQuick);
+                        break;
+                    case 2:
+                        RequestUiHandoff(HandoffActionKind.OpenCompanion, CompanionRoute.SettingsGeneral);
+                        break;
+                    case 3:
+                        paused = !paused;
+                        engine.IsPaused = paused;
+                        modeCandidate.Cancel();
+                        ApplyProfile(true);
+                        SyncTray();
+                        if (general.HudEnabled)
+                        {
+                            var cur = active ?? config.Profiles[0];
+                            var curMode = cur.ModeFor(CurrentTransportIsBt());
+                            RequestUiHandoff(
+                                HandoffActionKind.NotifyHud,
+                                hudTitle: paused ? L.T("已暂停所有方案", "Output Paused") : L.F("已恢复 · {0}", "Resumed · {0}", CoreRuntime.OutputFullName(curMode)),
+                                hudSub: paused ? L.T("实体手柄已暂时释放", "Physical controller released") : cur.Title,
+                                hudMode: curMode);
+                        }
+                        break;
+                    case 4:
+                        RequestQuit();
+                        break;
+                    case 5:
+                        RequestUiHandoff(HandoffActionKind.OpenCompanion, CompanionRoute.Log);
+                        break;
+                    case 6:
+                        RequestUiHandoff(HandoffActionKind.ToggleRadial);
+                        break;
+                }
+            }
+
+            shell = new Shell(HandleTrayAction, testing: false);
+            state.Shell = shell;
+            if (!shell.HasTray)
+            {
+                // Explorer taskbar unavailable: hand off to WinUI immediately so user has a visible taskbar window.
+                state.Active = active;
+                state.Focused = focused;
+                state.Recent = recent;
+                state.Action = HandoffActionKind.ShowQuick;
+                handoff = state;
+                return true;
+            }
+
+            shell.DeviceChanged += () => engine.NotifyDeviceChange();
+            shell.SetTrayScrollEnabled(general.TrayScroll);
+            for (int i = 0; i < Shortcut.Count; i++)
+            {
+                if (general.Bindings[i] != default && !shell.Assign(i, general.Bindings[i], () => { }))
+                    Log.Write("快捷键不可用：" + Shortcut.Labels[i]);
+            }
+
+            Action<int> onTrayScroll = steps =>
+            {
+                if (steps == 0 || paused || !general.TrayScroll) return;
+                if (general.HudEnabled)
+                {
+                    RequestUiHandoff(HandoffActionKind.StepTrayScroll, scrollSteps: steps);
+                    return;
+                }
+                // Headless tray scroll when HUD is disabled (commits cleanly after 1s without loading WinUI!).
+                var s = engine.Current;
+                var target = active ?? config.Profiles[0];
+                bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+                var baseMode = modeCandidate.Active ? modeCandidate.TargetMode : target.ModeFor(isBt);
+                var modes = CoreRuntime.ModesFor(s.Model, baseMode, isBt);
+                if (modes.Length == 0) return;
+                int cur = Array.IndexOf(modes, baseMode);
+                int nextIdx = cur < 0
+                    ? (steps > 0 ? 0 : modes.Length - 1)
+                    : ((cur + steps) % modes.Length + modes.Length) % modes.Length;
+                modeCandidate.StartOrStep(ModeCandidateController.KeyFor(target), target.ModeFor(isBt), modes[nextIdx],
+                    Environment.TickCount64, ModeCandidateController.HoverDelayMs, fromTray: true, steps > 0 ? 1 : -1);
+            };
+            shell.TrayScrolled += onTrayScroll;
+
+            void SyncTray()
+            {
+                if (shell == null) return;
+                var s = engine.Current;
+                bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+                lastTransportBt = effBt;
+
+                var reqMode = active?.ModeFor(effBt == true);
+                var reportKey = (s.Model, effBt, s.Released, s.Mode, s.Managed, paused, reqMode, s.Warning.Length > 0);
+                if (reportKey != lastReport)
+                {
+                    lastReport = reportKey;
+                    string link = effBt == null ? "无" : effBt.Value ? "蓝牙" : "USB";
+                    Log.Write($"设备={s.Model} 连接={link} 方案={reqMode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={paused} {s.Warning}");
+                }
+
+                shell.SetTrayIcon(CoreRuntime.TrayIconName(s, paused));
+                var prof = active ?? config.Profiles[0];
+                var tipKey = (s.Connected, s.Model, effBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, paused, prof.Title, s.Connected ? "" : s.DisplayNote);
+                if (tipKey != lastTipKey)
+                {
+                    lastTipKey = tipKey;
+                    shell.Tip(CoreRuntime.FormatTrayTooltip(s, prof, paused));
+                }
+
+                int effBat = s.EffectiveBattery;
+                bool effChg = s.EffectiveCharging;
+                if (s.Connected && effBat is >= 0 and <= 15 && !effChg)
+                {
+                    if (!lowBatteryNotified)
+                    {
+                        lowBatteryNotified = true;
+                        if (general.HudEnabled)
+                        {
+                            RequestUiHandoff(HandoffActionKind.NotifyHud,
+                                hudTitle: L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat),
+                                hudSub: L.T("请连接 USB 充电", "Connect USB to charge"));
+                        }
+                    }
+                }
+                else if (s.Connected && (effBat > 25 || effChg))
+                {
+                    lowBatteryNotified = false;
+                }
+            }
+
+            engine.RadialOpenRequested = epoch =>
+            {
+                Interlocked.Exchange(ref pendingRadialEpoch, epoch);
+                shell.PostAppWake(WakeRadialOpen);
+            };
+            engine.PhysicalMicTapRequested = () => shell.PostAppWake(WakeMicTap);
+
+            Action<int> onAppWake = code =>
+            {
+                if (code == WakeRadialOpen)
+                {
+                    long ep = Interlocked.Exchange(ref pendingRadialEpoch, 0);
+                    if (ep != 0) RequestUiHandoff(HandoffActionKind.OpenRadialFromGamepad, radialEpoch: ep);
+                }
+                else if (code == WakeMicTap)
+                {
+                    if (micBusy || paused) return;
+                    micBusy = true;
+                    var snap = engine.Current;
+                    bool directUsb = snap.Released && !snap.ProbedBluetooth && snap.DevicePath.Length > 0;
+                    string devPath = snap.DevicePath;
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            var r = AudioGuard.ToggleMicMuteFast();
+                            bool wrote = r.Ok && directUsb && Reports.TryWriteMicLed(devPath, r.Muted, isBluetooth: false);
+                            if (r.Ok)
+                            {
+                                engine.NotifyManualMicToggle();
+                                engine.SetMicLed(r.Muted, alreadyWritten: wrote, force: !wrote);
+                            }
+                            if (general.HudEnabled && !loopExited)
+                            {
+                                string title = r.Ok
+                                    ? (r.Muted ? L.T("手柄麦克风已静音", "Controller Mic Muted") : L.T("手柄麦克风已开启", "Controller Mic Unmuted"))
+                                    : r.State == EndpointState.Ambiguous ? L.T("检测到多个手柄麦克风", "Multiple Controller Mics")
+                                    : r.State == EndpointState.Missing ? L.T("未找到 USB 手柄麦克风", "USB Controller Mic Not Found")
+                                    : L.T("麦克风状态修改失败", "Mic Toggle Failed");
+                                string sub = r.Ok ? (active ?? config.Profiles[0]).Title
+                                    : r.State == EndpointState.Ambiguous ? L.T("请只连接一只 DualSense 手柄", "Connect only one DualSense controller")
+                                    : r.State == EndpointState.Missing ? L.T("通过 USB 连接即可使用静音键开关麦克风", "Connect via USB to toggle mic with Mute button")
+                                    : r.Message;
+                                // Post back to Win32 STA thread to hand off safely for HUD toast
+                                state.HudTitle = title;
+                                state.HudSubtitle = sub;
+                                state.HudDurationMs = r.Ok ? 1400 : 1800;
+                                shell.PostAppWake(3);
+                            }
+                        }
+                        finally { micBusy = false; }
+                    });
+                }
+                else if (code == 3)
+                {
+                    RequestUiHandoff(HandoffActionKind.NotifyHud, hudTitle: state.HudTitle, hudSub: state.HudSubtitle, hudMs: state.HudDurationMs);
+                }
+            };
+            shell.AppWake += onAppWake;
+
+            Action<string> onFgChanged = path =>
+            {
+                engine.GameBarFocused = Settings.IsOverlay(path);
+                ObservePath(path);
+                ApplyProfile();
+            };
+            fgMon.ForegroundChanged += onFgChanged;
+
+            Action onTimerTick = () =>
+            {
+                if (updateRequest.WaitOne(0))
+                {
+                    updateRequest.Reset();
+                    if (paused && EventWaitHandle.TryOpenExisting(@"Local\DualFusion.Paused." + Environment.ProcessId, out var ack))
+                        using (ack) ack.Set();
+                    RequestQuit();
+                    return;
+                }
+                long now = Environment.TickCount64;
+                if (modeCandidate.Active && modeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
+                {
+                    var target = config.Profiles.FirstOrDefault(p => ModeCandidateController.KeyFor(p).Equals(profileKey, StringComparison.OrdinalIgnoreCase));
+                    if (target != null)
+                    {
+                        target.SetModeFor(CurrentTransportIsBt(), targetMode);
+                        try { config.Save(Settings.FileName); } catch { }
+                        ApplyProfile(true);
+                    }
+                }
+                if (fgMon.SweepMissingWatchPaths(config, now))
+                    ApplyProfile();
+                SyncTray();
+            };
+            shell.TimerTick += onTimerTick;
+
+            ObservePath(fgMon.CurrentPath);
+            fgMon.SweepMissingWatchPaths(config, Environment.TickCount64, force: true);
+            ApplyProfile(true);
+            engine.Start();
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var h = AudioGuard.Inspect();
+                    if (h.CaptureState == EndpointState.Unique && h.MicMuteValid)
+                        engine.SetMicLed(h.MicMuted);
+                }
+                catch { }
+            });
+            SyncTray();
+            shell.StartTimer(500);
+            Log.Write($"DualFusion {DebugReport.Version} 零 WinUI 静默启动完成，管理员={elevated}，OSBuild={Environment.OSVersion.Version.Build}，耗时={startupSw.ElapsedMilliseconds}ms");
+
+            // Pure Win32 STA message pump — 0% CPU until event/timer/UI wake.
+            while (!loopExited && GetMessageW(out var msg, 0, 0, 0) > 0)
+            {
+                TranslateMessage(in msg);
+                DispatchMessageW(in msg);
+            }
+
+            shell.StopTimer();
+            if (wantQuit)
+            {
+                try { updateRequest.Dispose(); } catch { }
+                try { fgMon.Dispose(); } catch { }
+                try { shell.Dispose(); } catch { }
+                try { engine.Dispose(); } catch { }
+                Log.Write("DualFusion 静默退出（全程未加载 WinUI）");
+                try { ownedMutex.Dispose(); } catch { }
+                handoff = state;
+                return true;
+            }
+
+            // Snapshot final state and hand over all live resources to WinUI App seamlessly.
+            state.Paused = paused;
+            state.Active = active;
+            state.Focused = focused;
+            state.Recent = recent;
+            state.LowBatteryNotified = lowBatteryNotified;
+            state.LastTransportBt = lastTransportBt;
+            state.StartupElapsedMs = startupSw.ElapsedMilliseconds;
+            // Detach headless-only delegates before App rebinds them.
+            shell.TrayScrolled -= onTrayScroll;
+            shell.AppWake -= onAppWake;
+            shell.TimerTick -= onTimerTick;
+            fgMon.ForegroundChanged -= onFgChanged;
+            handoff = state;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Write("静默宿主异常：" + ex);
+            try { updateRequest?.Dispose(); } catch { }
+            try { fgMon?.Dispose(); } catch { }
+            try { shell?.Dispose(); } catch { }
+            try { engine?.Dispose(); } catch { }
+            try { mutex?.Dispose(); } catch { }
+            return false;
+        }
+    }
+}

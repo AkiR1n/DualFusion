@@ -55,7 +55,7 @@ public partial class App
         }
         if(!quitting){
             var acc=Accent;
-            if(companion.appliedColor!=acc)companion.ApplyAccent();
+            if(companion!=null && companion.appliedColor!=acc)companion.ApplyAccent();
             quickView?.ApplyAccent(acc,dark);
             hud?.SetTheme(dark,Look.Glass,acc);
             radial?.SetTheme(dark,Look.Glass,acc);

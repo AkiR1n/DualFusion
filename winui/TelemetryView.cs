@@ -33,6 +33,8 @@ internal sealed class TelemetryView
     readonly SolidColorBrush greenBrush = new();
     readonly SolidColorBrush pressedBgBrush = new();
     readonly SolidColorBrush normalBgBrush = new();
+    readonly SolidColorBrush transparentBrush = new(Color.FromArgb(0, 0, 0, 0));
+    readonly SolidColorBrush whiteBrush = new(Color.FromArgb(255, 255, 255, 255));
 
     // Tab 0 elements
     readonly Polygon[] envelopes = new Polygon[2];
@@ -777,8 +779,8 @@ internal sealed class TelemetryView
             bool pressed = (liveBits & (1 << bit)) != 0;
             bool chatter = (snap.ChatterMask & (1 << bit)) != 0;
             cap.Background = pressed ? pressedBgBrush : (chatter ? amberFillBrush : normalBgBrush);
-            cap.BorderBrush = chatter ? amberBrush : (pressed ? inkBrush : new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)));
-            btnLabels[bit].Foreground = pressed ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255)) : (chatter ? amberBrush : inkBrush);
+            cap.BorderBrush = chatter ? amberBrush : (pressed ? inkBrush : transparentBrush);
+            btnLabels[bit].Foreground = pressed ? whiteBrush : (chatter ? amberBrush : inkBrush);
         }
 
         string pulseStr = snap.ShortestPulseMs > 0 ? $"{snap.ShortestPulseMs:F1} ms" : "--";

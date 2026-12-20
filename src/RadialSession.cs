@@ -110,6 +110,8 @@ sealed class MuteTapDetector
     bool holdConsumed;
     long downAtMs = -1;
 
+    public bool IsHolding => prevDown;
+
     public void Reset()
     {
         primed = false;
@@ -249,7 +251,7 @@ sealed class RadialReducer
         {
             epoch = nextEpoch;
             active = true;
-            modes = availableModes.Length > 0 ? availableModes : [OutputMode.XInput, OutputMode.Direct, OutputMode.Keyboard, OutputMode.DS4];
+            modes = availableModes.Length > 0 ? availableModes : [OutputMode.XInput, OutputMode.Direct, OutputMode.DS5, OutputMode.Keyboard, OutputMode.DS4];
             previewMode = currentMode;
             intensity = Math.Clamp(initialIntensity, 0, 100);
             intensityEditable = allowIntensity;
@@ -273,6 +275,17 @@ sealed class RadialReducer
         {
             intensity = Math.Clamp(nextIntensity, 0, 100);
             intensityEditable = allowIntensity;
+        }
+    }
+
+    // Keeps UI-driven pointer/keyboard preview in sync with the bound reducer so Drain()
+    // never snaps mouse hover back to the original mode at 60Hz while the right stick is at rest.
+    public void SyncPreview(long expectedEpoch, OutputMode nextPreview)
+    {
+        lock (gate)
+        {
+            if (epoch != expectedEpoch || stickTilted) return;
+            previewMode = nextPreview;
         }
     }
 

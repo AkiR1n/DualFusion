@@ -19,9 +19,9 @@ public partial class App
             {
                 SetTheme(value); return;
             }
-            await companion.SnapshotTheme();
+            if (companion != null) await companion.SnapshotTheme();
             if (quitting) return;
-            var reveal = companion.RevealTheme();
+            var reveal = companion != null ? companion.RevealTheme() : Task.CompletedTask;
             SetTheme(value);
             await reveal;
         }
@@ -33,7 +33,7 @@ public partial class App
         }
         finally
         {
-            companion.EndReveal(); switching = false;
+            companion?.EndReveal(); switching = false;
         }
     }
 }
