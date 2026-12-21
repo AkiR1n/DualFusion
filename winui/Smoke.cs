@@ -270,7 +270,7 @@ public partial class App
             ShowQuick();
             quickView.SetRailRevealForTesting(false);
             quickView.Render(demoInput, "");
-            Check(quickView.RailCount == 5 && !quickView.IsRailVisible, "DSE primary vertical rail hidden at rest");
+            Check(quickView.RailCount == 5 && !quickView.IsRailVisible && quickView.RailTranslation.X > 5f, "DSE primary vertical rail hidden at rest with facade translation");
             await Capture(quickView, "tray-primary" + (isDark ? "-dark" : ""));
 
             if (isDark)
@@ -280,11 +280,11 @@ public partial class App
                 StepModeCandidate(OutputMode.Keyboard, +1, fromTray: false);
                 quickView.Render(demoInput, "");
                 quickView.RefreshCandidateVisuals(progressOverrideForTesting: 0.52);
-                Check(ModeCandidate.Active && quickView.IsRailVisible, "1.0s candidate reveals labeled rail and progressive directional fill");
+                Check(ModeCandidate.Active && quickView.IsRailVisible && quickView.RailTranslation.X == 0f, "1.0s candidate reveals labeled rail via facade Opacity+Translation without conflict");
                 await Capture(quickView, "tray-candidate-dark");
                 quickView.SetRailRevealForTesting(false);
                 CancelModeCandidate();
-                Check(!ModeCandidate.Active && !quickView.IsRailVisible, "cancel restores clean resting orb");
+                Check(!ModeCandidate.Active && !quickView.IsRailVisible && quickView.RailTranslation.X > 5f, "cancel restores clean resting orb and rail translation");
             }
 
             // Companion: Per-Game Auto-Profiles Popout

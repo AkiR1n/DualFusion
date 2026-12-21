@@ -221,6 +221,7 @@ internal sealed class QuickFlyout : UserControl
     internal bool OutputReady { get; private set; }
     internal int RailCount => activeModes.Length;
     internal bool IsRailVisible => railPanel.Opacity > 0.5;
+    internal Vector3 RailTranslation => railPanel.Translation;
     internal bool IsOutputOrRailHovered => orbOutputHovered || railHovered;
 
     internal QuickFlyout(App owner, Window host)
@@ -398,7 +399,9 @@ internal sealed class QuickFlyout : UserControl
             Margin = new Thickness(0),
             Opacity = 0,
             IsHitTestVisible = false,
-            OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(140) }
+            Translation = new Vector3(6f, 0f, 0f),
+            OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(140) },
+            TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(160) }
         };
         railPanel.PointerEntered += (_, _) =>
         {
@@ -1634,21 +1637,9 @@ internal sealed class QuickFlyout : UserControl
         bool show = orbOutputHovered || railHovered || railFocused || app.ModeCandidate.Active;
         railPanel.Opacity = show ? 1.0 : 0.0;
         railPanel.IsHitTestVisible = show;
-        if (!App.Testing && railPanel.IsLoaded)
-        {
-            try
-            {
-                ElementCompositionPreview.SetIsTranslationEnabled(railPanel, true);
-                var v = ElementCompositionPreview.GetElementVisual(railPanel);
-                var comp = v.Compositor;
-                var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
-                var anim = comp.CreateVector3KeyFrameAnimation();
-                anim.InsertKeyFrame(1.0f, new Vector3(show ? 0f : 6f, 0f, 0f), ease);
-                anim.Duration = TimeSpan.FromMilliseconds(160);
-                v.StartAnimation("Translation", anim);
-            }
-            catch { }
-        }
+        // Use WinUI 3 native UIElement.Translation + TranslationTransition to stay on the same
+        // facade animation pipeline as OpacityTransition (never mix ElementCompositionPreview on it).
+        railPanel.Translation = show ? Vector3.Zero : new Vector3(6f, 0f, 0f);
     }
 
     internal void OnPrimaryOpened()

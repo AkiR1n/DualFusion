@@ -1345,6 +1345,18 @@ static class Tests
                         bool tapFired = mtHold.Update(neutralF, RadialTrigger.MuteHold, true, 300);
                         Check(tapFired && !rdHold.IsHolding && !mtHold.IsHolding, "detectors return to idle immediately on release");
                     }
+                    {
+                        var guard = new UiExceptionGuard(maxInWindow: 3, windowMs: 1000, logCooldownMs: 500);
+                        var nonFatal = new UnauthorizedAccessException("OpacityTransition conflict");
+                        Check(guard.TryAbsorb(nonFatal, 1000, out bool log1, out int c1) && log1 && c1 == 1, "UiExceptionGuard absorbs first non-fatal UI exception and logs");
+                        Check(guard.TryAbsorb(nonFatal, 1200, out bool log2, out int c2) && !log2 && c2 == 2, "UiExceptionGuard deduplicates rapid identical UI error logs");
+                        Check(guard.TryAbsorb(new InvalidOperationException("detached"), 1300, out bool log3, out int c3) && log3 && c3 == 3, "UiExceptionGuard logs distinct non-fatal UI error");
+                        Check(!guard.TryAbsorb(nonFatal, 1400, out bool log4, out int c4) && log4 && c4 == 4, "UiExceptionGuard breaks UI exception storm once window threshold exceeded");
+                        Check(guard.TryAbsorb(nonFatal, 2600, out bool log5, out int c5) && log5 && c5 == 1, "UiExceptionGuard recovers cleanly after sliding window expires");
+                        Check(!guard.TryAbsorb(new OutOfMemoryException(), 3000, out _, out _) &&
+                              !guard.TryAbsorb(new InvalidOperationException("wrap", new BadImageFormatException()), 3000, out _, out _),
+                              "UiExceptionGuard never absorbs fatal CLR exceptions");
+                    }
                 }
             }
             if(mode=="--overclock-test"){

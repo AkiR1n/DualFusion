@@ -257,7 +257,25 @@ internal static class SetupHost {
                     if(result!=0)return 1603;
                     return Prepare();
                 case "launch":return Start(args[1]=="11",args[2]);
-                case "error":Log("Setup failed "+args[1]);return 0;
+                case "error":{
+                    string resultCode=args.Length>1?args[1]:"";
+                    string step=args.Length>2?args[2]:"";
+                    string errRaw=args.Length>3?args[3]:"";
+                    string attempts=args.Length>4?args[4]:"";
+                    if(string.IsNullOrEmpty(step)){
+                        Log("Setup failed "+resultCode);
+                    }else{
+                        string win32Detail=errRaw;
+                        int errNum;
+                        if(int.TryParse(errRaw,out errNum) && errNum!=0){
+                            try{win32Detail=errNum+" ("+new System.ComponentModel.Win32Exception(errNum).Message+")";}
+                            catch{}
+                        }
+                        Log("Setup failed result="+resultCode+" step="+step+" win32="+win32Detail+
+                            (string.IsNullOrEmpty(attempts) || attempts=="0"?"":" attempts="+attempts));
+                    }
+                    return 0;
+                }
                 default:return 87;
             }
         }catch(Exception e){

@@ -1072,9 +1072,9 @@ internal sealed class RadialOverlay : IDisposable
 
     void ResetVisualTransform()
     {
+        if (!CompositionMotion.TryGetVisual(shellBorder, out var v)) return;
         try
         {
-            var v = ElementCompositionPreview.GetElementVisual(shellBorder);
             v.StopAnimation("Scale");
             v.StopAnimation("Opacity");
             v.Scale = Vector3.One;
@@ -1242,7 +1242,7 @@ internal sealed class RadialOverlay : IDisposable
                 IsHitTestVisible = false,
                 Children = { sectorPath, glyphCanvas }
             };
-            ElementCompositionPreview.SetIsTranslationEnabled(layer, true);
+            CompositionMotion.TryEnableTranslation(layer, out _);
             sectorsHost.Children.Add(layer);
 
             modeNodes.Add(new ModeNode
@@ -1341,20 +1341,23 @@ internal sealed class RadialOverlay : IDisposable
             ? new Vector3((float)(SectorPopOut * Math.Cos(rad)), (float)(SectorPopOut * Math.Sin(rad)), 0f)
             : Vector3.Zero;
 
-        ElementCompositionPreview.SetIsTranslationEnabled(node.Layer, true);
-        var v = ElementCompositionPreview.GetElementVisual(node.Layer);
-        if (immediate || App.Testing || !UiSettings.AnimationsEnabled || !node.Layer.IsLoaded)
+        if (!CompositionMotion.TryEnableTranslation(node.Layer, out var v)) return;
+        try
         {
-            v.StopAnimation("Translation");
-            v.Properties.InsertVector3("Translation", target);
-            return;
+            if (immediate || App.Testing || !UiSettings.AnimationsEnabled || !node.Layer.IsLoaded)
+            {
+                v.StopAnimation("Translation");
+                v.Properties.InsertVector3("Translation", target);
+                return;
+            }
+            var c = v.Compositor;
+            var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+            var anim = c.CreateVector3KeyFrameAnimation();
+            anim.InsertKeyFrame(1.0f, target, ease);
+            anim.Duration = TimeSpan.FromMilliseconds(165);
+            v.StartAnimation("Translation", anim);
         }
-        var c = v.Compositor;
-        var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
-        var anim = c.CreateVector3KeyFrameAnimation();
-        anim.InsertKeyFrame(1.0f, target, ease);
-        anim.Duration = TimeSpan.FromMilliseconds(165);
-        v.StartAnimation("Translation", anim);
+        catch { }
     }
 
     static PathGeometry? BuildNodeGlyphFill(OutputMode mode)
@@ -1666,28 +1669,32 @@ internal sealed class RadialOverlay : IDisposable
     void PlayEntrance()
     {
         if (!shellBorder.IsLoaded || !UiSettings.AnimationsEnabled) { ResetVisualTransform(); return; }
-        var visual = ElementCompositionPreview.GetElementVisual(shellBorder);
-        var compositor = visual.Compositor;
+        if (!CompositionMotion.TryGetVisual(shellBorder, out var visual)) return;
+        try
+        {
+            var compositor = visual.Compositor;
 
-        visual.CenterPoint = new Vector3(
-            (float)(shellBorder.ActualWidth > 0 ? shellBorder.ActualWidth * 0.5 : WindowWidthDip * 0.5),
-            (float)(shellBorder.ActualHeight > 0 ? shellBorder.ActualHeight * 0.5 : WindowHeightDip * 0.5),
-            0f);
+            visual.CenterPoint = new Vector3(
+                (float)(shellBorder.ActualWidth > 0 ? shellBorder.ActualWidth * 0.5 : WindowWidthDip * 0.5),
+                (float)(shellBorder.ActualHeight > 0 ? shellBorder.ActualHeight * 0.5 : WindowHeightDip * 0.5),
+                0f);
 
-        var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.9f), new Vector2(0.24f, 1f));
+            var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.9f), new Vector2(0.24f, 1f));
 
-        var scale = compositor.CreateVector3KeyFrameAnimation();
-        scale.InsertKeyFrame(0.0f, new Vector3(0.94f, 0.94f, 1f));
-        scale.InsertKeyFrame(1.0f, Vector3.One, ease);
-        scale.Duration = TimeSpan.FromMilliseconds(180);
+            var scale = compositor.CreateVector3KeyFrameAnimation();
+            scale.InsertKeyFrame(0.0f, new Vector3(0.94f, 0.94f, 1f));
+            scale.InsertKeyFrame(1.0f, Vector3.One, ease);
+            scale.Duration = TimeSpan.FromMilliseconds(180);
 
-        var fade = compositor.CreateScalarKeyFrameAnimation();
-        fade.InsertKeyFrame(0.0f, 0.0f);
-        fade.InsertKeyFrame(1.0f, 1.0f, ease);
-        fade.Duration = TimeSpan.FromMilliseconds(150);
+            var fade = compositor.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(0.0f, 0.0f);
+            fade.InsertKeyFrame(1.0f, 1.0f, ease);
+            fade.Duration = TimeSpan.FromMilliseconds(150);
 
-        visual.StartAnimation("Scale", scale);
-        visual.StartAnimation("Opacity", fade);
+            visual.StartAnimation("Scale", scale);
+            visual.StartAnimation("Opacity", fade);
+        }
+        catch { ResetVisualTransform(); }
     }
 
     public void Dispose()

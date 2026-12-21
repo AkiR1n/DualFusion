@@ -353,25 +353,28 @@ internal sealed class OverlayHud : IDisposable
     void PlayEntrance()
     {
         if (!shellBorder.IsLoaded || !UiSettings.AnimationsEnabled) return;
-        var visual = ElementCompositionPreview.GetElementVisual(shellBorder);
-        var compositor = visual.Compositor;
+        if (!CompositionMotion.TryEnableTranslation(shellBorder, out var visual)) return;
+        try
+        {
+            var compositor = visual.Compositor;
 
-        var fade = compositor.CreateScalarKeyFrameAnimation();
-        fade.InsertKeyFrame(0.0f, 0.0f);
-        fade.InsertKeyFrame(1.0f, 1.0f);
-        fade.Duration = TimeSpan.FromMilliseconds(150);
-        visual.StartAnimation("Opacity", fade);
+            var fade = compositor.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(0.0f, 0.0f);
+            fade.InsertKeyFrame(1.0f, 1.0f);
+            fade.Duration = TimeSpan.FromMilliseconds(150);
+            visual.StartAnimation("Opacity", fade);
 
-        float startY = position is OverlayPosition.TopLeft or OverlayPosition.TopCenter or OverlayPosition.TopRight ? -8f
-            : position == OverlayPosition.Center ? 0f
-            : 10f;
-        ElementCompositionPreview.SetIsTranslationEnabled(shellBorder, true);
-        var slide = compositor.CreateVector3KeyFrameAnimation();
-        slide.InsertKeyFrame(0.0f, new Vector3(0f, startY, 0f));
-        slide.InsertKeyFrame(1.0f, Vector3.Zero,
-            compositor.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.9f), new Vector2(0.24f, 1f)));
-        slide.Duration = TimeSpan.FromMilliseconds(180);
-        visual.StartAnimation("Translation", slide);
+            float startY = position is OverlayPosition.TopLeft or OverlayPosition.TopCenter or OverlayPosition.TopRight ? -8f
+                : position == OverlayPosition.Center ? 0f
+                : 10f;
+            var slide = compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(0.0f, new Vector3(0f, startY, 0f));
+            slide.InsertKeyFrame(1.0f, Vector3.Zero,
+                compositor.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.9f), new Vector2(0.24f, 1f)));
+            slide.Duration = TimeSpan.FromMilliseconds(180);
+            visual.StartAnimation("Translation", slide);
+        }
+        catch { }
     }
 
     public void Dispose()

@@ -1331,7 +1331,11 @@ internal sealed class DualCircleOrb : Grid
 
         try
         {
-            var vHost = ElementCompositionPreview.GetElementVisual(introHost);
+            if (!CompositionMotion.TryGetVisual(introHost, out var vHost))
+            {
+                CancelFusionIntro();
+                return;
+            }
             var comp = vHost.Compositor;
 
             float midX = (float)((ix + ox) * 0.5);
@@ -1380,10 +1384,13 @@ internal sealed class DualCircleOrb : Grid
             rootVisual.Shapes.Add(pulseShape);
             rootVisual.Shapes.Add(shapeA);
             rootVisual.Shapes.Add(shapeB);
-            ElementCompositionPreview.SetElementChildVisual(introHost, rootVisual);
-
-            var vIn = ElementCompositionPreview.GetElementVisual(inOrbGroup);
-            var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
+            if (!CompositionMotion.TrySetElementChildVisual(introHost, rootVisual)
+                || !CompositionMotion.TryGetVisual(inOrbGroup, out var vIn)
+                || !CompositionMotion.TryGetVisual(outOrbGroup, out var vOut))
+            {
+                CancelFusionIntro();
+                return;
+            }
             vIn.StopAnimation("Opacity");
             vOut.StopAnimation("Opacity");
             vIn.Opacity = 0f;
@@ -1490,13 +1497,15 @@ internal sealed class DualCircleOrb : Grid
         if (!introActive) return;
         introActive = false;
         if (introHost != null)
-            ElementCompositionPreview.SetElementChildVisual(introHost, null);
-        var vIn = ElementCompositionPreview.GetElementVisual(inOrbGroup);
-        var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-        vIn.StopAnimation("Opacity");
-        vOut.StopAnimation("Opacity");
-        vIn.Opacity = 1.0f;
-        vOut.Opacity = 1.0f;
+            CompositionMotion.TrySetElementChildVisual(introHost, null);
+        if (CompositionMotion.TryGetVisual(inOrbGroup, out var vIn))
+        {
+            try { vIn.StopAnimation("Opacity"); vIn.Opacity = 1.0f; } catch { }
+        }
+        if (CompositionMotion.TryGetVisual(outOrbGroup, out var vOut))
+        {
+            try { vOut.StopAnimation("Opacity"); vOut.Opacity = 1.0f; } catch { }
+        }
     }
 
     // ---- Pure-GPU Smooth Pause Separation (144Hz DWM Compositor, Zero CPU Geometry Rebuild) ----
@@ -1514,67 +1523,70 @@ internal sealed class DualCircleOrb : Grid
         var targetIn = new Vector3(-dx, -dy, 0f);
         var targetOut = new Vector3(dx, dy, 0f);
 
-        ElementCompositionPreview.SetIsTranslationEnabled(inOrbGroup, true);
-        ElementCompositionPreview.SetIsTranslationEnabled(outOrbGroup, true);
-        var vIn = ElementCompositionPreview.GetElementVisual(inOrbGroup);
-        var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-        var vFull = inFullCirclePath != null ? ElementCompositionPreview.GetElementVisual(inFullCirclePath) : null;
+        if (!CompositionMotion.TryEnableTranslation(inOrbGroup, out var vIn)
+            || !CompositionMotion.TryEnableTranslation(outOrbGroup, out var vOut))
+            return;
+        CompositionMotion.TryGetVisual(inFullCirclePath, out var vFull);
 
-        if (firstInit || !MotionAllowed)
+        try
         {
-            vIn.StopAnimation("Translation");
-            vOut.StopAnimation("Translation");
-            vIn.Properties.InsertVector3("Translation", targetIn);
-            vOut.Properties.InsertVector3("Translation", targetOut);
-            if (inFullCirclePath != null && vFull != null)
+            if (firstInit || !MotionAllowed)
             {
-                vFull.StopAnimation("Opacity");
-                if (App.Testing)
-                    inFullCirclePath.Opacity = isPaused && !waiting ? 1.0 : 0.0;
+                vIn.StopAnimation("Translation");
+                vOut.StopAnimation("Translation");
+                vIn.Properties.InsertVector3("Translation", targetIn);
+                vOut.Properties.InsertVector3("Translation", targetOut);
+                if (inFullCirclePath != null && vFull != null)
+                {
+                    vFull.StopAnimation("Opacity");
+                    if (App.Testing)
+                        inFullCirclePath.Opacity = isPaused && !waiting ? 1.0 : 0.0;
+                    else
+                    {
+                        inFullCirclePath.Opacity = 1.0;
+                        vFull.Opacity = isPaused && !waiting ? 1.0f : 0.0f;
+                    }
+                }
+                return;
+            }
+
+            if (inFullCirclePath != null) inFullCirclePath.Opacity = 1.0;
+
+            var comp = vIn.Compositor;
+            var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.20f, 0.88f), new Vector2(0.26f, 1.0f));
+            var dur = TimeSpan.FromMilliseconds(PauseSepDurationMs);
+
+            var animIn = comp.CreateVector3KeyFrameAnimation();
+            animIn.InsertKeyFrame(1.0f, targetIn, ease);
+            animIn.Duration = dur;
+
+            var animOut = comp.CreateVector3KeyFrameAnimation();
+            animOut.InsertKeyFrame(1.0f, targetOut, ease);
+            animOut.Duration = dur;
+
+            vIn.StartAnimation("Translation", animIn);
+            vOut.StartAnimation("Translation", animOut);
+
+            if (vFull != null && !waiting)
+            {
+                var op = comp.CreateScalarKeyFrameAnimation();
+                if (isPaused)
+                {
+                    op.InsertKeyFrame(0.0f, 0.0f);
+                    op.InsertKeyFrame(0.25f, 0.0f);
+                    op.InsertKeyFrame(1.0f, 1.0f, ease);
+                }
                 else
                 {
-                    inFullCirclePath.Opacity = 1.0;
-                    vFull.Opacity = isPaused && !waiting ? 1.0f : 0.0f;
+                    op.InsertKeyFrame(0.0f, 1.0f);
+                    op.InsertKeyFrame(0.65f, 0.0f, ease);
+                    op.InsertKeyFrame(1.0f, 0.0f);
                 }
+                op.Duration = dur;
+                vFull.StartAnimation("Opacity", op);
             }
-            return;
         }
-
-        if (inFullCirclePath != null) inFullCirclePath.Opacity = 1.0;
-
-        var comp = vIn.Compositor;
-        var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.20f, 0.88f), new Vector2(0.26f, 1.0f));
-        var dur = TimeSpan.FromMilliseconds(PauseSepDurationMs);
-
-        var animIn = comp.CreateVector3KeyFrameAnimation();
-        animIn.InsertKeyFrame(1.0f, targetIn, ease);
-        animIn.Duration = dur;
-
-        var animOut = comp.CreateVector3KeyFrameAnimation();
-        animOut.InsertKeyFrame(1.0f, targetOut, ease);
-        animOut.Duration = dur;
-
-        vIn.StartAnimation("Translation", animIn);
-        vOut.StartAnimation("Translation", animOut);
-
-        if (vFull != null && !waiting)
-        {
-            var op = comp.CreateScalarKeyFrameAnimation();
-            if (isPaused)
-            {
-                op.InsertKeyFrame(0.0f, 0.0f);
-                op.InsertKeyFrame(0.25f, 0.0f);
-                op.InsertKeyFrame(1.0f, 1.0f, ease);
-            }
-            else
-            {
-                op.InsertKeyFrame(0.0f, 1.0f);
-                op.InsertKeyFrame(0.65f, 0.0f, ease);
-                op.InsertKeyFrame(1.0f, 0.0f);
-            }
-            op.Duration = dur;
-            vFull.StartAnimation("Opacity", op);
-        }
+        catch { }
     }
 
     // ---- Pure-GPU Iris Bloom + Aperture + Dual-Glyph Roll (144Hz Native DWM, Zero CPU Timer!) ----
@@ -1614,7 +1626,11 @@ internal sealed class DualCircleOrb : Grid
 
         try
         {
-            var hostVisual = ElementCompositionPreview.GetElementVisual(gpuIrisHost);
+            if (!CompositionMotion.TryGetVisual(gpuIrisHost, out var hostVisual))
+            {
+                FinishGpuSweep();
+                return;
+            }
             var comp = hostVisual.Compositor;
             var ease = comp.CreateCubicBezierEasingFunction(new Vector2(0.18f, 0.88f), new Vector2(0.28f, 1.0f));
             var dur = TimeSpan.FromMilliseconds(IrisSweepDurationMs);
@@ -1653,7 +1669,7 @@ internal sealed class DualCircleOrb : Grid
                 irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
                 shapeVis.Shapes.Add(irisShape);
                 container.Children.InsertAtTop(shapeVis);
-                ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, container);
+                CompositionMotion.TrySetElementChildVisual(gpuIrisHost, container);
 
                 float maxR = (float)(orbR * 1.50);
                 var radAnim = comp.CreateVector2KeyFrameAnimation();
@@ -1680,7 +1696,7 @@ internal sealed class DualCircleOrb : Grid
                 var irisShape = comp.CreateSpriteShape(irisGeo);
                 irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
                 shapeVis.Shapes.Add(irisShape);
-                ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, shapeVis);
+                CompositionMotion.TrySetElementChildVisual(gpuIrisHost, shapeVis);
 
                 var radAnim = comp.CreateVector2KeyFrameAnimation();
                 radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
@@ -1709,7 +1725,7 @@ internal sealed class DualCircleOrb : Grid
                 ringShape.StrokeBrush = CreateCompositionCeramicBrush(comp, oy, orbR, fromTop, fromBot, out var stopTop, out var stopBot);
                 ringShape.StrokeThickness = (float)orbR;
                 shapeVis.Shapes.Add(ringShape);
-                ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, shapeVis);
+                CompositionMotion.TrySetElementChildVisual(gpuIrisHost, shapeVis);
 
                 var radAnim = comp.CreateVector2KeyFrameAnimation();
                 radAnim.InsertKeyFrame(0.0f, new Vector2(r0, r0));
@@ -1740,14 +1756,16 @@ internal sealed class DualCircleOrb : Grid
             StartGpuDualGlyphRoll(comp, startMode, targetMode, dir, dur, ease);
 
             // Tactile micro-breath synchronized with iris bloom (1.0 -> 0.96 -> 1.0)
-            var vOut = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-            vOut.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
-            var scaleAnim = comp.CreateVector3KeyFrameAnimation();
-            scaleAnim.InsertKeyFrame(0.0f, Vector3.One);
-            scaleAnim.InsertKeyFrame(0.38f, new Vector3(0.96f, 0.96f, 1f), ease);
-            scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
-            scaleAnim.Duration = TimeSpan.FromMilliseconds(220);
-            vOut.StartAnimation("Scale", scaleAnim);
+            if (CompositionMotion.TryGetVisual(outOrbGroup, out var vOut))
+            {
+                vOut.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+                var scaleAnim = comp.CreateVector3KeyFrameAnimation();
+                scaleAnim.InsertKeyFrame(0.0f, Vector3.One);
+                scaleAnim.InsertKeyFrame(0.38f, new Vector3(0.96f, 0.96f, 1f), ease);
+                scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
+                scaleAnim.Duration = TimeSpan.FromMilliseconds(220);
+                vOut.StartAnimation("Scale", scaleAnim);
+            }
 
             batch.End();
             batch.Completed += (_, _) =>
@@ -1766,8 +1784,7 @@ internal sealed class DualCircleOrb : Grid
     {
         void Run(UIElement? el)
         {
-            if (el == null) return;
-            var v = ElementCompositionPreview.GetElementVisual(el);
+            if (!CompositionMotion.TryGetVisual(el, out var v)) return;
             v.StopAnimation("Opacity");
             v.Opacity = from;
             var a = comp.CreateScalarKeyFrameAnimation();
@@ -1800,32 +1817,33 @@ internal sealed class DualCircleOrb : Grid
             outGlyphLayer.Visibility = Visibility.Visible;
             outGlyphLayer.Opacity = 1.0;
 
-            ElementCompositionPreview.SetIsTranslationEnabled(outGlyphLayer, true);
-            var v = ElementCompositionPreview.GetElementVisual(outGlyphLayer);
-            v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
-            v.StopAnimation("Translation");
-            v.StopAnimation("Scale");
-            v.StopAnimation("Opacity");
+            if (CompositionMotion.TryEnableTranslation(outGlyphLayer, out var v))
+            {
+                v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+                v.StopAnimation("Translation");
+                v.StopAnimation("Scale");
+                v.StopAnimation("Opacity");
 
-            var tr = comp.CreateVector3KeyFrameAnimation();
-            tr.InsertKeyFrame(0.0f, Vector3.Zero);
-            tr.InsertKeyFrame(0.52f, new Vector3(0f, travel, 0f), ease);
-            tr.Duration = dur;
+                var tr = comp.CreateVector3KeyFrameAnimation();
+                tr.InsertKeyFrame(0.0f, Vector3.Zero);
+                tr.InsertKeyFrame(0.52f, new Vector3(0f, travel, 0f), ease);
+                tr.Duration = dur;
 
-            var sc = comp.CreateVector3KeyFrameAnimation();
-            sc.InsertKeyFrame(0.0f, Vector3.One);
-            sc.InsertKeyFrame(0.52f, new Vector3(0.88f, 0.88f, 1f), ease);
-            sc.Duration = dur;
+                var sc = comp.CreateVector3KeyFrameAnimation();
+                sc.InsertKeyFrame(0.0f, Vector3.One);
+                sc.InsertKeyFrame(0.52f, new Vector3(0.88f, 0.88f, 1f), ease);
+                sc.Duration = dur;
 
-            var op = comp.CreateScalarKeyFrameAnimation();
-            op.InsertKeyFrame(0.0f, 1.0f);
-            op.InsertKeyFrame(0.46f, 0.0f, ease);
-            op.InsertKeyFrame(1.0f, 0.0f);
-            op.Duration = dur;
+                var op = comp.CreateScalarKeyFrameAnimation();
+                op.InsertKeyFrame(0.0f, 1.0f);
+                op.InsertKeyFrame(0.46f, 0.0f, ease);
+                op.InsertKeyFrame(1.0f, 0.0f);
+                op.Duration = dur;
 
-            v.StartAnimation("Translation", tr);
-            v.StartAnimation("Scale", sc);
-            v.StartAnimation("Opacity", op);
+                v.StartAnimation("Translation", tr);
+                v.StartAnimation("Scale", sc);
+                v.StartAnimation("Opacity", op);
+            }
         }
         else
         {
@@ -1839,34 +1857,35 @@ internal sealed class DualCircleOrb : Grid
             outIncomingGlyphLayer.Visibility = Visibility.Visible;
             outIncomingGlyphLayer.Opacity = 1.0;
 
-            ElementCompositionPreview.SetIsTranslationEnabled(outIncomingGlyphLayer, true);
-            var v = ElementCompositionPreview.GetElementVisual(outIncomingGlyphLayer);
-            v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
-            v.StopAnimation("Translation");
-            v.StopAnimation("Scale");
-            v.StopAnimation("Opacity");
+            if (CompositionMotion.TryEnableTranslation(outIncomingGlyphLayer, out var v))
+            {
+                v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+                v.StopAnimation("Translation");
+                v.StopAnimation("Scale");
+                v.StopAnimation("Opacity");
 
-            var tr = comp.CreateVector3KeyFrameAnimation();
-            tr.InsertKeyFrame(0.0f, new Vector3(0f, -travel, 0f));
-            tr.InsertKeyFrame(0.22f, new Vector3(0f, -travel, 0f));
-            tr.InsertKeyFrame(1.0f, Vector3.Zero, ease);
-            tr.Duration = dur;
+                var tr = comp.CreateVector3KeyFrameAnimation();
+                tr.InsertKeyFrame(0.0f, new Vector3(0f, -travel, 0f));
+                tr.InsertKeyFrame(0.22f, new Vector3(0f, -travel, 0f));
+                tr.InsertKeyFrame(1.0f, Vector3.Zero, ease);
+                tr.Duration = dur;
 
-            var sc = comp.CreateVector3KeyFrameAnimation();
-            sc.InsertKeyFrame(0.0f, new Vector3(0.86f, 0.86f, 1f));
-            sc.InsertKeyFrame(0.22f, new Vector3(0.86f, 0.86f, 1f));
-            sc.InsertKeyFrame(1.0f, Vector3.One, ease);
-            sc.Duration = dur;
+                var sc = comp.CreateVector3KeyFrameAnimation();
+                sc.InsertKeyFrame(0.0f, new Vector3(0.86f, 0.86f, 1f));
+                sc.InsertKeyFrame(0.22f, new Vector3(0.86f, 0.86f, 1f));
+                sc.InsertKeyFrame(1.0f, Vector3.One, ease);
+                sc.Duration = dur;
 
-            var op = comp.CreateScalarKeyFrameAnimation();
-            op.InsertKeyFrame(0.0f, 0.0f);
-            op.InsertKeyFrame(0.22f, 0.0f);
-            op.InsertKeyFrame(1.0f, 1.0f, ease);
-            op.Duration = dur;
+                var op = comp.CreateScalarKeyFrameAnimation();
+                op.InsertKeyFrame(0.0f, 0.0f);
+                op.InsertKeyFrame(0.22f, 0.0f);
+                op.InsertKeyFrame(1.0f, 1.0f, ease);
+                op.Duration = dur;
 
-            v.StartAnimation("Translation", tr);
-            v.StartAnimation("Scale", sc);
-            v.StartAnimation("Opacity", op);
+                v.StartAnimation("Translation", tr);
+                v.StartAnimation("Scale", sc);
+                v.StartAnimation("Opacity", op);
+            }
         }
         else
         {
@@ -1885,33 +1904,33 @@ internal sealed class DualCircleOrb : Grid
     void DetachGpuSweepVisuals()
     {
         if (gpuIrisHost != null)
-            ElementCompositionPreview.SetElementChildVisual(gpuIrisHost, null);
+            CompositionMotion.TrySetElementChildVisual(gpuIrisHost, null);
         outBodyPath.Visibility = Visibility.Visible;
 
         void ResetDirectOp(UIElement? el)
         {
-            if (el == null) return;
-            var v = ElementCompositionPreview.GetElementVisual(el);
-            v.StopAnimation("Opacity");
-            v.Opacity = 1.0f;
+            if (!CompositionMotion.TryGetVisual(el, out var v)) return;
+            try { v.StopAnimation("Opacity"); v.Opacity = 1.0f; } catch { }
         }
         ResetDirectOp(outDirectCoreFill);
         ResetDirectOp(outDirectCenterDot);
 
         if (outGlyphLayer != null)
         {
-            var v = ElementCompositionPreview.GetElementVisual(outGlyphLayer);
-            v.StopAnimation("Opacity");
-            v.Opacity = 1.0f;
+            if (CompositionMotion.TryGetVisual(outGlyphLayer, out var v))
+            {
+                try { v.StopAnimation("Opacity"); v.Opacity = 1.0f; } catch { }
+            }
             SetLayerTransform(outGlyphLayer, 0f, 1f);
             outGlyphLayer.Visibility = Visibility.Visible;
             outGlyphLayer.Opacity = 1.0;
         }
         if (outIncomingGlyphLayer != null)
         {
-            var v = ElementCompositionPreview.GetElementVisual(outIncomingGlyphLayer);
-            v.StopAnimation("Opacity");
-            v.Opacity = 0.0f;
+            if (CompositionMotion.TryGetVisual(outIncomingGlyphLayer, out var v))
+            {
+                try { v.StopAnimation("Opacity"); v.Opacity = 0.0f; } catch { }
+            }
             SetLayerTransform(outIncomingGlyphLayer, 0f, 1f);
             outIncomingGlyphLayer.Visibility = Visibility.Collapsed;
         }
@@ -2081,13 +2100,16 @@ internal sealed class DualCircleOrb : Grid
 
     void SetLayerTransform(Canvas layer, float dy, float scale)
     {
-        ElementCompositionPreview.SetIsTranslationEnabled(layer, true);
-        var v = ElementCompositionPreview.GetElementVisual(layer);
-        v.StopAnimation("Translation");
-        v.StopAnimation("Scale");
-        v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
-        v.Properties.InsertVector3("Translation", new Vector3(0f, dy, 0f));
-        v.Scale = new Vector3(scale, scale, 1f);
+        if (!CompositionMotion.TryEnableTranslation(layer, out var v)) return;
+        try
+        {
+            v.StopAnimation("Translation");
+            v.StopAnimation("Scale");
+            v.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+            v.Properties.InsertVector3("Translation", new Vector3(0f, dy, 0f));
+            v.Scale = new Vector3(scale, scale, 1f);
+        }
+        catch { }
     }
 
     static void SetGlyphPair(XamlPath fillPath, XamlPath strokePath, PathGeometry? fillGeo, PathGeometry? strokeGeo, Brush brush)
@@ -2284,10 +2306,20 @@ internal sealed class DualCircleOrb : Grid
                 inFullCirclePath.Visibility = Visibility.Visible;
                 if (!MotionAllowed)
                 {
-                    var vFull = ElementCompositionPreview.GetElementVisual(inFullCirclePath);
-                    vFull.StopAnimation("Opacity");
-                    if (App.Testing) inFullCirclePath.Opacity = isPaused ? 1.0 : 0.0;
-                    else { inFullCirclePath.Opacity = 1.0; vFull.Opacity = isPaused ? 1.0f : 0.0f; }
+                    if (CompositionMotion.TryGetVisual(inFullCirclePath, out var vFull))
+                    {
+                        try
+                        {
+                            vFull.StopAnimation("Opacity");
+                            if (App.Testing) inFullCirclePath.Opacity = isPaused ? 1.0 : 0.0;
+                            else { inFullCirclePath.Opacity = 1.0; vFull.Opacity = isPaused ? 1.0f : 0.0f; }
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        inFullCirclePath.Opacity = isPaused ? 1.0 : 0.0;
+                    }
                 }
             }
         }
@@ -2474,24 +2506,25 @@ internal sealed class DualCircleOrb : Grid
         PlayRippleRing(maxScale: 1.52f, peakOpacity: 0.64f, durationMs: dur + 110);
 
         // Crisp damped horizontal micro-tremor on output orb
-        try
+        if (CompositionMotion.TryEnableTranslation(outOrbGroup, out var v))
         {
-            ElementCompositionPreview.SetIsTranslationEnabled(outOrbGroup, true);
-            var v = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-            var c = v.Compositor;
-            float baseX = (float)(pauseProgress * PauseSepDx);
-            float baseY = (float)(pauseProgress * PauseSepDy);
-            var tr = c.CreateVector3KeyFrameAnimation();
-            tr.InsertKeyFrame(0.0f, new Vector3(baseX, baseY, 0f));
-            tr.InsertKeyFrame(0.16f, new Vector3(baseX + 2.2f, baseY, 0f));
-            tr.InsertKeyFrame(0.36f, new Vector3(baseX - 1.9f, baseY, 0f));
-            tr.InsertKeyFrame(0.56f, new Vector3(baseX + 1.2f, baseY, 0f));
-            tr.InsertKeyFrame(0.76f, new Vector3(baseX - 0.6f, baseY, 0f));
-            tr.InsertKeyFrame(1.0f, new Vector3(baseX, baseY, 0f));
-            tr.Duration = TimeSpan.FromMilliseconds(Math.Min(260, dur));
-            v.StartAnimation("Translation", tr);
+            try
+            {
+                var c = v.Compositor;
+                float baseX = (float)(pauseProgress * PauseSepDx);
+                float baseY = (float)(pauseProgress * PauseSepDy);
+                var tr = c.CreateVector3KeyFrameAnimation();
+                tr.InsertKeyFrame(0.0f, new Vector3(baseX, baseY, 0f));
+                tr.InsertKeyFrame(0.16f, new Vector3(baseX + 2.2f, baseY, 0f));
+                tr.InsertKeyFrame(0.36f, new Vector3(baseX - 1.9f, baseY, 0f));
+                tr.InsertKeyFrame(0.56f, new Vector3(baseX + 1.2f, baseY, 0f));
+                tr.InsertKeyFrame(0.76f, new Vector3(baseX - 0.6f, baseY, 0f));
+                tr.InsertKeyFrame(1.0f, new Vector3(baseX, baseY, 0f));
+                tr.Duration = TimeSpan.FromMilliseconds(Math.Min(260, dur));
+                v.StartAnimation("Translation", tr);
+            }
+            catch { }
         }
-        catch { }
     }
 
     void PlayRippleRing(float maxScale, float peakOpacity, int durationMs)
@@ -2501,7 +2534,7 @@ internal sealed class DualCircleOrb : Grid
         {
             rumbleRippleEllipse.Visibility = Visibility.Visible;
             rumbleRippleEllipse.Opacity = 1.0;
-            var v = ElementCompositionPreview.GetElementVisual(rumbleRippleEllipse);
+            if (!CompositionMotion.TryGetVisual(rumbleRippleEllipse, out var v)) return;
             var c = v.Compositor;
             float half = (float)(rumbleRippleEllipse.Width * 0.5);
             v.CenterPoint = new Vector3(half, half, 0f);
@@ -2528,38 +2561,50 @@ internal sealed class DualCircleOrb : Grid
     void AnimateOrbScale(Canvas group, double cx, double cy, float targetScale, int durationMs = 140)
     {
         if (size != OrbSize.Hero || App.Testing) return;
-        var v = ElementCompositionPreview.GetElementVisual(group);
-        v.CenterPoint = new Vector3((float)cx, (float)cy, 0f);
-        if (!MotionAllowed)
+        if (!CompositionMotion.TryGetVisual(group, out var v)) return;
+        try
         {
-            v.StopAnimation("Scale");
-            v.Scale = new Vector3(targetScale, targetScale, 1f);
-            return;
+            v.CenterPoint = new Vector3((float)cx, (float)cy, 0f);
+            if (!MotionAllowed)
+            {
+                v.StopAnimation("Scale");
+                v.Scale = new Vector3(targetScale, targetScale, 1f);
+                return;
+            }
+            var c = v.Compositor;
+            var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+            var a = c.CreateVector3KeyFrameAnimation();
+            a.InsertKeyFrame(1.0f, new Vector3(targetScale, targetScale, 1f), ease);
+            a.Duration = TimeSpan.FromMilliseconds(durationMs);
+            v.StartAnimation("Scale", a);
         }
-        var c = v.Compositor;
-        var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
-        var a = c.CreateVector3KeyFrameAnimation();
-        a.InsertKeyFrame(1.0f, new Vector3(targetScale, targetScale, 1f), ease);
-        a.Duration = TimeSpan.FromMilliseconds(durationMs);
-        v.StartAnimation("Scale", a);
+        catch { }
     }
 
     void StopAllMotion()
     {
         if (size != OrbSize.Hero || App.Testing) return;
-        var iv = ElementCompositionPreview.GetElementVisual(inOrbGroup);
-        iv.StopAnimation("Scale");
-        iv.Scale = Vector3.One;
-        var ov = ElementCompositionPreview.GetElementVisual(outOrbGroup);
-        ov.StopAnimation("Scale");
-        ov.Scale = Vector3.One;
+        if (CompositionMotion.TryGetVisual(inOrbGroup, out var iv))
+        {
+            try { iv.StopAnimation("Scale"); iv.Scale = Vector3.One; } catch { }
+        }
+        if (CompositionMotion.TryGetVisual(outOrbGroup, out var ov))
+        {
+            try { ov.StopAnimation("Scale"); ov.Scale = Vector3.One; } catch { }
+        }
         if (rumbleRippleEllipse != null)
         {
-            var rv = ElementCompositionPreview.GetElementVisual(rumbleRippleEllipse);
-            rv.StopAnimation("Scale");
-            rv.StopAnimation("Opacity");
-            rv.Opacity = 0f;
-            rv.Scale = Vector3.One;
+            if (CompositionMotion.TryGetVisual(rumbleRippleEllipse, out var rv))
+            {
+                try
+                {
+                    rv.StopAnimation("Scale");
+                    rv.StopAnimation("Opacity");
+                    rv.Opacity = 0f;
+                    rv.Scale = Vector3.One;
+                }
+                catch { }
+            }
             rumbleRippleEllipse.Visibility = Visibility.Collapsed;
         }
     }
