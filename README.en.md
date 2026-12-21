@@ -38,9 +38,9 @@ Tactile Jewel ceramic dual-orb · Pure-GPU Iris motion · Segmented radial wheel
 
 ## Why DualFusion?
 
-> Honestly, it started because **I wanted to relentlessly roast my friend's project [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**.  
+> Honestly, it started because **I wanted to relentlessly roast my friend's project [D2X](https://github.com/ExusiaiSkraCovenant/D2X)**.  
 > What began as "just giving UI feedback and sketching a dual-circle icon" spiraled into redesigning the entire tray flyout, radial overlay, motion language, HVCI-safe 1000Hz overclock, touchpad mouse gestures, 4ms hardware mic-mute sync, and HidHide handle management — until it became its own standalone project ✌️  
-> Go check out my friend's original repo too: [ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+> Go check out my friend's original repo too: [ExusiaiSkraCovenant/D2X](https://github.com/ExusiaiSkraCovenant/D2X)
 
 ---
 
@@ -120,7 +120,7 @@ Run automated tests (core unit checks + 118 WinUI smoke & zero-scroll checks):
 
 | Project | Description |
 | --- | --- |
-| [**ControllerHelper**](https://github.com/ExusiaiSkraCovenant/ControllerHelper) | My friend's original project that sparked DualFusion (roasted with love — go give it a star too!) |
+| [**D2X**](https://github.com/ExusiaiSkraCovenant/D2X) | My friend's original project that sparked DualFusion (roasted with love — go give it a star too!) |
 | [**ViGEmBus**](https://github.com/nefarius/ViGEmBus) | Virtual Xbox 360 / DualShock 4 kernel bus driver for Windows |
 | [**HidHide**](https://github.com/nefarius/HidHide) | System-wide HID cloaking driver to prevent double input in games |
 | [**HIDMaestro**](https://github.com/hifihedgehog/HIDMaestro) | Virtual DualSense / DualSense Edge kernel driver |

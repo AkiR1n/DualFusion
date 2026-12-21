@@ -144,7 +144,7 @@ dotnet publish winui -c Release -o release --no-restore
 
 | 项目 | 说明 |
 | --- | --- |
-| [**ControllerHelper**](https://github.com/ExusiaiSkraCovenant/ControllerHelper) | 朋友的原作 & 本项目起源（狠狠吐槽完直接魔改单开，依然欢迎去点 Star） |
+| [**D2X**](https://github.com/ExusiaiSkraCovenant/D2X) | 朋友的原作 & 本项目起源（狠狠吐槽完直接魔改单开，依然欢迎去点 Star） |
 | [**ViGEmBus**](https://github.com/nefarius/ViGEmBus) | Windows 虚拟 Xbox 360 / DualShock 4 总线驱动 |
 | [**HidHide**](https://github.com/nefarius/HidHide) | 系统级 HID 设备隐藏驱动，避免虚拟输出时游戏收到双输入 |
 | [**HIDMaestro**](https://github.com/hifihedgehog/HIDMaestro) | 虚拟 DualSense / DualSense Edge 驱动 |
