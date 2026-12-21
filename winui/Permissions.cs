@@ -19,10 +19,12 @@ internal readonly record struct ElevationSetupPlan(
     bool SetAlwaysAdmin = false,
     bool MarkOobeDone = false,
     bool ShowBtReadyHud = false,
-    int ProfileIndex = -1)
+    int ProfileIndex = -1,
+    OutputMode? InitialMode = null,
+    bool InitialModeBluetooth = false)
 {
     internal bool HasAny => InstallUsbip || EnableBtDs5 || EnableOverclock || SetHidHide.HasValue
-        || SetAlwaysAdmin || MarkOobeDone || ShowBtReadyHud;
+        || SetAlwaysAdmin || MarkOobeDone || ShowBtReadyHud || InitialMode.HasValue;
 
     internal static string ToFlags(ElevationSetupPlan p)
     {
@@ -36,6 +38,11 @@ internal readonly record struct ElevationSetupPlan(
         if (p.MarkOobeDone) sb.Append(" --oobe-done");
         if (p.ShowBtReadyHud) sb.Append(" --hud-bt-ready");
         if (p.ProfileIndex >= 0) sb.Append(" --setup-profile ").Append(p.ProfileIndex);
+        if (p.InitialMode is OutputMode initial && Enum.IsDefined(initial))
+        {
+            sb.Append(" --setup-mode ").Append(initial);
+            if (p.InitialModeBluetooth) sb.Append(" --setup-mode-bt");
+        }
         return sb.ToString();
     }
 
@@ -45,12 +52,18 @@ internal readonly record struct ElevationSetupPlan(
             : args.Contains("--setup-hidhide-off") ? false
             : null;
         int profIdx = -1;
+        OutputMode? initialMode = null;
         for (int i = 0; i + 1 < args.Length; i++)
         {
-            if (args[i] == "--setup-profile" && int.TryParse(args[i + 1], out int parsed) && parsed >= 0)
+            if (profIdx < 0 && args[i] == "--setup-profile" && int.TryParse(args[i + 1], out int parsed) && parsed >= 0)
             {
                 profIdx = parsed;
-                break;
+            }
+            else if (initialMode == null && args[i] == "--setup-mode" &&
+                     Enum.TryParse<OutputMode>(args[i + 1], ignoreCase: true, out var parsedMode) &&
+                     Enum.IsDefined(parsedMode))
+            {
+                initialMode = parsedMode;
             }
         }
         return new ElevationSetupPlan(
@@ -61,7 +74,9 @@ internal readonly record struct ElevationSetupPlan(
             SetAlwaysAdmin: args.Contains("--setup-always-admin"),
             MarkOobeDone: args.Contains("--oobe-done"),
             ShowBtReadyHud: args.Contains("--hud-bt-ready"),
-            ProfileIndex: profIdx);
+            ProfileIndex: profIdx,
+            InitialMode: initialMode,
+            InitialModeBluetooth: initialMode.HasValue && args.Contains("--setup-mode-bt"));
     }
 }
 

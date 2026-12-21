@@ -65,6 +65,7 @@ internal static class CoreRuntime
     internal static bool HasSetupFlags(string[] args) =>
         args.Any(a => a is "--setup-usbip" or "--setup-bt-ds5" or "--setup-oc"
             or "--setup-hidhide-on" or "--setup-hidhide-off" or "--setup-always-admin"
+            or "--setup-mode" or "--setup-mode-bt"
             or "--oobe-done" or "--hud-bt-ready");
 
     internal static string ReadyName(Guid ticket) => @"Local\DualFusion.Relaunch." + ticket.ToString("N");

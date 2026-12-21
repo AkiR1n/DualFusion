@@ -87,7 +87,15 @@ internal static class BluetoothProbe
 
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool BluetoothFindNextRadio(nint hFind, out nint phRadio);
+
+    [DllImport("BluetoothAPIs.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool BluetoothFindRadioClose(nint hFind);
+
+    [DllImport("BluetoothAPIs.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool BluetoothIsConnectable(nint hRadio);
 
     [DllImport("BluetoothAPIs.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern nint BluetoothFindFirstDevice(ref BluetoothDeviceSearchParams pbtsp, ref BluetoothDeviceInfo pbtdi);
@@ -185,17 +193,30 @@ internal static class BluetoothProbe
         catch (Exception ex) { Log.Write("打开蓝牙设置失败：" + ex.Message); }
     }
 
+    internal static BluetoothRadioState ResolveRadioState(bool anyConnectable, bool sawAnyRadio, bool? hasPresentDevice)
+    {
+        if (anyConnectable) return BluetoothRadioState.On;
+        if (sawAnyRadio) return BluetoothRadioState.Off;
+        return hasPresentDevice switch
+        {
+            true => BluetoothRadioState.Off,
+            false => BluetoothRadioState.NoAdapter,
+            null => BluetoothRadioState.Unknown
+        };
+    }
+
     internal static BluetoothProbeResult Probe()
     {
         try
         {
-            if (!HasActiveRadio())
+            var (anyConnectable, sawAnyRadio) = InspectRadios();
+            if (!anyConnectable)
             {
-                bool? present = HasPresentBluetoothDevice();
-                if (present == null) return BluetoothProbeResult.Unknown;
-                return present.Value
-                    ? new BluetoothProbeResult(BluetoothRadioState.Off, false, false)
-                    : new BluetoothProbeResult(BluetoothRadioState.NoAdapter, false, false);
+                bool? present = sawAnyRadio ? true : HasPresentBluetoothDevice();
+                var state = ResolveRadioState(anyConnectable, sawAnyRadio, present);
+                return state == BluetoothRadioState.Unknown
+                    ? BluetoothProbeResult.Unknown
+                    : new BluetoothProbeResult(state, false, false);
             }
 
             var bthIds = EnumerateBthEnumIds();
@@ -208,21 +229,36 @@ internal static class BluetoothProbe
         }
     }
 
-    static bool HasActiveRadio()
+    static (bool AnyConnectable, bool SawAnyRadio) InspectRadios()
     {
         try
         {
             var p = new BluetoothFindRadioParams { dwSize = (uint)Marshal.SizeOf<BluetoothFindRadioParams>() };
             nint hFind = BluetoothFindFirstRadio(ref p, out nint hRadio);
-            if (hFind == 0) return false;
+            if (hFind == 0) return (false, false);
+            bool sawAny = false;
+            bool anyConnectable = false;
             try
             {
-                if (hRadio != 0) CloseHandle(hRadio);
-                return true;
+                do
+                {
+                    if (hRadio != 0)
+                    {
+                        sawAny = true;
+                        try
+                        {
+                            if (!anyConnectable && BluetoothIsConnectable(hRadio))
+                                anyConnectable = true;
+                        }
+                        finally { CloseHandle(hRadio); }
+                    }
+                }
+                while (BluetoothFindNextRadio(hFind, out hRadio));
+                return (anyConnectable, sawAny);
             }
             finally { BluetoothFindRadioClose(hFind); }
         }
-        catch { return false; }
+        catch { return (false, false); }
     }
 
     static bool? HasPresentBluetoothDevice()

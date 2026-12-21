@@ -650,7 +650,8 @@ public partial class App : Application
                         string msg = outcome.ErrorMessage ?? L.T("请打开设置 → 驱动检查状态或重试", "Check Settings → Drivers and retry");
                         if (setupPlan.MarkOobeDone)
                         {
-                            bool retryBt = setupPlan.EnableBtDs5 && (!outcome.UsbipOk || dirty || Edited.ModeFor(true) != OutputMode.DS5);
+                            bool expectBtDs5 = setupPlan.EnableBtDs5 && !(setupPlan.InitialMode.HasValue && setupPlan.InitialModeBluetooth && setupPlan.InitialMode != OutputMode.DS5);
+                            bool retryBt = setupPlan.EnableBtDs5 && (!outcome.UsbipOk || (expectBtDs5 && (dirty || Edited.ModeFor(true) != OutputMode.DS5)));
                             bool retryOc = setupPlan.EnableOverclock && !outcome.OverclockOk;
                             OpenOnboarding(manual: true);
                             onboarding?.ShowStep2WithError(msg, retryBtDs5: retryBt, retryOc: retryOc);
@@ -1227,19 +1228,24 @@ public partial class App : Application
             }
         }
 
-        if (plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk) && Config.Profiles.Count > 0)
+        bool applyBtDs5 = plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk) && !(plan.InitialMode.HasValue && plan.InitialModeBluetooth);
+        bool applyInitialMode = plan.InitialMode is OutputMode im0 &&
+            !(im0 == OutputMode.DS5 && plan.InitialModeBluetooth && plan.InstallUsbip && !usbipOk);
+        if ((applyBtDs5 || applyInitialMode) && Config.Profiles.Count > 0)
         {
             int targetIdx = plan.ProfileIndex >= 0 && plan.ProfileIndex < Config.Profiles.Count
                 ? plan.ProfileIndex
                 : Math.Clamp(index, 0, Config.Profiles.Count - 1);
             var target = active ?? Config.Profiles[targetIdx];
-            target.SetModeFor(bluetooth: true, OutputMode.DS5);
+            if (applyBtDs5) target.SetModeFor(bluetooth: true, OutputMode.DS5);
+            if (applyInitialMode && plan.InitialMode is OutputMode chosen)
+                target.SetModeFor(bluetooth: plan.InitialModeBluetooth, chosen);
             try { Config.Save(Settings.FileName); }
             catch (Exception ex)
             {
                 dirty = true;
                 saveError = L.T("保存失败 · ", "Save failed · ") + ex.Message;
-                Log.Write("保存蓝牙 DS5 模式失败：" + ex.Message);
+                Log.Write("保存初始模式失败：" + ex.Message);
                 errors.Add(saveError);
             }
         }
@@ -1338,11 +1344,16 @@ public partial class App : Application
             }
         }
 
-        if (plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk))
+        bool applyBtDs5 = plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk) && !(plan.InitialMode.HasValue && plan.InitialModeBluetooth);
+        bool applyInitialMode = plan.InitialMode is OutputMode im1 &&
+            !(im1 == OutputMode.DS5 && plan.InitialModeBluetooth && plan.InstallUsbip && !usbipOk);
+        if (applyBtDs5 || applyInitialMode)
         {
-            Mode(OutputMode.DS5, bluetoothOverride: true);
+            if (applyBtDs5) Mode(OutputMode.DS5, bluetoothOverride: true);
+            if (applyInitialMode && plan.InitialMode is OutputMode chosen)
+                Mode(chosen, bluetoothOverride: plan.InitialModeBluetooth);
             Save();
-            if (dirty) errors.Add(saveError != "" ? saveError : L.T("保存蓝牙模式失败", "Failed to save Bluetooth mode"));
+            if (dirty) errors.Add(saveError != "" ? saveError : L.T("保存输出模式失败", "Failed to save output mode"));
             needRestartEngine = true;
         }
         if (plan.MarkOobeDone && usbipOk && ocOk && errors.Count == 0 && General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion)
