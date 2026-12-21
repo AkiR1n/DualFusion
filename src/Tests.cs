@@ -1854,22 +1854,23 @@ static class Tests
                             var draftSess = new ProfileDraftSession();
                             draftSess.Bind(committedProf);
                             var capturedWorking = draftSess.Working;
-                            capturedWorking.TouchSwipeKeys[0] = KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A); // Alt+Z
+                            int altZ = KeyboardOutput.Pack(0x5A, alt: true);
+                            capturedWorking.TouchSwipeKeys[0] = altZ;
                             Check(draftSess.IsDirty && draftSess.DirtyCount == 1, "TouchSwipe initial edit marks draft dirty");
                             draftSess.MergeInto(committedProf);
                             Check(ReferenceEquals(draftSess.Working, capturedWorking) && !draftSess.IsDirty &&
-                                  committedProf.TouchSwipeKeys[0] == KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A),
+                                  committedProf.TouchSwipeKeys[0] == altZ,
                                   "ProfileDraftSession.MergeInto commits cleanly while preserving Working reference for open editor controls");
                             // Immediate second edit on the SAME captured Working reference (without reopening page) must track dirty & merge cleanly without aliasing Baseline/committed
-                            capturedWorking.TouchSwipeKeys[0] = 0x7B; // F12
+                            capturedWorking.TouchSwipeKeys[0] = KeyboardOutput.PresetSteamScreenshot;
                             capturedWorking.TouchSwipeTargets[1] = 3;
                             Check(draftSess.IsDirty && draftSess.DirtyCount == 2 &&
-                                  committedProf.TouchSwipeKeys[0] == KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A) &&
-                                  draftSess.Baseline.TouchSwipeKeys[0] == KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A),
+                                  committedProf.TouchSwipeKeys[0] == altZ &&
+                                  draftSess.Baseline.TouchSwipeKeys[0] == altZ,
                                   "Follow-up TouchSwipe edits on captured draft stay isolated from Baseline/committed and immediately re-enable Save");
                             draftSess.MergeInto(committedProf);
                             Check(ReferenceEquals(draftSess.Working, capturedWorking) && !draftSess.IsDirty &&
-                                  committedProf.TouchSwipeKeys[0] == 0x7B && committedProf.TouchSwipeTargets[1] == 3,
+                                  committedProf.TouchSwipeKeys[0] == KeyboardOutput.PresetSteamScreenshot && committedProf.TouchSwipeTargets[1] == 3,
                                   "Second consecutive SaveDraft merges updated TouchSwipe bindings cleanly");
                         }
                         Check(GeneralOptions.CurrentOnboardingVersion == 2 &&
