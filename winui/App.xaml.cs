@@ -20,6 +20,8 @@ internal static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        if (args is [GameBarMonitor.Switch]) return GameBarMonitor.Run();
+        if (args is ["--test", "--gamebar-stall", var stage]) return Tests.GameBarStall(stage);
         if (args.Length > 0 && args[0] == "--filter-guard")
         {
             if (args.Length != 2 || !int.TryParse(args[1], out int pid) || pid <= 0) return 87;
@@ -83,6 +85,8 @@ public partial class App : Application
     Mutex? mutex;
     EventWaitHandle? updateRequest;
     ForegroundMonitor? foregroundMonitor;
+    GameBarMonitor? gameBarMonitor;
+    bool gameBarRedirected;
     bool trayLaunch;
     internal Settings Config = new();
     internal Engine? engine;
@@ -587,17 +591,16 @@ public partial class App : Application
             timer.Tick += (_, _) => SafeUi(Tick, "UiTimerTick");
             timer.Start();
 
-            try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged += BarChanged; } catch (Exception) { }
             if (initialHandoff == null)
             {
                 Observe(foregroundMonitor.CurrentPath);
                 foregroundMonitor.SweepMissingWatchPaths(Config, Environment.TickCount64, force: true);
                 Apply(true);
             }
-            else if (engine != null)
-            {
-                engine.GameBarFocused = Settings.IsOverlay(focused) || BarInput();
-            }
+            if (engine != null) engine.GameBarFocused = Settings.IsOverlay(foregroundMonitor.CurrentPath);
+            var queue = quickWindow.DispatcherQueue;
+            gameBarMonitor = new GameBarMonitor(
+                redirected => TryEnqueueUi(queue, () => BarChanged(redirected), "GameBarChanged"), Log.Write);
 
             if (initialHandoff != null)
             {
@@ -673,8 +676,7 @@ public partial class App : Application
         if (quitting || Testing) return;
         bool opening = engine != null && Interlocked.Read(ref engine.GuideUntil) > Environment.TickCount64;
         bool bar = Settings.IsOverlay(path);
-        if (engine != null && bar) engine.GameBarFocused = true;
-        else if (engine != null && !BarInput()) engine.GameBarFocused = false;
+        if (engine != null) engine.GameBarFocused = bar || gameBarRedirected;
         string before = focused;
         Observe(bar || (opening && (path == "" || Path.GetFileName(path).Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase))) ? "GameBar.exe" : path);
         if (active == null || before != focused || foregroundMonitor?.HasAnyRunning == true) Apply();
@@ -1049,7 +1051,7 @@ public partial class App : Application
         updateJob?.Cancel();
         updateRequest?.Dispose(); updateRequest = null;
         SaveAppearance();
-        if (!Testing) try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged -= BarChanged; } catch (Exception) { }
+        gameBarMonitor?.Dispose();
         timer?.Stop(); foregroundMonitor?.Dispose(); shell?.Dispose(); engine?.Dispose();
         if (dirty) Save();
         hud?.Dispose();
@@ -1362,23 +1364,14 @@ public partial class App : Application
         }
     }
 
-    void BarChanged(object? sender, object? args)
+    void BarChanged(bool redirected)
     {
-        bool bar = BarInput();
-        if (engine != null) engine.GameBarFocused = bar;
-        TryEnqueueUi(quickWindow?.DispatcherQueue, () =>
-        {
-            if (quitting || Testing) return;
-            if (bar) Observe("GameBar.exe");
-            else if (foregroundMonitor != null) Observe(foregroundMonitor.RefreshForegroundNow());
-            Apply();
-        }, "GameBarChanged");
-    }
-
-    static bool BarInput()
-    {
-        try { return Windows.Gaming.UI.GameBar.IsInputRedirected; }
-        catch (Exception) { return false; }
+        if (quitting || Testing || foregroundMonitor == null) return;
+        gameBarRedirected = redirected;
+        string path = redirected ? "GameBar.exe" : foregroundMonitor.RefreshForegroundNow();
+        if (engine != null) engine.GameBarFocused = redirected || Settings.IsOverlay(path);
+        Observe(path);
+        Apply();
     }
 
     void Apply(bool force = false)
