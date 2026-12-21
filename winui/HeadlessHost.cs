@@ -117,9 +117,10 @@ internal static class HeadlessHost
         }
 
         var general = CoreRuntime.LoadGeneralOptions();
-        bool trayLaunch = !lease.TookOverFromStandard && CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
+        bool needsOnboarding = general.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion;
+        bool trayLaunch = !lease.TookOverFromStandard && !(needsOnboarding && mode != "--login") && CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
         bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
-        if (firstLaunch || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch)
+        if (firstLaunch || (needsOnboarding && mode != "--login") || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch)
         {
             if (lease.Acquired) preAcquiredLease = lease;
             return false;

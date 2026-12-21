@@ -1448,11 +1448,15 @@ static class Tests
                               taskXml.Contains(@"C:\Users\A&amp;B\DualFusion\DualFusion.exe", StringComparison.Ordinal),
                               "ElevatedStartupTask XML builds valid escaped HighestAvailable logon task");
 
-                        // Legacy general.json defaults OnboardingVersion=0 so upgrading users see OOBE once
+                        // Legacy general.json defaults OnboardingVersion=0 (and v0.4.2 saved 1) so upgrading users see the 3-step OOBE once
                         var legacyGeneral = GeneralOptions.Parse("{\"Silent\":true,\"HudEnabled\":true}");
-                        var doneGeneral = GeneralOptions.Parse("{\"OnboardingVersion\":1}");
-                        Check(legacyGeneral.OnboardingVersion == 0 && doneGeneral.OnboardingVersion == GeneralOptions.CurrentOnboardingVersion,
-                              "GeneralOptions.OnboardingVersion defaults to 0 for upgrades and persists version 1");
+                        var v1General = GeneralOptions.Parse("{\"OnboardingVersion\":1}");
+                        var doneGeneral = GeneralOptions.Parse($"{{\"OnboardingVersion\":{GeneralOptions.CurrentOnboardingVersion}}}");
+                        Check(legacyGeneral.OnboardingVersion == 0 &&
+                              v1General.OnboardingVersion == 1 &&
+                              v1General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion &&
+                              doneGeneral.OnboardingVersion == GeneralOptions.CurrentOnboardingVersion,
+                              "GeneralOptions.OnboardingVersion triggers 3-step OOBE for legacy/v1 upgrades and persists current version");
 
                         // Transport-split Virtual mode check (USB Direct + BT DS5 must resolve Virtual=true on BT for Hardware Test rumble)
                         var splitProf = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5, Rumble = 80 };
@@ -1843,6 +1847,35 @@ static class Tests
                               !Shell.IsSameBinaryPeer(Environment.ProcessId + 1, @"C:\Apps\Other.exe", @"C:\Apps\DualFusion.exe") &&
                               !Shell.IsSameBinaryPeer(Environment.ProcessId + 1, "", @"C:\Apps\DualFusion.exe"),
                               "Shell.IsSameBinaryPeer strictly verifies peer PID and matching executable path");
+
+                        // ProfileDraftSession.MergeInto must keep Working reference-stable & arrays disjoint so follow-up TouchSwipe/KeyPicker edits work immediately after Save
+                        {
+                            var committedProf = new Profile { Mode = OutputMode.XInput, TouchSwipe = true };
+                            var draftSess = new ProfileDraftSession();
+                            draftSess.Bind(committedProf);
+                            var capturedWorking = draftSess.Working;
+                            capturedWorking.TouchSwipeKeys[0] = KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A); // Alt+Z
+                            Check(draftSess.IsDirty && draftSess.DirtyCount == 1, "TouchSwipe initial edit marks draft dirty");
+                            draftSess.MergeInto(committedProf);
+                            Check(ReferenceEquals(draftSess.Working, capturedWorking) && !draftSess.IsDirty &&
+                                  committedProf.TouchSwipeKeys[0] == KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A),
+                                  "ProfileDraftSession.MergeInto commits cleanly while preserving Working reference for open editor controls");
+                            // Immediate second edit on the SAME captured Working reference (without reopening page) must track dirty & merge cleanly without aliasing Baseline/committed
+                            capturedWorking.TouchSwipeKeys[0] = 0x7B; // F12
+                            capturedWorking.TouchSwipeTargets[1] = 3;
+                            Check(draftSess.IsDirty && draftSess.DirtyCount == 2 &&
+                                  committedProf.TouchSwipeKeys[0] == KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A) &&
+                                  draftSess.Baseline.TouchSwipeKeys[0] == KeyboardOutput.PackCombo(KeyboardOutput.ModAlt, 0x5A),
+                                  "Follow-up TouchSwipe edits on captured draft stay isolated from Baseline/committed and immediately re-enable Save");
+                            draftSess.MergeInto(committedProf);
+                            Check(ReferenceEquals(draftSess.Working, capturedWorking) && !draftSess.IsDirty &&
+                                  committedProf.TouchSwipeKeys[0] == 0x7B && committedProf.TouchSwipeTargets[1] == 3,
+                                  "Second consecutive SaveDraft merges updated TouchSwipe bindings cleanly");
+                        }
+                        Check(GeneralOptions.CurrentOnboardingVersion == 2 &&
+                              0 < GeneralOptions.CurrentOnboardingVersion &&
+                              1 < GeneralOptions.CurrentOnboardingVersion,
+                              "CurrentOnboardingVersion=2 triggers the new 3-step OOBE once for new, v0.4.1, and v0.4.2 users");
                     }
                 }
             }

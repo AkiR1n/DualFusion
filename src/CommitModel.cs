@@ -313,8 +313,92 @@ internal sealed class ProfileDraftSession
         if (!Equals(Working.TriggerEffects, Baseline.TriggerEffects)) target.TriggerEffects = Working.TriggerEffects;
         if (Working.Exclusive != Baseline.Exclusive) target.Exclusive = Working.Exclusive;
 
-        // Refresh baseline & working from the merged committed state.
-        Bind(target);
+        // Refresh Baseline from the merged committed state while keeping the SAME Working object reference
+        // so live Companion Editor controls & KeyPicker closures stay bound for immediate follow-up edits without closing the page!
+        ProfileKey = ModeCandidateController.KeyFor(target);
+        Baseline = target.Copy();
+        SyncAllFieldsInPlace(Working, target);
+    }
+
+    static void CopyArrayInPlace(int[] dst, int[] src)
+    {
+        int n = Math.Min(dst.Length, src.Length);
+        Array.Copy(src, dst, n);
+    }
+
+    // Copies every committed field into existing Working instance in-place while keeping all mutable arrays/lists
+    // disjoint from target & Baseline and preserving ReferenceEquals(Working, expectedDraft) across SaveDraft().
+    static void SyncAllFieldsInPlace(Profile dst, Profile src)
+    {
+        dst.Exe = src.Exe;
+        dst.Name = src.Name;
+        dst.WhileRunning = src.WhileRunning;
+        dst.Mode = src.Mode;
+        dst.BluetoothMode = src.BluetoothMode;
+        dst.Rumble = src.Rumble;
+        dst.Light = src.Light;
+        dst.Speaker = src.Speaker;
+        dst.MuteMic = src.MuteMic;
+        dst.BtAudio = src.BtAudio;
+        dst.AllowBtMic = src.AllowBtMic;
+
+        dst.Guide = src.Guide;
+        dst.Shift = src.Shift;
+        dst.HoldMs = src.HoldMs;
+        CopyArrayInPlace(dst.Keys, src.Keys);
+        CopyArrayInPlace(dst.HybridKeys, src.HybridKeys);
+        CopyArrayInPlace(dst.AltHybridKeys, src.AltHybridKeys);
+        CopyArrayInPlace(dst.HoldHybridKeys, src.HoldHybridKeys);
+        CopyArrayInPlace(dst.Alternate, src.Alternate);
+        CopyArrayInPlace(dst.Hold, src.Hold);
+        CopyArrayInPlace(dst.KeyboardKeys, src.KeyboardKeys);
+        dst.Chords ??= [];
+        dst.Chords.Clear();
+        if (src.Chords != null)
+            foreach (var c in src.Chords) dst.Chords.Add(c with { });
+        dst.XboxImpulseTriggers = src.XboxImpulseTriggers;
+        dst.ImpulseStrength = src.ImpulseStrength;
+        dst.TurboMask = src.TurboMask;
+        dst.TurboHz = src.TurboHz;
+        dst.Left = src.Left;
+        dst.Right = src.Right;
+        dst.LeftOuter = src.LeftOuter;
+        dst.RightOuter = src.RightOuter;
+        dst.Trigger = src.Trigger;
+        dst.RapidTrigger = src.RapidTrigger;
+        dst.Curve = src.Curve;
+        dst.Flip = src.Flip;
+        dst.Swap = src.Swap;
+        dst.TouchMouse = src.TouchMouse;
+        dst.TouchSwipe = src.TouchSwipe;
+        CopyArrayInPlace(dst.TouchSwipeTargets, src.TouchSwipeTargets);
+        CopyArrayInPlace(dst.TouchSwipeKeys, src.TouchSwipeKeys);
+        dst.TouchInertia = src.TouchInertia;
+        dst.TouchSensitivity = src.TouchSensitivity;
+        dst.TouchTapClick = src.TouchTapClick;
+        dst.TouchTwoFingerScroll = src.TouchTwoFingerScroll;
+        dst.TouchDial = src.TouchDial;
+        dst.KeyboardLeftStick = src.KeyboardLeftStick;
+        dst.KeyboardRightStick = src.KeyboardRightStick;
+        dst.KeyboardMouseSpeed = src.KeyboardMouseSpeed;
+        dst.Gyro = src.Gyro;
+        dst.GyroKey = src.GyroKey;
+        dst.GyroMode = src.GyroMode;
+        dst.Gain = src.Gain;
+        dst.InvertGyro = src.InvertGyro;
+        dst.Smooth = src.Smooth;
+        dst.OverrideNativeTriggers = src.OverrideNativeTriggers;
+        dst.Resistance = src.Resistance;
+        dst.TriggerEffects = src.TriggerEffects;
+        dst.Exclusive = src.Exclusive;
+    }
+
+    public void SyncDeadzonesFrom(Profile committed)
+    {
+        if (!Matches(committed)) return;
+        Baseline.Left = Working.Left = committed.Left;
+        Baseline.Right = Working.Right = committed.Right;
+        SyncLiveFieldsFrom(committed);
     }
 
     public void Discard()

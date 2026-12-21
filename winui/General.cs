@@ -87,7 +87,7 @@ internal readonly record struct Shortcut(uint Modifiers,uint Key)
 
 internal sealed record GeneralOptions
 {
-    internal const int CurrentOnboardingVersion = 1;
+    internal const int CurrentOnboardingVersion = 2;
     public bool Silent {get;init;}
     public bool HudEnabled {get;init;}=true;
     public bool TrayScroll {get;init;}=true;

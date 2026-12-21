@@ -633,7 +633,8 @@ public partial class App : Application
             else
             {
                 bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
-                if (firstLaunch) trayLaunch = false;
+                bool needsOnboarding = General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion;
+                if (firstLaunch || (needsOnboarding && mode != "--login")) trayLaunch = false;
                 if (restart && command.Contains("--permissions"))
                 {
                     onboardingAutoChecked = true;
@@ -1929,6 +1930,7 @@ public partial class App : Application
         if (!Draft.Matches(Edited))
         {
             Draft.Bind(Edited);
+            companion?.BuildEditor();
             companion?.RefreshDraftFooter();
             return true;
         }
@@ -1995,9 +1997,7 @@ public partial class App : Application
         Edited.Right = r;
         if (Draft.Matches(Edited))
         {
-            Draft.Working.Left = l;
-            Draft.Working.Right = r;
-            Draft.SyncLiveFieldsFrom(Edited);
+            Draft.SyncDeadzonesFrom(Edited);
         }
         QueueSave();
         Apply(true);

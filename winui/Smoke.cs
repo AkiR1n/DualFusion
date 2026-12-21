@@ -839,7 +839,7 @@ public partial class App
             // Finish marks OnboardingVersion = CurrentOnboardingVersion
             CloseOnboarding(markDone: true, openQuickAfter: false);
             Check(onboarding == null && General.OnboardingVersion == GeneralOptions.CurrentOnboardingVersion,
-                  "Closing OOBE disposes window and persists OnboardingVersion=1");
+                  $"Closing OOBE disposes window and persists OnboardingVersion={GeneralOptions.CurrentOnboardingVersion}");
             SetTheme(true, save: false);
             SaveGeneral(General with { Language = AppLanguage.System, OnboardingVersion = 0 });
         }
