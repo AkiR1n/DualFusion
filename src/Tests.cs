@@ -1357,6 +1357,165 @@ static class Tests
                               !guard.TryAbsorb(new InvalidOperationException("wrap", new BadImageFormatException()), 3000, out _, out _),
                               "UiExceptionGuard never absorbs fatal CLR exceptions");
                     }
+
+                    // Lightweight Unified OOBE & One-Click Single-UAC Bluetooth Full Mode
+                    {
+                        // 1. OOBE state machine & veteran upgrade migration
+                        Check(!OobePolicy.ResolveInitialCompleted(generalFileExists: false, profilesFileExists: false, jsonOobeCompleted: null),
+                              "brand-new install starts with OobeCompleted = false");
+                        Check(OobePolicy.ResolveInitialCompleted(generalFileExists: false, profilesFileExists: true, jsonOobeCompleted: null),
+                              "existing profiles.json without general.json auto-graduates veteran users");
+                        Check(OobePolicy.ResolveInitialCompleted(generalFileExists: true, profilesFileExists: false, jsonOobeCompleted: null),
+                              "legacy general.json lacking OobeCompleted key auto-graduates veteran users");
+                        Check(!OobePolicy.ResolveInitialCompleted(generalFileExists: true, profilesFileExists: true, jsonOobeCompleted: false),
+                              "explicit OobeCompleted=false in general.json remains active until first connect or dismiss");
+                        Check(OobePolicy.ResolveInitialCompleted(generalFileExists: true, profilesFileExists: true, jsonOobeCompleted: true),
+                              "explicit OobeCompleted=true stays completed");
+
+                        Check(OobePolicy.ShouldShow(oobeCompleted: false, connected: false, paused: false) &&
+                              !OobePolicy.ShouldShow(oobeCompleted: true, connected: false, paused: false) &&
+                              !OobePolicy.ShouldShow(oobeCompleted: false, connected: true, paused: false) &&
+                              !OobePolicy.ShouldShow(oobeCompleted: false, connected: false, paused: true),
+                              "OobePolicy.ShouldShow only activates for first-run disconnected unpaused state");
+
+                        Check(OobePolicy.ShouldGraduate(oobeCompleted: false, connected: true) &&
+                              !OobePolicy.ShouldGraduate(oobeCompleted: true, connected: true) &&
+                              !OobePolicy.ShouldGraduate(oobeCompleted: false, connected: false),
+                              "OobePolicy.ShouldGraduate fires once on first USB or Bluetooth connection");
+
+                        // GeneralOptions legacy migration vs fresh serialization round-trip
+                        var legacyGeneral = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
+                        Check(legacyGeneral.OobeCompleted && !legacyGeneral.BtFullTipsShown,
+                              "GeneralOptions.Parse treats legacy JSON without OobeCompleted as graduated");
+                        var freshRoundTrip = GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(new GeneralOptions()));
+                        Check(!freshRoundTrip.OobeCompleted && !freshRoundTrip.BtFullTipsShown,
+                              "fresh GeneralOptions round-trip preserves OobeCompleted=false");
+                        var doneRoundTrip = GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(new GeneralOptions { OobeCompleted = true, BtFullTipsShown = true }));
+                        Check(doneRoundTrip.OobeCompleted && doneRoundTrip.BtFullTipsShown,
+                              "completed GeneralOptions round-trip persists OobeCompleted & BtFullTipsShown");
+
+                        // 2. Win32 Bluetooth struct x64 layout & strict DualSense/Edge hardware matcher
+                        Check(System.Runtime.InteropServices.Marshal.SizeOf<BtEnvironmentProbe.BluetoothFindRadioParams>() == 4 &&
+                              System.Runtime.InteropServices.Marshal.SizeOf<BtEnvironmentProbe.BluetoothDeviceSearchParams>() == 40 &&
+                              System.Runtime.InteropServices.Marshal.SizeOf<BtEnvironmentProbe.BluetoothDeviceInfo>() == 560,
+                              "Win32 BluetoothAPIs x64 P/Invoke struct sizes match SDK ABI (4 / 40 / 560)");
+
+                        Check(BtDeviceMatcher.IsBluetoothAdapterDeviceId(@"USB\VID_0489&PID_E10A\8&27B05CFF&0&16") &&
+                              BtDeviceMatcher.IsBluetoothAdapterDeviceId(@"BTH\MS_BTHBRB\9&2C654C2&0&1") &&
+                              BtDeviceMatcher.IsBluetoothAdapterDeviceId(@"PCI\VEN_8086&DEV_2725\4&1A2B") &&
+                              !BtDeviceMatcher.IsBluetoothAdapterDeviceId(@"BTHENUM\DEV_D42F4B267F64\A&26AF450F") &&
+                              !BtDeviceMatcher.IsBluetoothAdapterDeviceId(@"BTHLEDEVICE\{00001812}\7&1") &&
+                              !BtDeviceMatcher.IsBluetoothAdapterDeviceId(@"ROOT\USB\0001"),
+                              "BtDeviceMatcher distinguishes real BT adapters from remote BTHENUM/BTHLE/ROOT nodes");
+
+                        Check(BtDeviceMatcher.TryMatchDualSenseBthenumId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\A&26AF450F&0&D42F4B267F64_C00000000", out bool dsEdge, out string dsMac) &&
+                              !dsEdge && dsMac == "D42F4B267F64",
+                              "BtDeviceMatcher matches DualSense BTHENUM HID VID 054C PID 0CE6 and extracts MAC");
+                        Check(BtDeviceMatcher.TryMatchDualSenseBthenumId(@"BTHENUM\{00001200-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0DF2\A&1&0&AABBCCDDEEFF_C00000000", out bool dseEdge, out string dseMac) &&
+                              dseEdge && dseMac == "AABBCCDDEEFF",
+                              "BtDeviceMatcher matches DualSense Edge BTHENUM VID 054C PID 0DF2");
+                        Check(!BtDeviceMatcher.TryMatchDualSenseBthenumId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&09CC\A&1&0&112233445566_C00000000", out _, out _) &&
+                              !BtDeviceMatcher.TryMatchDualSenseBthenumId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&05C4\A&1&0&112233445566_C00000000", out _, out _) &&
+                              !BtDeviceMatcher.TryMatchDualSenseBthenumId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0D58\A&1&0&112233445566_C00000000", out _, out _) &&
+                              !BtDeviceMatcher.TryMatchDualSenseBthenumId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002045E_PID&02FD\A&1&0&112233445566_C00000000", out _, out _),
+                              "BtDeviceMatcher strictly rejects DS4 (05C4/09CC), Sony audio, and non-Sony pads");
+
+                        Check(BtDeviceMatcher.IsDualSenseBtName("DualSense Wireless Controller", out bool n1Edge) && !n1Edge &&
+                              BtDeviceMatcher.IsDualSenseBtName("DualSense Edge Wireless Controller", out bool n2Edge) && n2Edge &&
+                              !BtDeviceMatcher.IsDualSenseBtName("Wireless Controller", out _) &&
+                              !BtDeviceMatcher.IsDualSenseBtName("DUALSHOCK 4 Wireless Controller", out _) &&
+                              !BtDeviceMatcher.IsDualSenseBtName("WH-1000XM5", out _) &&
+                              !BtDeviceMatcher.IsDualSenseBtName("PULSE 3D Wireless Headset", out _),
+                              "BtDeviceMatcher name matching strictly accepts DualSense/Edge and rejects DS4 & Sony headphones");
+
+                        // Environment classification across all 4 states + anti-spoofing cross-check
+                        Check(BtDeviceMatcher.ClassifyEnvironment(false, false, [], []).Status == BtEnvStatus.NoAdapter &&
+                              BtDeviceMatcher.ClassifyEnvironment(false, true, [], []).Status == BtEnvStatus.RadioOff,
+                              "ClassifyEnvironment separates NoAdapter from RadioOff");
+
+                        var nonDsPaired = new[]
+                        {
+                            new PairedBtEntry("112233445566", "Wireless Controller", Remembered: true, Authenticated: true, Connected: false),
+                            new PairedBtEntry("665544332211", "WH-1000XM5", Remembered: true, Authenticated: true, Connected: false),
+                            new PairedBtEntry("998877665544", "DualSense Renamed DS4", Remembered: true, Authenticated: true, Connected: false)
+                        };
+                        var nonDsBth = new[]
+                        {
+                            @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&09CC\A&1&0&112233445566_C00000000",
+                            @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&09CC\A&1&0&998877665544_C00000000"
+                        };
+                        Check(BtDeviceMatcher.ClassifyEnvironment(true, true, nonDsPaired, nonDsBth).Status == BtEnvStatus.ReadyToPair,
+                              "ClassifyEnvironment ignores DS4, Sony headphones, and renamed DS4 PIDs");
+
+                        var dsPaired = new[]
+                        {
+                            new PairedBtEntry("D42F4B267F64", "Wireless Controller", Remembered: true, Authenticated: true, Connected: false)
+                        };
+                        var dsBth = new[]
+                        {
+                            @"BTHENUM\{00001200-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\A&26AF450F&0&D42F4B267F64_C00000000"
+                        };
+                        var envPaired = BtDeviceMatcher.ClassifyEnvironment(true, true, dsPaired, dsBth);
+                        Check(envPaired.Status == BtEnvStatus.PairedDualSense && !envPaired.HasEdgePaired && envPaired.PairedCount == 1,
+                              "ClassifyEnvironment detects paired DualSense by BTHENUM VID/PID even under generic name");
+
+                        var dsePaired = new[]
+                        {
+                            new PairedBtEntry("AABBCCDDEEFF", "DualSense Edge Wireless Controller", Remembered: true, Authenticated: true, Connected: false)
+                        };
+                        var envEdge = BtDeviceMatcher.ClassifyEnvironment(true, true, dsePaired, []);
+                        Check(envEdge.Status == BtEnvStatus.PairedDualSense && envEdge.HasEdgePaired && envEdge.PairedCount == 1,
+                              "ClassifyEnvironment detects paired DualSense Edge by name");
+
+                        var liveBt = BtEnvironmentProbe.Inspect();
+                        Check(Enum.IsDefined(liveBt.Status), $"BtEnvironmentProbe.Inspect executes cleanly on host (status={liveBt.Status}, paired={liveBt.PairedCount})");
+
+                        // 3. BtFullSetupPlanner full 8-case truth table (Desktop & Store x Elevated x USB/IP)
+                        var p000 = BtFullSetupPlanner.Plan(isStoreBuild: false, isElevated: false, isUsbipInstalled: false);
+                        var p001 = BtFullSetupPlanner.Plan(isStoreBuild: false, isElevated: false, isUsbipInstalled: true);
+                        var p010 = BtFullSetupPlanner.Plan(isStoreBuild: false, isElevated: true, isUsbipInstalled: false);
+                        var p011 = BtFullSetupPlanner.Plan(isStoreBuild: false, isElevated: true, isUsbipInstalled: true);
+                        var p100 = BtFullSetupPlanner.Plan(isStoreBuild: true, isElevated: false, isUsbipInstalled: false);
+                        var p101 = BtFullSetupPlanner.Plan(isStoreBuild: true, isElevated: false, isUsbipInstalled: true);
+                        var p110 = BtFullSetupPlanner.Plan(isStoreBuild: true, isElevated: true, isUsbipInstalled: false);
+                        var p111 = BtFullSetupPlanner.Plan(isStoreBuild: true, isElevated: true, isUsbipInstalled: true);
+
+                        Check(p000 == new BtFullSetupPlan(BtFullSetupAction.SingleUacBootstrap, NeedsUsbipInstall: true, NeedsUac: true) &&
+                              p001 == new BtFullSetupPlan(BtFullSetupAction.SingleUacBootstrap, NeedsUsbipInstall: false, NeedsUac: true) &&
+                              p010 == new BtFullSetupPlan(BtFullSetupAction.InstallInPlace, NeedsUsbipInstall: true, NeedsUac: false) &&
+                              p011 == new BtFullSetupPlan(BtFullSetupAction.Ready, NeedsUsbipInstall: false, NeedsUac: false) &&
+                              p100 == new BtFullSetupPlan(BtFullSetupAction.StoreGuide, NeedsUsbipInstall: true, NeedsUac: false) &&
+                              p101 == new BtFullSetupPlan(BtFullSetupAction.Ready, NeedsUsbipInstall: false, NeedsUac: false, NeedsAdminNote: true) &&
+                              p110 == new BtFullSetupPlan(BtFullSetupAction.StoreGuide, NeedsUsbipInstall: true, NeedsUac: false) &&
+                              p111 == new BtFullSetupPlan(BtFullSetupAction.Ready, NeedsUsbipInstall: false, NeedsUac: false, NeedsAdminNote: false),
+                              "BtFullSetupPlanner resolves all 8 Desktop/Store x Admin x USB/IP combinations accurately");
+
+                        // 4. Single-UAC --enable-bt-full CLI parser & validator
+                        var ticket = Guid.NewGuid();
+                        string sid = "S-1-5-21-123456789-987654321-111111111-1001";
+                        string formatted = BtFullLaunchArgs.Format(ticket, 4242, sid, installUsbip: true, profileIndex: 2, rememberAdmin: true);
+                        string[] mainTokens = formatted.Split(' ');
+                        string[] cmdLineTokens = ["DualFusion.exe", .. mainTokens];
+                        Check(BtFullLaunchArgs.TryParse(mainTokens, out var parsedMain, out _) &&
+                              parsedMain == new BtFullLaunchArgs(ticket, 4242, sid, InstallUsbip: true, ProfileIndex: 2, RememberAdmin: true) &&
+                              BtFullLaunchArgs.TryParse(cmdLineTokens, out var parsedCmd, out _) &&
+                              parsedCmd == parsedMain,
+                              "BtFullLaunchArgs round-trips both Main(args) and GetCommandLineArgs() formats");
+
+                        string minimal = BtFullLaunchArgs.Format(ticket, 99, sid, installUsbip: false, profileIndex: 0, rememberAdmin: false);
+                        Check(BtFullLaunchArgs.TryParse(minimal.Split(' '), out var parsedMin, out _) &&
+                              !parsedMin.InstallUsbip && parsedMin.ProfileIndex == 0 && !parsedMin.RememberAdmin,
+                              "BtFullLaunchArgs parses minimal elevation-only bootstrap cleanly");
+
+                        Check(!BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, "bad-guid", "10", sid], out _, out _) &&
+                              !BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, Guid.Empty.ToString("N"), "10", sid], out _, out _) &&
+                              !BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, ticket.ToString("N"), "0", sid], out _, out _) &&
+                              !BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, ticket.ToString("N"), "10", "not-a-sid"], out _, out _) &&
+                              !BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, ticket.ToString("N"), "10", sid + ";calc"], out _, out _) &&
+                              !BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, ticket.ToString("N"), "10", sid, "--profile-index", "-1"], out _, out _) &&
+                              !BtFullLaunchArgs.TryParse([BtFullLaunchArgs.CommandFlag, ticket.ToString("N"), "10", sid, "--unknown"], out _, out _),
+                              "BtFullLaunchArgs rejects malformed tickets, PIDs, SIDs, negative indexes, and unknown flags");
+                    }
                 }
             }
             if(mode=="--overclock-test"){

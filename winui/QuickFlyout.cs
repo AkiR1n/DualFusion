@@ -176,6 +176,25 @@ internal sealed class QuickFlyout : UserControl
     readonly Button kbdPreviewBtn;
     readonly TextBlock kbdPreviewBtnText;
 
+    // Lightweight Unified First-Run OOBE (in-place inside modeSlotHost, constant 496 DIP, zero scroll)
+    readonly Grid modeSlotHost;
+    readonly Grid oobeSection;
+    readonly StackPanel oobeTopStack;
+    readonly Grid oobeBottomBar;
+    readonly FontIcon oobeUsbIcon;
+    readonly TextBlock oobeUsbTitle;
+    readonly TextBlock oobeUsbDesc;
+    readonly FontIcon oobeBtIcon;
+    readonly TextBlock oobeBtTitle;
+    readonly TextBlock oobeBtDesc;
+    readonly TextBlock oobeBtHint;
+    readonly Border oobeStatusCard;
+    readonly Border oobeStatusDot;
+    readonly TextBlock oobeStatusText;
+    internal readonly Button OobeBtSettingsBtn;
+    readonly TextBlock oobeBtSettingsText;
+    internal readonly Button OobeDismissBtn;
+
     // Consolidated Footer (Transient Save Indicator + Direct Icon Actions, Zero Overflow Menu)
     readonly Grid footer;
     readonly StackPanel savedBadge;
@@ -196,6 +215,7 @@ internal sealed class QuickFlyout : UserControl
     long lastRumbleShakeTick;
     long nextAudioCheckTick;
     long nextOcCheckTick;
+    long nextBtEnvCheckTick;
     long lastAudioDeviceGen = -1;
     static readonly int[] AudioRetryBackoffMs = [400, 800, 1500, 3000, 6000];
     int audioCheckSeq;
@@ -204,10 +224,13 @@ internal sealed class QuickFlyout : UserControl
     bool pendingAudioRefresh;
     bool audioPending = true;
     bool checkingOc;
+    bool checkingBtEnv;
+    bool btFullBusy;
     bool audioTestBusy;
     bool micToggleBusy;
     bool ocToggleBusy;
     bool windowDragging;
+    BtEnvironmentSnapshot lastBtEnv = new(BtEnvStatus.Unknown);
     uint dragPointerId;
     FrameworkElement? dragElement;
     PointInt32 dragStartCursor;
@@ -980,12 +1003,11 @@ internal sealed class QuickFlyout : UserControl
                 Children = { directBtBlueDot, directBtBtnText }
             }
         };
-        AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
-        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
-        directBtHapticsBtn.Click += (_, _) =>
+        AutomationProperties.SetName(directBtHapticsBtn, L.T("一键启用无线全功能模式（DS5）", "Enable Wireless Full Mode (DS5)"));
+        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("一键切换至 DS5 复合模式：启用无线高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "One-click switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
+        directBtHapticsBtn.Click += async (_, _) =>
         {
-            app.CancelModeCandidate();
-            app.Mode(OutputMode.DS5, bluetoothOverride: true);
+            await app.RunBtFullSetupAsync(XamlRoot, RequestedTheme);
             Sync();
         };
         directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 32 };
@@ -1188,6 +1210,185 @@ internal sealed class QuickFlyout : UserControl
             kRow4);
         keyboardSection.Visibility = Visibility.Collapsed;
 
+        // ---- Lightweight Unified First-Run OOBE (USB Wired + Bluetooth, Constant 496 DIP, Zero Scroll) ----
+        oobeUsbIcon = new FontIcon
+        {
+            Glyph = "\uE88E",
+            FontFamily = IconFont,
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        oobeUsbTitle = new TextBlock
+        {
+            Text = L.T("USB 有线", "USB Wired"),
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        oobeUsbDesc = new TextBlock
+        {
+            Text = L.T("插线即用，自动识别", "Plug in for instant play"),
+            FontSize = 12,
+            Opacity = 0.76,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        var oobeUsbRow = new Grid { ColumnSpacing = 7, MinHeight = 20 };
+        oobeUsbRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        oobeUsbRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        oobeUsbRow.ColumnDefinitions.Add(new ColumnDefinition());
+        oobeUsbRow.Children.Add(oobeUsbIcon);
+        Grid.SetColumn(oobeUsbTitle, 1);
+        Grid.SetColumn(oobeUsbDesc, 2);
+        oobeUsbRow.Children.Add(oobeUsbTitle);
+        oobeUsbRow.Children.Add(oobeUsbDesc);
+
+        oobeBtIcon = new FontIcon
+        {
+            Glyph = "\uE702",
+            FontFamily = IconFont,
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 0, 0)
+        };
+        oobeBtTitle = new TextBlock
+        {
+            Text = L.T("蓝牙无线", "Bluetooth"),
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        oobeBtDesc = new TextBlock
+        {
+            Text = L.T("拔 USB 线 · 长按 Create+PS 3 秒", "Unplug USB · Hold Create+PS 3s"),
+            FontSize = 12,
+            Opacity = 0.86,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        var oobeBtLine1 = new Grid { ColumnSpacing = 7 };
+        oobeBtLine1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        oobeBtLine1.ColumnDefinitions.Add(new ColumnDefinition());
+        oobeBtLine1.Children.Add(oobeBtTitle);
+        Grid.SetColumn(oobeBtDesc, 1);
+        oobeBtLine1.Children.Add(oobeBtDesc);
+
+        oobeBtHint = new TextBlock
+        {
+            Text = L.T("至快速双闪蓝灯（慢闪为回连上次设备）", "Until rapid double blue flash (slow = reconnect)"),
+            FontSize = 11,
+            Opacity = 0.62,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        var oobeBtTextCol = new StackPanel { Spacing = 1, Children = { oobeBtLine1, oobeBtHint } };
+        var oobeBtRow = new Grid { ColumnSpacing = 7 };
+        oobeBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        oobeBtRow.ColumnDefinitions.Add(new ColumnDefinition());
+        oobeBtRow.Children.Add(oobeBtIcon);
+        Grid.SetColumn(oobeBtTextCol, 1);
+        oobeBtRow.Children.Add(oobeBtTextCol);
+
+        oobeStatusDot = new Border
+        {
+            Width = 7,
+            Height = 7,
+            CornerRadius = new CornerRadius(3.5),
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 4.5, 0, 0)
+        };
+        oobeStatusText = new TextBlock
+        {
+            Text = L.T("蓝牙已就绪：手柄快闪蓝灯后，在「蓝牙设置」中添加即可。", "Bluetooth ready: once flashing fast, add it in Bluetooth Settings."),
+            FontSize = 11.5,
+            LineHeight = 15.5,
+            Opacity = 0.88,
+            TextWrapping = TextWrapping.Wrap,
+            MaxLines = 2,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        var oobeStatusGrid = new Grid { ColumnSpacing = 8 };
+        oobeStatusGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        oobeStatusGrid.ColumnDefinitions.Add(new ColumnDefinition());
+        oobeStatusGrid.Children.Add(oobeStatusDot);
+        Grid.SetColumn(oobeStatusText, 1);
+        oobeStatusGrid.Children.Add(oobeStatusText);
+        oobeStatusCard = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 6, 9, 6),
+            Child = oobeStatusGrid
+        };
+
+        oobeTopStack = new StackPanel
+        {
+            Spacing = 7,
+            Children = { oobeUsbRow, oobeBtRow, oobeStatusCard }
+        };
+
+        oobeBtSettingsText = new TextBlock
+        {
+            Text = L.T("蓝牙设置 ↗", "Bluetooth Settings ↗"),
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        OobeBtSettingsBtn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            MinHeight = 32,
+            Padding = new Thickness(10, 5, 10, 5),
+            CornerRadius = new CornerRadius(4),
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children =
+                {
+                    new FontIcon { Glyph = "\uE702", FontFamily = IconFont, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center },
+                    oobeBtSettingsText
+                }
+            }
+        };
+        AutomationProperties.SetName(OobeBtSettingsBtn, L.T("打开 Windows 蓝牙设置", "Open Windows Bluetooth Settings"));
+        ToolTipService.SetToolTip(OobeBtSettingsBtn, L.T("跳转至系统「蓝牙和其他设备」", "Open Windows Bluetooth & devices"));
+        OobeBtSettingsBtn.Click += (_, _) =>
+        {
+            if (!App.Testing)
+            {
+                BtEnvironmentProbe.OpenBluetoothSettings();
+                nextBtEnvCheckTick = Environment.TickCount64 + 1200;
+            }
+        };
+
+        OobeDismissBtn = new Button
+        {
+            Content = L.T("知道了", "Got it"),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            MinHeight = 32,
+            Padding = new Thickness(10, 5, 10, 5),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium
+        };
+        AutomationProperties.SetName(OobeDismissBtn, L.T("关闭新手引导", "Dismiss first-run guide"));
+        ToolTipService.SetToolTip(OobeDismissBtn, L.T("跳过引导（连上任意手柄也会自动完成）", "Dismiss guide (also finishes automatically once connected)"));
+        OobeDismissBtn.Click += (_, _) => app.CompleteOobe();
+
+        oobeBottomBar = new Grid { ColumnSpacing = 8 };
+        oobeBottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+        oobeBottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        oobeBottomBar.Children.Add(OobeBtSettingsBtn);
+        Grid.SetColumn(OobeDismissBtn, 1);
+        oobeBottomBar.Children.Add(OobeDismissBtn);
+
+        oobeSection = MakeModeSection(oobeTopStack, oobeBottomBar);
+        oobeSection.Visibility = Visibility.Collapsed;
+
         // ---- Consolidated Footer (Transient Save Indicator + 5 Direct Icon Buttons, Zero Overflow Menu) ----
         savedIcon = new FontIcon
         {
@@ -1220,6 +1421,8 @@ internal sealed class QuickFlyout : UserControl
             if (app.engine != null) app.engine.Restart = true;
             nextOcCheckTick = 0;
             nextAudioCheckTick = 0;
+            nextBtEnvCheckTick = 0;
+            if (OobeVisible) RefreshBtEnvironmentAsync();
             app.RefreshInfo();
             ShowSaveFeedback(saving: false, error: false, customText: L.T("已重新扫描", "Rescanning"));
         });
@@ -1253,15 +1456,16 @@ internal sealed class QuickFlyout : UserControl
         };
 
         // Stretch-hosted mode slot keeps inline controls top-aligned and the 32px dual popout bar
-        // pinned to the exact same bottom Y-coordinate across Virtual, Direct (USB/BT), and Keyboard modes.
-        var modeSlotHost = new Grid
+        // pinned to the exact same bottom Y-coordinate across Virtual, Direct (USB/BT), Keyboard, and First-Run OOBE.
+        modeSlotHost = new Grid
         {
             VerticalAlignment = VerticalAlignment.Stretch,
             Children =
             {
                 virtualSection,
                 directSection,
-                keyboardSection
+                keyboardSection,
+                oobeSection
             }
         };
 
@@ -1359,9 +1563,21 @@ internal sealed class QuickFlyout : UserControl
         directAutoMuteLabel.Text = L.T("直连自动静音麦", "Auto-mute Mic");
         AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
         directBtOnlyText.Text = L.T("蓝牙直连", "BT Direct");
-        directBtBtnText.Text = L.T("全功能模式", "Full Mode");
-        AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
-        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
+        if (!btFullBusy) directBtBtnText.Text = L.T("全功能模式", "Full Mode");
+        AutomationProperties.SetName(directBtHapticsBtn, L.T("一键启用无线全功能模式（DS5）", "Enable Wireless Full Mode (DS5)"));
+        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("一键切换至 DS5 复合模式：启用无线高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "One-click switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
+        oobeUsbTitle.Text = L.T("USB 有线", "USB Wired");
+        oobeUsbDesc.Text = L.T("插线即用，自动识别", "Plug in for instant play");
+        oobeBtTitle.Text = L.T("蓝牙无线", "Bluetooth");
+        oobeBtDesc.Text = L.T("拔 USB 线 · 长按 Create+PS 3 秒", "Unplug USB · Hold Create+PS 3s");
+        oobeBtHint.Text = L.T("至快速双闪蓝灯（慢闪为回连上次设备）", "Until rapid double blue flash (slow = reconnect)");
+        oobeBtSettingsText.Text = L.T("蓝牙设置 ↗", "Bluetooth Settings ↗");
+        AutomationProperties.SetName(OobeBtSettingsBtn, L.T("打开 Windows 蓝牙设置", "Open Windows Bluetooth Settings"));
+        ToolTipService.SetToolTip(OobeBtSettingsBtn, L.T("跳转至系统「蓝牙和其他设备」", "Open Windows Bluetooth & devices"));
+        OobeDismissBtn.Content = L.T("知道了", "Got it");
+        AutomationProperties.SetName(OobeDismissBtn, L.T("关闭新手引导", "Dismiss first-run guide"));
+        ToolTipService.SetToolTip(OobeDismissBtn, L.T("跳过引导（连上任意手柄也会自动完成）", "Dismiss guide (also finishes automatically once connected)"));
+        ApplyBtEnvironment();
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
         btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
@@ -1401,7 +1617,7 @@ internal sealed class QuickFlyout : UserControl
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
     }
 
-    internal void ShowSaveFeedback(bool saving, bool error = false, string? customText = null)
+    internal void ShowSaveFeedback(bool saving, bool error = false, string? customText = null, int holdMs = 1300)
     {
         savedFadeTimer.Stop();
         if (error)
@@ -1427,7 +1643,111 @@ internal sealed class QuickFlyout : UserControl
         SavedStatus.Text = customText ?? L.T("已同步", "Synced");
         SavedStatus.ClearValue(TextBlock.ForegroundProperty);
         savedBadge.Opacity = 0.78;
-        if (!App.Testing) savedFadeTimer.Start();
+        if (!App.Testing)
+        {
+            savedFadeTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(800, holdMs));
+            savedFadeTimer.Start();
+        }
+    }
+
+    internal bool OobeVisible => oobeSection.Visibility == Visibility.Visible;
+
+    internal void SetBtFullBusy(bool busy, string? label = null)
+    {
+        btFullBusy = busy;
+        directBtHapticsBtn.IsEnabled = !busy;
+        directBtBtnText.Text = busy && !string.IsNullOrEmpty(label) ? label : L.T("全功能模式", "Full Mode");
+    }
+
+    internal void SetBtEnvironmentForTesting(BtEnvironmentSnapshot snapshot)
+    {
+        lastBtEnv = snapshot;
+        ApplyBtEnvironment();
+    }
+
+    internal double MeasureOobeOverflowDip()
+    {
+        UpdateLayout();
+        double slotH = modeSlotHost.ActualHeight;
+        double slotW = modeSlotHost.ActualWidth;
+        if (slotH <= 0 || slotW <= 0) return 0.0;
+        oobeTopStack.Measure(new Windows.Foundation.Size(Math.Max(1.0, slotW - 4.0), double.PositiveInfinity));
+        double barH = Math.Max(oobeBottomBar.ActualHeight, 32.0);
+        double needed = oobeTopStack.DesiredSize.Height + 8.0 + barH + 6.0;
+        return Math.Max(0.0, needed - slotH);
+    }
+
+    internal void NotifyDeviceChanged()
+    {
+        nextBtEnvCheckTick = 0;
+        if (!App.Testing && OobeVisible && app.Coordinator?.IsPrimaryVisible == true)
+            RefreshBtEnvironmentAsync();
+    }
+
+    async void RefreshBtEnvironmentAsync()
+    {
+        if (checkingBtEnv || App.Testing) return;
+        checkingBtEnv = true;
+        try
+        {
+            var snap = await Task.Run(BtEnvironmentProbe.Inspect);
+            lastBtEnv = snap;
+            ApplyBtEnvironment();
+        }
+        catch { }
+        finally
+        {
+            checkingBtEnv = false;
+            nextBtEnvCheckTick = Environment.TickCount64 + 3000;
+        }
+    }
+
+    void ApplyBtEnvironment()
+    {
+        Color dotColor;
+        string text;
+        bool accentBtBtn = true;
+        switch (lastBtEnv.Status)
+        {
+            case BtEnvStatus.NoAdapter:
+                dotColor = dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText;
+                text = L.T("未检测到蓝牙适配器：可插 USB 线即用，或接入蓝牙 5.0+ 适配器。", "No Bluetooth adapter found. Plug in USB or attach a BT 5.0+ adapter.");
+                accentBtBtn = false;
+                break;
+            case BtEnvStatus.RadioOff:
+                dotColor = dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText;
+                text = L.T("Windows 蓝牙已关闭：点下方「蓝牙设置」开启后再配对。", "Bluetooth is off. Open Bluetooth Settings below to turn it on.");
+                break;
+            case BtEnvStatus.PairedDualSense:
+                dotColor = dark ? ProtocolTheme.XInput : ProtocolTheme.XInputDarkText;
+                string model = lastBtEnv.HasEdgePaired ? "DualSense Edge" : "DualSense";
+                text = L.F("检测到已配对 {0}：短按 PS 键回连；若失败请在蓝牙设置中删除重配。", "Paired {0} found: tap PS to reconnect, or remove & re-pair in Settings.", model);
+                break;
+            default:
+                dotColor = dark ? ProtocolTheme.DS5 : ProtocolTheme.DS5Light;
+                text = L.T("蓝牙已就绪：手柄快闪蓝灯后，在「蓝牙设置」中添加即可。", "Bluetooth ready: once flashing fast, add it in Bluetooth Settings.");
+                break;
+        }
+        oobeStatusDot.Background = new SolidColorBrush(dotColor);
+        oobeStatusText.Text = text;
+        OobeBtSettingsBtn.Style = (Style)Application.Current.Resources[accentBtBtn ? "AccentButtonStyle" : "DefaultButtonStyle"];
+    }
+
+    void UpdateModeSlotVisibility(bool showOobe)
+    {
+        oobeSection.Visibility = showOobe ? Visibility.Visible : Visibility.Collapsed;
+        if (showOobe)
+        {
+            virtualSection.Visibility = Visibility.Collapsed;
+            directSection.Visibility = Visibility.Collapsed;
+            keyboardSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var mode = CommittedMode;
+        bool isVirtual = mode is not (OutputMode.Direct or OutputMode.Keyboard);
+        virtualSection.Visibility = isVirtual ? Visibility.Visible : Visibility.Collapsed;
+        directSection.Visibility = mode == OutputMode.Direct ? Visibility.Visible : Visibility.Collapsed;
+        keyboardSection.Visibility = mode == OutputMode.Keyboard ? Visibility.Visible : Visibility.Collapsed;
     }
 
     void EndWindowDrag(Pointer? pointer = null)
@@ -1652,6 +1972,7 @@ internal sealed class QuickFlyout : UserControl
         nextAudioCheckTick = 0;
         audioRetryStep = 0;
         nextOcCheckTick = 0;
+        nextBtEnvCheckTick = 0;
         Sync();
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
     }
@@ -2322,9 +2643,14 @@ internal sealed class QuickFlyout : UserControl
         var div = GlassBackdrop.SubtleDividerBrush(dark);
         sectionDivider.Background = div;
         footerDivider.Background = div;
+        oobeStatusCard.Background = new SolidColorBrush(dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(12, 0, 0, 0));
+        oobeStatusCard.BorderBrush = div;
+        oobeUsbIcon.Foreground = new SolidColorBrush(dark ? ProtocolTheme.Direct : ProtocolTheme.DirectDarkText);
+        oobeBtIcon.Foreground = new SolidColorBrush(dark ? ProtocolTheme.DS5 : ProtocolTheme.DS5DarkText);
 
         lastVisualKey = default;
         lastTelemetryKey = default;
+        ApplyBtEnvironment();
         ApplyAudioHealth();
         ApplyMicButtons();
     }
@@ -2422,10 +2748,8 @@ internal sealed class QuickFlyout : UserControl
         pauseIcon.Glyph = app.Paused ? "\uE768" : "\uE769";
         ToolTipService.SetToolTip(pauseButton, app.Paused ? L.T("继续", "Resume") : L.T("暂停", "Pause"));
 
-        bool isVirtual = mode is not (OutputMode.Direct or OutputMode.Keyboard);
-        virtualSection.Visibility = isVirtual ? Visibility.Visible : Visibility.Collapsed;
-        directSection.Visibility = mode == OutputMode.Direct ? Visibility.Visible : Visibility.Collapsed;
-        keyboardSection.Visibility = mode == OutputMode.Keyboard ? Visibility.Visible : Visibility.Collapsed;
+        bool showOobe = OobePolicy.ShouldShow(app.General.OobeCompleted, app.CurrentStatusSnapshot.Connected, app.Paused);
+        UpdateModeSlotVisibility(showOobe);
 
         ApplyMicButtons();
         lastTelemetryKey = default;
@@ -2436,7 +2760,7 @@ internal sealed class QuickFlyout : UserControl
 
     (string Model, bool Bt, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
     (string Rate, bool CanOc, bool OcOn, bool OcBusy, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
-    (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
+    (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, bool Problem, bool BtNoUsb, bool CanRumble, bool ShowOobe, bool BtComposite)? lastStatusKey;
 
     internal void Render(Status s, string warning)
     {
@@ -2603,6 +2927,7 @@ internal sealed class QuickFlyout : UserControl
             : needDs5Admin ? L.F("{0} 需要管理员权限与 HIDMaestro 驱动。", "{0} requires Administrator privileges and the HIDMaestro driver.", ProtocolTheme.OutputFullName(committed))
             : "";
 
+        bool showOobe = OobePolicy.ShouldShow(app.General.OobeCompleted, connected, paused);
         bool btCompositeUi = connected && isBt && committed is OutputMode.DS5 or OutputMode.DSE;
         if (btCompositeUi != lastBtCompositeUi)
         {
@@ -2613,10 +2938,11 @@ internal sealed class QuickFlyout : UserControl
             virtualSpeakerVal.Text = FormatVirtualVolumeText(Edited.Speaker, btCompositeUi);
         }
 
-        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, problem, btNoUsbAudio, canRumble);
+        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, problem, btNoUsbAudio, canRumble, showOobe, btCompositeUi);
         if (lastStatusKey != statusKey)
         {
             lastStatusKey = statusKey;
+            UpdateModeSlotVisibility(showOobe);
             if (app.PreviewingProfile)
             {
                 previewStatusText.Text = L.F("正在试玩「{0}」", "Previewing “{0}”", Edited.Title);
@@ -2646,7 +2972,9 @@ internal sealed class QuickFlyout : UserControl
                 var warnBrush = new SolidColorBrush(dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
                 noticeBadgeIcon.Foreground = warnBrush;
                 noticeBadgeLabel.Foreground = warnBrush;
-                bool isDriverMsg = message.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
+                bool isUsbipMsg = message.Contains("USB/IP", StringComparison.OrdinalIgnoreCase);
+                bool isDriverMsg = isUsbipMsg
+                    || message.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
                     || message.Contains("ViGEm", StringComparison.OrdinalIgnoreCase)
                     || message.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
                     || message.Contains("驱动")
@@ -2657,7 +2985,13 @@ internal sealed class QuickFlyout : UserControl
                     : isSaveMsg ? L.T("保存失败", "Save failed")
                     : L.T("状态提示", "Notice");
                 noticeFlyoutBody.Text = message;
-                if (needDs5Admin || isDriverMsg)
+                if (btCompositeUi && !StoreEnv.IsStoreBuild && (needDs5Admin || isUsbipMsg))
+                {
+                    noticeActionBtn.Content = L.T("一键启用全功能", "Enable Full Mode");
+                    noticeActionHandler = () => { _ = app.RunBtFullSetupAsync(XamlRoot, RequestedTheme); };
+                    noticeActionBtn.Visibility = Visibility.Visible;
+                }
+                else if (needDs5Admin || isDriverMsg)
                 {
                     noticeActionBtn.Content = L.T("打开驱动设置", "Open Drivers");
                     noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false); };
@@ -2678,6 +3012,11 @@ internal sealed class QuickFlyout : UserControl
                 savedBadge.Visibility = Visibility.Visible;
             }
             UpdateWindowTargetSize();
+        }
+
+        if (showOobe && !App.Testing && app.Coordinator?.IsPrimaryVisible == true && !checkingBtEnv && Environment.TickCount64 >= nextBtEnvCheckTick)
+        {
+            RefreshBtEnvironmentAsync();
         }
 
         // Invalidate cached audio health when controller device generation changes!

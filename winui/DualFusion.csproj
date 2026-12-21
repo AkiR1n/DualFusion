@@ -28,7 +28,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="HIDMaestro.Core" HintPath="../vendor/HIDMaestro/HIDMaestro.Core.dll" Private="true"/>
-    <Compile Include="../src/L10n.cs;../src/AudioGuard.cs;../src/Overclock.cs;../src/KeyboardOutput.cs;../src/VirtualOutputs.cs;../src/Devices.cs;../src/GameBarInput.cs;../src/ForegroundMonitor.cs;../src/RadialSession.cs;../src/CommitModel.cs;../src/Telemetry.cs;../src/OpusEncoder.cs;../src/BluetoothPacer.cs;../src/Engine.cs;../src/HidHide.cs;../src/Profiles.cs;../src/Mapping.cs;../src/Tests.cs" LinkBase="Core" />
+    <Compile Include="../src/L10n.cs;../src/AudioGuard.cs;../src/Overclock.cs;../src/KeyboardOutput.cs;../src/VirtualOutputs.cs;../src/Devices.cs;../src/Onboarding.cs;../src/GameBarInput.cs;../src/ForegroundMonitor.cs;../src/RadialSession.cs;../src/CommitModel.cs;../src/Telemetry.cs;../src/OpusEncoder.cs;../src/BluetoothPacer.cs;../src/Engine.cs;../src/HidHide.cs;../src/Profiles.cs;../src/Mapping.cs;../src/Tests.cs" LinkBase="Core" />
     <Content Include="../vendor/opus/opus.dll" Link="opus.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../vendor/opus/LICENSE.txt" Link="drivers/LICENSE-opus.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
     <Content Include="../src/controller.png" Link="controller.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>

@@ -258,7 +258,7 @@ public partial class App : Application
         await dialog.ShowAsync();
     }
 
-    internal async Task<bool> ConfirmAsync(XamlRoot? xamlRoot, ElementTheme theme, string heading, string message)
+    internal async Task<bool> ConfirmAsync(XamlRoot? xamlRoot, ElementTheme theme, string heading, string message, string? primaryLabel = null)
     {
         if (Testing) return true;
         if (xamlRoot == null) return Shell.MessageBox(Handle(quickWindow), message, heading, 0x134) == 6;
@@ -268,7 +268,7 @@ public partial class App : Application
             RequestedTheme = theme,
             Title = heading,
             Content = message,
-            PrimaryButtonText = L.T("确认", "Confirm"),
+            PrimaryButtonText = primaryLabel ?? L.T("确认", "Confirm"),
             CloseButtonText = L.T("取消", "Cancel"),
             DefaultButton = ContentDialogButton.Close
         };
@@ -345,6 +345,22 @@ public partial class App : Application
         EnsureHud().Show(title, subtitle, s.Model, mode, Paused, waiting, direct, durationMs);
     }
 
+    internal void ShowBtFullReadyTip(bool force)
+    {
+        if (!force && General.BtFullTipsShown) return;
+        MarkBtFullTipsShown();
+        NotifyHud(
+            L.T("蓝牙全功能已就绪", "BT Full Mode Ready"),
+            L.T("短按 PS 回连 · 长按 10 秒关机", "Tap PS: reconnect · Hold 10s: off"),
+            durationMs: 4200,
+            modeOverride: OutputMode.DS5);
+        quickView?.ShowSaveFeedback(
+            saving: false,
+            error: false,
+            customText: L.T("短按 PS 回连 · 长按 10s 关机", "Tap PS · Hold 10s off"),
+            holdMs: 4600);
+    }
+
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         var startupSw = Stopwatch.StartNew();
@@ -353,6 +369,8 @@ public partial class App : Application
         if (string.IsNullOrEmpty(mode) && StoreEnv.IsPackaged && CoreRuntime.IsPackagedStartupActivation())
             mode = "--login";
         bool restart = mode == "--restart-admin";
+        bool btFullBootstrap = mode == BtFullLaunchArgs.CommandFlag;
+        BtFullLaunchArgs? pendingBtBootstrap = null;
         bool explicitBackground = mode is "--tray" or "--login" || (restart && command.Contains("--tray"));
         trayLaunch = mode == "--tray" || (restart && command.Contains("--tray"));
         try
@@ -414,9 +432,17 @@ public partial class App : Application
                 }
                 if (!Testing)
                 {
-                    if (restart) AwaitPrevious(command);
+                    if (btFullBootstrap)
+                    {
+                        if (StoreEnv.IsStoreBuild) { Exit(); return; }
+                        if (!BtFullLaunchArgs.TryParse(command, out var parsedBt, out string parseErr))
+                            throw new InvalidOperationException(L.T("启动参数无效：", "Invalid launch arguments: ") + parseErr);
+                        CoreRuntime.AwaitPrevious(parsedBt.Ticket, parsedBt.Pid, parsedBt.UserSid);
+                        pendingBtBootstrap = parsedBt;
+                    }
+                    else if (restart) AwaitPrevious(command);
                     LoadGeneral();
-                    trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
+                    trayLaunch = !btFullBootstrap && StartInTray(mode, General.Silent, trayLaunch);
                     bool owner;
                     try
                     {
@@ -559,6 +585,7 @@ public partial class App : Application
             if (shell != null)
             {
                 shell.RebindDispatch(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"));
+                shell.DeviceChanged += () => TryEnqueueUi(quickWindow.DispatcherQueue, () => quickView?.NotifyDeviceChanged(), "DeviceChanged");
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
             }
@@ -566,7 +593,11 @@ public partial class App : Application
             {
                 Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
                 shell = new(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"), testing: false);
-                shell.DeviceChanged += () => engine?.NotifyDeviceChange();
+                shell.DeviceChanged += () =>
+                {
+                    engine?.NotifyDeviceChange();
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => quickView?.NotifyDeviceChanged(), "DeviceChanged");
+                };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 RegisterShortcuts();
@@ -610,7 +641,12 @@ public partial class App : Application
             {
                 bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(GeneralFile);
                 if (firstLaunch) trayLaunch = false;
-                if (restart && command.Contains("--permissions"))
+                if (pendingBtBootstrap is BtFullLaunchArgs btBoot)
+                {
+                    ShowQuick();
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => _ = RunBtFullBootstrapCompletionAsync(btBoot), "BtFullBootstrap");
+                }
+                else if (restart && command.Contains("--permissions"))
                 {
                     ShowQuick();
                     OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
@@ -1529,6 +1565,8 @@ public partial class App : Application
         }
 
         var s = CurrentStatusSnapshot;
+        if (!Testing && OobePolicy.ShouldGraduate(General.OobeCompleted, s.Connected))
+            CompleteOobe();
         bool quick = Coordinator.IsPrimaryVisible;
         bool comp = Coordinator.IsCompanionVisible;
         bool wheelOpen = radial?.IsOpen == true;
@@ -1608,6 +1646,8 @@ public partial class App : Application
                 string link = effBt == null ? "无" : effBt.Value ? "蓝牙" : "USB";
                 Log.Write($"设备={s.Model} 连接={link} 方案={reqMode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={Paused} {s.Warning}");
             }
+            if (!Testing && !General.BtFullTipsShown && s.Connected && effBt == true && !s.Released && s.Raw != null && s.Mode is OutputMode.DS5 or OutputMode.DSE)
+                ShowBtFullReadyTip(force: false);
             int effBat = s.EffectiveBattery;
             bool effChg = s.EffectiveCharging;
             if (s.Connected && effBat is >= 0 and <= 15 && !effChg)

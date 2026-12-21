@@ -33,23 +33,165 @@ public partial class App
 
     // A one-use rendezvous keeps the previous instance alive until the user
     // accepts UAC and the new instance reaches OnLaunched in the same account.
-    static string ReadyName(Guid ticket)=>@"Local\DualFusion.Relaunch."+ticket.ToString("N");
-    static void AwaitPrevious(string[] args){
-        if(!VirtualSense.Elevated || args.Length<4 || !Guid.TryParseExact(args[2],"N",out var ticket)
-            || !int.TryParse(args[3],out int pid))throw new InvalidOperationException(L.T("重启参数无效。","Invalid restart parameters."));
-        using var user=System.Security.Principal.WindowsIdentity.GetCurrent();
-        if(args.Length<5 || user.User?.Value!=args[4])throw new InvalidOperationException(L.T("请使用同一 Windows 账户。","Please use the same Windows account."));
-        using var previous=Process.GetProcessById(pid);
-        using var current=Process.GetCurrentProcess();
-        if(previous.SessionId!=current.SessionId ||
-           !string.Equals(previous.MainModule?.FileName,Environment.ProcessPath,StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(L.T("无法确认原程序。","Could not verify previous instance."));
-        using var ready=EventWaitHandle.OpenExisting(ReadyName(ticket));
-        ready.Set();
-        if(!previous.WaitForExit(15000))throw new TimeoutException(L.T("原程序尚未退出，已取消重启。","Previous instance did not exit in time; restart canceled."));
-    }
+    static string ReadyName(Guid ticket)=>CoreRuntime.ReadyName(ticket);
+    static void AwaitPrevious(string[] args)=>CoreRuntime.AwaitPrevious(args);
     internal static string ResumeFlags(bool tray,bool settings,bool paused)=>
         (tray?" --tray":settings?" --permissions":"")+(paused?" --paused":"");
+
+    internal async Task<bool> RequestBtFullBootstrapAsync(bool installUsbip,int profileIndex,bool rememberAdmin=true){
+        if(Testing || VirtualSense.Elevated || quitting || StoreEnv.IsStoreBuild)return false;
+        nint owner=quickWindow==null?0:Handle(quickWindow);
+        try{
+            if(dirty)Save();
+            if(dirty)throw new IOException(L.T("请先保存方案，再启用蓝牙全功能模式。","Save profiles before enabling Bluetooth Full Mode."));
+            var ticket=Guid.NewGuid();
+            using var ready=new EventWaitHandle(false,EventResetMode.ManualReset,ReadyName(ticket));
+            using var user=System.Security.Principal.WindowsIdentity.GetCurrent();
+            string userSid=user.User?.Value??"";
+            string args=BtFullLaunchArgs.Format(ticket,Environment.ProcessId,userSid,installUsbip,profileIndex,rememberAdmin);
+            var start=new ProcessStartInfo(Environment.ProcessPath!,args){
+                UseShellExecute=true,Verb="runas",WorkingDirectory=AppContext.BaseDirectory,
+                ErrorDialogParentHandle=owner
+            };
+            bool started=await Task.Run(()=>{
+                using var child=Process.Start(start)??throw new IOException(L.T("无法启动管理员实例。","Failed to launch elevated instance."));
+                long deadline=Environment.TickCount64+30_000;
+                while(Environment.TickCount64<deadline){
+                    if(ready.WaitOne(100))return !child.HasExited;
+                    if(child.HasExited)return false;
+                }
+                return ready.WaitOne(0) && !child.HasExited;
+            });
+            if(!started)throw new IOException(L.T("管理员实例未能启动，当前实例继续运行。","Elevated instance did not start; continuing normally."));
+            Quit();
+            return true;
+        }catch(Win32Exception ex) when(ex.NativeErrorCode==1223){
+            // Windows UAC was declined. Keep current instance running cleanly.
+        }catch(Exception ex){
+            Log.Write("一键蓝牙全功能："+ex.Message);
+            var hostRoot=quickView?.XamlRoot;
+            var hostTheme=quickView?.RequestedTheme??ElementTheme.Default;
+            if(hostRoot!=null)await ShowMessageAsync(hostRoot,hostTheme,"DualFusion",ex.Message);
+            else Shell.MessageBox(owner,ex.Message,"DualFusion",48);
+        }
+        return false;
+    }
+
+    internal async Task RunBtFullSetupAsync(XamlRoot? xamlRoot,ElementTheme theme){
+        if(Busy || quitting)return;
+        CancelModeCandidate();
+        if(Testing){
+            Mode(OutputMode.DS5,bluetoothOverride:true);
+            return;
+        }
+        Busy=true;
+        bool openDriversAfter=false;
+        try{
+            bool usbip=await Task.Run(VirtualSense.IsUsbipAvailable);
+            var plan=BtFullSetupPlanner.Plan(StoreEnv.IsStoreBuild,VirtualSense.Elevated,usbip);
+            switch(plan.Action){
+                case BtFullSetupAction.Ready:
+                    if(Paused){Paused=false;if(engine!=null)engine.IsPaused=false;}
+                    Mode(OutputMode.DS5,bluetoothOverride:true);
+                    ShowBtFullReadyTip(force:true);
+                    break;
+
+                case BtFullSetupAction.StoreGuide:
+                    if(await ConfirmAsync(xamlRoot,theme,
+                        L.T("需要微软签名 USB/IP 驱动","Microsoft-Signed USB/IP Driver Required"),
+                        L.T("Microsoft Store 版遵循商店安全规范，不内置内核驱动。\n请前往「软件设置 → 驱动」安装官方微软签名 USB/IP 驱动，安装完成后将自动识别并一键开启蓝牙全功能模式。",
+                            "The Microsoft Store edition does not bundle kernel drivers.\nOpen Settings → Drivers to install the official Microsoft-signed USB/IP driver; once installed, BT Full Mode unlocks with one click."),
+                        primaryLabel:L.T("打开驱动设置","Open Drivers"))){
+                        openDriversAfter=true;
+                    }
+                    break;
+
+                case BtFullSetupAction.InstallInPlace:
+                    if(!await ConfirmAsync(xamlRoot,theme,
+                        L.T("启用蓝牙全功能模式","Enable BT Full Mode"),
+                        L.T("将安装微软签名 USB/IP 复合驱动并立即切至 DS5 蓝牙全功能模式（支持无线高清触觉、自适应扳机、扬声器/耳机与无线麦），无需重启。",
+                            "Install the Microsoft-signed USB/IP composite driver and switch directly to DS5 BT Full Mode (wireless HD haptics, adaptive triggers, audio & mic). No restart required."),
+                        primaryLabel:L.T("立即启用","Enable Now")))
+                        return;
+                    quickView?.SetBtFullBusy(true,L.T("安装驱动中…","Installing…"));
+                    quickView?.ShowSaveFeedback(saving:true,customText:L.T("正在安装 USB/IP 驱动…","Installing USB/IP driver…"));
+                    try{
+                        await Task.Run(()=>VirtualSense.InstallUsbip());
+                    }catch(Exception ex){
+                        Log.Write("原位安装 USB/IP 驱动失败："+ex.Message);
+                        await ShowMessageAsync(xamlRoot,theme,L.T("驱动安装未完成","Driver Installation Failed"),ex.Message);
+                        return;
+                    }
+                    _ = Task.Run(()=>Components.Read(forceSony:true));
+                    if(Paused){Paused=false;if(engine!=null)engine.IsPaused=false;}
+                    Mode(OutputMode.DS5,bluetoothOverride:true);
+                    Save();
+                    CompleteOobe();
+                    ShowBtFullReadyTip(force:true);
+                    break;
+
+                case BtFullSetupAction.SingleUacBootstrap:
+                    string msg=plan.NeedsUsbipInstall
+                        ? L.T("将触发一次管理员授权（仅一次 UAC），自动完成：\n1. 安装微软签名 USB/IP 复合驱动\n2. 切换蓝牙模式为 DS5 全功能并记住管理员启动\n完成后即可体验无线高清触觉、自适应扳机与手柄音频。",
+                              "Triggers a single UAC prompt to automatically:\n1. Install the Microsoft-signed USB/IP composite driver\n2. Switch Bluetooth mode to DS5 Full Mode & remember admin startup\nUnlocks wireless HD haptics, adaptive triggers, and audio.")
+                        : L.T("将触发一次管理员授权（仅一次 UAC），以管理员身份继续运行、自动切至 DS5 蓝牙全功能模式并记住管理员启动。",
+                              "Triggers a single UAC prompt to relaunch elevated, switch Bluetooth mode to DS5 Full Mode, and remember admin startup.");
+                    if(!await ConfirmAsync(xamlRoot,theme,
+                        L.T("一键启用蓝牙全功能","One-Click BT Full Mode"),
+                        msg,
+                        primaryLabel:L.T("继续","Continue")))
+                        return;
+                    quickView?.SetBtFullBusy(true,L.T("等待授权…","Elevating…"));
+                    await RequestBtFullBootstrapAsync(plan.NeedsUsbipInstall,index,rememberAdmin:true);
+                    break;
+            }
+        }finally{
+            quickView?.SetBtFullBusy(false);
+            if(!quitting)Busy=false;
+        }
+        if(openDriversAfter && !quitting)
+            OpenCompanion(CompanionRoute.SettingsDrivers,toggleIfSame:false);
+    }
+
+    internal async Task RunBtFullBootstrapCompletionAsync(BtFullLaunchArgs bt){
+        if(Testing || quitting || StoreEnv.IsStoreBuild)return;
+        try{
+            int targetIdx=Math.Clamp(bt.ProfileIndex,0,Math.Max(0,Config.Profiles.Count-1));
+            if(targetIdx!=index)Select(targetIdx);
+            if(bt.RememberAdmin)SetPermission(true);
+
+            if(bt.InstallUsbip){
+                bool already=await Task.Run(VirtualSense.IsUsbipAvailable);
+                if(!already){
+                    Busy=true;
+                    quickView?.SetBtFullBusy(true,L.T("安装驱动中…","Installing…"));
+                    quickView?.ShowSaveFeedback(saving:true,customText:L.T("正在安装 USB/IP 驱动…","Installing USB/IP driver…"));
+                    try{
+                        await Task.Run(()=>VirtualSense.InstallUsbip());
+                    }catch(Exception ex){
+                        Log.Write("提权后安装 USB/IP 驱动失败："+ex.Message);
+                        if(quickView?.XamlRoot!=null)
+                            await ShowMessageAsync(quickView.XamlRoot,quickView.RequestedTheme,L.T("驱动安装未完成","Driver Installation Failed"),ex.Message);
+                        return;
+                    }finally{
+                        quickView?.SetBtFullBusy(false);
+                        Busy=false;
+                    }
+                    _ = Task.Run(()=>Components.Read(forceSony:true));
+                }
+            }
+
+            if(Paused){Paused=false;if(engine!=null)engine.IsPaused=false;}
+            Mode(OutputMode.DS5,bluetoothOverride:true);
+            Save();
+            CompleteOobe();
+            ShowBtFullReadyTip(force:true);
+        }catch(Exception ex){
+            Log.Write("一键蓝牙全功能续接异常："+ex.Message);
+            if(quickView?.XamlRoot!=null)
+                await ShowMessageAsync(quickView.XamlRoot,quickView.RequestedTheme,"DualFusion",ex.Message);
+        }
+    }
 
     internal async Task<bool> RequestAdminAsync(bool tray=false,bool settings=false){
         if(Testing || VirtualSense.Elevated || quitting || StoreEnv.IsPackaged)return false;

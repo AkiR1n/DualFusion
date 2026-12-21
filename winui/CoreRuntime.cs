@@ -64,15 +64,27 @@ internal static class CoreRuntime
 
     internal static GeneralOptions LoadGeneralOptions()
     {
-        var opts = new GeneralOptions();
+        bool hasGeneral = File.Exists(GeneralFile);
+        bool hasProfiles = File.Exists(Settings.FileName);
+        var opts = new GeneralOptions
+        {
+            OobeCompleted = OobePolicy.ResolveInitialCompleted(hasGeneral, hasProfiles, null)
+        };
         try
         {
-            if (File.Exists(GeneralFile))
+            if (hasGeneral)
                 opts = GeneralOptions.Parse(File.ReadAllText(GeneralFile));
         }
         catch (Exception ex) { Log.Write("通用设置：" + ex.GetType().Name); }
         L.Set(opts.Language);
         return opts;
+    }
+
+    internal static void SaveGeneralOptions(GeneralOptions next)
+    {
+        Directory.CreateDirectory(Settings.Folder);
+        File.WriteAllText(GeneralFile + ".tmp", System.Text.Json.JsonSerializer.Serialize(next));
+        File.Move(GeneralFile + ".tmp", GeneralFile, true);
     }
 
     internal static TriggerPair LoadTriggers()
@@ -97,14 +109,12 @@ internal static class CoreRuntime
         return null;
     }
 
-    internal static void AwaitPrevious(string[] args)
+    internal static void AwaitPrevious(Guid ticket, int pid, string userSid)
     {
-        int baseIdx = args.Length > 0 && args[0] == "--restart-admin" ? 1 : 2;
-        if (!VirtualSense.Elevated || args.Length < baseIdx + 2 || !Guid.TryParseExact(args[baseIdx], "N", out var ticket)
-            || !int.TryParse(args[baseIdx + 1], out int pid))
+        if (!VirtualSense.Elevated || ticket == Guid.Empty || pid <= 0)
             throw new InvalidOperationException(L.T("重启参数无效。", "Invalid restart parameters."));
         using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
-        if (args.Length < baseIdx + 3 || user.User?.Value != args[baseIdx + 2])
+        if (string.IsNullOrEmpty(userSid) || user.User?.Value != userSid)
             throw new InvalidOperationException(L.T("请使用同一 Windows 账户。", "Please use the same Windows account."));
         using var previous = Process.GetProcessById(pid);
         using var current = Process.GetCurrentProcess();
@@ -115,6 +125,15 @@ internal static class CoreRuntime
         ready.Set();
         if (!previous.WaitForExit(15000))
             throw new TimeoutException(L.T("原程序尚未退出，已取消重启。", "Previous instance did not exit in time; restart canceled."));
+    }
+
+    internal static void AwaitPrevious(string[] args)
+    {
+        int baseIdx = args.Length > 0 && args[0] == "--restart-admin" ? 1 : 2;
+        if (args.Length < baseIdx + 3 || !Guid.TryParseExact(args[baseIdx], "N", out var ticket)
+            || !int.TryParse(args[baseIdx + 1], out int pid))
+            throw new InvalidOperationException(L.T("重启参数无效。", "Invalid restart parameters."));
+        AwaitPrevious(ticket, pid, args[baseIdx + 2]);
     }
 
     internal static bool TryRequestAdminSync(bool tray, bool paused)

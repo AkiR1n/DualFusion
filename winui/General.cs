@@ -91,12 +91,17 @@ internal sealed record GeneralOptions
     public bool HudEnabled {get;init;}=true;
     public bool TrayScroll {get;init;}=true;
     public bool LaunchAnimation {get;init;}=true;
+    public bool OobeCompleted {get;init;}
+    public bool BtFullTipsShown {get;init;}
     public AppLanguage Language {get;init;}=AppLanguage.System;
     public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.MuteHold;
     public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
     public Shortcut[] Bindings {get;init;}=[new(3,123),default,default,default,default];
     internal static GeneralOptions Parse(string json){
+        using var doc=JsonDocument.Parse(json);
+        if(doc.RootElement.ValueKind!=JsonValueKind.Object)throw new InvalidDataException();
+        bool hasOobeKey=doc.RootElement.TryGetProperty(nameof(OobeCompleted),out _);
         var prefs=JsonSerializer.Deserialize<GeneralOptions>(json)??throw new InvalidDataException();
         var bindings=prefs.Bindings;
         if(bindings is {Length:4})bindings=[..bindings,default];
@@ -105,7 +110,9 @@ internal sealed record GeneralOptions
             throw new InvalidDataException();
         if(!Enum.IsDefined(prefs.Language) || !Enum.IsDefined(prefs.RadialTrigger) || !Enum.IsDefined(prefs.HudPosition) || !Enum.IsDefined(prefs.RadialPosition))
             throw new InvalidDataException();
-        return prefs with{Bindings=bindings};
+        bool resolvedOobe=OobePolicy.ResolveInitialCompleted(generalFileExists:true,profilesFileExists:false,
+            jsonOobeCompleted:hasOobeKey?prefs.OobeCompleted:null);
+        return prefs with{Bindings=bindings,OobeCompleted=resolvedOobe};
     }
 }
 
@@ -166,11 +173,7 @@ public partial class App
     }
     internal void SaveGeneral(GeneralOptions next){
         bool langChanged = next.Language != General.Language;
-        if(!Testing){
-            Directory.CreateDirectory(Settings.Folder);
-            File.WriteAllText(GeneralFile+".tmp",JsonSerializer.Serialize(next));
-            File.Move(GeneralFile+".tmp",GeneralFile,true);
-        }
+        if(!Testing)CoreRuntime.SaveGeneralOptions(next);
         General=next;
         L.Set(next.Language);
         if(engine!=null)engine.RadialMode=next.RadialTrigger;
@@ -178,6 +181,23 @@ public partial class App
         hud?.SetPosition(next.HudPosition);
         radial?.SetPosition(next.RadialPosition);
         if(langChanged)ApplyLanguage();
+    }
+    internal void CompleteOobe(){
+        if(General.OobeCompleted)return;
+        try{SaveGeneral(General with{OobeCompleted=true});}
+        catch(Exception ex){
+            if(!Testing)Log.Write("OOBE 状态保存："+ex.Message);
+            General=General with{OobeCompleted=true};
+        }
+        quickView?.Sync();
+    }
+    internal void MarkBtFullTipsShown(){
+        if(General.BtFullTipsShown)return;
+        try{SaveGeneral(General with{BtFullTipsShown=true});}
+        catch(Exception ex){
+            if(!Testing)Log.Write("蓝牙提示状态保存："+ex.Message);
+            General=General with{BtFullTipsShown=true};
+        }
     }
     internal bool Bound(int slot)=>shell?.Bound(slot)==true;
     void RegisterShortcuts(){

@@ -198,7 +198,7 @@ public partial class App
                   "overlay placement computes all anchors accurately");
         }
         var legacy4 = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
-        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
+        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.Language == AppLanguage.System && legacy4.OobeCompleted, "legacy 4-slot general.json migration");
         var appDefault = new Appearance();
         Check(appDefault.FollowSystem && appDefault.Glass == GlassLevel.Solid, "appearance defaults to FollowSystem and Solid");
         var appParsed = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":0}");
@@ -681,6 +681,107 @@ public partial class App
             Edited.LeftOuter = 100;
             Edited.RapidTrigger = false;
             Save();
+        }
+
+        // ---- Lightweight Unified OOBE (Constant 496 DIP, Zero-Scroll, Bilingual, USB/BT Auto-Graduation) + BT Direct Full Mode ----
+        {
+            Coordinator.CloseCompanion();
+            Mode(OutputMode.Direct); Save();
+            var disconnected = new Status("", "等待 DualSense 接入");
+            BtEnvironmentSnapshot[] envStates =
+            [
+                new(BtEnvStatus.ReadyToPair),
+                new(BtEnvStatus.PairedDualSense, HasEdgePaired: false, PairedCount: 1),
+                new(BtEnvStatus.RadioOff),
+                new(BtEnvStatus.NoAdapter)
+            ];
+
+            // 1. Chinese Dark & Light OOBE — constant 496 DIP & zero overflow across all 4 Bluetooth states
+            SaveGeneral(General with { Language = AppLanguage.ZhCn, OobeCompleted = false });
+            SetTheme(true, false);
+            ShowQuick();
+            for (int i = 0; i < envStates.Length; i++)
+            {
+                quickView.SetBtEnvironmentForTesting(envStates[i]);
+                quickView.Render(disconnected, "");
+                await Task.Delay(90);
+                double overflow = quickView.MeasureOobeOverflowDip();
+                Check(quickView.OobeVisible &&
+                      Math.Abs(quickView.ActualHeight - TrayCoordinator.PrimaryBaseHeightDip) <= 1.0 &&
+                      overflow == 0.0,
+                      $"zh-CN Dark OOBE [{envStates[i].Status}] invariant 496 DIP (h={quickView.ActualHeight:F1}, overflow={overflow:F1})");
+                if (envStates[i].Status == BtEnvStatus.ReadyToPair)
+                    await Capture(quickView, "tray-oobe-dark");
+                else if (envStates[i].Status == BtEnvStatus.PairedDualSense)
+                    await Capture(quickView, "tray-oobe-paired-dark");
+            }
+
+            SetTheme(false, false);
+            quickView.SetBtEnvironmentForTesting(new BtEnvironmentSnapshot(BtEnvStatus.RadioOff));
+            quickView.Render(disconnected, "");
+            await Task.Delay(90);
+            double lightOverflow = quickView.MeasureOobeOverflowDip();
+            Check(quickView.OobeVisible &&
+                  Math.Abs(quickView.ActualHeight - TrayCoordinator.PrimaryBaseHeightDip) <= 1.0 &&
+                  lightOverflow == 0.0,
+                  $"zh-CN Light OOBE [RadioOff] invariant 496 DIP (h={quickView.ActualHeight:F1}, overflow={lightOverflow:F1})");
+            await Capture(quickView, "tray-oobe-light");
+
+            // 2. English Dark OOBE — constant 496 DIP & zero overflow across all 4 Bluetooth states
+            SetTheme(true, false);
+            SaveGeneral(General with { Language = AppLanguage.EnUs, OobeCompleted = false });
+            for (int i = 0; i < envStates.Length; i++)
+            {
+                quickView.SetBtEnvironmentForTesting(envStates[i]);
+                quickView.Render(disconnected, "");
+                await Task.Delay(90);
+                double overflow = quickView.MeasureOobeOverflowDip();
+                Check(quickView.OobeVisible &&
+                      Math.Abs(quickView.ActualHeight - TrayCoordinator.PrimaryBaseHeightDip) <= 1.0 &&
+                      overflow == 0.0,
+                      $"en-US Dark OOBE [{envStates[i].Status}] invariant 496 DIP (h={quickView.ActualHeight:F1}, overflow={overflow:F1})");
+                if (envStates[i].Status == BtEnvStatus.ReadyToPair)
+                    await Capture(quickView, "tray-oobe-en-dark");
+                else if (envStates[i].Status == BtEnvStatus.PairedDualSense)
+                    await Capture(quickView, "tray-oobe-en-paired-dark");
+            }
+
+            // 3. Auto-graduation on first USB or Bluetooth connection + manual dismiss
+            SaveGeneral(General with { Language = AppLanguage.ZhCn, OobeCompleted = false });
+            quickView.Render(disconnected, "");
+            Check(quickView.OobeVisible, "OOBE visible before first controller connects");
+            // Simulate first USB connect graduating OOBE (same graduation predicate used in App.Tick & HeadlessHost)
+            var usbSnap = new Status("DualSense", "直连", Rate: 250) { Released = true, ProbedConnected = true, ProbedBluetooth = false };
+            if (OobePolicy.ShouldGraduate(General.OobeCompleted, usbSnap.Connected)) CompleteOobe();
+            quickView.Render(disconnected, "");
+            Check(General.OobeCompleted && !quickView.OobeVisible, "first USB connection graduates OOBE permanently on subsequent unplug");
+
+            // Simulate first Bluetooth connect graduating OOBE
+            SaveGeneral(General with { OobeCompleted = false });
+            quickView.Render(disconnected, "");
+            Check(quickView.OobeVisible, "OOBE visible again when reset");
+            var btSnap = new Status("DualSense", "直连", Rate: 250) { Released = true, ProbedConnected = true, ProbedBluetooth = true, PassiveFresh = true, PassiveFull = true, PassiveBattery = 82 };
+            if (OobePolicy.ShouldGraduate(General.OobeCompleted, btSnap.Connected)) CompleteOobe();
+            quickView.Render(disconnected, "");
+            Check(General.OobeCompleted && !quickView.OobeVisible, "first Bluetooth connection graduates OOBE permanently");
+
+            // Manual dismiss button ("知道了") graduates OOBE cleanly
+            SaveGeneral(General with { OobeCompleted = false });
+            quickView.Render(disconnected, "");
+            Check(quickView.OobeVisible, "OOBE visible before clicking Got it");
+            Click(quickView.OobeDismissBtn);
+            await Task.Delay(60);
+            quickView.Render(disconnected, "");
+            Check(General.OobeCompleted && !quickView.OobeVisible, "clicking OOBE dismiss button completes OOBE cleanly");
+
+            // 4. BT Direct mode with One-Click Full Mode button visual check
+            Mode(OutputMode.Direct, bluetoothOverride: true); Save();
+            quickView.SetAudioHealthForTesting(new AudioHealth(false, false, false, 0, 0, false, 0, false, false, false, false, ""));
+            quickView.Render(btSnap, "");
+            await Task.Delay(90);
+            Check(Math.Abs(quickView.ActualHeight - TrayCoordinator.PrimaryBaseHeightDip) <= 1.0, "BT Direct flyout preserves 496 DIP height");
+            await Capture(quickView, "tray-bt-direct-dark");
+            Edited.BluetoothMode = null;
         }
 
         Coordinator.CloseCompanion();

@@ -75,7 +75,7 @@ internal static class HeadlessHost
     {
         handoff = null;
         string mode = args.FirstOrDefault() ?? "";
-        if (mode is "--smoke" or "--install-sony" or "--install-usbip" or "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
+        if (mode is "--smoke" or "--install-sony" or "--install-usbip" or BtFullLaunchArgs.CommandFlag or "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
             return false;
 
         if (string.IsNullOrEmpty(mode) && CoreRuntime.IsPackaged && CoreRuntime.IsPackagedStartupActivation())
@@ -351,6 +351,13 @@ internal static class HeadlessHost
             {
                 if (shell == null) return;
                 var s = engine.Current;
+                if (OobePolicy.ShouldGraduate(general.OobeCompleted, s.Connected))
+                {
+                    general = general with { OobeCompleted = true };
+                    state.General = general;
+                    try { CoreRuntime.SaveGeneralOptions(general); }
+                    catch (Exception ex) { Log.Write("OOBE 状态保存：" + ex.Message); }
+                }
                 bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
                 lastTransportBt = effBt;
 
