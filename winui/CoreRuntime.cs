@@ -60,6 +60,11 @@ internal static class CoreRuntime
     internal static string ResumeFlags(bool tray, bool settings, bool paused) =>
         (tray ? " --tray" : settings ? " --permissions" : "") + (paused ? " --paused" : "");
 
+    internal static bool HasSetupFlags(string[] args) =>
+        args.Any(a => a is "--setup-usbip" or "--setup-bt-ds5" or "--setup-oc"
+            or "--setup-hidhide-on" or "--setup-hidhide-off" or "--setup-always-admin"
+            or "--oobe-done" or "--hud-bt-ready");
+
     internal static string ReadyName(Guid ticket) => @"Local\DualFusion.Relaunch." + ticket.ToString("N");
 
     internal static GeneralOptions LoadGeneralOptions()
@@ -119,7 +124,7 @@ internal static class CoreRuntime
 
     internal static bool TryRequestAdminSync(bool tray, bool paused)
     {
-        if (VirtualSense.Elevated || IsPackaged) return false;
+        if (VirtualSense.Elevated || IsPackaged || StoreEnv.IsStoreBuild) return false;
         try
         {
             var ticket = Guid.NewGuid();

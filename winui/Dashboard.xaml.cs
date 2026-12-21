@@ -743,16 +743,11 @@ public sealed partial class Dashboard : UserControl
 
     async Task ToggleHidHideAsync()
     {
-        if (!app.Manage && !App.Testing)
+        if (!app.Manage && !App.Testing && !Takeover.Available())
         {
-            if (!Takeover.Available())
-            {
-                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("需要 HidHide 驱动", "HidHide Driver Required"),
-                    L.T("请先在「软件设置 → 驱动」安装官方 HidHide，关闭其配置器并确认没有开启反向名单。", "Please install official HidHide in Settings → Drivers, close HidHide Client, and ensure inverse mode is off."));
-                return;
-            }
-            if (!await Confirm(L.T("开启全局接管", "Enable HidHide Cloaking"), L.T("允许 DualFusion 调整 HidHide 规则，隐藏当前实体手柄并允许本程序访问？已有白名单程序仍可访问。", "Allow DualFusion to manage HidHide rules so the physical controller is hidden from games while DualFusion keeps access?")))
-                return;
+            await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("需要 HidHide 驱动", "HidHide Driver Required"),
+                L.T("请先在「软件设置 → 驱动」安装官方 HidHide，关闭其配置器并确认没有开启反向名单。", "Please install official HidHide in Settings → Drivers, close HidHide Client, and ensure inverse mode is off."));
+            return;
         }
         app.SetManage(!app.Manage);
     }

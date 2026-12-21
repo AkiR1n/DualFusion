@@ -123,7 +123,7 @@ internal static class HeadlessHost
         var general = CoreRuntime.LoadGeneralOptions();
         bool trayLaunch = CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
         bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
-        if (firstLaunch || (restart && args.Contains("--permissions")) || !trayLaunch)
+        if (firstLaunch || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch)
             return false;
 
         // ---- Enter pure-Win32 Zero-WinUI silent tray mode ----
@@ -153,9 +153,9 @@ internal static class HeadlessHost
             bool? alwaysAdmin = CoreRuntime.LoadPermission();
             bool setup = trayLaunch && args.Contains("--setup-start");
             bool elevated = VirtualSense.Elevated;
-            bool permissionPending = setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged;
+            bool permissionPending = setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild;
 
-            if (CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged) &&
+            if (CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged || StoreEnv.IsStoreBuild) &&
                 CoreRuntime.TryRequestAdminSync(tray: true, paused))
             {
                 ownedMutex.Dispose();
@@ -163,11 +163,18 @@ internal static class HeadlessHost
                 return true;
             }
 
+            if (elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
+            {
+                string? selfExe = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(selfExe))
+                    ThreadPool.QueueUserWorkItem(_ => ElevatedStartupTask.TryMigrateRegistryRunToTask(selfExe));
+            }
+
             bool recovered = Takeover.Recover();
             string startupWarning = recovered ? "" : L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
             if (!recovered) Log.Write("启动警告：" + startupWarning);
 
-            bool manage = File.Exists(Takeover.Preference);
+            bool manage = Takeover.LoadPreference();
             var config = Settings.Load(Settings.FileName);
             var triggers = CoreRuntime.LoadTriggers();
             var modeCandidate = new ModeCandidateController();

@@ -86,7 +86,22 @@ sealed record HideChange(string Device,string Image,bool AddApp,bool Activate,in
 sealed class Takeover : IDisposable
 {
     public static string Preference=>Path.Combine(Settings.Folder,"takeover.enabled");
+    public static string DisabledPreference=>Path.Combine(Settings.Folder,"takeover.disabled");
     static string Journal=>Path.Combine(Settings.Folder,"hidhide-session.json");
+    public static bool ResolvePreference(bool enabledFileExists,bool disabledFileExists,bool driverAvailable)=>
+        disabledFileExists?false:enabledFileExists?true:driverAvailable;
+    public static bool LoadPreference()=>
+        ResolvePreference(File.Exists(Preference),File.Exists(DisabledPreference),Available());
+    public static void SavePreference(bool enabled){
+        Directory.CreateDirectory(Settings.Folder);
+        if(enabled){
+            File.WriteAllText(Preference,"1");
+            if(File.Exists(DisabledPreference))File.Delete(DisabledPreference);
+        }else{
+            File.WriteAllText(DisabledPreference,"1");
+            if(File.Exists(Preference))File.Delete(Preference);
+        }
+    }
     static string Signal(int pid)=>@"Local\DualFusion.FilterReady."+pid;
     Process? watcher;
     HideChange? lease;

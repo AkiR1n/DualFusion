@@ -1622,24 +1622,44 @@ public sealed partial class Dashboard
                 primaryBtn.Content = !VirtualSense.Elevated
                     ? (latest.FilterEnabled ? L.T("提权恢复 250Hz", "Elevate · 250Hz") : L.T("提权开启 1000Hz", "Elevate · 1000Hz"))
                     : (latest.FilterEnabled ? L.T("恢复 250Hz", "Restore 250Hz") : L.T("开启 1000Hz", "Enable 1000Hz"));
-                primaryBtn.Style = (Style)Application.Current.Resources[latest.FilterEnabled ? "DefaultButtonStyle" : "AccentButtonStyle"];
-                primaryBtn.IsEnabled = canToggle;
+                primaryBtn.Style = (Style)Application.Current.Resources[canToggle && !latest.FilterEnabled ? "AccentButtonStyle" : "DefaultButtonStyle"];
+                primaryBtn.IsEnabled = true;
+                ToolTipService.SetToolTip(primaryBtn, canToggle
+                    ? L.T("通过微软签名 HIDUSBF NoPatch 切换 USB 回报率", "Toggle USB polling rate via signed HIDUSBF NoPatch")
+                    : L.T("仅支持 USB 有线连接的标准版 DualSense（蓝牙与 Edge 无需超频）", "Requires standard DualSense over USB (Bluetooth & Edge don't need HIDUSBF)"));
                 uninstallBtn.Visibility = latest.ServiceInstalled || latest.DriverFileExists ? Visibility.Visible : Visibility.Collapsed;
                 uninstallBtn.IsEnabled = VirtualSense.Elevated && (latest.ServiceInstalled || latest.DriverFileExists);
             }
             catch (Exception ex) { detailText.Text = L.T("检测失败：", "Check failed: ") + ex.Message; }
+            finally { primaryBtn.IsEnabled = true; }
         }
 
         primaryBtn.Click += async (_, _) => await Guard(async () =>
         {
             if (App.Testing) return;
+            latest = await Task.Run(Overclock.Inspect);
+            bool turningOn = latest.FilterEnabled != true;
+            if (turningOn && !latest.DualSenseUsbFound)
+            {
+                string title = latest.DualSenseEdgeFound
+                    ? L.T("DualSense Edge 无需超频", "No Overclock Needed for Edge")
+                    : L.T("请先用 USB 线连接标准版 DualSense", "Connect Standard DualSense via USB");
+                string body = latest.DualSenseEdgeFound
+                    ? L.T("DualSense Edge 硬件原生已支持 USB 1000 Hz，无需安装 HIDUSBF。", "DualSense Edge already runs natively at 1000 Hz over USB and does not need HIDUSBF.")
+                    : L.T("HIDUSBF 仅用于将有线标准版 DualSense 从 250 Hz 提升至 1000 Hz（蓝牙模式不使用此驱动）。请先插上 USB 数据线后再点开启。", "HIDUSBF only overclocks a wired standard DualSense from 250 Hz to 1000 Hz (not used over Bluetooth). Plug in via USB and try again.");
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, title, body);
+                await RefreshOc();
+                return;
+            }
             if (!VirtualSense.Elevated)
             {
                 if (!await Confirm(L.T("需要管理员权限", "Administrator Required"), L.T("配置 1000Hz 超频需要管理员权限，是否重启本程序？", "Configuring 1000Hz overclock requires Administrator privileges. Restart as admin?"))) return;
-                await app.RequestAdminAsync(settings: true);
+                if (turningOn)
+                    await app.RequestAdminAsync(settings: false, setupPlan: new ElevationSetupPlan(EnableOverclock: true));
+                else
+                    await app.RequestAdminAsync(settings: true);
                 return;
             }
-            bool turningOn = latest?.FilterEnabled != true;
             if (turningOn && !await Confirm(L.T("开启 USB 1000Hz", "Enable USB 1000Hz"), L.T("将部署微软签名 HIDUSBF NoPatch 并重启手柄 USB 约 1 秒。继续？", "Deploy Microsoft-signed HIDUSBF NoPatch and reconnect controller USB for ~1s. Continue?")))
                 return;
             primaryBtn.IsEnabled = uninstallBtn.IsEnabled = false;
@@ -1682,7 +1702,18 @@ public sealed partial class Dashboard
 
         CoreDriversSection();
 
-        SettingsSection(Page, L.T("设备与接管", "Hardware & Cloaking"));
+        var setupCheckBtn = new Button
+        {
+            Height = 24,
+            Padding = new(8, 0, 8, 0),
+            CornerRadius = new(4),
+            FontSize = 11.5,
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+            Content = L.T("功能体检", "Setup Check")
+        };
+        Describe(setupCheckBtn, L.T("重新打开连接与功能体检引导", "Reopen connection & feature setup guide"));
+        setupCheckBtn.Click += (_, _) => app.OpenOnboarding(manual: true);
+        SettingsSection(Page, L.T("设备与接管", "Hardware & Cloaking"), setupCheckBtn);
         AddOverclockRow();
 
         var toggleHid = new Button

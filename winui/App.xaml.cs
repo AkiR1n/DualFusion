@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml.Media;
 
 namespace DualFusion;
@@ -28,6 +29,7 @@ internal static class Program
         }
         if (args.Length > 0 && args[0] is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
         {
+            if (args[0] == "--overclock-test" && StoreEnv.IsStoreBuild) return 5;
             return Tests.Run(args[0]);
         }
         bool testing = args.Contains("--smoke");
@@ -103,6 +105,8 @@ public partial class App : Application
     internal TrayCoordinator Coordinator = null!;
     internal OverlayHud? hud;
     internal RadialOverlay? radial;
+    internal OnboardingWindow? onboarding;
+    bool onboardingAutoChecked;
     Shell? shell;
     DispatcherQueueTimer? timer;
     bool timerFast = true;
@@ -156,6 +160,7 @@ public partial class App : Application
         quickView?.ApplyLanguage();
         companion?.ApplyLanguage();
         radial?.ApplyLanguage();
+        onboarding?.ApplyLanguage();
         if (shell != null) Tick();
     }
 
@@ -163,9 +168,7 @@ public partial class App : Application
     {
         if (!Testing)
         {
-            Directory.CreateDirectory(Settings.Folder);
-            if (value) File.WriteAllText(Takeover.Preference, "1");
-            else File.Delete(Takeover.Preference);
+            Takeover.SavePreference(value);
         }
         Manage = value;
         if (!value) startupWarning = "";
@@ -353,6 +356,7 @@ public partial class App : Application
         if (string.IsNullOrEmpty(mode) && StoreEnv.IsPackaged && CoreRuntime.IsPackagedStartupActivation())
             mode = "--login";
         bool restart = mode == "--restart-admin";
+        var setupPlan = restart ? ElevationSetupPlan.Parse(command) : default;
         bool explicitBackground = mode is "--tray" or "--login" || (restart && command.Contains("--tray"));
         trayLaunch = mode == "--tray" || (restart && command.Contains("--tray"));
         try
@@ -410,7 +414,8 @@ public partial class App : Application
                 }
                 if (mode is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
                 {
-                    Environment.ExitCode = Tests.Run(mode); Exit(); return;
+                    Environment.ExitCode = mode == "--overclock-test" && StoreEnv.IsStoreBuild ? 5 : Tests.Run(mode);
+                    Exit(); return;
                 }
                 if (!Testing)
                 {
@@ -444,16 +449,25 @@ public partial class App : Application
                     AlwaysAdmin = CoreRuntime.LoadPermission();
                     bool setup = trayLaunch && command.Contains("--setup-start");
                     bool elevated = VirtualSense.Elevated;
-                    permissionPending = setup && AlwaysAdmin == true && !elevated && !StoreEnv.IsPackaged;
-                    if (AutoRequest(AlwaysAdmin, elevated, setup, StoreEnv.IsPackaged) && await RequestAdminAsync(trayLaunch)) return;
+                    bool storeIsolated = StoreEnv.IsPackaged || StoreEnv.IsStoreBuild;
+                    permissionPending = setup && AlwaysAdmin == true && !elevated && !storeIsolated;
+                    if (AutoRequest(AlwaysAdmin, elevated, setup, storeIsolated) && await RequestAdminAsync(trayLaunch)) return;
+                    if (elevated && AlwaysAdmin == true && !storeIsolated && Installed)
+                    {
+                        string? selfExe = Environment.ProcessPath;
+                        if (!string.IsNullOrEmpty(selfExe))
+                            _ = Task.Run(() => ElevatedStartupTask.TryMigrateRegistryRunToTask(selfExe));
+                    }
                     bool recovered = await Task.Run(() => Takeover.Recover());
                     if (!recovered)
                     {
                         startupWarning = L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
                         Log.Write("启动警告：" + startupWarning);
                     }
-                    Manage = File.Exists(Takeover.Preference);
+                    Manage = Takeover.LoadPreference();
                     Config = Settings.Load(Settings.FileName);
+                    if (setupPlan.HasAny)
+                        startupSetupOutcome = await ExecuteElevationSetupPlanOnStartupAsync(setupPlan);
                     LoadTriggers();
                     StartUpdates();
                     engine = new(autoStart: false) { RadialMode = General.RadialTrigger, IsPaused = Paused };
@@ -545,7 +559,9 @@ public partial class App : Application
             }
 
             SetTheme(dark, false);
-            int initialIdx = active != null ? Math.Max(0, Config.Profiles.IndexOf(active)) : 0;
+            int initialIdx = active != null
+                ? Math.Max(0, Config.Profiles.IndexOf(active))
+                : Math.Clamp(index, 0, Math.Max(0, Config.Profiles.Count - 1));
             Reload(initialIdx);
             if (Testing)
             {
@@ -559,6 +575,7 @@ public partial class App : Application
             if (shell != null)
             {
                 shell.RebindDispatch(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"));
+                shell.DeviceChanged += () => TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
             }
@@ -566,7 +583,11 @@ public partial class App : Application
             {
                 Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
                 shell = new(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"), testing: false);
-                shell.DeviceChanged += () => engine?.NotifyDeviceChange();
+                shell.DeviceChanged += () =>
+                {
+                    engine?.NotifyDeviceChange();
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
+                };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 RegisterShortcuts();
@@ -612,8 +633,40 @@ public partial class App : Application
                 if (firstLaunch) trayLaunch = false;
                 if (restart && command.Contains("--permissions"))
                 {
+                    onboardingAutoChecked = true;
                     ShowQuick();
                     OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+                }
+                else if (restart && setupPlan.HasAny)
+                {
+                    var outcome = startupSetupOutcome ?? new SetupPlanOutcome(true, true, null);
+                    onboardingAutoChecked = true;
+                    if (!outcome.AllOk)
+                    {
+                        string msg = outcome.ErrorMessage ?? L.T("请打开设置 → 驱动检查状态或重试", "Check Settings → Drivers and retry");
+                        if (setupPlan.MarkOobeDone)
+                        {
+                            bool retryBt = setupPlan.EnableBtDs5 && (!outcome.UsbipOk || dirty || Edited.ModeFor(true) != OutputMode.DS5);
+                            bool retryOc = setupPlan.EnableOverclock && !outcome.OverclockOk;
+                            OpenOnboarding(manual: true);
+                            onboarding?.ShowStep2WithError(msg, retryBtDs5: retryBt, retryOc: retryOc);
+                        }
+                        else
+                        {
+                            ShowQuick();
+                        }
+                        NotifyHud(L.T("部分配置未完成", "Setup Incomplete"), msg, 3600);
+                    }
+                    else
+                    {
+                        ShowQuick();
+                        if (setupPlan.ShowBtReadyHud)
+                        {
+                            NotifyHud(L.T("蓝牙全功能已启用", "Wireless Full Mode Enabled"),
+                                L.T("已配置无线高清触觉、自适应扳机与音频", "Configured wireless HD haptics, adaptive triggers & audio"),
+                                2600, OutputMode.DS5);
+                        }
+                    }
                 }
                 else if (!trayLaunch || !shell.HasTray)
                 {
@@ -853,13 +906,17 @@ public partial class App : Application
             if (Manage)
             {
                 SetManage(false);
-                NotifyHud(L.T("HidHide 全局接管已关闭", "HidHide Cloaking Disabled"), L.T("已撤销实体手柄隐藏规则", "Physical controller is visible again"));
+                NotifyHud(L.T("HidHide 防双输入已关闭", "HidHide Cloaking Disabled"), L.T("已撤销实体手柄隐藏规则", "Physical controller is visible again"));
+                return;
+            }
+            if (Takeover.Available())
+            {
+                SetManage(true);
+                NotifyHud(L.T("HidHide 防双输入已开启", "HidHide Cloaking Enabled"), L.T("虚拟模式下自动隐藏实体手柄", "Physical controller hidden in virtual modes"));
                 return;
             }
             r.Close();
-            ShowQuick();
-            OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
-            NotifyHud(L.T("请在「软件设置 → 驱动」中确认开启", "Confirm in Settings → Drivers"), L.T("开启 HidHide 全局接管需要一次确认", "Enabling HidHide cloaking requires one-time confirmation"));
+            OpenOnboarding(manual: true);
         };
         r.SaveGameProfileRequested += (epoch, previewMode) =>
         {
@@ -1015,11 +1072,473 @@ public partial class App : Application
     internal void ShowQuick()
     {
         if (Busy) return;
+        if (onboarding is { IsVisible: true })
+        {
+            try { onboarding.HostWindow.Activate(); } catch { }
+            return;
+        }
+        if (!Testing && !onboardingAutoChecked && General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion)
+        {
+            onboardingAutoChecked = true;
+            OpenOnboarding(manual: false);
+            return;
+        }
         EnsureFastTimer();
         nextInfo = 0;
         Coordinator.ShowPrimary(activate: true);
         Dashboard.Rise(quickView);
         OfferPermission(quickView, quickWindow);
+    }
+
+    internal void OpenOnboarding(bool manual = false)
+    {
+        if (Busy || quitting) return;
+        if (onboarding is { IsVisible: true })
+        {
+            try { onboarding.HostWindow.Activate(); } catch { }
+            return;
+        }
+        CancelModeCandidate();
+        if (!Testing) Coordinator?.HideAll(recordDismissTime: false);
+        EnsureFastTimer();
+        onboarding = new OnboardingWindow(this, dark, Look.Glass);
+        onboarding.ShowCentered();
+    }
+
+    internal void CloseOnboarding(bool markDone, bool openQuickAfter)
+    {
+        if (markDone && General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion)
+            SaveGeneral(General with { OnboardingVersion = GeneralOptions.CurrentOnboardingVersion });
+        onboardingAutoChecked = true;
+        var win = onboarding;
+        onboarding = null;
+        win?.HideAndClose();
+        if (openQuickAfter && !Testing && !quitting)
+            ShowQuick();
+    }
+
+    internal void OnOnboardingWindowClosedUnexpectedly()
+    {
+        if (onboarding == null) return;
+        if (General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion)
+            SaveGeneral(General with { OnboardingVersion = GeneralOptions.CurrentOnboardingVersion });
+        onboardingAutoChecked = true;
+        onboarding.Dispose();
+        onboarding = null;
+    }
+
+    internal readonly record struct SetupPlanOutcome(bool UsbipOk, bool OverclockOk, string? ErrorMessage)
+    {
+        internal bool AllOk => UsbipOk && OverclockOk && string.IsNullOrEmpty(ErrorMessage);
+    }
+
+    SetupPlanOutcome? startupSetupOutcome;
+
+    async Task<SetupPlanOutcome> ExecuteElevationSetupPlanOnStartupAsync(ElevationSetupPlan plan)
+    {
+        bool usbipOk = true;
+        bool ocOk = true;
+        var errors = new List<string>();
+
+        if (plan.ProfileIndex >= 0 && plan.ProfileIndex < Config.Profiles.Count)
+            index = plan.ProfileIndex;
+        if (plan.SetHidHide is bool hid)
+        {
+            try
+            {
+                Takeover.SavePreference(hid);
+                Manage = hid;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("保存 HidHide 偏好失败：" + ex.Message);
+                errors.Add(L.F("HidHide 偏好保存失败：{0}", "Failed to save HidHide setting: {0}", ex.Message));
+            }
+        }
+        if (plan.SetAlwaysAdmin && !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild)
+        {
+            try
+            {
+                SetPermission(true);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("保存管理员权限设置失败：" + ex.Message);
+                errors.Add(L.F("管理员权限设置保存失败：{0}", "Failed to save Always Admin setting: {0}", ex.Message));
+            }
+        }
+
+        bool canRunPrivileged = !StoreEnv.IsStoreBuild && VirtualSense.Elevated;
+
+        if (plan.InstallUsbip)
+        {
+            if (!canRunPrivileged)
+            {
+                usbipOk = false;
+                errors.Add(L.T("安装 USB/IP 驱动需要管理员权限", "Administrator privileges required for USB/IP"));
+            }
+            else
+            {
+                try
+                {
+                    usbipOk = await Task.Run(() =>
+                    {
+                        if (!VirtualSense.IsUsbipAvailable())
+                            VirtualSense.InstallUsbip();
+                        return VirtualSense.IsUsbipAvailable();
+                    });
+                    if (usbipOk) Log.Write("单次提权已自动安装 USB/IP 复合驱动");
+                    else errors.Add(L.T("USB/IP 驱动安装后未就绪，请重启或检查设备管理器", "USB/IP driver did not become ready after install"));
+                }
+                catch (Exception ex)
+                {
+                    usbipOk = false;
+                    Log.Write("自动安装 USB/IP 失败：" + ex.Message);
+                    errors.Add(L.F("USB/IP 安装失败：{0}", "USB/IP install failed: {0}", ex.Message));
+                }
+            }
+        }
+
+        if (plan.EnableOverclock)
+        {
+            if (!canRunPrivileged)
+            {
+                ocOk = false;
+                errors.Add(L.T("开启 USB 1000Hz 需要管理员权限", "Administrator privileges required for USB 1000Hz"));
+            }
+            else
+            {
+                try
+                {
+                    string msg = await Task.Run(() => Overclock.Enable1000Hz());
+                    Log.Write("单次提权已开启 USB 1000Hz：" + msg);
+                }
+                catch (Exception ex)
+                {
+                    ocOk = false;
+                    Log.Write("自动开启 1000Hz 失败：" + ex.Message);
+                    errors.Add(L.F("USB 1000Hz 开启失败：{0}", "USB 1000Hz failed: {0}", ex.Message));
+                }
+            }
+        }
+
+        if (plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk) && Config.Profiles.Count > 0)
+        {
+            int targetIdx = plan.ProfileIndex >= 0 && plan.ProfileIndex < Config.Profiles.Count
+                ? plan.ProfileIndex
+                : Math.Clamp(index, 0, Config.Profiles.Count - 1);
+            var target = active ?? Config.Profiles[targetIdx];
+            target.SetModeFor(bluetooth: true, OutputMode.DS5);
+            try { Config.Save(Settings.FileName); }
+            catch (Exception ex)
+            {
+                dirty = true;
+                saveError = L.T("保存失败 · ", "Save failed · ") + ex.Message;
+                Log.Write("保存蓝牙 DS5 模式失败：" + ex.Message);
+                errors.Add(saveError);
+            }
+        }
+
+        if (plan.MarkOobeDone && usbipOk && ocOk && errors.Count == 0 && General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion)
+        {
+            try { SaveGeneral(General with { OnboardingVersion = GeneralOptions.CurrentOnboardingVersion }); }
+            catch (Exception ex)
+            {
+                Log.Write("保存引导状态失败：" + ex.Message);
+                errors.Add(L.F("引导状态保存失败：{0}", "Failed to save onboarding state: {0}", ex.Message));
+            }
+        }
+
+        return new SetupPlanOutcome(usbipOk, ocOk, errors.Count > 0 ? string.Join("；", errors) : null);
+    }
+
+    internal async Task<SetupPlanOutcome> ApplySetupPlanInPlaceAsync(ElevationSetupPlan plan)
+    {
+        bool usbipOk = true;
+        bool ocOk = true;
+        var errors = new List<string>();
+
+        if (plan.ProfileIndex >= 0 && plan.ProfileIndex < Config.Profiles.Count && plan.ProfileIndex != index)
+            Select(plan.ProfileIndex);
+        if (plan.SetHidHide is bool hid && hid != Manage)
+        {
+            try { SetManage(hid); }
+            catch (Exception ex)
+            {
+                Log.Write("保存 HidHide 偏好失败：" + ex.Message);
+                errors.Add(L.F("HidHide 偏好保存失败：{0}", "Failed to save HidHide setting: {0}", ex.Message));
+            }
+        }
+        if (plan.SetAlwaysAdmin && !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild)
+        {
+            try { SetPermission(true); }
+            catch (Exception ex)
+            {
+                Log.Write("保存管理员权限设置失败：" + ex.Message);
+                errors.Add(L.F("管理员权限设置保存失败：{0}", "Failed to save Always Admin setting: {0}", ex.Message));
+            }
+        }
+
+        bool needRestartEngine = false;
+        bool canRunPrivileged = !StoreEnv.IsStoreBuild && VirtualSense.Elevated;
+
+        if (plan.InstallUsbip)
+        {
+            if (!canRunPrivileged)
+            {
+                usbipOk = false;
+                errors.Add(L.T("安装 USB/IP 驱动需要管理员权限", "Administrator privileges required for USB/IP"));
+            }
+            else
+            {
+                try
+                {
+                    usbipOk = await Task.Run(() =>
+                    {
+                        if (!VirtualSense.IsUsbipAvailable())
+                            VirtualSense.InstallUsbip();
+                        return VirtualSense.IsUsbipAvailable();
+                    });
+                    if (usbipOk) needRestartEngine = true;
+                    else errors.Add(L.T("USB/IP 驱动安装后未就绪，请检查设备管理器", "USB/IP driver did not become ready after install"));
+                }
+                catch (Exception ex)
+                {
+                    usbipOk = false;
+                    Log.Write("安装 USB/IP 失败：" + ex.Message);
+                    errors.Add(L.F("USB/IP 安装失败：{0}", "USB/IP install failed: {0}", ex.Message));
+                }
+            }
+        }
+
+        if (plan.EnableOverclock)
+        {
+            if (!canRunPrivileged)
+            {
+                ocOk = false;
+                errors.Add(L.T("开启 USB 1000Hz 需要管理员权限", "Administrator privileges required for USB 1000Hz"));
+            }
+            else
+            {
+                try
+                {
+                    await Task.Run(() => Overclock.Enable1000Hz(() => engine?.SuspendForRestart(1200)));
+                }
+                catch (Exception ex)
+                {
+                    ocOk = false;
+                    Log.Write("开启 1000Hz 失败：" + ex.Message);
+                    errors.Add(L.F("USB 1000Hz 开启失败：{0}", "USB 1000Hz failed: {0}", ex.Message));
+                }
+            }
+        }
+
+        if (plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk))
+        {
+            Mode(OutputMode.DS5, bluetoothOverride: true);
+            Save();
+            if (dirty) errors.Add(saveError != "" ? saveError : L.T("保存蓝牙模式失败", "Failed to save Bluetooth mode"));
+            needRestartEngine = true;
+        }
+        if (plan.MarkOobeDone && usbipOk && ocOk && errors.Count == 0 && General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion)
+        {
+            try { SaveGeneral(General with { OnboardingVersion = GeneralOptions.CurrentOnboardingVersion }); }
+            catch (Exception ex)
+            {
+                Log.Write("保存引导状态失败：" + ex.Message);
+                errors.Add(L.F("引导状态保存失败：{0}", "Failed to save onboarding state: {0}", ex.Message));
+            }
+        }
+
+        if (needRestartEngine && engine != null) engine.Restart = true;
+        string? errMsg = errors.Count > 0 ? string.Join("；", errors) : null;
+        bool allOk = usbipOk && ocOk && errors.Count == 0;
+        if (!allOk)
+        {
+            NotifyHud(L.T("部分配置未完成", "Setup Incomplete"),
+                errMsg ?? L.T("请打开设置 → 驱动检查状态或重试", "Check Settings → Drivers and retry"),
+                3600);
+        }
+        else if (plan.ShowBtReadyHud)
+        {
+            NotifyHud(L.T("蓝牙全功能已启用", "Wireless Full Mode Enabled"),
+                L.T("已配置无线高清触觉、自适应扳机与音频", "Configured wireless HD haptics, adaptive triggers & audio"),
+                2600, OutputMode.DS5);
+        }
+        return new SetupPlanOutcome(usbipOk, ocOk, errMsg);
+    }
+
+    // One-click implicit Bluetooth Full Mode entry:
+    // - Ready (USB/IP + Admin) -> instant switch to BT DS5 (0 popups)
+    // - GitHub edition missing prereqs -> single implicit UAC handoff (0 custom confirm dialogs)
+    // - Microsoft Store edition -> Store-compliant live 2-step checklist dialog
+    internal async Task EnableBluetoothFullModeAsync(XamlRoot? xamlRoot = null, ElementTheme theme = ElementTheme.Default)
+    {
+        if (Busy || quitting) return;
+        CancelModeCandidate();
+        if (Testing)
+        {
+            Mode(OutputMode.DS5, bluetoothOverride: true);
+            return;
+        }
+
+        Busy = true;
+        try
+        {
+            bool usbip = await Task.Run(VirtualSense.IsUsbipAvailable);
+            bool elevated = VirtualSense.Elevated;
+            if (usbip && elevated)
+            {
+                Mode(OutputMode.DS5, bluetoothOverride: true);
+                NotifyHud(L.T("蓝牙全功能已启用", "Wireless Full Mode Enabled"),
+                    L.T("已配置无线高清触觉、自适应扳机与音频", "Configured wireless HD haptics, adaptive triggers & audio"),
+                    2200, OutputMode.DS5);
+                return;
+            }
+
+            if (StoreEnv.IsStoreBuild)
+            {
+                var root = xamlRoot ?? quickView?.XamlRoot;
+                if (root == null)
+                {
+                    Busy = false;
+                    OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+                    return;
+                }
+                await ShowStoreBtFullDialogAsync(root, theme);
+                return;
+            }
+
+            var plan = new ElevationSetupPlan(
+                InstallUsbip: !usbip,
+                EnableBtDs5: true,
+                SetAlwaysAdmin: AlwaysAdmin != false,
+                ShowBtReadyHud: true,
+                ProfileIndex: index);
+
+            if (!elevated)
+            {
+                await RequestAdminAsync(tray: false, settings: false, setupPlan: plan);
+                return;
+            }
+
+            await ApplySetupPlanInPlaceAsync(plan);
+        }
+        finally
+        {
+            Busy = false;
+        }
+    }
+
+    async Task ShowStoreBtFullDialogAsync(XamlRoot xamlRoot, ElementTheme theme)
+    {
+        var usbipState = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        var usbipBtn = new Button
+        {
+            Content = "USB/IP ↗",
+            Height = 26,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 11.5
+        };
+        usbipBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.UsbipDriverUrl);
+
+        var row1 = new Grid { ColumnSpacing = 8 };
+        row1.ColumnDefinitions.Add(new ColumnDefinition());
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row1.Children.Add(new StackPanel
+        {
+            Spacing = 2,
+            Children =
+            {
+                new TextBlock { Text = L.T("1. 安装微软签名 USB/IP 驱动", "1. Install signed USB/IP driver"), FontSize = 12.5, FontWeight = FontWeights.SemiBold },
+                usbipState
+            }
+        });
+        Grid.SetColumn(usbipBtn, 1);
+        row1.Children.Add(usbipBtn);
+
+        bool elevated = VirtualSense.Elevated;
+        var row2 = new StackPanel
+        {
+            Spacing = 2,
+            Children =
+            {
+                new TextBlock { Text = L.T("2. 退出后以管理员身份重新启动", "2. Exit and relaunch as Administrator"), FontSize = 12.5, FontWeight = FontWeights.SemiBold },
+                new TextBlock
+                {
+                    Text = elevated
+                        ? L.T("✓ 当前已是管理员权限", "✓ Running as Administrator")
+                        : L.T("请先点下方退出当前实例，再于开始菜单右键 DualFusion → 以管理员身份运行", "Exit this instance first, then right-click DualFusion in Start → Run as administrator"),
+                    FontSize = 12,
+                    Opacity = 0.78,
+                    TextWrapping = TextWrapping.Wrap
+                }
+            }
+        };
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            RequestedTheme = theme,
+            Title = L.T("蓝牙全功能模式", "Wireless Full Mode"),
+            Content = new StackPanel { Spacing = 12, Children = { row1, row2 } },
+            PrimaryButtonText = L.T("立即启用", "Enable Now"),
+            SecondaryButtonText = elevated ? "" : L.T("退出 DualFusion", "Exit DualFusion"),
+            CloseButtonText = L.T("稍后", "Later"),
+            DefaultButton = elevated ? ContentDialogButton.Primary : ContentDialogButton.Secondary,
+            IsPrimaryButtonEnabled = false
+        };
+
+        bool dialogClosed = false;
+        bool probeInFlight = false;
+        void ApplyLive(bool usbipOk)
+        {
+            if (dialogClosed) return;
+            usbipState.Text = usbipOk
+                ? L.T("✓ 已检测到 USB/IP 驱动", "✓ USB/IP driver detected")
+                : L.T("下载并运行官方 usbip-win2 安装包（装完自动变绿）", "Install official usbip-win2 release (auto-detects)");
+            usbipBtn.Visibility = usbipOk ? Visibility.Collapsed : Visibility.Visible;
+            dialog.IsPrimaryButtonEnabled = usbipOk && elevated;
+        }
+
+        ApplyLive(await Task.Run(VirtualSense.IsUsbipAvailable));
+
+        var liveTimer = quickWindow.DispatcherQueue.CreateTimer();
+        liveTimer.Interval = TimeSpan.FromMilliseconds(1000);
+        liveTimer.Tick += (_, _) =>
+        {
+            if (dialogClosed || probeInFlight) return;
+            probeInFlight = true;
+            _ = Task.Run(VirtualSense.IsUsbipAvailable).ContinueWith(t =>
+            {
+                if (t.IsCompletedSuccessfully && !dialogClosed)
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => { probeInFlight = false; ApplyLive(t.Result); }, "StoreBtChecklist");
+                else
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => { probeInFlight = false; }, "StoreBtChecklistDone");
+            });
+        };
+        liveTimer.Start();
+        ContentDialogResult res;
+        try
+        {
+            res = await dialog.ShowAsync();
+        }
+        finally
+        {
+            dialogClosed = true;
+            liveTimer.Stop();
+        }
+        if (res == ContentDialogResult.Primary)
+        {
+            Mode(OutputMode.DS5, bluetoothOverride: true);
+        }
+        else if (res == ContentDialogResult.Secondary && !elevated)
+        {
+            SaveDraft();
+            if (dirty) Save();
+            Quit();
+        }
     }
 
     internal void OpenCompanion(CompanionRoute route, bool toggleIfSame = true, CompanionRoute? returnTo = null)
@@ -1054,6 +1573,8 @@ public partial class App : Application
         if (dirty) Save();
         hud?.Dispose();
         radial?.Dispose();
+        onboarding?.HideAndClose();
+        onboarding = null;
         Coordinator?.Dispose();
         quickView?.Dispose();
         companion?.Dispose();
@@ -1067,6 +1588,7 @@ public partial class App : Application
         dark = value;
         quickView.RequestedTheme = value ? ElementTheme.Dark : ElementTheme.Light;
         if (companion != null) companion.RequestedTheme = value ? ElementTheme.Dark : ElementTheme.Light;
+        onboarding?.ApplyLook(value, Look.Glass);
         ApplyAppearance(save);
         if (save && companion?.Tab == 6) companion.BuildEditor();
         if (save && !Testing) try
@@ -1263,6 +1785,8 @@ public partial class App : Application
 
     // ---- B-Tier Draft Save / Discard ----
 
+    internal bool HasPendingSave => dirty;
+
     internal bool SaveDraft()
     {
         if (!Draft.Matches(Edited))
@@ -1355,6 +1879,7 @@ public partial class App : Application
         }
         catch (Exception e)
         {
+            dirty = true;
             quickView.ShowSaveFeedback(saving: false, error: true, customText: L.T("未保存", "Unsaved"));
             saveError = L.T("保存失败 · ", "Save failed · ") + e.Message;
             saveAt = Environment.TickCount64 + 3000;
@@ -1532,7 +2057,8 @@ public partial class App : Application
         bool quick = Coordinator.IsPrimaryVisible;
         bool comp = Coordinator.IsCompanionVisible;
         bool wheelOpen = radial?.IsOpen == true;
-        bool visible = quick || comp || wheelOpen;
+        bool oobeOpen = onboarding?.IsVisible == true;
+        bool visible = quick || comp || wheelOpen || oobeOpen;
 
         // Phase 1: Adaptive UI timer cadence — 40 ms (25 Hz) when visible/active, 250 ms (4 Hz) when hidden in tray.
         bool needFast = visible || ModeCandidate.Active || logging || opening;
@@ -1642,6 +2168,7 @@ public partial class App : Application
         string alert = CurrentWarningText;
         if (quick) quickView.Render(s, alert);
         if (comp) companion?.Render(s, alert);
+        if (oobeOpen) onboarding?.Render(s);
         if (wheelOpen && radial != null)
         {
             var target = radialTarget ?? active ?? Edited;

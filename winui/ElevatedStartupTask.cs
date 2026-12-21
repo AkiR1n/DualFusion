@@ -1,0 +1,455 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32;
+
+namespace DualFusion;
+
+internal enum TaskQueryOutcome
+{
+    Absent = 0,
+    Present = 1,
+    AccessDenied = 2,
+    Error = 3
+}
+
+// Official Windows Task Scheduler helper for GitHub desktop builds only.
+// Uses structured Schedule.Service COM (language-independent Win32 HRESULTs, <2 ms, no schtasks exit-code ambiguity),
+// SID-scoped per-user task names (\DualFusion\AutoStart-<SID>), and centralized serialized HKCU\Run ownership checks.
+// Strictly disabled in Store / MSIX builds.
+internal static class ElevatedStartupTask
+{
+    internal const string FolderPath = @"\DualFusion";
+    internal const string LegacyLeafName = "AutoStart";
+    internal const string LegacyTaskName = @"\DualFusion\AutoStart";
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string LoginName = "DualFusion";
+    const int TaskCreateOrUpdate = 6;
+    const int TaskLogonInteractiveToken = 3;
+    const int HrFileNotFound = unchecked((int)0x80070002);
+    const int HrPathNotFound = unchecked((int)0x80070003);
+    const int HrAccessDenied = unchecked((int)0x80070005);
+
+    static readonly object Gate = new();
+    // 0 = unknown, 1 = confirmed absent, 2 = confirmed present
+    static volatile int cachedState;
+
+    static bool Allowed => !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged;
+
+    internal static bool CachedExists => Allowed && cachedState == 2;
+
+    internal static string LeafNameForSid(string userSid)
+    {
+        var sb = new StringBuilder(userSid.Length);
+        foreach (char c in userSid)
+            if (char.IsLetterOrDigit(c) || c == '-') sb.Append(c);
+        return sb.Length > 0 ? $"AutoStart-{sb}" : LegacyLeafName;
+    }
+
+    internal static string TaskNameForSid(string userSid) =>
+        $@"{FolderPath}\{LeafNameForSid(userSid)}";
+
+    static string? CurrentUserSid()
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            return id.User?.Value;
+        }
+        catch { return null; }
+    }
+
+    static string CurrentLeafName() =>
+        CurrentUserSid() is { Length: > 0 } sid ? LeafNameForSid(sid) : LegacyLeafName;
+
+    internal static string BuildXml(string userSid, string exePath)
+    {
+        string sid = SecurityElement.Escape(userSid) ?? "";
+        string cmd = SecurityElement.Escape(exePath) ?? "";
+        string dir = SecurityElement.Escape(Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory) ?? "";
+        return $"""
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo>
+                <Author>DualFusion</Author>
+                <Description>Start DualFusion silently at user logon.</Description>
+              </RegistrationInfo>
+              <Triggers>
+                <LogonTrigger>
+                  <Enabled>true</Enabled>
+                  <UserId>{sid}</UserId>
+                </LogonTrigger>
+              </Triggers>
+              <Principals>
+                <Principal id="Author">
+                  <UserId>{sid}</UserId>
+                  <LogonType>InteractiveToken</LogonType>
+                  <RunLevel>HighestAvailable</RunLevel>
+                </Principal>
+              </Principals>
+              <Settings>
+                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                <AllowHardTerminate>false</AllowHardTerminate>
+                <StartWhenAvailable>true</StartWhenAvailable>
+                <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+                <IdleSettings>
+                  <StopOnIdleEnd>false</StopOnIdleEnd>
+                  <RestartOnIdle>false</RestartOnIdle>
+                </IdleSettings>
+                <AllowStartOnDemand>true</AllowStartOnDemand>
+                <Enabled>true</Enabled>
+                <Hidden>false</Hidden>
+                <RunOnlyIfIdle>false</RunOnlyIfIdle>
+                <WakeToRun>false</WakeToRun>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+                <Priority>5</Priority>
+              </Settings>
+              <Actions Context="Author">
+                <Exec>
+                  <Command>{cmd}</Command>
+                  <Arguments>--login</Arguments>
+                  <WorkingDirectory>{dir}</WorkingDirectory>
+                </Exec>
+              </Actions>
+            </Task>
+            """;
+    }
+
+    static Exception Unwrap(Exception ex) => ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+
+    internal static TaskQueryOutcome ClassifyException(Exception ex)
+    {
+        var inner = Unwrap(ex);
+        if (inner is FileNotFoundException or DirectoryNotFoundException) return TaskQueryOutcome.Absent;
+        if (inner is UnauthorizedAccessException) return TaskQueryOutcome.AccessDenied;
+        return inner.HResult switch
+        {
+            HrFileNotFound or HrPathNotFound => TaskQueryOutcome.Absent,
+            HrAccessDenied => TaskQueryOutcome.AccessDenied,
+            _ => TaskQueryOutcome.Error
+        };
+    }
+
+    static void ReleaseCom(object? obj)
+    {
+        if (obj != null && Marshal.IsComObject(obj))
+        {
+            try { Marshal.FinalReleaseComObject(obj); } catch { }
+        }
+    }
+
+    static object? ConnectService(out Type? serviceType)
+    {
+        serviceType = Type.GetTypeFromProgID("Schedule.Service");
+        if (serviceType == null) return null;
+        object? svc = Activator.CreateInstance(serviceType);
+        if (svc == null) return null;
+        serviceType.InvokeMember("Connect", BindingFlags.InvokeMethod, null, svc, null);
+        return svc;
+    }
+
+    static TaskQueryOutcome QuerySingleTask(object folder, string leafName)
+    {
+        object? task = null;
+        try
+        {
+            task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, [leafName]);
+            return task != null ? TaskQueryOutcome.Present : TaskQueryOutcome.Absent;
+        }
+        catch (Exception ex)
+        {
+            return ClassifyException(ex);
+        }
+        finally { ReleaseCom(task); }
+    }
+
+    static TaskQueryOutcome DeleteSingleTask(object folder, string leafName)
+    {
+        try
+        {
+            folder.GetType().InvokeMember("DeleteTask", BindingFlags.InvokeMethod, null, folder, [leafName, 0]);
+            return TaskQueryOutcome.Absent;
+        }
+        catch (Exception ex)
+        {
+            return ClassifyException(ex);
+        }
+    }
+
+    internal static TaskQueryOutcome QueryDetailed()
+    {
+        if (!Allowed) return TaskQueryOutcome.Absent;
+        lock (Gate)
+        {
+            object? svc = null;
+            object? folder = null;
+            try
+            {
+                svc = ConnectService(out var svcType);
+                if (svc == null || svcType == null) return TaskQueryOutcome.Error;
+                try
+                {
+                    folder = svcType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, [FolderPath]);
+                }
+                catch (Exception ex)
+                {
+                    var folderState = ClassifyException(ex);
+                    if (folderState == TaskQueryOutcome.Absent) cachedState = 1;
+                    return folderState;
+                }
+                if (folder == null) { cachedState = 1; return TaskQueryOutcome.Absent; }
+
+                string leaf = CurrentLeafName();
+                var primary = QuerySingleTask(folder, leaf);
+                if (primary == TaskQueryOutcome.Present) { cachedState = 2; return TaskQueryOutcome.Present; }
+
+                var legacy = leaf != LegacyLeafName ? QuerySingleTask(folder, LegacyLeafName) : TaskQueryOutcome.Absent;
+                if (legacy == TaskQueryOutcome.Present) { cachedState = 2; return TaskQueryOutcome.Present; }
+
+                if (primary == TaskQueryOutcome.AccessDenied || legacy == TaskQueryOutcome.AccessDenied)
+                    return TaskQueryOutcome.AccessDenied;
+                if (primary == TaskQueryOutcome.Absent && legacy == TaskQueryOutcome.Absent)
+                {
+                    cachedState = 1;
+                    return TaskQueryOutcome.Absent;
+                }
+                return TaskQueryOutcome.Error;
+            }
+            catch (Exception ex)
+            {
+                return ClassifyException(ex);
+            }
+            finally
+            {
+                ReleaseCom(folder);
+                ReleaseCom(svc);
+            }
+        }
+    }
+
+    // Distinguishes confirmed presence (true), confirmed absence (false), and access-denied/query failure (null).
+    internal static bool? QueryState() => QueryDetailed() switch
+    {
+        TaskQueryOutcome.Present => true,
+        TaskQueryOutcome.Absent => false,
+        _ => null
+    };
+
+    internal static bool Exists() => QueryDetailed() == TaskQueryOutcome.Present;
+
+    internal static bool Install(string exePath)
+    {
+        if (!Allowed || !VirtualSense.Elevated || !CoreRuntime.IsInstalled || string.IsNullOrWhiteSpace(exePath)) return false;
+        string? userSid = CurrentUserSid();
+        if (string.IsNullOrWhiteSpace(userSid)) return false;
+
+        lock (Gate)
+        {
+            object? svc = null;
+            object? root = null;
+            object? folder = null;
+            object? registered = null;
+            try
+            {
+                svc = ConnectService(out var svcType);
+                if (svc == null || svcType == null) return false;
+                try
+                {
+                    folder = svcType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, [FolderPath]);
+                }
+                catch (Exception ex) when (ClassifyException(ex) == TaskQueryOutcome.Absent)
+                {
+                    root = svcType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, [@"\"]);
+                    if (root == null) return false;
+                    folder = root.GetType().InvokeMember("CreateFolder", BindingFlags.InvokeMethod, null, root, ["DualFusion", Type.Missing]);
+                }
+                if (folder == null) return false;
+
+                string leaf = LeafNameForSid(userSid);
+                string xml = BuildXml(userSid, exePath);
+                registered = folder.GetType().InvokeMember("RegisterTask", BindingFlags.InvokeMethod, null, folder,
+                    [leaf, xml, TaskCreateOrUpdate, null, null, TaskLogonInteractiveToken, null]);
+                if (registered == null) return false;
+
+                if (leaf != LegacyLeafName) DeleteSingleTask(folder, LegacyLeafName);
+                cachedState = 2;
+                Log.Write("已配置免 UAC 管理员开机启动任务");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("创建计划任务异常：" + Unwrap(ex).Message);
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(registered);
+                ReleaseCom(folder);
+                ReleaseCom(root);
+                ReleaseCom(svc);
+            }
+        }
+    }
+
+    internal static bool Delete()
+    {
+        if (!Allowed) return true;
+        lock (Gate)
+        {
+            object? svc = null;
+            object? folder = null;
+            try
+            {
+                svc = ConnectService(out var svcType);
+                if (svc == null || svcType == null) return false;
+                try
+                {
+                    folder = svcType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, [FolderPath]);
+                }
+                catch (Exception ex)
+                {
+                    if (ClassifyException(ex) == TaskQueryOutcome.Absent) { cachedState = 1; return true; }
+                    return false;
+                }
+                if (folder == null) { cachedState = 1; return true; }
+
+                string leaf = CurrentLeafName();
+                var r1 = DeleteSingleTask(folder, leaf);
+                var r2 = leaf != LegacyLeafName ? DeleteSingleTask(folder, LegacyLeafName) : TaskQueryOutcome.Absent;
+                if (r1 != TaskQueryOutcome.Absent || r2 != TaskQueryOutcome.Absent) return false;
+
+                bool verified = QueryDetailed() == TaskQueryOutcome.Absent;
+                return verified;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(folder);
+                ReleaseCom(svc);
+            }
+        }
+    }
+
+    static string LoginCommand(string exePath) => "\"" + exePath + "\" --login";
+
+    static void VerifyRunOwnership(RegistryKey run, string expectedCommand)
+    {
+        if (run.GetValue(LoginName) is object existing &&
+            !string.Equals(existing as string, expectedCommand, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(L.T("同名启动项指向其他程序，未更改。", "An existing login entry with the same name points to another app; unchanged."));
+        }
+    }
+
+    // Centralized, serialized startup state transition (HKCU\Run + SID-scoped Task Scheduler)
+    // enforcing registry ownership before every mutation and refusing silent partial states.
+    internal static void SyncStartup(bool enable, bool alwaysAdmin, string exePath)
+    {
+        if (!CoreRuntime.IsInstalled)
+            throw new InvalidOperationException(L.T("请先安装 DualFusion。", "Please install DualFusion first."));
+        string command = LoginCommand(exePath);
+
+        lock (Gate)
+        {
+            using var run = Registry.CurrentUser.CreateSubKey(RunKey);
+            VerifyRunOwnership(run, command);
+
+            if (enable)
+            {
+                if (Allowed && alwaysAdmin && VirtualSense.Elevated && Install(exePath))
+                {
+                    run.DeleteValue(LoginName, false);
+                    return;
+                }
+                if (Allowed)
+                {
+                    var taskState = QueryDetailed();
+                    if (alwaysAdmin && taskState == TaskQueryOutcome.Present)
+                    {
+                        run.DeleteValue(LoginName, false);
+                        return;
+                    }
+                    if (taskState != TaskQueryOutcome.Absent && !Delete())
+                    {
+                        if (!alwaysAdmin)
+                            throw new IOException(L.T("切换到普通开机启动需要管理员权限以移除原管理员任务，请先提权重启。", "Switching to standard login startup requires Administrator privileges to remove the existing elevated task. Relaunch as admin first."));
+                        if (taskState == TaskQueryOutcome.AccessDenied)
+                            throw new IOException(L.T("无法访问现有管理员开机任务，请先提权重启。", "Cannot access the existing elevated startup task. Relaunch as Administrator first."));
+                    }
+                }
+                run.SetValue(LoginName, command, RegistryValueKind.String);
+            }
+            else
+            {
+                if (Allowed)
+                {
+                    var taskState = QueryDetailed();
+                    if (taskState != TaskQueryOutcome.Absent && !Delete())
+                        throw new IOException(L.T("关闭管理员开机自启需要管理员权限，请先提权重启后再关闭。", "Disabling elevated login startup requires Administrator privileges. Relaunch as admin first."));
+                }
+                run.DeleteValue(LoginName, false);
+            }
+        }
+    }
+
+    // Serialized permission transition: prevents disabling AlwaysAdmin while an elevated logon task
+    // cannot be removed, and preserves HKCU\Run ownership verification.
+    internal static void SyncPermissionChange(bool alwaysAdmin, bool startAtLogin, string exePath)
+    {
+        if (!Allowed || !CoreRuntime.IsInstalled) return;
+        lock (Gate)
+        {
+            var taskState = QueryDetailed();
+            if (!alwaysAdmin)
+            {
+                if (taskState != TaskQueryOutcome.Absent)
+                {
+                    string command = LoginCommand(exePath);
+                    using var run = startAtLogin ? Registry.CurrentUser.CreateSubKey(RunKey) : null;
+                    if (run != null) VerifyRunOwnership(run, command);
+                    if (!Delete())
+                        throw new IOException(L.T("当前存在免 UAC 管理员开机任务，关闭管理员模式前请先提权重启。", "An elevated login startup task is active. Relaunch as Administrator before disabling Always Admin."));
+                    run?.SetValue(LoginName, command, RegistryValueKind.String);
+                }
+                return;
+            }
+
+            if (startAtLogin && VirtualSense.Elevated)
+            {
+                using var run = Registry.CurrentUser.CreateSubKey(RunKey);
+                string command = LoginCommand(exePath);
+                VerifyRunOwnership(run, command);
+                if (Install(exePath))
+                    run.DeleteValue(LoginName, false);
+            }
+        }
+    }
+
+    // Serialized one-time migration from HKCU\Run -> SID-scoped elevated task when already elevated & installed.
+    internal static void TryMigrateRegistryRunToTask(string exePath)
+    {
+        if (!Allowed || !VirtualSense.Elevated || !CoreRuntime.IsInstalled || string.IsNullOrWhiteSpace(exePath)) return;
+        lock (Gate)
+        {
+            try
+            {
+                using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+                string expected = LoginCommand(exePath);
+                if (!string.Equals(run?.GetValue(LoginName) as string, expected, StringComparison.OrdinalIgnoreCase))
+                    return;
+                if (Install(exePath))
+                    run?.DeleteValue(LoginName, false);
+            }
+            catch (Exception ex) { Log.Write("迁移开机启动任务：" + ex.Message); }
+        }
+    }
+}

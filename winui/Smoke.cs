@@ -683,6 +683,87 @@ public partial class App
             Save();
         }
 
+        // ---- Centered Landscape 2-Step OOBE Window (zh-CN / en-US, Dark / Light, GitHub / Store, Zero-Scroll) ----
+        {
+            Coordinator.CloseCompanion();
+            SaveGeneral(General with { Language = AppLanguage.ZhCn, OnboardingVersion = 0 });
+            OpenOnboarding(manual: true);
+            Check(onboarding != null && onboarding.IsVisible, "Centered 596x336 landscape OOBE opens cleanly");
+            await Task.Delay(120);
+
+            // Step 1 (zh-CN, Dark, waiting -> BT connected)
+            onboarding!.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, HasPairedDualSense: false, PairedConnected: false),
+                hidOk: true, usbipOk: false, elevated: false, vigemOk: true, ocOn: false, isStoreBuild: false);
+            onboarding.Render(new Status("", "等待 DualSense 接入"));
+            await Task.Delay(80);
+            double s1ZhOv = onboarding.GetRightBodyOverflowDip();
+            Check(s1ZhOv <= 0.5 && onboarding.PipsPagerPageIndex == 0, $"OOBE Step 1 zh-CN zero-scroll & PipsPager=0 (overflow={s1ZhOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step1-dark");
+
+            // Step 2 (zh-CN, Dark, GitHub missing USB/IP + non-admin -> 1-click UAC)
+            onboarding.SetStep(2);
+            onboarding.Render(new Status("DualSense", "直连", Rate: 250) { Released = true, ProbedConnected = true, ProbedBluetooth = true, PassiveBattery = 84, PassiveFresh = true, PassiveFull = true });
+            await Task.Delay(80);
+            double s2GitOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2GitOv <= 0.5 && onboarding.PipsPagerPageIndex == 1, $"OOBE Step 2 zh-CN GitHub zero-scroll & PipsPager=1 (overflow={s2GitOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step2-github-dark");
+
+            // Step 2 (zh-CN, Dark, worst-case 4-row + UAC quiet row: GitHub, non-elevated, ViGEmBus missing, USB standard DualSense)
+            onboarding.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, true, true),
+                hidOk: true, usbipOk: false, elevated: false, vigemOk: false, ocOn: false, isStoreBuild: false, ocUsbFound: true);
+            onboarding.Render(new Status("DualSense", "直连", Rate: 0) { Released = true, ProbedConnected = true, ProbedBluetooth = false });
+            await Task.Delay(80);
+            double s2WorstOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2WorstOv <= 0.5 && onboarding.PipsPagerPageIndex == 1, $"OOBE Step 2 zh-CN worst-case 4-row + UAC zero-scroll (overflow={s2WorstOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step2-4row-dark");
+
+            // Step 2 (zh-CN, Dark, GitHub already elevated + USB/IP ready -> clean 3-row alignment with no bottom hint)
+            onboarding.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, true, true),
+                hidOk: true, usbipOk: true, elevated: true, vigemOk: true, ocOn: false, isStoreBuild: false, ocUsbFound: true);
+            await Task.Delay(80);
+            double s2ReadyOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2ReadyOv <= 0.5 && onboarding.PipsPagerPageIndex == 1, $"OOBE Step 2 zh-CN Ready zero-scroll (overflow={s2ReadyOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step2-ready-dark");
+
+            // Step 2 (zh-CN, Dark, Microsoft Store edition missing all drivers -> live download links)
+            onboarding.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, false, false),
+                hidOk: false, usbipOk: false, elevated: false, vigemOk: false, ocOn: false, isStoreBuild: true);
+            await Task.Delay(80);
+            double s2StoreOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2StoreOv <= 0.5, $"OOBE Step 2 zh-CN Store zero-scroll (overflow={s2StoreOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step2-store-dark");
+
+            // Step 2 (en-US, Dark, GitHub)
+            SaveGeneral(General with { Language = AppLanguage.EnUs });
+            onboarding.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, false, false),
+                hidOk: true, usbipOk: false, elevated: false, vigemOk: true, ocOn: false, isStoreBuild: false);
+            await Task.Delay(80);
+            double s2EnOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2EnOv <= 0.5, $"OOBE Step 2 en-US zero-scroll (overflow={s2EnOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step2-en-dark");
+
+            // Step 1 (zh-CN, Light)
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            SetTheme(false, save: false);
+            onboarding.SetStep(1);
+            await Task.Delay(80);
+            double s1LightOv = onboarding.GetRightBodyOverflowDip();
+            Check(s1LightOv <= 0.5, $"OOBE Step 1 Light zero-scroll (overflow={s1LightOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step1-light");
+
+            // Finish marks OnboardingVersion = CurrentOnboardingVersion
+            CloseOnboarding(markDone: true, openQuickAfter: false);
+            Check(onboarding == null && General.OnboardingVersion == GeneralOptions.CurrentOnboardingVersion,
+                  "Closing OOBE disposes window and persists OnboardingVersion=1");
+            SetTheme(true, save: false);
+            SaveGeneral(General with { Language = AppLanguage.System, OnboardingVersion = 0 });
+        }
+
         Coordinator.CloseCompanion();
         SaveGeneral(General with { Language = AppLanguage.System });
 

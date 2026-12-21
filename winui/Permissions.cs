@@ -3,12 +3,67 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
 namespace DualFusion;
+
+internal readonly record struct ElevationSetupPlan(
+    bool InstallUsbip = false,
+    bool EnableBtDs5 = false,
+    bool EnableOverclock = false,
+    bool? SetHidHide = null,
+    bool SetAlwaysAdmin = false,
+    bool MarkOobeDone = false,
+    bool ShowBtReadyHud = false,
+    int ProfileIndex = -1)
+{
+    internal bool HasAny => InstallUsbip || EnableBtDs5 || EnableOverclock || SetHidHide.HasValue
+        || SetAlwaysAdmin || MarkOobeDone || ShowBtReadyHud;
+
+    internal static string ToFlags(ElevationSetupPlan p)
+    {
+        var sb = new System.Text.StringBuilder();
+        if (p.InstallUsbip) sb.Append(" --setup-usbip");
+        if (p.EnableBtDs5) sb.Append(" --setup-bt-ds5");
+        if (p.EnableOverclock) sb.Append(" --setup-oc");
+        if (p.SetHidHide == true) sb.Append(" --setup-hidhide-on");
+        else if (p.SetHidHide == false) sb.Append(" --setup-hidhide-off");
+        if (p.SetAlwaysAdmin) sb.Append(" --setup-always-admin");
+        if (p.MarkOobeDone) sb.Append(" --oobe-done");
+        if (p.ShowBtReadyHud) sb.Append(" --hud-bt-ready");
+        if (p.ProfileIndex >= 0) sb.Append(" --setup-profile ").Append(p.ProfileIndex);
+        return sb.ToString();
+    }
+
+    internal static ElevationSetupPlan Parse(string[] args)
+    {
+        bool? hid = args.Contains("--setup-hidhide-on") ? true
+            : args.Contains("--setup-hidhide-off") ? false
+            : null;
+        int profIdx = -1;
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "--setup-profile" && int.TryParse(args[i + 1], out int parsed) && parsed >= 0)
+            {
+                profIdx = parsed;
+                break;
+            }
+        }
+        return new ElevationSetupPlan(
+            InstallUsbip: args.Contains("--setup-usbip"),
+            EnableBtDs5: args.Contains("--setup-bt-ds5"),
+            EnableOverclock: args.Contains("--setup-oc"),
+            SetHidHide: hid,
+            SetAlwaysAdmin: args.Contains("--setup-always-admin"),
+            MarkOobeDone: args.Contains("--oobe-done"),
+            ShowBtReadyHud: args.Contains("--hud-bt-ready"),
+            ProfileIndex: profIdx);
+    }
+}
 
 public partial class App
 {
@@ -23,12 +78,64 @@ public partial class App
 
     internal void SetPermission(bool value){
         if(!Testing){
+            // Verify/update Task Scheduler state BEFORE persisting preference so AlwaysAdmin and login startup never diverge.
+            SyncLoginStorageForPermission(value);
             Directory.CreateDirectory(Settings.Folder);
             File.WriteAllText(PermissionFile+".tmp",value?"ask-admin":"standard");
             File.Move(PermissionFile+".tmp",PermissionFile,true);
         }
         AlwaysAdmin=value;
         permissionPending=false;
+    }
+
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct ShellExecuteInfo{
+        public int cbSize;
+        public uint fMask;
+        public nint hwnd;
+        public string? lpVerb;
+        public string? lpFile;
+        public string? lpParameters;
+        public string? lpDirectory;
+        public int nShow;
+        public nint hInstApp;
+        public nint lpIDList;
+        public string? lpClass;
+        public nint hkeyClass;
+        public uint dwHotKey;
+        public nint hIconOrMonitor;
+        public nint hProcess;
+    }
+
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool ShellExecuteExW(ref ShellExecuteInfo lpExecInfo);
+
+    [DllImport("kernel32.dll",SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool CloseHandle(nint hObject);
+
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint WaitForSingleObject(nint hHandle,uint dwMilliseconds);
+
+    const uint SeeMaskNoCloseProcess=0x00000040u;
+    const uint SeeMaskFlagNoUi=0x00000400u;
+    const int SwShowNormal=1;
+
+    static nint LaunchElevatedWithOwner(nint owner,string file,string args,string workDir){
+        var sei=new ShellExecuteInfo{
+            cbSize=Marshal.SizeOf<ShellExecuteInfo>(),
+            fMask=SeeMaskNoCloseProcess|SeeMaskFlagNoUi,
+            hwnd=owner,
+            lpVerb="runas",
+            lpFile=file,
+            lpParameters=args,
+            lpDirectory=workDir,
+            nShow=SwShowNormal
+        };
+        if(!ShellExecuteExW(ref sei))throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(sei.hProcess==0)throw new IOException(L.T("无法启动管理员实例。","Failed to launch elevated instance."));
+        return sei.hProcess;
     }
 
     // A one-use rendezvous keeps the previous instance alive until the user
@@ -51,31 +158,37 @@ public partial class App
     internal static string ResumeFlags(bool tray,bool settings,bool paused)=>
         (tray?" --tray":settings?" --permissions":"")+(paused?" --paused":"");
 
-    internal async Task<bool> RequestAdminAsync(bool tray=false,bool settings=false){
-        if(Testing || VirtualSense.Elevated || quitting || StoreEnv.IsPackaged)return false;
-        nint owner=quickWindow==null?0:Handle(settings && companionWindow!=null?companionWindow:quickWindow);
+    internal async Task<bool> RequestAdminAsync(bool tray=false,bool settings=false,ElevationSetupPlan? setupPlan=null){
+        if(Testing || VirtualSense.Elevated || quitting || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)return false;
+        Window? ownerWin=settings && companionWindow is {AppWindow.IsVisible:true} ? companionWindow
+            : !settings && onboarding is {IsVisible:true} ? onboarding.HostWindow
+            : Coordinator?.IsPrimaryVisible==true ? quickWindow
+            : null;
+        nint owner=ownerWin==null?0:Handle(ownerWin);
         try{
+            if(Draft.IsDirty && !SaveDraft())throw new IOException(saveError!=""?saveError:L.T("请先保存方案，再申请权限。","Save profiles before requesting elevation."));
             if(dirty)Save();
             if(dirty)throw new IOException(L.T("请先保存方案，再申请权限。","Save profiles before requesting elevation."));
             var ticket=Guid.NewGuid();
             using var ready=new EventWaitHandle(false,EventResetMode.ManualReset,ReadyName(ticket));
             using var user=System.Security.Principal.WindowsIdentity.GetCurrent();
             string userSid=user.User?.Value??"";
-            var start=new ProcessStartInfo(Environment.ProcessPath!,
-                $"--restart-admin {ticket:N} {Environment.ProcessId} {userSid}"+ResumeFlags(tray,settings,Paused)){
-                UseShellExecute=true,Verb="runas",WorkingDirectory=AppContext.BaseDirectory,
-                ErrorDialogParentHandle=tray?0:owner
-            };
-            // Run both the UAC prompt wait (Process.Start with Verb="runas") and the child ready
-            // rendezvous off the UI thread so the main window and tray never freeze.
+            string extra=setupPlan is {HasAny:true} sp?ElevationSetupPlan.ToFlags(sp):"";
+            string args=$"--restart-admin {ticket:N} {Environment.ProcessId} {userSid}"+ResumeFlags(tray,settings,Paused)+extra;
+            // Run ShellExecuteExW("runas") with explicit owner HWND + SEE_MASK_FLAG_NO_UI off the UI thread so UAC
+            // parents directly over Onboarding/QuickFlyout without duplicate system error popups or UI freeze.
             bool started=await Task.Run(()=>{
-                using var child=Process.Start(start)??throw new IOException(L.T("无法启动管理员实例。","Failed to launch elevated instance."));
-                long deadline=Environment.TickCount64+30_000;
-                while(Environment.TickCount64<deadline){
-                    if(ready.WaitOne(100))return !child.HasExited;
-                    if(child.HasExited)return false;
+                nint childHandle=LaunchElevatedWithOwner(tray?0:owner,Environment.ProcessPath!,args,AppContext.BaseDirectory);
+                try{
+                    long deadline=Environment.TickCount64+30_000;
+                    while(Environment.TickCount64<deadline){
+                        if(ready.WaitOne(100))return WaitForSingleObject(childHandle,0)!=0;
+                        if(WaitForSingleObject(childHandle,0)==0)return false;
+                    }
+                    return ready.WaitOne(0) && WaitForSingleObject(childHandle,0)!=0;
+                }finally{
+                    CloseHandle(childHandle);
                 }
-                return ready.WaitOne(0) && !child.HasExited;
             });
             if(!started)throw new IOException(L.T("管理员实例未能启动，当前实例继续运行。","Elevated instance did not start; continuing normally."));
             Quit();
@@ -85,8 +198,18 @@ public partial class App
         }catch(Exception ex){
             Log.Write("申请权限："+ex.Message);
             if(!tray){
-                var hostRoot=settings?companion?.XamlRoot:quickView?.XamlRoot;
-                var hostTheme=settings?(companion?.RequestedTheme??ElementTheme.Default):(quickView?.RequestedTheme??ElementTheme.Default);
+                XamlRoot? hostRoot=null;
+                ElementTheme hostTheme=ElementTheme.Default;
+                if(!settings && onboarding is {IsVisible:true} ob && ob.CaptureRoot.XamlRoot!=null){
+                    hostRoot=ob.CaptureRoot.XamlRoot;
+                    hostTheme=ob.CaptureRoot.RequestedTheme;
+                }else if(settings && companionWindow is {AppWindow.IsVisible:true} && companion?.XamlRoot!=null){
+                    hostRoot=companion.XamlRoot;
+                    hostTheme=companion.RequestedTheme;
+                }else if(Coordinator?.IsPrimaryVisible==true && quickView?.XamlRoot!=null){
+                    hostRoot=quickView.XamlRoot;
+                    hostTheme=quickView.RequestedTheme;
+                }
                 if(hostRoot!=null)await ShowMessageAsync(hostRoot,hostTheme,"DualFusion",ex.Message);
                 else Shell.MessageBox(owner,ex.Message,"DualFusion",48);
             }
@@ -95,7 +218,7 @@ public partial class App
     }
 
     void OfferPermission(FrameworkElement panel,Window host){
-        if(Testing || StoreEnv.IsPackaged || !permissionPending || Busy)return;
+        if(Testing || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild || !permissionPending || Busy)return;
         if(!panel.IsLoaded){
             void Ready(object sender,RoutedEventArgs e){
                 panel.Loaded-=Ready;
@@ -149,7 +272,10 @@ public sealed partial class Dashboard
                 Children={elevateBtn,AdminToggle}
             };
         }
-        string sub=elevated?L.T("当前：管理员权限","Active: Administrator"):L.T("当前：标准权限（1000Hz 与虚拟 DS5 需提权）","Standard (1000Hz & DS5 require admin)");
+        bool taskActive=elevated && app.StartAtLogin && !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged && ElevatedStartupTask.CachedExists;
+        string sub=elevated
+            ?(taskActive?L.T("当前：管理员权限（开机免 UAC）","Active: Administrator (UAC-free login)"):L.T("当前：管理员权限","Active: Administrator"))
+            :L.T("当前：标准权限（1000Hz 与虚拟 DS5 需提权）","Standard (1000Hz & DS5 require admin)");
         return MakeInlineRow("\uEA18",L.T("管理员模式","Run as admin"),sub,trailing,compact:true);
     }
 }

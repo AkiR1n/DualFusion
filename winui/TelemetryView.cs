@@ -549,16 +549,19 @@ internal sealed class TelemetryView
             var mi = new MenuFlyoutItem { Text = label, Icon = new FontIcon { Glyph = "\uE877", FontFamily = GlassBackdrop.IconFont } };
             mi.Click += async (_, _) =>
             {
-                if (app.engine is { Current: { Virtual: true, Raw: not null } } eng && !app.Paused && eng.Desired.Virtual)
+                var cur = app.engine?.Current;
+                bool isBt = cur != null && (cur.Raw is Frame rf ? rf.BT : cur.ProbedBluetooth);
+                var eff = app.engine?.Desired.ForTransport(isBt);
+                if (app.engine is { Current: { Virtual: true, Raw: not null } } eng && !app.Paused && eff is { Virtual: true })
                 {
-                    if (eng.Desired.Rumble == 0)
+                    if (eff.Rumble == 0)
                     {
                         ShowTempFooter(L.T("震动强度为 0%，请先在主面板调高", "Rumble is 0%; raise on main flyout"));
                         return;
                     }
                     eng.TestRumble(mask);
                     app.quickView.Orb.TriggerRumbleShake(320);
-                    ShowTempFooter($"{label} · {eng.Desired.Rumble}%");
+                    ShowTempFooter($"{label} · {eff.Rumble}%");
                 }
                 else if (app.engine is { Current: { Released: true, ProbedConnected: true, ProbedBluetooth: false } } && !App.Testing)
                 {
@@ -581,8 +584,10 @@ internal sealed class TelemetryView
         chimeItem.Click += async (_, _) =>
         {
             if (App.Testing) return;
+            var cur = app.engine?.Current;
+            bool preferVirtual = cur is { Virtual: true } && (cur.Raw is Frame rf ? rf.BT : cur.ProbedBluetooth);
             ShowTempFooter(L.T("正在播放提示音…", "Playing speaker chime…"), 3000);
-            try { ShowTempFooter(await System.Threading.Tasks.Task.Run(AudioGuard.PlaySpeakerChime)); }
+            try { ShowTempFooter(await System.Threading.Tasks.Task.Run(() => AudioGuard.PlaySpeakerChime(preferVirtual, strictScope: preferVirtual))); }
             catch (Exception ex) { ShowTempFooter(L.T("试听失败：", "Chime failed: ") + ex.Message); }
         };
         outTestMenu.Items.Add(chimeItem);

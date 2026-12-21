@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Diagnostics;
 using System.IO;
 using HidSharp;
@@ -190,7 +191,9 @@ sealed class Engine : IDisposable
 
     readonly Thread worker;
     readonly ManualResetEvent stop=new(false);
+    readonly CancellationTokenSource stopCts=new();
     readonly AutoResetEvent engineWake=new(false);
+    volatile string btAudioWarning="";
     readonly object radialGate=new();
     readonly RadialDetector radialDetector=new();
     readonly MuteTapDetector muteTap=new();
@@ -351,6 +354,7 @@ sealed class Engine : IDisposable
         worker.Start();
     }
     public void Dispose(){
+        try{stopCts.Cancel();}catch{}
         stop.Set();
         Wake();
         if(!started || worker.Join(2500))
@@ -746,7 +750,7 @@ sealed class Engine : IDisposable
                                 passiveHid.Stop();
                             ConsumePassiveBatch(wantRadial, wantTelem, wantMute, monoClock);
                         }
-                        else if (needPassive && probe.Connected && (!rawReceiver.IsActive || tick - lastRawFrameTick >= 550))
+                        else if (needPassive && probe.Connected && (!probe.Bluetooth || wantTelem) && (!rawReceiver.IsActive || tick - lastRawFrameTick >= 550))
                         {
                             if (passiveHid.TryEnsure(probe.Path, probe.Bluetooth, tick))
                             {
@@ -767,7 +771,7 @@ sealed class Engine : IDisposable
                         }
                         else
                         {
-                            if (!needPassive || !probe.Connected) passiveHid.Stop();
+                            if (!needPassive || !probe.Connected || (probe.Bluetooth && !wantTelem)) passiveHid.Stop();
                             if (wantTelem) rateMeter.Tick(monoClock.ElapsedMilliseconds);
                         }
 
@@ -861,6 +865,49 @@ sealed class Engine : IDisposable
                 bool devBt = d.GetMaxInputReportLength() > 64;
                 initial = rawInitial.ForTransport(devBt);
                 if(initial.Mode == OutputMode.Direct) continue;
+                // Pre-check DS5/DSE prerequisites BEFORE HidHide cloaking or opening physical HID / sending BT EnableMotion(0x05).
+                // When prerequisites are missing and HidHide+ViGEmBus XInput fallback isn't viable, never hold the physical
+                // controller handle idle or force BT into 0x31 report mode (which breaks native games like Genshin).
+                void WaitPrerequisiteNotReady(HidDevice dev, bool isDevBt, Profile rawRef, Profile resolved, string? preErr)
+                {
+                    if (filter.Active) filter.Release(cycleOnRelease: false);
+                    string preModel = dev.ProductID == 0x0df2 ? "DualSense Edge" : "DualSense";
+                    string prePath = Reports.NormalizeDevicePath(dev.DevicePath);
+                    string msg = preErr ?? L.T("DS5 / DSE 驱动未就绪", "DS5 / DSE driver not ready");
+                    if (error != msg) { error = msg; Log.Write(msg); }
+                    Current = new(preModel, L.T("未就绪", "Not ready"), null, default, 0, false, resolved.Title, msg, OutputMode.Direct, false, false)
+                    {
+                        Released = true,
+                        ProbedConnected = true,
+                        ProbedBluetooth = isDevBt,
+                        DevicePath = prePath
+                    };
+                    int seenEpoch = Volatile.Read(ref deviceChangeEpoch);
+                    long recheckAt = Environment.TickCount64 + 2500;
+                    WaitHandle[] waitHandles = [stop, engineWake];
+                    while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
+                    {
+                        if (WaitHandle.WaitAny(waitHandles, 500) == 0) break;
+                        if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
+                        if (isDevBt && Reports.HasPhysicalUsb()) break;
+                        if (!Reports.IsDevicePresent(dev.DevicePath)) break;
+                        if (Environment.TickCount64 >= recheckAt) break;
+                    }
+                }
+                bool isSonyPre = initial.Mode is OutputMode.DS5 or OutputMode.DSE;
+                bool ds5PrereqOk = true;
+                string? ds5PreErr = null;
+                if (isSonyPre)
+                {
+                    bool wantCompPre = devBt && VirtualSense.IsUsbipAvailable();
+                    ds5PrereqOk = VirtualSense.CheckPrerequisites(wantCompPre, out ds5PreErr);
+                }
+                bool canFallbackXbox = initial.Managed && VirtualSense.IsVigemAvailable();
+                if (isSonyPre && !ds5PrereqOk && !canFallbackXbox)
+                {
+                    WaitPrerequisiteNotReady(d, devBt, rawInitial, initial, ds5PreErr);
+                    continue;
+                }
                 string preFilterWarning = "";
                 if(initial.Virtual && initial.Managed){
                     try{
@@ -878,6 +925,13 @@ sealed class Engine : IDisposable
                         filter.Release(cycleOnRelease: false);
                         preFilterWarning=L.T("未接管 · ","Not cloaked · ")+ex.Message;
                     }
+                }
+                // After attempting HidHide, re-verify fallback viability before constructing enhanced InputStream
+                // (prevents BT EnableMotion(0x05) when DS5 prereqs failed and HidHide failed to activate).
+                if (isSonyPre && !ds5PrereqOk && !filter.Active)
+                {
+                    WaitPrerequisiteNotReady(d, devBt, rawInitial, initial, ds5PreErr);
+                    continue;
                 }
                 string activePath = Reports.NormalizeDevicePath(d.DevicePath);
                 if (!activePath.Equals(lastSelectedPath, StringComparison.OrdinalIgnoreCase))
@@ -1226,6 +1280,8 @@ sealed class Engine : IDisposable
         var clock=Stopwatch.StartNew();
         long start=0,ui=-100,feedback=-100,calEnd=0,prev=0;
         string warning="";
+        btAudioWarning="";
+        string EffectiveWarning()=>filterWarning!=""?filterWarning:warning!=""?warning:btAudioWarning;
         bool lit=false,resist=false,feedbackError=false,loadTestActive=false;
         void Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false)
         {
@@ -1242,6 +1298,7 @@ sealed class Engine : IDisposable
         }
         void Reset()
         {
+            btAudioWarning = "";
             direct02Active = false;
             lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
             if(btPacer!=null){
@@ -1308,7 +1365,7 @@ sealed class Engine : IDisposable
                         if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                             ui=clock.ElapsedMilliseconds;
                             string idleNote=GameBarFocused?effective.ModeName+" · Game Bar":effective.ModeName+L.T(" · 已连接"," · Connected");
-                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,filterWarning!=""?filterWarning:warning,effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
+                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
                         }
                         continue;
                     }
@@ -1337,7 +1394,7 @@ sealed class Engine : IDisposable
                             }
                             if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                                 ui=clock.ElapsedMilliseconds;
-                                Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,filterWarning!=""?filterWarning:warning,effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
+                                Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath};
                             }
                             continue;
                         }
@@ -1445,10 +1502,12 @@ sealed class Engine : IDisposable
                         if(!keepXbox && (last?.Mode!=desired.Mode || (target is Xbox && !desired.Managed)))Reset();
                         effective=desired;
                         if(desired.Virtual && target==null){
-                            if(bt && !f.Full)stream.EnableMotion();
+                            bool isSonyOut = desired.Mode is OutputMode.DSE or OutputMode.DS5;
+                            bool wantComposite = isSonyOut && bt && VirtualSense.IsUsbipAvailable();
+                            bool prereqOk = !isSonyOut || VirtualSense.CheckPrerequisites(wantComposite, out _);
+                            if(bt && !f.Full && prereqOk)stream.EnableMotion();
                             try{
-                                if(desired.Mode is OutputMode.DSE or OutputMode.DS5){
-                                    bool wantComposite = bt && VirtualSense.IsUsbipAvailable();
+                                if(isSonyOut){
                                     var vs = new VirtualSense(desired.Mode==OutputMode.DSE, composite: wantComposite);
                                     target = vs;
                                     if(wantComposite){
@@ -1457,13 +1516,50 @@ sealed class Engine : IDisposable
                                         vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
                                         btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
                                         Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");
-                                        // Ensure the newly mounted virtual 4ch USB audio endpoint is unmuted at 100% persistently
-                                        // (do NOT use `using var ag = new AudioGuard()`, whose Dispose reverts the volume back!).
+                                        // Staged retries ensure slow usbaudio.sys mounts (>700ms) never stay at default -100dB (0%),
+                                        // strictly targeting the virtual endpoint (never touching a physical USB DualSense),
+                                        // and warn if Windows hijacked default audio or left the virtual endpoint in 2ch Stereo.
                                         var capturedPacer = btPacer;
-                                        ThreadPool.QueueUserWorkItem(_ => {
-                                            Thread.Sleep(700);
-                                            if (ReferenceEquals(activeBtPacer, capturedPacer))
-                                                AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true);
+                                        var stopToken = stopCts.Token;
+                                        _ = Task.Run(async () =>
+                                        {
+                                            try
+                                            {
+                                                int[] delays = [600, 1200, 2200];
+                                                bool volOk = false;
+                                                foreach (int ms in delays)
+                                                {
+                                                    await Task.Delay(ms, stopToken).ConfigureAwait(false);
+                                                    if (!ReferenceEquals(activeBtPacer, capturedPacer)) return;
+                                                    var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
+                                                    if (ok) { volOk = true; break; }
+                                                }
+                                                if (stopToken.IsCancellationRequested || !ReferenceEquals(activeBtPacer, capturedPacer)) return;
+                                                var ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
+                                                if (!ReferenceEquals(activeBtPacer, capturedPacer)) return;
+                                                if (!volOk && !ah.HasRender)
+                                                {
+                                                    Log.Write($"蓝牙复合 DS5 虚拟音频端点挂载超时 (state={ah.RenderState})");
+                                                }
+                                                else if (ah.DefaultRenderHijacked)
+                                                {
+                                                    string msg = L.T("系统默认音频已切到虚拟手柄，请在 Windows 声音设置切回电脑音箱/耳机", "Windows default audio switched to virtual controller; switch back to PC speakers/headset in Sound settings");
+                                                    btAudioWarning = msg;
+                                                    Log.Write("蓝牙复合 DS5 警告：" + msg);
+                                                }
+                                                else if (ah.HasRender && !ah.Quadraphonic)
+                                                {
+                                                    string msg = L.F("虚拟手柄声卡当前为 {0} 声道，请在声音控制面板改为四声道以启用完整触觉", "Virtual controller audio is {0}ch; set Quadraphonic (4ch) in Sound Control Panel for full haptics", ah.Channels);
+                                                    btAudioWarning = msg;
+                                                    Log.Write($"蓝牙复合 DS5 虚拟声卡当前为 {ah.Channels} 声道 (mask=0x{ah.ChannelMask:X})，部分游戏需在 Windows 声音控制面板设为四声道");
+                                                }
+                                                else
+                                                {
+                                                    btAudioWarning = "";
+                                                }
+                                            }
+                                            catch (OperationCanceledException) { }
+                                            catch (Exception ex) { Log.Write("蓝牙复合音频初始化检查异常：" + ex.Message); }
                                         });
                                     }else{
                                         lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
@@ -1492,6 +1588,7 @@ sealed class Engine : IDisposable
                                         desired.ModeName, desired.Mode is OutputMode.DS4 or OutputMode.XInput?"ViGEmBus":"HIDMaestro", e.GetType().Name);
                                     Log.Write(e.ToString());
                                     if(stream.Locked){failedExclusive=lastRawDesired;return;}
+                                    if(isSonyOut && !prereqOk) return;
                                 }
                             }
                         }
@@ -1557,7 +1654,7 @@ sealed class Engine : IDisposable
                     if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                     if(now-ui>=32){
                         string note=target==null?L.T("转换未就绪","Output not ready"):p.ModeName+L.T(" · 轮盘菜单"," · Radial Menu");
-                        Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,filterWarning!=""?filterWarning:warning,target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath};
+                        Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,EffectiveWarning(),target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath};
                         ui=now;
                     }
                     continue;
@@ -1735,7 +1832,7 @@ sealed class Engine : IDisposable
                 {
                     string note = target == null ? L.T("转换未就绪", "Output not ready") :
                         calEnd > 0 ? L.T("正在校准，请保持静止", "Calibrating — hold still") : p.ModeName + (bar ? " · Game Bar" : filter.Active ? L.T(" · 全局接管", " · Cloaked") : !f.Full ? L.T(" · 基础报告", " · Basic Report") : stream.Locked ? L.T(" · 独占", " · Exclusive") : L.T(" · 已连接", " · Connected"));
-                    Current = new(model, note, guarded, mapped, rate, target != null && p.Xbox, p.Title, filterWarning != "" ? filterWarning : warning, target == null ? OutputMode.Direct : p.Mode, filter.Active, touch) { OverlayInput = fromOverlay, DeviceGeneration = devGen, DevicePath = devPath };
+                    Current = new(model, note, guarded, mapped, rate, target != null && p.Xbox, p.Title, EffectiveWarning(), target == null ? OutputMode.Direct : p.Mode, filter.Active, touch) { OverlayInput = fromOverlay, DeviceGeneration = devGen, DevicePath = devPath };
                     ui = now;
                 }
             }

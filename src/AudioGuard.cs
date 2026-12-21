@@ -215,14 +215,19 @@ internal sealed class AudioGuard : IDisposable
         catch { return false; }
     }
 
-    static List<(MMDevice Dev, EndpointMeta Meta)> SelectPreferredScope(List<(MMDevice Dev, EndpointMeta Meta)> all, bool preferVirtual)
+    internal static List<T> SelectScope<T>(IReadOnlyList<T> all, Func<T, bool?> isPhysical, bool preferVirtual, bool strictScope)
     {
-        if (all.Count <= 1) return all;
-        var scoped = all.Where(x => preferVirtual ? x.Meta.IsPhysical == false : x.Meta.IsPhysical == true).ToList();
-        return scoped.Count > 0 ? scoped : all;
+        if (strictScope)
+            return all.Where(x => preferVirtual ? isPhysical(x) == false : isPhysical(x) == true).ToList();
+        if (all.Count <= 1) return [.. all];
+        var scoped = all.Where(x => preferVirtual ? isPhysical(x) == false : isPhysical(x) == true).ToList();
+        return scoped.Count > 0 ? scoped : [.. all];
     }
 
-    public static AudioHealth Inspect(bool preferVirtual = false)
+    static List<(MMDevice Dev, EndpointMeta Meta)> SelectPreferredScope(List<(MMDevice Dev, EndpointMeta Meta)> all, bool preferVirtual, bool strictScope = false) =>
+        SelectScope(all, x => x.Meta.IsPhysical, preferVirtual, strictScope);
+
+    public static AudioHealth Inspect(bool preferVirtual = false, bool strictScope = false)
     {
         var activeRenders = new List<(MMDevice Dev, EndpointMeta Meta)>();
         var activeCaptures = new List<(MMDevice Dev, EndpointMeta Meta)>();
@@ -252,8 +257,12 @@ internal sealed class AudioGuard : IDisposable
 
                 if (state == DeviceState.Disabled)
                 {
-                    if (d.DataFlow == DataFlow.Render) disabledRenders++;
-                    else if (d.DataFlow == DataFlow.Capture) disabledCaptures++;
+                    bool scopeMatch = !strictScope || (preferVirtual ? meta.IsPhysical == false : meta.IsPhysical == true);
+                    if (scopeMatch)
+                    {
+                        if (d.DataFlow == DataFlow.Render) disabledRenders++;
+                        else if (d.DataFlow == DataFlow.Capture) disabledCaptures++;
+                    }
                     d.Dispose();
                     continue;
                 }
@@ -263,8 +272,8 @@ internal sealed class AudioGuard : IDisposable
                 else d.Dispose();
             }
 
-            var chosenRenders = SelectPreferredScope(activeRenders, preferVirtual);
-            var chosenCaptures = SelectPreferredScope(activeCaptures, preferVirtual);
+            var chosenRenders = SelectPreferredScope(activeRenders, preferVirtual, strictScope);
+            var chosenCaptures = SelectPreferredScope(activeCaptures, preferVirtual, strictScope);
 
             var renderState = chosenRenders.Count == 1 ? EndpointState.Unique
                 : chosenRenders.Count > 1 ? EndpointState.Ambiguous
@@ -389,10 +398,10 @@ internal sealed class AudioGuard : IDisposable
         }
     }
 
-    static (MMDevice? Device, EndpointState State, string? Error) FindUniqueCaptureEndpoint(bool allowCache = false, bool preferVirtual = false)
+    static (MMDevice? Device, EndpointState State, string? Error) FindUniqueCaptureEndpoint(bool allowCache = false, bool preferVirtual = false, bool strictScope = false)
     {
         using var enumerator = new MMDeviceEnumerator();
-        if (allowCache && !preferVirtual && cachedCaptureId is { Length: > 0 } id)
+        if (allowCache && !preferVirtual && !strictScope && cachedCaptureId is { Length: > 0 } id)
         {
             try
             {
@@ -416,11 +425,17 @@ internal sealed class AudioGuard : IDisposable
                 try { meta = ReadMeta(d); state = d.State; }
                 catch { d.Dispose(); continue; }
                 if (!meta.IsDualSense) { d.Dispose(); continue; }
-                if (state == DeviceState.Disabled) { disabledCount++; d.Dispose(); continue; }
+                if (state == DeviceState.Disabled)
+                {
+                    if (!strictScope || (preferVirtual ? meta.IsPhysical == false : meta.IsPhysical == true))
+                        disabledCount++;
+                    d.Dispose();
+                    continue;
+                }
                 found.Add((d, meta));
             }
 
-            var scoped = SelectPreferredScope(found, preferVirtual);
+            var scoped = SelectPreferredScope(found, preferVirtual, strictScope);
             if (scoped.Count > 1)
             {
                 if (!preferVirtual) cachedCaptureId = null;
@@ -559,10 +574,10 @@ internal sealed class AudioGuard : IDisposable
         return pcm;
     }
 
-    static (MMDevice? Device, string? Error) FindUniqueRenderEndpoint(bool allowCache = false, bool preferVirtual = false)
+    static (MMDevice? Device, string? Error) FindUniqueRenderEndpoint(bool allowCache = false, bool preferVirtual = false, bool strictScope = false)
     {
         using var enumerator = new MMDeviceEnumerator();
-        if (allowCache && !preferVirtual && cachedRenderId is { Length: > 0 } id)
+        if (allowCache && !preferVirtual && !strictScope && cachedRenderId is { Length: > 0 } id)
         {
             try
             {
@@ -586,11 +601,17 @@ internal sealed class AudioGuard : IDisposable
                 try { meta = ReadMeta(d); state = d.State; }
                 catch { d.Dispose(); continue; }
                 if (!meta.IsDualSense) { d.Dispose(); continue; }
-                if (state == DeviceState.Disabled) { disabledCount++; d.Dispose(); continue; }
+                if (state == DeviceState.Disabled)
+                {
+                    if (!strictScope || (preferVirtual ? meta.IsPhysical == false : meta.IsPhysical == true))
+                        disabledCount++;
+                    d.Dispose();
+                    continue;
+                }
                 found.Add((d, meta));
             }
 
-            var scoped = SelectPreferredScope(found, preferVirtual);
+            var scoped = SelectPreferredScope(found, preferVirtual, strictScope);
             if (scoped.Count > 1)
             {
                 if (!preferVirtual) cachedRenderId = null;
@@ -599,8 +620,10 @@ internal sealed class AudioGuard : IDisposable
             if (scoped.Count == 0)
             {
                 if (!preferVirtual) cachedRenderId = null;
-                return disabledCount > 0
-                    ? (null, L.T("DualSense 扬声器已在 Windows 声音设置中被禁用，请启用后重试。", "DualSense speaker is disabled in Windows Sound settings. Enable it and retry."))
+                if (disabledCount > 0)
+                    return (null, L.T("DualSense 扬声器已在 Windows 声音设置中被禁用，请启用后重试。", "DualSense speaker is disabled in Windows Sound settings. Enable it and retry."));
+                return strictScope && preferVirtual
+                    ? (null, L.T("未找到虚拟 DualSense 播放设备，正在等待蓝牙声卡挂载。", "Virtual DualSense playback device not found; waiting for Bluetooth audio mount."))
                     : (null, L.T("未找到 DualSense 播放设备，请用 USB 连接并检查 Windows 音频设置。", "DualSense playback device not found. Connect via USB and check Windows Sound settings."));
             }
 
@@ -608,7 +631,7 @@ internal sealed class AudioGuard : IDisposable
             for (int i = 0; i < found.Count; i++)
                 if (!ReferenceEquals(found[i].Dev, chosen)) found[i].Dev.Dispose();
             found.Clear();
-            if (!preferVirtual) cachedRenderId = chosen.ID;
+            if (!preferVirtual && !strictScope) cachedRenderId = chosen.ID;
             return (chosen, null);
         }
         finally
@@ -619,12 +642,12 @@ internal sealed class AudioGuard : IDisposable
 
     // Persistently set the DualSense playback endpoint volume/unmute WITHOUT restoring on Dispose.
     // Used by BT composite init and BT Debug ("Audio 100%") so the change actually sticks!
-    public static (bool Ok, string Message) SetRenderVolumePersistent(int percent, bool unmute = true, bool preferVirtual = true)
+    public static (bool Ok, string Message) SetRenderVolumePersistent(int percent, bool unmute = true, bool preferVirtual = true, bool strictScope = false)
     {
         MMDevice? speaker = null;
         try
         {
-            (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: preferVirtual);
+            (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: preferVirtual, strictScope: strictScope);
             if (speaker == null) return (false, err ?? L.T("未找到 DualSense 播放设备。", "DualSense playback device not found."));
             var vol = speaker.AudioEndpointVolume;
             if (unmute && vol.Mute) vol.Mute = false;
@@ -725,13 +748,130 @@ internal sealed class AudioGuard : IDisposable
         return L.T("振动测试未完成。", "Rumble test did not complete.");
     }
 
-    public static string PlaySpeakerChime()
+    internal static Guid? ParseContainerGuid(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return Guid.TryParse(raw.Trim(), out var parsed) && parsed != Guid.Empty ? parsed : null;
+    }
+
+    internal static string NormalizedModelLabel(string? instanceId, string? displayName)
+    {
+        if ((!string.IsNullOrEmpty(instanceId) && instanceId.Contains("PID_0DF2", StringComparison.OrdinalIgnoreCase)) ||
+            (!string.IsNullOrEmpty(displayName) && displayName.Contains("Edge", StringComparison.OrdinalIgnoreCase)))
+            return "DualSense Edge";
+        return "DualSense";
+    }
+
+    internal static Guid? TryReadContainerGuidFromRegistry(string? devNodeId)
+    {
+        if (string.IsNullOrWhiteSpace(devNodeId)) return null;
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{devNodeId}");
+            return ParseContainerGuid(key?.GetValue("ContainerID") as string);
+        }
+        catch { }
+        return null;
+    }
+
+    static Guid? TryReadEndpointContainerGuid(string endpointId, string? devNodeId)
+    {
+        try
+        {
+            int dot = endpointId.LastIndexOf('.');
+            if (dot > 0 && dot < endpointId.Length - 1)
+            {
+                string prefix = endpointId[..dot];
+                string guid = endpointId[(dot + 1)..];
+                string flow = prefix.StartsWith("{0.0.0.", StringComparison.Ordinal) ? "Render"
+                    : prefix.StartsWith("{0.0.1.", StringComparison.Ordinal) ? "Capture"
+                    : "";
+                if (flow.Length > 0 && guid.StartsWith('{') && guid.EndsWith('}'))
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{flow}\{guid}\Properties");
+                    object? raw = key?.GetValue("{8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c},2");
+                    if (raw is byte[] bytes && bytes.Length == 16)
+                    {
+                        var g = new Guid(bytes);
+                        if (g != Guid.Empty) return g;
+                    }
+                    if (raw is string s && ParseContainerGuid(s) is Guid parsed)
+                        return parsed;
+                }
+            }
+        }
+        catch { }
+        return TryReadContainerGuidFromRegistry(devNodeId);
+    }
+
+    internal static object[] DescribeEndpointsForDiagnostics(Func<Guid?, string?> aliasFor, bool includeRawNames = false)
+    {
+        var list = new List<object>();
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            foreach (var d in enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active | DeviceState.Disabled))
+            {
+                try
+                {
+                    var meta = ReadMeta(d);
+                    if (!meta.IsDualSense) continue;
+                    int ch = 0;
+                    uint mask = 0;
+                    int vol = -1;
+                    bool? muted = null;
+                    if (d.State == DeviceState.Active)
+                    {
+                        try
+                        {
+                            using var client = d.AudioClient;
+                            var mix = client.MixFormat;
+                            ch = mix.Channels;
+                            mask = ReadChannelMask(mix);
+                        }
+                        catch { }
+                        try
+                        {
+                            var epv = d.AudioEndpointVolume;
+                            vol = Math.Clamp((int)Math.Round(epv.MasterVolumeLevelScalar * 100f), 0, 100);
+                            muted = epv.Mute;
+                        }
+                        catch { }
+                    }
+                    string model = NormalizedModelLabel(meta.InstanceId, meta.DisplayName);
+                    string scopeLabel = meta.IsPhysical == false ? "Virtual" : meta.IsPhysical == true ? "Physical" : "Unknown";
+                    list.Add(new
+                    {
+                        Flow = d.DataFlow.ToString(),
+                        State = d.State.ToString(),
+                        Model = model,
+                        Name = includeRawNames ? meta.DisplayName : $"{model} ({scopeLabel})",
+                        IsPhysical = meta.IsPhysical,
+                        Channels = ch,
+                        ChannelMask = mask != 0 ? $"0x{mask:X}" : "",
+                        Quadraphonic = d.DataFlow == DataFlow.Render && IsQuadraphonic(ch, mask),
+                        VolumePercent = vol,
+                        Muted = muted,
+                        ContainerAlias = aliasFor(TryReadEndpointContainerGuid(d.ID, meta.InstanceId))
+                    });
+                }
+                catch { }
+                finally { try { d.Dispose(); } catch { } }
+            }
+        }
+        catch { }
+        return list.ToArray();
+    }
+
+    public static string PlaySpeakerChime() => PlaySpeakerChime(preferVirtual: false, strictScope: false);
+
+    public static string PlaySpeakerChime(bool preferVirtual, bool strictScope = false)
     {
         MMDevice? speaker = null;
         try
         {
             string? findError;
-            (speaker, findError) = FindUniqueRenderEndpoint();
+            (speaker, findError) = FindUniqueRenderEndpoint(preferVirtual: preferVirtual, strictScope: strictScope);
             if (speaker == null) return findError!;
 
             var vol = speaker.AudioEndpointVolume;

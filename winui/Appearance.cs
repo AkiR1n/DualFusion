@@ -158,6 +158,7 @@ public partial class App
         var brush=ThemeSurface.Panel(Look,dark,BackgroundPhoto!=null);
         var acc=Accent;
         quickView?.ApplyLook(dark,Look.Glass,acc);
+        onboarding?.ApplyLook(dark,Look.Glass);
         Coordinator?.SetChromeDark(dark);
         companion?.ApplyLook(Look,dark,BackgroundPhoto,family,brush);
         hud?.SetTheme(dark,Look.Glass,acc);

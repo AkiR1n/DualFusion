@@ -191,6 +191,49 @@ sealed class VirtualSense : ITarget
         try { return HMContext.IsUsbipBackendAvailable; }
         catch { return false; }
     }
+    public static bool IsVigemAvailable()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\ViGEmBus");
+            return key != null;
+        }
+        catch { return false; }
+    }
+    public static bool IsBaseDriverInstalled()
+    {
+        try
+        {
+            using var ctx = new HMContext();
+            return ctx.IsDriverInstalled;
+        }
+        catch { return false; }
+    }
+    public static bool CheckPrerequisites(bool composite, out string? error)
+    {
+        if (!Elevated)
+        {
+            error = L.T("DS5 / DSE 需要管理员权限，首次使用请在驱动页安装驱动。", "DS5 / DSE requires Administrator privileges. Install driver in Settings → Drivers first.");
+            return false;
+        }
+        if (composite)
+        {
+            if (!IsUsbipAvailable())
+            {
+                error = L.T("蓝牙完整触觉/音频需要安装 USB/IP 驱动，请在「设置 → 驱动」一键安装。", "Bluetooth full haptics/audio requires the USB/IP driver. Install it in Settings → Drivers.");
+                return false;
+            }
+            error = null;
+            return true;
+        }
+        if (!IsBaseDriverInstalled())
+        {
+            error = L.T("请在驱动页安装 HIDMaestro 驱动。", "Please install the HIDMaestro driver in Settings → Drivers.");
+            return false;
+        }
+        error = null;
+        return true;
+    }
     public static void InstallUsbip(Action<string>? progress = null)
     {
         if (!Elevated) throw new IOException(L.T("安装蓝牙全功能驱动（USB/IP）需要管理员权限。", "Installing the BT full-features driver (USB/IP) requires Administrator privileges."));

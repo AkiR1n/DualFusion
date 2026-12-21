@@ -290,7 +290,7 @@ public partial class App
     internal static bool SafeToRestart(bool visible,bool busy,bool hasApp,bool connected,bool paused,bool direct)=>
         !visible && !busy && !hasApp && !connected && (paused || direct);
     bool Idle()=>SafeToRestart(quickWindow.AppWindow.IsVisible || companionWindow?.AppWindow.IsVisible==true ||
-        radial?.IsOpen==true,Busy || dirty || Draft.IsDirty || ModeCandidate.Active || quitting || permissionPending,
+        onboarding?.IsVisible==true || radial?.IsOpen==true,Busy || dirty || Draft.IsDirty || ModeCandidate.Active || quitting || permissionPending,
         active?.Exe!="",engine?.Current.Connected==true,Paused,engine?.Current.Released==true);
     void ScheduleUpdates(long now){
         if(StoreEnv.IsStoreBuild || Updating || quitting)return;

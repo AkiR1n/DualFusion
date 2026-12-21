@@ -1183,6 +1183,29 @@ static class Tests
                         Check(draftSession.Working.BluetoothMode == OutputMode.DS5 && !draftSession.IsDirty,
                               "ProfileDraftSession.SyncLiveFieldsFrom syncs BluetoothMode without marking draft dirty");
 
+                        // AudioGuard strict scope filtering (H3) & validated container GUID + normalized model labels (M10)
+                        var physOnly = new (string Name, bool? Phys)[] { ("USB", true) };
+                        var both = new (string Name, bool? Phys)[] { ("USB", true), ("Virtual", false) };
+                        Check(AudioGuard.SelectScope(physOnly, x => x.Phys, preferVirtual: true, strictScope: true).Count == 0 &&
+                              AudioGuard.SelectScope(physOnly, x => x.Phys, preferVirtual: true, strictScope: false).Count == 1 &&
+                              AudioGuard.SelectScope(both, x => x.Phys, preferVirtual: true, strictScope: true).Single().Name == "Virtual" &&
+                              AudioGuard.SelectScope(both, x => x.Phys, preferVirtual: false, strictScope: true).Single().Name == "USB",
+                              "AudioGuard.SelectScope enforces strict virtual/physical isolation with zero cross-device fallback");
+                        Check(AudioGuard.ParseContainerGuid("{12345678-1234-1234-1234-123456789abc}") != null &&
+                              AudioGuard.ParseContainerGuid("00000000-0000-0000-0000-000000000000") == null &&
+                              AudioGuard.ParseContainerGuid("not-a-guid-string") == null &&
+                              AudioGuard.NormalizedModelLabel(@"USB\VID_054C&PID_0DF2\1", "Aki Personal Mic") == "DualSense Edge" &&
+                              AudioGuard.NormalizedModelLabel(@"USB\VID_054C&PID_0CE6\1", "Aki Personal Speaker") == "DualSense",
+                              "AudioGuard validates container GUIDs strictly and normalizes model labels without leaking friendly names");
+
+                        // ElevatedStartupTask HRESULT / exception classification (H5)
+                        Check(ElevatedStartupTask.ClassifyException(new FileNotFoundException()) == TaskQueryOutcome.Absent &&
+                              ElevatedStartupTask.ClassifyException(new DirectoryNotFoundException()) == TaskQueryOutcome.Absent &&
+                              ElevatedStartupTask.ClassifyException(new UnauthorizedAccessException()) == TaskQueryOutcome.AccessDenied &&
+                              ElevatedStartupTask.ClassifyException(new System.Runtime.InteropServices.COMException("denied", unchecked((int)0x80070005))) == TaskQueryOutcome.AccessDenied &&
+                              ElevatedStartupTask.ClassifyException(new System.Runtime.InteropServices.COMException("missing", unchecked((int)0x80070002))) == TaskQueryOutcome.Absent,
+                              "ElevatedStartupTask.ClassifyException cleanly separates confirmed absence from access denied");
+
                         // AudioGuard hardware VID/PID matching & DevNode extraction (independent of user-renamed speaker names)
                         Check(AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_054C&PID_0CE6&MI_00\7&123456&0&0000")) &&
                               AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_054C&PID_0DF2&MI_00\7&abcdef&0&0000")) &&
@@ -1356,6 +1379,66 @@ static class Tests
                         Check(!guard.TryAbsorb(new OutOfMemoryException(), 3000, out _, out _) &&
                               !guard.TryAbsorb(new InvalidOperationException("wrap", new BadImageFormatException()), 3000, out _, out _),
                               "UiExceptionGuard never absorbs fatal CLR exceptions");
+                    }
+                    {
+                        // Default-on HidHide takeover preference resolution
+                        Check(Takeover.ResolvePreference(enabledFileExists: false, disabledFileExists: false, driverAvailable: true),
+                              "HidHide defaults ON when driver is available and user has not opted out");
+                        Check(!Takeover.ResolvePreference(enabledFileExists: false, disabledFileExists: false, driverAvailable: false),
+                              "HidHide defaults OFF when driver is not installed");
+                        Check(!Takeover.ResolvePreference(enabledFileExists: false, disabledFileExists: true, driverAvailable: true),
+                              "HidHide respects explicit user opt-out (takeover.disabled)");
+                        Check(Takeover.ResolvePreference(enabledFileExists: true, disabledFileExists: false, driverAvailable: false),
+                              "HidHide preserves explicit enabled preference");
+
+                        // Read-only Win32 Bluetooth DualSense / Edge matcher & x64 struct ABI sizes
+                        Check(BluetoothProbe.DeviceInfoStructSize == 560 && BluetoothProbe.SearchParamsStructSize == 40,
+                              $"BluetoothAPIs x64 struct sizes match ABI (info={BluetoothProbe.DeviceInfoStructSize}, search={BluetoothProbe.SearchParamsStructSize})");
+                        Check(BluetoothProbe.MatchDualSense("", @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\8&1234", out bool e1) && !e1,
+                              "BluetoothProbe matches BTHENUM DualSense VID/PID");
+                        Check(BluetoothProbe.MatchDualSense("", @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0DF2\8&1234", out bool e2) && e2,
+                              "BluetoothProbe matches BTHENUM DualSense Edge VID/PID");
+                        Check(BluetoothProbe.MatchDualSense("DualSense Edge Wireless Controller", "", out bool e3) && e3,
+                              "BluetoothProbe matches DualSense Edge friendly name");
+                        Check(!BluetoothProbe.MatchDualSense("Wireless Controller", @"BTHENUM\DEV_VID&0002054C_PID&09CC\8&1234", out _) &&
+                              !BluetoothProbe.MatchDualSense("DualSense Wireless Controller", @"BTHENUM\DEV_VID&0002054C_PID&09CC\8&1234", out _) &&
+                              !BluetoothProbe.MatchDualSense("WH-1000XM5", @"BTHENUM\DEV_VID&0002054C_PID&0D58\8&1234", out _),
+                              "BluetoothProbe excludes DualShock 4, Sony headphones, and contradictory VID/PID");
+                        Check(BluetoothProbe.MatchDualSense("DualSense Edge", @"BTHENUM\DEV_VID&0002054C_PID&0CE6\8&1234", out bool e4) && !e4,
+                              "BluetoothProbe trusts explicit hardware PID over friendly name");
+
+                        // Single-UAC ElevationSetupPlan flag round-trip (including ProfileIndex) & HeadlessHost detection
+                        var plan = new ElevationSetupPlan(InstallUsbip: true, EnableBtDs5: true, EnableOverclock: true, SetHidHide: true, SetAlwaysAdmin: true, MarkOobeDone: true, ShowBtReadyHud: true, ProfileIndex: 2);
+                        string[] planArgs = ElevationSetupPlan.ToFlags(plan).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        var parsedPlan = ElevationSetupPlan.Parse(planArgs);
+                        Check(parsedPlan == plan && CoreRuntime.HasSetupFlags(planArgs),
+                              "ElevationSetupPlan flags & ProfileIndex round-trip cleanly and bypass HeadlessHost");
+
+                        // Elevated Task Scheduler SID-scoped naming & XML builder escaping + HighestAvailable attributes
+                        Check(ElevatedStartupTask.TaskNameForSid("S-1-5-21-1000") == @"\DualFusion\AutoStart-S-1-5-21-1000",
+                              "ElevatedStartupTask scopes task name per Windows user SID");
+                        string taskXml = ElevatedStartupTask.BuildXml("S-1-5-21-1000", @"C:\Users\A&B\DualFusion\DualFusion.exe");
+                        Check(taskXml.Contains("<RunLevel>HighestAvailable</RunLevel>", StringComparison.Ordinal) &&
+                              taskXml.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", StringComparison.Ordinal) &&
+                              taskXml.Contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", StringComparison.Ordinal) &&
+                              taskXml.Contains("<Arguments>--login</Arguments>", StringComparison.Ordinal) &&
+                              taskXml.Contains(@"C:\Users\A&amp;B\DualFusion\DualFusion.exe", StringComparison.Ordinal),
+                              "ElevatedStartupTask XML builds valid escaped HighestAvailable logon task");
+
+                        // Legacy general.json defaults OnboardingVersion=0 so upgrading users see OOBE once
+                        var legacyGeneral = GeneralOptions.Parse("{\"Silent\":true,\"HudEnabled\":true}");
+                        var doneGeneral = GeneralOptions.Parse("{\"OnboardingVersion\":1}");
+                        Check(legacyGeneral.OnboardingVersion == 0 && doneGeneral.OnboardingVersion == GeneralOptions.CurrentOnboardingVersion,
+                              "GeneralOptions.OnboardingVersion defaults to 0 for upgrades and persists version 1");
+
+                        // Transport-split Virtual mode check (USB Direct + BT DS5 must resolve Virtual=true on BT for Hardware Test rumble)
+                        var splitProf = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5, Rumble = 80 };
+                        var usbResolved = splitProf.ForTransport(bluetooth: false);
+                        var btResolved = splitProf.ForTransport(bluetooth: true);
+                        Check(!usbResolved.Virtual && btResolved.Virtual && btResolved.Mode == OutputMode.DS5 && btResolved.Rumble == 80,
+                              "Profile.ForTransport resolves BT DS5 as Virtual=true even when USB mode is Direct");
+                        Check(AudioGuard.TryReadContainerGuidFromRegistry(null) == null && AudioGuard.TryReadContainerGuidFromRegistry("") == null,
+                              "AudioGuard.TryReadContainerGuidFromRegistry handles empty devnode safely");
                     }
                 }
             }

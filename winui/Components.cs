@@ -19,6 +19,16 @@ internal static class Components
     [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(nint handle);
     internal static string State(uint state)=>state switch{
         4=>L.T("运行中","Running"),1=>L.T("已安装 · 未运行","Installed · Stopped"),2=>L.T("正在启动","Starting"),3=>L.T("正在停止","Stopping"),7=>L.T("已暂停","Paused"),_=>L.T("状态变化中","Pending")};
+    internal static bool IsDriverInstalled(string name){
+        var manager=OpenSCManager(null,null,1);
+        if(manager==0)return false;
+        try{
+            var driver=OpenService(manager,name,4);
+            if(driver==0)return false;
+            CloseServiceHandle(driver);
+            return true;
+        }finally{CloseServiceHandle(manager);}
+    }
     static string Driver(string name){
         var manager=OpenSCManager(null,null,1);
         if(manager==0)return L.T("无法查询","Unavailable");
@@ -34,9 +44,20 @@ internal static class Components
     static string Sony(bool force=false){
         if(!force && cachedSony is {Length:>0} cached && cachedSonyEn==L.IsEnglish)return cached;
         try{
-            using var ctx=new HIDMaestro.HMContext();
             bool usbip = false;
             try { usbip = HIDMaestro.HMContext.IsUsbipBackendAvailable; } catch { }
+            if (StoreEnv.IsStoreBuild)
+            {
+                string storeStatus = !usbip
+                    ? L.T("未安装（见下方 USB/IP ↗）", "Not installed (see USB/IP ↗)")
+                    : !VirtualSense.Elevated
+                        ? L.T("已安装 · 需管理员运行", "Installed · Run as admin")
+                        : L.T("已安装 · 无线触觉就绪", "Installed · BT Haptics Ready");
+                cachedSony = storeStatus;
+                cachedSonyEn = L.IsEnglish;
+                return storeStatus;
+            }
+            using var ctx=new HIDMaestro.HMContext();
             string status=!ctx.IsDriverInstalled && !usbip ? L.T("未检测到驱动","Not installed"):
                 !VirtualSense.Elevated ? L.T("已安装 · 需管理员权限","Installed · Admin required"):
                 usbip ? L.T("已安装 · 无线触觉就绪","Installed · BT Haptics Ready")
@@ -56,13 +77,14 @@ internal static class Components
         FileVersion("HidSharp.dll"),FileVersion("NAudio.Wasapi.dll"),Environment.Version.ToString(),FileVersion("Microsoft.WinUI.dll")];
     static string HidUsbfStatus(){
         var h=Overclock.Inspect();
-        if(!h.ServiceInstalled && !h.DriverFileExists)return L.T("未安装","Not installed");
+        if(!h.ServiceInstalled && !h.DriverFileExists)return L.T("可选（仅 USB 标准 DS5）","Optional (USB DS5)");
         if(h.FilterEnabled)return h.DriverIsNoPatch?L.T("已启用 · 1000Hz","Active · 1000Hz"):L.T("已启用 · 非 NoPatch","Active · Non-NoPatch");
         if(h.ServiceRunning)return h.DriverIsNoPatch?L.T("运行中 · NoPatch","Running · NoPatch"):L.T("运行中 · 非 NoPatch","Running · Non-NoPatch");
         return h.DriverIsNoPatch?L.T("已安装 · NoPatch","Installed · NoPatch"):L.T("已安装 · 非 NoPatch","Installed · Non-NoPatch");
     }
     internal static (string Name,string Feature)[] Names=>[
-        ("ViGEmBus","Xbox / DS4"),("HidHide",L.T("隐藏实体手柄","Hide physical")),("HIDUSBF","USB 1000Hz"),("HIDMaestro",L.T("虚拟 DS5","Virtual DS5")),
+        ("ViGEmBus","Xbox / DS4"),("HidHide",L.T("隐藏实体手柄","Hide physical")),("HIDUSBF","USB 1000Hz"),
+        (StoreEnv.IsStoreBuild?"USB/IP":"HIDMaestro",StoreEnv.IsStoreBuild?L.T("蓝牙全功能","Wireless Full"):L.T("虚拟 DS5","Virtual DS5")),
         ("HIDMaestro.Core",L.T("虚拟手柄组件","Virtual controller")),("ViGEm Client",L.T("Xbox / DS4 组件","Xbox / DS4 client")),
         ("HidSharp",L.T("手柄读取","HID transport")),("NAudio",L.T("音频控制","Audio control")),(".NET",L.T("运行时","Runtime")),("WinUI 3",L.T("界面运行库","UI framework"))];
     static volatile string[]? cachedSnapshot;
@@ -115,8 +137,9 @@ public sealed partial class Dashboard
             if(i<4){
                 string text=result[i];
                 bool ok=text is "运行中" or "Running" || text.StartsWith("已启用 · 1000Hz") || text.StartsWith("Active · 1000Hz") || text.StartsWith("运行中 · NoPatch") || text.StartsWith("Running · NoPatch") || text.Contains("无线触觉就绪") || text.Contains("BT Haptics Ready");
-                bool warn=text.Contains("未") || text.Contains("无法") || text=="缺失" || text.Contains("非 NoPatch")
-                    || text.Contains("Not ") || text.Contains("Unavailable") || text=="Missing" || text.Contains("Non-NoPatch") || text.Contains("Stopped");
+                bool optional=i==2 && (text.StartsWith("可选") || text.StartsWith("Optional"));
+                bool warn=!optional && (text.Contains("未") || text.Contains("无法") || text=="缺失" || text.Contains("非 NoPatch")
+                    || text.Contains("Not ") || text.Contains("Unavailable") || text=="Missing" || text.Contains("Non-NoPatch") || text.Contains("Stopped"));
                 if(ok)
                     row.Foreground=new SolidColorBrush(isDark?ProtocolTheme.XInput:ProtocolTheme.XInputDarkText);
                 else if(warn)

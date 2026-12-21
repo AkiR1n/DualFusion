@@ -85,9 +85,18 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             Elevated=VirtualSense.Elevated,GuideButton=GuideSwitch.SystemEnabled()
         };
     }
-    static object Devices(){
+    static object Devices(bool original){
         var devices=new List<object>();
         var errors=new List<string>();
+        var containerAliases=new Dictionary<Guid,string>();
+        string? AliasFor(Guid? g){
+            if(g is not Guid id || id==Guid.Empty)return null;
+            if(!containerAliases.TryGetValue(id,out var alias)){
+                alias="C"+(containerAliases.Count+1);
+                containerAliases[id]=alias;
+            }
+            return alias;
+        }
         int? xbox=null;
         string? audio=null;
         try{xbox=Native.Count();}catch(Exception e){errors.Add("XInput "+e.GetType().Name);}
@@ -99,11 +108,14 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                     string id=Takeover.DeviceId(d.DevicePath);
                     devices.Add(new{Vendor="054C",Product=d.ProductID.ToString("X4"),
                         InputBytes=d.GetMaxInputReportLength(),OutputBytes=d.GetMaxOutputReportLength(),
-                        PhysicalBusDetected=Reports.IsPhysical(d.DevicePath),HidHideAttached=Reports.FilterAttached(id)});
+                        PhysicalBusDetected=Reports.IsPhysical(d.DevicePath),HidHideAttached=Reports.FilterAttached(id),
+                        ContainerAlias=AliasFor(AudioGuard.TryReadContainerGuidFromRegistry(id))});
                 }catch(Exception e){errors.Add("HID "+e.GetType().Name);}
             }
         }catch(Exception e){errors.Add("Enumeration "+e.GetType().Name);}
-        return new{SonyInterfaces=devices,XInputSlotsUsed=xbox,ControllerAudio=audio,Errors=errors};
+        object[] audioEndpoints=[];
+        try{audioEndpoints=AudioGuard.DescribeEndpointsForDiagnostics(AliasFor,includeRawNames:original);}catch(Exception e){errors.Add("AudioEndpoints "+e.GetType().Name);}
+        return new{SonyInterfaces=devices,XInputSlotsUsed=xbox,ControllerAudio=audio,AudioEndpoints=audioEndpoints,Errors=errors};
     }
     static readonly Regex Sensitive=new(
         @"(?i)(?:[A-Z]:[\\/]|\\\\|(?:HID|USB|BTHENUM|BTHLEDEVICE)[\\#]|file:///)[^\r\n]*|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|\b[\w.-]+@[\w.-]+\.\w+\b|\b(?:\d{1,3}\.){3}\d{1,3}\b",
@@ -132,7 +144,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 Data("system.json",SystemInfo());
                 Data("components.json",components.Select((value,i)=>new{
                     Components.Names[i].Name,Components.Names[i].Feature,State=value}));
-                Data("devices.json",Devices());
+                Data("devices.json",Devices(original));
                 var f=Status.Raw;
                 bool effBt=f?.BT??Status.ProbedBluetooth;
                 Data("status.json",new{

@@ -87,6 +87,7 @@ internal readonly record struct Shortcut(uint Modifiers,uint Key)
 
 internal sealed record GeneralOptions
 {
+    internal const int CurrentOnboardingVersion = 1;
     public bool Silent {get;init;}
     public bool HudEnabled {get;init;}=true;
     public bool TrayScroll {get;init;}=true;
@@ -95,6 +96,7 @@ internal sealed record GeneralOptions
     public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.MuteHold;
     public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
+    public int OnboardingVersion {get;init;}
     public Shortcut[] Bindings {get;init;}=[new(3,123),default,default,default,default];
     internal static GeneralOptions Parse(string json){
         var prefs=JsonSerializer.Deserialize<GeneralOptions>(json)??throw new InvalidDataException();
@@ -133,7 +135,18 @@ public partial class App
         if(!Installed)return;
         try{
             using var run=Registry.CurrentUser.OpenSubKey(RunKey);
-            StartAtLogin=string.Equals(run?.GetValue(LoginName) as string,LoginCommand(Environment.ProcessPath!),StringComparison.OrdinalIgnoreCase);
+            bool hasRun=string.Equals(run?.GetValue(LoginName) as string,LoginCommand(Environment.ProcessPath!),StringComparison.OrdinalIgnoreCase);
+            StartAtLogin=hasRun || ElevatedStartupTask.CachedExists;
+            if(!StoreEnv.IsStoreBuild){
+                int epoch=System.Threading.Volatile.Read(ref loginMutationEpoch);
+                _ = Task.Run(()=>{
+                    bool hasTask=ElevatedStartupTask.Exists();
+                    if(hasTask && !StartAtLogin && System.Threading.Volatile.Read(ref loginMutationEpoch)==epoch){
+                        StartAtLogin=true;
+                        TryEnqueueUi(quickWindow?.DispatcherQueue,()=>companion?.SyncLoginToggle(),"SyncLoginTask");
+                    }
+                });
+            }
         }catch(Exception ex){Log.Write("登录启动："+ex.GetType().Name);}
     }
     async Task RefreshPackagedLoginAsync(){
@@ -144,20 +157,23 @@ public partial class App
             if(dq!=null)dq.TryEnqueue(()=>companion?.SyncLoginToggle());
         }catch(Exception ex){Log.Write("登录启动："+ex.GetType().Name);}
     }
+    int loginMutationEpoch;
     internal void SetLogin(bool enable){
+        System.Threading.Interlocked.Increment(ref loginMutationEpoch);
         if(!Testing){
             if(StoreEnv.IsPackaged)throw new InvalidOperationException("Use SetLoginAsync for packaged apps.");
             if(!Installed)throw new InvalidOperationException(L.T("请先安装 DualFusion。","Please install DualFusion first."));
-            using var run=Registry.CurrentUser.CreateSubKey(RunKey);
-            string command=LoginCommand(Environment.ProcessPath!);
-            if(run.GetValue(LoginName) is object existing && !string.Equals(existing as string,command,StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(L.T("同名启动项指向其他程序，未更改。","An existing login entry with the same name points to another app; unchanged."));
-            if(enable)run.SetValue(LoginName,command,RegistryValueKind.String);
-            else run.DeleteValue(LoginName,false);
+            ElevatedStartupTask.SyncStartup(enable,AlwaysAdmin==true,Environment.ProcessPath!);
         }
         StartAtLogin=enable;
     }
+    internal void SyncLoginStorageForPermission(bool alwaysAdmin){
+        System.Threading.Interlocked.Increment(ref loginMutationEpoch);
+        if(Testing || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild || !Installed)return;
+        ElevatedStartupTask.SyncPermissionChange(alwaysAdmin,StartAtLogin,Environment.ProcessPath!);
+    }
     internal async Task SetLoginAsync(bool enable){
+        System.Threading.Interlocked.Increment(ref loginMutationEpoch);
         if(Testing || !StoreEnv.IsPackaged){
             SetLogin(enable);
             return;
@@ -322,7 +338,7 @@ public sealed partial class Dashboard
         var radialIcon=KeyVisual.RadialWheelIcon(13.5);
         radialIcon.Opacity=0.82;
         var radialRow=MakeInlineRowIcon(radialIcon,L.T("呼出轮盘","Radial trigger"),null,radialTrailing,compact:true);
-        if(StoreEnv.IsPackaged)
+        if(StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
             Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow));
         else
             Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow,BuildPermissionInlineRow()));

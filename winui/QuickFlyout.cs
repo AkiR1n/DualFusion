@@ -982,10 +982,9 @@ internal sealed class QuickFlyout : UserControl
         };
         AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
-        directBtHapticsBtn.Click += (_, _) =>
+        directBtHapticsBtn.Click += async (_, _) =>
         {
-            app.CancelModeCandidate();
-            app.Mode(OutputMode.DS5, bluetoothOverride: true);
+            await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
             Sync();
         };
         directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 32 };
@@ -1387,10 +1386,12 @@ internal sealed class QuickFlyout : UserControl
         AutomationProperties.SetName(quitBtn, L.T("退出", "Exit"));
         ToolTipService.SetToolTip(quitBtn, L.T("退出", "Exit"));
 
+        bool tipBt = app.CurrentTransportIsBt;
         for (int i = 0; i < activeModes.Length && i < railLabels.Length; i++)
         {
             railLabels[i].Text = ProtocolTheme.OutputShortName(activeModes[i]);
             AutomationProperties.SetName(railButtons[i], $"{ProtocolTheme.OutputFullName(activeModes[i])} ({i + 1}/{activeModes.Length})");
+            ToolTipService.SetToolTip(railButtons[i], ModePlainTooltip(activeModes[i], tipBt));
         }
         lastVisualKey = default;
         lastTelemetryKey = default;
@@ -1730,12 +1731,25 @@ internal sealed class QuickFlyout : UserControl
                 Content = row
             };
             AutomationProperties.SetName(btn, $"{ProtocolTheme.OutputFullName(mode)} ({i + 1}/{modes.Length})");
+            ToolTipService.SetToolTip(btn, ModePlainTooltip(mode, app.CurrentTransportIsBt));
             btn.Click += (_, _) => SelectFromRail(idx, immediate: true);
             btn.KeyDown += (_, e) => OnRailKeyDown(idx, e);
             railPanel.Children.Add(btn);
         }
         lastVisualKey = default;
     }
+
+    static string ModePlainTooltip(OutputMode mode, bool isBt) => mode switch
+    {
+        OutputMode.XInput => L.T("Xbox 360 · 老游戏与绝大多数 PC 游戏通用", "Xbox 360 · Best compatibility for PC & older games"),
+        OutputMode.Direct => L.T("原生直连 · 原生支持 PS5 手柄的新游戏", "Native Direct · Games with built-in DualSense support"),
+        OutputMode.DS5 or OutputMode.DSE => isBt
+            ? L.T("蓝牙全功能 · 无线高清触觉、扳机与音频", "Wireless Full Mode · HD haptics, adaptive triggers & audio")
+            : L.T("虚拟 DualSense · 支持改键映射与自适应扳机透传", "Virtual DualSense · Custom remapping with adaptive trigger passthrough"),
+        OutputMode.Keyboard => L.T("键鼠映射 · 桌面操控与无手柄支持游戏", "Keyboard & Mouse · Desktop & non-controller games"),
+        OutputMode.DS4 => L.T("DualShock 4 · 仅支持 PS4 手柄的老游戏", "DualShock 4 · Older games supporting PS4 controllers only"),
+        _ => ProtocolTheme.OutputFullName(mode)
+    };
 
     void OnRailKeyDown(int idx, KeyRoutedEventArgs e)
     {
@@ -1758,6 +1772,11 @@ internal sealed class QuickFlyout : UserControl
     {
         if (targetIdx < 0 || targetIdx >= activeModes.Length || app.Paused) return;
         var chosen = activeModes[targetIdx];
+        if (immediate && !App.Testing && chosen is OutputMode.DS5 or OutputMode.DSE && app.CurrentTransportIsBt)
+        {
+            _ = app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
+            return;
+        }
         if (app.ModeCandidate.Active && app.ModeCandidate.TargetMode == chosen)
         {
             app.ConfirmModeCandidateNow();
@@ -1981,19 +2000,25 @@ internal sealed class QuickFlyout : UserControl
     async Task ToggleHidHideAsync()
     {
         if (app.Busy) return;
-        if (!app.Manage && !App.Testing)
+        if (App.Testing)
         {
-            if (!Takeover.Available())
-            {
-                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("需要 HidHide 驱动", "HidHide Driver Required"),
-                    L.T("请先在「软件设置 → 驱动」安装官方 HidHide。", "Please install official HidHide in Settings → Drivers first."));
-                return;
-            }
-            if (!await app.ConfirmAsync(XamlRoot, RequestedTheme, L.T("开启实体手柄隐藏", "Enable HidHide Cloaking"),
-                L.T("允许 DualFusion 在虚拟输出时通过 HidHide 自动隐藏实体手柄，避免游戏双输入？", "Allow DualFusion to automatically hide the physical controller via HidHide during virtual output to prevent double input?")))
-                return;
+            app.SetManage(!app.Manage);
+            return;
         }
-        app.SetManage(!app.Manage);
+        if (app.Manage)
+        {
+            // HidHide defaults ON in virtual modes; clicking the quiet shield opens Drivers to adjust or disable.
+            app.CancelModeCandidate();
+            app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+            return;
+        }
+        bool avail = await Task.Run(Takeover.Available);
+        if (!avail)
+        {
+            app.OpenOnboarding(manual: true);
+            return;
+        }
+        app.SetManage(true);
     }
 
     async Task OnInlineOverclockClickedAsync()
@@ -2488,6 +2513,7 @@ internal sealed class QuickFlyout : UserControl
                 }
                 railLabels[i].FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
                 railButtons[i].Opacity = selected ? 1.0 : 0.74;
+                ToolTipService.SetToolTip(railButtons[i], ModePlainTooltip(m, isBtEarly));
             }
         }
 
@@ -2651,16 +2677,24 @@ internal sealed class QuickFlyout : UserControl
                     || message.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
                     || message.Contains("驱动")
                     || message.Contains("driver", StringComparison.OrdinalIgnoreCase);
+                bool isAudioMsg = message.Contains("声音") || message.Contains("声卡") || message.Contains("默认音频")
+                    || message.Contains("Sound", StringComparison.OrdinalIgnoreCase);
                 bool isSaveMsg = message.Contains("保存") || message.Contains("save", StringComparison.OrdinalIgnoreCase);
-                noticeBadgeLabel.Text = needDs5Admin ? L.T("需管理员权限", "Admin required")
-                    : isDriverMsg ? L.T("驱动提示", "Driver notice")
+                noticeBadgeLabel.Text = needDs5Admin || isDriverMsg ? L.T("功能未就绪", "Setup needed")
+                    : isAudioMsg ? L.T("音频提醒", "Audio notice")
                     : isSaveMsg ? L.T("保存失败", "Save failed")
                     : L.T("状态提示", "Notice");
                 noticeFlyoutBody.Text = message;
                 if (needDs5Admin || isDriverMsg)
                 {
-                    noticeActionBtn.Content = L.T("打开驱动设置", "Open Drivers");
-                    noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false); };
+                    noticeActionBtn.Content = L.T("打开功能体检", "Open Setup");
+                    noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenOnboarding(manual: true); };
+                    noticeActionBtn.Visibility = Visibility.Visible;
+                }
+                else if (isAudioMsg)
+                {
+                    noticeActionBtn.Content = L.T("打开声音设置", "Sound Settings");
+                    noticeActionHandler = () => AudioGuard.OpenSoundControlPanel();
                     noticeActionBtn.Visibility = Visibility.Visible;
                 }
                 else
