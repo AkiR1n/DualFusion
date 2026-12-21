@@ -151,7 +151,7 @@ internal sealed class Shell : IDisposable
 
     public const string DesktopMutexName = @"Local\DualFusion.Desktop";
     public const string ElevatedMutexName = @"Local\DualFusion.Elevated";
-    static string TakeoverPipeName => $"DualFusion.AdminTakeover.S{Process.GetCurrentProcess().SessionId}";
+    static string TakeoverPipeName => $"DualFusion.AdminTakeover.S{System.Diagnostics.Process.GetCurrentProcess().SessionId}";
     static readonly uint WakeMessage = RegisterWindowMessage("DualFusion.Wake");
     static readonly string HostClassName = "DualFusion.TrayHost." + Environment.ProcessId;
     static WndProcDelegate? activeWndProc;
@@ -290,7 +290,7 @@ internal sealed class Shell : IDisposable
 
     async Task RunAdminTakeoverServerAsync(CancellationToken ct)
     {
-        int selfSession = Process.GetCurrentProcess().SessionId;
+        int selfSession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
         string selfUserSid = "";
         try { using var me = WindowsIdentity.GetCurrent(); selfUserSid = me.User?.Value ?? ""; } catch { }
         string? selfPath = Environment.ProcessPath;
@@ -323,7 +323,7 @@ internal sealed class Shell : IDisposable
                     bool sameSession = false;
                     try
                     {
-                        using var peerProc = Process.GetProcessById(unchecked((int)clientPid));
+                        using var peerProc = System.Diagnostics.Process.GetProcessById(unchecked((int)clientPid));
                         sameSession = peerProc.SessionId == selfSession;
                     }
                     catch { sameSession = false; }
