@@ -1,7 +1,9 @@
 using System;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
@@ -14,6 +16,7 @@ using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
 
@@ -51,14 +54,17 @@ internal sealed class OnboardingWindow : IDisposable
     readonly TextBlock leftTitle;
     readonly TextBlock leftSub;
 
-    // Step 3 interactive mini radial wheel (reusing RadialOverlay 5-sector ring + DualCircleOrb Core)
+    // Step 3 interactive mini radial wheel (1:1 miniature Tactile Jewel twin of RadialOverlay)
+    static readonly UISettings UiSettings = new();
     static readonly OutputMode[] GuideModes = [OutputMode.XInput, OutputMode.Direct, OutputMode.DS5, OutputMode.Keyboard, OutputMode.DS4];
     static readonly double[] GuideAngles = [-90, -18, 54, 126, 198];
     const double MiniWheelSize = 184;
     const double MiniWheelCenter = 92;
-    const double MiniInnerR = 39;
+    const double MiniHubRadius = 34;
+    const double MiniHubDiameter = MiniHubRadius * 2;
+    const double MiniInnerR = 40;
     const double MiniOuterR = 82;
-    const double MiniGlyphR = 60.5;
+    const double MiniGlyphR = 61;
     const double MiniPopOut = 4.5;
 
     sealed class WheelGuideSector
@@ -66,10 +72,11 @@ internal sealed class OnboardingWindow : IDisposable
         public OutputMode Mode;
         public double AngleDeg;
         public Canvas Layer = null!;
-        public TranslateTransform Offset = null!;
         public XamlPath Path = null!;
         public XamlPath GlyphFill = null!;
         public XamlPath GlyphStroke = null!;
+        public ScaleTransform GlyphScale = null!;
+        public bool Popped;
     }
     sealed class GuideModeRow
     {
@@ -83,8 +90,9 @@ internal sealed class OnboardingWindow : IDisposable
     readonly StackPanel modeWheelCenter;
     readonly Grid modeWheelHitHost;
     readonly Border modeWheelHub;
-    readonly DualCircleOrb wheelHubOrb;
-    readonly TextBlock wheelModeLabel;
+    readonly Ellipse wheelHubDot;
+    readonly TextBlock wheelHubModeLabel;
+    readonly XamlPath wheelHubArc;
     readonly TextBlock wheelHintLabel;
     readonly WheelGuideSector[] wheelSectors = new WheelGuideSector[5];
     readonly GuideModeRow[] modeGuideRows = new GuideModeRow[5];
@@ -92,6 +100,7 @@ internal sealed class OnboardingWindow : IDisposable
     OutputMode step3SelectedMode = OutputMode.DS5;
     OutputMode? step3HoveredMode;
     bool step3UserPicked;
+    int leftTransitionGen;
 
     // Right header
     readonly TextBlock rightTitle;
@@ -288,8 +297,8 @@ internal sealed class OnboardingWindow : IDisposable
             Children = { orb, leftTitle, leftSub }
         };
 
-        // ---- Step 3 interactive 5-sector mini radial wheel (reuses RadialOverlay geometry + DualCircleOrb Core) ----
-        var sectorsHost = new Canvas { Width = MiniWheelSize, Height = MiniWheelSize, IsHitTestVisible = false };
+        // ---- Step 3 interactive 5-sector mini radial wheel (1:1 miniature Tactile Jewel twin of RadialOverlay) ----
+        var sectorsHost = new Canvas { Width = MiniWheelSize, Height = MiniWheelSize, UseLayoutRounding = false, IsHitTestVisible = false };
         double halfSectorDeg = 180.0 / GuideModes.Length;
         for (int i = 0; i < GuideModes.Length; i++)
         {
@@ -309,7 +318,7 @@ internal sealed class OnboardingWindow : IDisposable
                     MiniWheelCenter, MiniWheelCenter,
                     MiniInnerR, MiniOuterR,
                     angle - halfSectorDeg, angle + halfSectorDeg,
-                    cornerR: 7.0, parallelHalfGap: 2.4),
+                    cornerR: 6.4, parallelHalfGap: 2.2),
                 IsHitTestVisible = false
             };
 
@@ -332,25 +341,24 @@ internal sealed class OnboardingWindow : IDisposable
                 Data = RadialOverlay.BuildNodeGlyphStroke(m),
                 IsHitTestVisible = false
             };
+            var glyphScale = new ScaleTransform { ScaleX = 0.62, ScaleY = 0.62, CenterX = 17, CenterY = 17 };
             var glyphCanvas = new Canvas
             {
                 Width = 34,
                 Height = 34,
                 UseLayoutRounding = false,
-                RenderTransform = new ScaleTransform { ScaleX = 0.64, ScaleY = 0.64, CenterX = 17, CenterY = 17 },
+                RenderTransform = glyphScale,
                 IsHitTestVisible = false,
                 Children = { glyphFill, glyphStroke }
             };
             Canvas.SetLeft(glyphCanvas, gx - 17.0);
             Canvas.SetTop(glyphCanvas, gy - 17.0);
 
-            var offset = new TranslateTransform();
             var layer = new Canvas
             {
                 Width = MiniWheelSize,
                 Height = MiniWheelSize,
                 UseLayoutRounding = false,
-                RenderTransform = offset,
                 IsHitTestVisible = false,
                 Children = { sectorPath, glyphCanvas }
             };
@@ -360,29 +368,60 @@ internal sealed class OnboardingWindow : IDisposable
                 Mode = m,
                 AngleDeg = angle,
                 Layer = layer,
-                Offset = offset,
                 Path = sectorPath,
                 GlyphFill = glyphFill,
-                GlyphStroke = glyphStroke
+                GlyphStroke = glyphStroke,
+                GlyphScale = glyphScale
             };
         }
 
-        wheelHubOrb = new DualCircleOrb(OrbSize.Core)
+        wheelHubDot = new Ellipse
         {
-            IsHitTestVisible = false,
+            Width = 6,
+            Height = 6,
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            Margin = new Thickness(0, 0, 0, 2),
+            IsHitTestVisible = false
+        };
+        wheelHubModeLabel = new TextBlock
+        {
+            FontSize = 10.5,
+            FontWeight = FontWeights.Bold,
+            MaxWidth = 60,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            IsHitTestVisible = false
         };
         modeWheelHub = new Border
         {
-            Width = 72,
-            Height = 72,
-            CornerRadius = new CornerRadius(36),
+            Width = MiniHubDiameter,
+            Height = MiniHubDiameter,
+            CornerRadius = new CornerRadius(MiniHubRadius),
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false,
-            Child = wheelHubOrb
+            Child = new StackPanel
+            {
+                Spacing = 2,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { wheelHubDot, wheelHubModeLabel }
+            }
+        };
+        wheelHubArc = new XamlPath
+        {
+            Width = MiniWheelSize,
+            Height = MiniWheelSize,
+            Stretch = Stretch.None,
+            Fill = null,
+            StrokeThickness = 2.6,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
         };
 
         modeWheelHitHost = new Grid
@@ -392,7 +431,7 @@ internal sealed class OnboardingWindow : IDisposable
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { sectorsHost, modeWheelHub }
+            Children = { sectorsHost, modeWheelHub, wheelHubArc }
         };
         modeWheelHitHost.PointerMoved += (_, e) =>
         {
@@ -408,28 +447,23 @@ internal sealed class OnboardingWindow : IDisposable
             }
         };
 
-        wheelModeLabel = new TextBlock
-        {
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center
-        };
         wheelHintLabel = new TextBlock
         {
             FontSize = 11,
             Opacity = 0.68,
+            Margin = new Thickness(0, 6, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Center,
             TextAlignment = TextAlignment.Center
         };
         modeWheelCenter = new StackPanel
         {
-            Spacing = 4,
+            Spacing = 2,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 22, 0, 0),
             Visibility = Visibility.Collapsed,
-            Children = { modeWheelHitHost, wheelModeLabel, wheelHintLabel }
+            IsHitTestVisible = false,
+            Children = { modeWheelHitHost, wheelHintLabel }
         };
 
         var leftColumn = new Grid
@@ -1043,18 +1077,165 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void SetStep(int nextStep)
     {
+        int prevStep = step;
         int clamped = Math.Clamp(nextStep, 1, 3);
-        if (clamped != step) orb.CancelFusionIntro();
+        bool stepChanged = clamped != prevStep;
+        if (stepChanged) orb.CancelFusionIntro();
         step = clamped;
         step3HoveredMode = null;
         lastError = null;
+
+        bool animate = stepChanged && !App.Testing && UiSettings.AnimationsEnabled && rootGrid.IsLoaded;
+
+        Grid activeRight = step switch { 1 => step1Panel, 2 => step2Panel, _ => step3Panel };
+        ResetPanelVisual(step1Panel);
+        ResetPanelVisual(step2Panel);
+        ResetPanelVisual(step3Panel);
         step1Panel.Visibility = step == 1 ? Visibility.Visible : Visibility.Collapsed;
         step2Panel.Visibility = step == 2 ? Visibility.Visible : Visibility.Collapsed;
         step3Panel.Visibility = step == 3 ? Visibility.Visible : Visibility.Collapsed;
-        leftCenter.Visibility = step == 3 ? Visibility.Collapsed : Visibility.Visible;
-        modeWheelCenter.Visibility = step == 3 ? Visibility.Visible : Visibility.Collapsed;
+        if (animate) AnimateRightStepIn(activeRight, forward: clamped > prevStep);
+
+        bool enteringWheel = clamped == 3 && prevStep != 3;
+        bool leavingWheel = prevStep == 3 && clamped != 3;
+        TransitionLeftStage(enteringWheel, leavingWheel, animate);
+
         if (step == 2 && !App.Testing) RefreshEnvironmentAsync();
-        UpdateVisuals();
+        UpdateVisuals(immediateWheelPop: enteringWheel || !animate);
+    }
+
+    static void ResetPanelVisual(UIElement el)
+    {
+        if (!CompositionMotion.TryEnableTranslation(el, out var v)) return;
+        try
+        {
+            v.StopAnimation("Translation");
+            v.StopAnimation("Opacity");
+            v.StopAnimation("Scale");
+            v.Properties.InsertVector3("Translation", Vector3.Zero);
+            v.Opacity = 1f;
+            v.Scale = Vector3.One;
+        }
+        catch { }
+    }
+
+    static void AnimateRightStepIn(FrameworkElement panel, bool forward)
+    {
+        if (!CompositionMotion.TryEnableTranslation(panel, out var v)) return;
+        try
+        {
+            var c = v.Compositor;
+            float dx = forward ? 16f : -16f;
+            var decel = c.CreateCubicBezierEasingFunction(new Vector2(0.10f, 0.90f), new Vector2(0.20f, 1.0f));
+
+            var slide = c.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(0f, new Vector3(dx, 0f, 0f));
+            slide.InsertKeyFrame(1f, Vector3.Zero, decel);
+            slide.Duration = TimeSpan.FromMilliseconds(200);
+
+            var fade = c.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(0f, 0f);
+            fade.InsertKeyFrame(1f, 1f, decel);
+            fade.Duration = TimeSpan.FromMilliseconds(160);
+
+            v.StartAnimation("Translation", slide);
+            v.StartAnimation("Opacity", fade);
+        }
+        catch { }
+    }
+
+    void TransitionLeftStage(bool enteringWheel, bool leavingWheel, bool animate)
+    {
+        int gen = ++leftTransitionGen;
+        modeWheelCenter.IsHitTestVisible = step == 3;
+
+        if (!animate || (!enteringWheel && !leavingWheel))
+        {
+            ResetPanelVisual(leftCenter);
+            ResetPanelVisual(modeWheelCenter);
+            leftCenter.Visibility = step == 3 ? Visibility.Collapsed : Visibility.Visible;
+            modeWheelCenter.Visibility = step == 3 ? Visibility.Visible : Visibility.Collapsed;
+            return;
+        }
+
+        FrameworkElement outgoing = enteringWheel ? leftCenter : modeWheelCenter;
+        FrameworkElement incoming = enteringWheel ? modeWheelCenter : leftCenter;
+        float outScale = enteringWheel ? 0.88f : 0.86f;
+        float inScale = enteringWheel ? 0.84f : 0.88f;
+        int inMs = enteringWheel ? 220 : 200;
+
+        incoming.Visibility = Visibility.Visible;
+        outgoing.Visibility = Visibility.Visible;
+
+        if (CompositionMotion.TryGetVisual(outgoing, out var outV))
+        {
+            try
+            {
+                var c = outV.Compositor;
+                outV.StopAnimation("Scale");
+                outV.StopAnimation("Opacity");
+                outV.CenterPoint = new Vector3(
+                    outgoing.ActualWidth > 1 ? (float)(outgoing.ActualWidth * 0.5) : 96f,
+                    outgoing.ActualHeight > 1 ? (float)(outgoing.ActualHeight * 0.5) : 104f,
+                    0f);
+
+                var easeOut = c.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0.0f), new Vector2(1.0f, 1.0f));
+                var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
+                var sAnim = c.CreateVector3KeyFrameAnimation();
+                sAnim.InsertKeyFrame(1f, new Vector3(outScale, outScale, 1f), easeOut);
+                sAnim.Duration = TimeSpan.FromMilliseconds(135);
+                var oAnim = c.CreateScalarKeyFrameAnimation();
+                oAnim.InsertKeyFrame(1f, 0f, easeOut);
+                oAnim.Duration = TimeSpan.FromMilliseconds(125);
+                outV.StartAnimation("Scale", sAnim);
+                outV.StartAnimation("Opacity", oAnim);
+                batch.End();
+                batch.Completed += (_, _) =>
+                {
+                    if (disposed || closing || gen != leftTransitionGen) return;
+                    outgoing.Visibility = Visibility.Collapsed;
+                    ResetPanelVisual(outgoing);
+                };
+            }
+            catch
+            {
+                outgoing.Visibility = Visibility.Collapsed;
+                ResetPanelVisual(outgoing);
+            }
+        }
+        else
+        {
+            outgoing.Visibility = Visibility.Collapsed;
+        }
+
+        if (CompositionMotion.TryGetVisual(incoming, out var inV))
+        {
+            try
+            {
+                var c = inV.Compositor;
+                inV.StopAnimation("Scale");
+                inV.StopAnimation("Opacity");
+                inV.CenterPoint = new Vector3(
+                    incoming.ActualWidth > 1 ? (float)(incoming.ActualWidth * 0.5) : 96f,
+                    incoming.ActualHeight > 1 ? (float)(incoming.ActualHeight * 0.5) : 104f,
+                    0f);
+
+                var easeIn = c.CreateCubicBezierEasingFunction(new Vector2(0.16f, 1.0f), new Vector2(0.30f, 1.0f));
+                var sAnim = c.CreateVector3KeyFrameAnimation();
+                sAnim.InsertKeyFrame(0f, new Vector3(inScale, inScale, 1f));
+                sAnim.InsertKeyFrame(1f, Vector3.One, easeIn);
+                sAnim.Duration = TimeSpan.FromMilliseconds(inMs);
+
+                var oAnim = c.CreateScalarKeyFrameAnimation();
+                oAnim.InsertKeyFrame(0f, 0f);
+                oAnim.InsertKeyFrame(1f, 1f, easeIn);
+                oAnim.Duration = TimeSpan.FromMilliseconds(175);
+
+                inV.StartAnimation("Scale", sAnim);
+                inV.StartAnimation("Opacity", oAnim);
+            }
+            catch { ResetPanelVisual(incoming); }
+        }
     }
 
     internal OutputMode Step3SelectedMode => step3SelectedMode;
@@ -1070,7 +1251,7 @@ internal sealed class OnboardingWindow : IDisposable
         if (dist < MiniInnerR || dist > MiniOuterR + MiniPopOut) return false;
         double deg = Math.Atan2(dy, dx) * 180.0 / Math.PI;
         double halfSectorDeg = 180.0 / GuideModes.Length;
-        double gapDeg = Math.Atan2(2.4, Math.Max(dist, MiniInnerR)) * 180.0 / Math.PI;
+        double gapDeg = Math.Atan2(2.2, Math.Max(dist, MiniInnerR)) * 180.0 / Math.PI;
         int bestIdx = -1;
         double bestDiff = double.MaxValue;
         for (int i = 0; i < GuideAngles.Length; i++)
@@ -1110,22 +1291,91 @@ internal sealed class OnboardingWindow : IDisposable
         if (changed) UpdateModeWheelVisuals();
     }
 
-    void UpdateModeWheelVisuals()
+    static string CompactWheelModeName(OutputMode mode) => mode switch
     {
-        var hubBg = dark ? Color.FromArgb(228, 30, 32, 38) : Color.FromArgb(240, 248, 250, 253);
-        var hubBorder = dark ? Color.FromArgb(42, 255, 255, 255) : Color.FromArgb(32, 0, 0, 0);
-        modeWheelHub.Background = new SolidColorBrush(hubBg);
-        modeWheelHub.BorderBrush = new SolidColorBrush(hubBorder);
+        OutputMode.XInput => "Xbox 360",
+        OutputMode.Direct => L.T("原生直连", "Direct"),
+        OutputMode.DS5 => "DualSense",
+        OutputMode.Keyboard => L.T("键盘模式", "Keyboard"),
+        OutputMode.DS4 => "DS4",
+        _ => ProtocolTheme.OutputFullName(mode)
+    };
 
+    void ApplyWheelSectorPop(WheelGuideSector s, bool popped, bool immediate)
+    {
+        if (s.Popped == popped && !immediate) return;
+        s.Popped = popped;
+
+        double rad = s.AngleDeg * Math.PI / 180.0;
+        var target = popped
+            ? new Vector3((float)(MiniPopOut * Math.Cos(rad)), (float)(MiniPopOut * Math.Sin(rad)), 0f)
+            : Vector3.Zero;
+
+        if (!CompositionMotion.TryEnableTranslation(s.Layer, out var v)) return;
+        try
+        {
+            if (immediate || App.Testing || !UiSettings.AnimationsEnabled || !s.Layer.IsLoaded)
+            {
+                v.StopAnimation("Translation");
+                v.Properties.InsertVector3("Translation", target);
+                return;
+            }
+            var c = v.Compositor;
+            var ease = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+            var anim = c.CreateVector3KeyFrameAnimation();
+            anim.InsertKeyFrame(1.0f, target, ease);
+            anim.Duration = TimeSpan.FromMilliseconds(165);
+            v.StartAnimation("Translation", anim);
+        }
+        catch { }
+    }
+
+    void UpdateModeWheelVisuals(bool immediatePop = false)
+    {
         OutputMode displayMode = step3HoveredMode ?? step3SelectedMode;
         string model = string.IsNullOrEmpty(lastStatus.Model) ? "DualSense" : lastStatus.Model;
-        wheelHubOrb.Update(model, displayMode, paused: false, waiting: false, direct: displayMode == OutputMode.Direct,
-            battery: -1, charging: false, managed: false, dark: dark);
+        Color displayColor = ProtocolTheme.OutputColor(displayMode, model, paused: false, waiting: false, dark: dark);
+        Color displayText = ProtocolTheme.OutputTextColor(displayMode, model, paused: false, waiting: false, dark: dark);
 
-        var textAccent = ProtocolTheme.OutputTextColor(displayMode, model, paused: false, waiting: false, dark: dark);
-        wheelModeLabel.Text = ProtocolTheme.OutputFullName(displayMode);
-        wheelModeLabel.Foreground = new SolidColorBrush(textAccent);
+        // Center hub matches RadialOverlay: clean neutral disc + rotating colored arc + dot + bold mode name
+        modeWheelHub.Background = new SolidColorBrush(dark
+            ? Color.FromArgb(242, 29, 30, 33)
+            : Color.FromArgb(246, 251, 251, 252));
+        modeWheelHub.BorderBrush = new SolidColorBrush(dark
+            ? Color.FromArgb(24, 255, 255, 255)
+            : Color.FromArgb(22, 0, 0, 0));
+        wheelHubDot.Fill = new SolidColorBrush(displayColor);
+        wheelHubModeLabel.Text = CompactWheelModeName(displayMode);
+        wheelHubModeLabel.Foreground = new SolidColorBrush(displayText);
         wheelHintLabel.Text = L.T("长按静音键呼出轮盘", "Hold Mute for wheel");
+
+        WheelGuideSector? activeSector = null;
+        for (int i = 0; i < wheelSectors.Length; i++)
+        {
+            if (wheelSectors[i].Mode == displayMode) { activeSector = wheelSectors[i]; break; }
+        }
+        if (activeSector != null)
+        {
+            wheelHubArc.Visibility = Visibility.Visible;
+            wheelHubArc.Data = OrbGeometry.OpenArc(
+                new Point(MiniWheelCenter, MiniWheelCenter),
+                MiniHubRadius,
+                activeSector.AngleDeg - 20.0,
+                40.0);
+            wheelHubArc.Stroke = new SolidColorBrush(displayColor);
+        }
+        else
+        {
+            wheelHubArc.Visibility = Visibility.Collapsed;
+        }
+
+        // Scheme A Segmented Donut Sectors matching RadialOverlay 1:1 (Tactile Jewel ceramic fills + 5-color resting glyphs)
+        var restFill = new SolidColorBrush(dark
+            ? Color.FromArgb(15, 255, 255, 255)
+            : Color.FromArgb(12, 0, 0, 0));
+        var restStroke = new SolidColorBrush(dark
+            ? Color.FromArgb(22, 255, 255, 255)
+            : Color.FromArgb(19, 0, 0, 0));
 
         for (int i = 0; i < wheelSectors.Length; i++)
         {
@@ -1134,24 +1384,43 @@ internal sealed class OnboardingWindow : IDisposable
             bool committed = step3UserPicked && s.Mode == step3SelectedMode;
             Color modeCol = ProtocolTheme.OutputColor(s.Mode, model, paused: false, waiting: false, dark: dark);
             Color modeText = ProtocolTheme.OutputTextColor(s.Mode, model, paused: false, waiting: false, dark: dark);
-            double rad = s.AngleDeg * Math.PI / 180.0;
-            s.Offset.X = active ? Math.Cos(rad) * MiniPopOut : 0;
-            s.Offset.Y = active ? Math.Sin(rad) * MiniPopOut : 0;
-            s.Path.Fill = new SolidColorBrush(active
-                ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 64 : 46))
-                : committed
-                    ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 32 : 24))
-                    : (dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)));
-            s.Path.Stroke = new SolidColorBrush(active
-                ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 215 : 190))
-                : committed
-                    ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 120 : 100))
-                    : (dark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0)));
-            var glyphBrush = new SolidColorBrush(active || committed
-                ? modeText
-                : (dark ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(150, 18, 22, 28)));
-            s.GlyphFill.Fill = glyphBrush;
-            s.GlyphStroke.Stroke = glyphBrush;
+            Color inkOnFill = ProtocolTheme.OutputGlyphInk(s.Mode, model, paused: false, waiting: false, dark: dark);
+
+            ApplyWheelSectorPop(s, active, immediatePop);
+
+            if (active)
+            {
+                s.Path.Fill = ProtocolTheme.CreateOutputCeramicBrush(s.Mode, model, paused: false, waiting: false, dark: dark);
+                s.Path.Stroke = new SolidColorBrush(modeCol);
+                s.Path.StrokeThickness = 1.2;
+                var inkBrush = new SolidColorBrush(inkOnFill);
+                s.GlyphFill.Fill = inkBrush;
+                s.GlyphStroke.Stroke = inkBrush;
+                s.GlyphScale.ScaleX = 0.72;
+                s.GlyphScale.ScaleY = 0.72;
+            }
+            else if (committed)
+            {
+                s.Path.Fill = new SolidColorBrush(ProtocolTheme.WithAlpha(modeCol, dark ? (byte)42 : (byte)28));
+                s.Path.Stroke = new SolidColorBrush(ProtocolTheme.WithAlpha(modeCol, dark ? (byte)150 : (byte)135));
+                s.Path.StrokeThickness = 1.1;
+                var tintBrush = new SolidColorBrush(modeText);
+                s.GlyphFill.Fill = tintBrush;
+                s.GlyphStroke.Stroke = tintBrush;
+                s.GlyphScale.ScaleX = 0.66;
+                s.GlyphScale.ScaleY = 0.66;
+            }
+            else
+            {
+                s.Path.Fill = restFill;
+                s.Path.Stroke = restStroke;
+                s.Path.StrokeThickness = 1.0;
+                var tintBrush = new SolidColorBrush(ProtocolTheme.WithAlpha(modeText, dark ? (byte)230 : (byte)228));
+                s.GlyphFill.Fill = tintBrush;
+                s.GlyphStroke.Stroke = tintBrush;
+                s.GlyphScale.ScaleX = 0.62;
+                s.GlyphScale.ScaleY = 0.62;
+            }
         }
 
         for (int i = 0; i < modeGuideRows.Length; i++)
@@ -1290,7 +1559,7 @@ internal sealed class OnboardingWindow : IDisposable
         finally { probing = false; }
     }
 
-    void UpdateVisuals()
+    void UpdateVisuals(bool immediateWheelPop = false)
     {
         if (disposed) return;
         bool conn = lastStatus.Connected;
@@ -1539,7 +1808,7 @@ internal sealed class OnboardingWindow : IDisposable
                 : (needUac ? L.T("一键完成", "Apply & Start") : L.T("开始使用", "Start"));
         }
         finally { syncing = false; }
-        if (step == 3) UpdateModeWheelVisuals();
+        if (step == 3) UpdateModeWheelVisuals(immediatePop: immediateWheelPop);
     }
 
     internal ElevationSetupPlan BuildSetupPlanForSmoke()
