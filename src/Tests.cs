@@ -10,6 +10,20 @@ namespace DualFusion;
 
 static class Tests
 {
+    // Exercise the actual parent/child pipes and timeout without touching Game Bar or a controller.
+    internal static int GameBarStall(string stage)
+    {
+        if (!Console.IsInputRedirected || !Console.IsOutputRedirected || Console.ReadLine() != "start") return 87;
+        if (stage == "active")
+        {
+            Console.WriteLine("0");
+            Console.WriteLine("1");
+            Console.WriteLine("1");
+        }
+        Thread.Sleep(15000);
+        return 1;
+    }
+
     public static int Run(string mode)
     {
         var output=new List<string>();
@@ -450,6 +464,15 @@ static class Tests
                 GameBarInput.CopyReport(packet,new byte[10])==0 && GameBarInput.CopyReport(packet.AsSpan(0,7),copy)==0,"reject truncated Raw Input");
             packet[72]=0;
             Check(GameBarInput.CopyReport(packet,copy)==0,"reject unexpected Raw Input ID");
+            if (mode == "--test")
+            {
+                var changes = new List<bool>();
+                var messages = new List<string>();
+                using var monitor = new GameBarMonitor(changes.Add, messages.Add, "--test --gamebar-stall active", 2000);
+                Check(monitor.Completion.Wait(7000) && changes.SequenceEqual([true, false]) &&
+                    messages.Count == 1 && messages[0].Contains("超时"),
+                    "Game Bar lost heartbeat clears redirection once and falls back");
+            }
             var heldGuide=new GuideSwitch();
             Check(Enumerable.Range(0,1500).Count(_=>heldGuide.Rising(chord))==1 && !heldGuide.Rising(nav) && heldGuide.Rising(chord),"Guide hold and release");
             var analog=new Mapper().Apply(firstContact with{Bits=(1<<14)|(1<<15),LT=6,RT=255,LX=190,RY=80},navigation,.004);
