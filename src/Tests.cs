@@ -1429,13 +1429,26 @@ static class Tests
                               "BluetoothProbe excludes DualShock 4, Sony headphones, and contradictory VID/PID");
                         Check(BluetoothProbe.MatchDualSense("DualSense Edge", @"BTHENUM\DEV_VID&0002054C_PID&0CE6\8&1234", out bool e4) && !e4,
                               "BluetoothProbe trusts explicit hardware PID over friendly name");
+                        Check(BluetoothProbe.ResolveRadioState(anyConnectable: true, sawAnyRadio: true, hasPresentDevice: true) == BluetoothRadioState.On &&
+                              BluetoothProbe.ResolveRadioState(anyConnectable: false, sawAnyRadio: true, hasPresentDevice: true) == BluetoothRadioState.Off &&
+                              BluetoothProbe.ResolveRadioState(anyConnectable: false, sawAnyRadio: false, hasPresentDevice: true) == BluetoothRadioState.Off &&
+                              BluetoothProbe.ResolveRadioState(anyConnectable: false, sawAnyRadio: false, hasPresentDevice: false) == BluetoothRadioState.NoAdapter &&
+                              BluetoothProbe.ResolveRadioState(anyConnectable: false, sawAnyRadio: false, hasPresentDevice: null) == BluetoothRadioState.Unknown,
+                              "BluetoothProbe.ResolveRadioState treats non-connectable enumerated radios as Off");
 
-                        // Single-UAC ElevationSetupPlan flag round-trip (including ProfileIndex) & HeadlessHost detection
-                        var plan = new ElevationSetupPlan(InstallUsbip: true, EnableBtDs5: true, EnableOverclock: true, SetHidHide: true, SetAlwaysAdmin: true, MarkOobeDone: true, ShowBtReadyHud: true, ProfileIndex: 2);
+                        // Single-UAC ElevationSetupPlan flag round-trip (including ProfileIndex & Step 3 InitialMode) & HeadlessHost detection
+                        var plan = new ElevationSetupPlan(InstallUsbip: true, EnableBtDs5: true, EnableOverclock: true, SetHidHide: true, SetAlwaysAdmin: true, MarkOobeDone: true, ShowBtReadyHud: true, ProfileIndex: 2, InitialMode: OutputMode.XInput, InitialModeBluetooth: true);
                         string[] planArgs = ElevationSetupPlan.ToFlags(plan).Split(' ', StringSplitOptions.RemoveEmptyEntries);
                         var parsedPlan = ElevationSetupPlan.Parse(planArgs);
                         Check(parsedPlan == plan && CoreRuntime.HasSetupFlags(planArgs),
-                              "ElevationSetupPlan flags & ProfileIndex round-trip cleanly and bypass HeadlessHost");
+                              "ElevationSetupPlan flags, ProfileIndex & InitialMode round-trip cleanly and bypass HeadlessHost");
+                        var modeOnlyPlan = new ElevationSetupPlan(InitialMode: OutputMode.Keyboard, InitialModeBluetooth: false);
+                        string[] modeOnlyArgs = ElevationSetupPlan.ToFlags(modeOnlyPlan).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        Check(modeOnlyPlan.HasAny && ElevationSetupPlan.Parse(modeOnlyArgs) == modeOnlyPlan && CoreRuntime.HasSetupFlags(modeOnlyArgs),
+                              "ElevationSetupPlan mode-only USB plan round-trips cleanly");
+                        var badModeParsed = ElevationSetupPlan.Parse(["--setup-mode", "999", "--setup-mode-bt"]);
+                        Check(badModeParsed.InitialMode == null && !badModeParsed.InitialModeBluetooth,
+                              "ElevationSetupPlan rejects undefined OutputMode values safely");
 
                         // Elevated Task Scheduler SID-scoped naming & XML builder escaping + HighestAvailable attributes
                         Check(ElevatedStartupTask.TaskNameForSid("S-1-5-21-1000") == @"\DualFusion\AutoStart-S-1-5-21-1000",

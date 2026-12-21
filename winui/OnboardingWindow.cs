@@ -29,16 +29,10 @@ internal sealed class OnboardingWindow : IDisposable
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool ReleaseCapture();
-
-    [DllImport("user32.dll")]
-    static extern nint SendMessageW(nint hwnd, uint msg, nint wParam, nint lParam);
+    static extern bool GetCursorPos(out PointInt32 point);
 
     [DllImport("user32.dll")]
     static extern uint GetDpiForWindow(nint hwnd);
-
-    const uint WmNcLButtonDown = 0x00A1;
-    const nint HtCaption = 2;
 
     readonly App app;
     readonly Window window;
@@ -96,6 +90,8 @@ internal sealed class OnboardingWindow : IDisposable
     readonly GuideModeRow[] modeGuideRows = new GuideModeRow[5];
     readonly TextBlock step3FooterTip;
     OutputMode step3SelectedMode = OutputMode.DS5;
+    OutputMode? step3HoveredMode;
+    bool step3UserPicked;
 
     // Right header
     readonly TextBlock rightTitle;
@@ -197,6 +193,11 @@ internal sealed class OnboardingWindow : IDisposable
     bool? testStoreOverride;
     bool? testElevatedOverride;
     Status lastStatus = new();
+    bool windowDragging;
+    uint dragPointerId;
+    FrameworkElement? dragElement;
+    PointInt32 dragStartCursor;
+    PointInt32 dragStartWinPos;
 
     internal bool IsVisible => !disposed && !closing && window.AppWindow.IsVisible;
     internal FrameworkElement CaptureRoot => shellBorder;
@@ -393,11 +394,18 @@ internal sealed class OnboardingWindow : IDisposable
             VerticalAlignment = VerticalAlignment.Center,
             Children = { sectorsHost, modeWheelHub }
         };
-        modeWheelHitHost.PointerMoved += (_, e) => HitTestWheelPointForSmoke(e.GetCurrentPoint(modeWheelHitHost).Position);
+        modeWheelHitHost.PointerMoved += (_, e) =>
+        {
+            PreviewGuideMode(TryHitTestWheelSector(e.GetCurrentPoint(modeWheelHitHost).Position, out var hovered) ? hovered : null);
+        };
+        modeWheelHitHost.PointerExited += (_, _) => PreviewGuideMode(null);
         modeWheelHitHost.PointerPressed += (_, e) =>
         {
-            if (HitTestWheelPointForSmoke(e.GetCurrentPoint(modeWheelHitHost).Position))
+            if (TryHitTestWheelSector(e.GetCurrentPoint(modeWheelHitHost).Position, out var clicked))
+            {
+                SelectGuideMode(clicked);
                 e.Handled = true;
+            }
         };
 
         wheelModeLabel = new TextBlock
@@ -653,12 +661,13 @@ internal sealed class OnboardingWindow : IDisposable
                 Child = rowGrid
             };
             OutputMode capturedMode = m;
-            border.PointerEntered += (_, _) => SelectGuideMode(capturedMode);
+            border.PointerEntered += (_, _) => PreviewGuideMode(capturedMode);
             border.PointerPressed += (_, e) => { SelectGuideMode(capturedMode); e.Handled = true; };
 
             modeGuideRows[i] = new GuideModeRow { Mode = m, Container = border, Dot = dot, Name = name, Desc = desc };
             step3Rows.Children.Add(border);
         }
+        step3Rows.PointerExited += (_, _) => PreviewGuideMode(null);
         step3FooterTip = new TextBlock
         {
             FontSize = 11,
@@ -900,23 +909,80 @@ internal sealed class OnboardingWindow : IDisposable
         return g;
     }
 
-    void AttachDrag(UIElement el)
+    void EndWindowDrag(Pointer? pointer = null)
+    {
+        if (!windowDragging) return;
+        windowDragging = false;
+        var el = dragElement;
+        dragElement = null;
+        if (el != null)
+        {
+            try
+            {
+                if (pointer != null) el.ReleasePointerCapture(pointer);
+                else el.ReleasePointerCaptures();
+            }
+            catch { }
+        }
+    }
+
+    // Pure non-blocking WinUI 3 pointer-capture drag using physical screen coordinates.
+    // Avoids synchronous SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION) inside XAML PointerPressed,
+    // which re-enters a nested Win32 modal move loop inside DesktopWindowXamlSource.
+    void AttachDrag(FrameworkElement el)
     {
         el.PointerPressed += (_, e) =>
         {
-            if (App.Testing || busy) return;
+            if (App.Testing || busy || windowDragging) return;
             var pt = e.GetCurrentPoint(el);
             if (!pt.Properties.IsLeftButtonPressed) return;
             if (e.OriginalSource is DependencyObject dep)
             {
                 for (var cur = dep; cur != null; cur = VisualTreeHelper.GetParent(cur))
                 {
-                    if (cur is Button or ToggleSwitch or CheckBox) return;
+                    if (cur is Button or ToggleSwitch or CheckBox || ReferenceEquals(cur, modeWheelHitHost)) return;
                     if (ReferenceEquals(cur, el)) break;
                 }
             }
-            ReleaseCapture();
-            SendMessageW(hwnd, WmNcLButtonDown, HtCaption, 0);
+            if (!GetCursorPos(out var cursor)) return;
+            windowDragging = true;
+            dragPointerId = e.Pointer.PointerId;
+            dragElement = el;
+            dragStartCursor = cursor;
+            dragStartWinPos = window.AppWindow.Position;
+            el.CapturePointer(e.Pointer);
+            e.Handled = true;
+        };
+        el.PointerMoved += (_, e) =>
+        {
+            if (!windowDragging || e.Pointer.PointerId != dragPointerId) return;
+            if (busy || !e.GetCurrentPoint(el).Properties.IsLeftButtonPressed)
+            {
+                EndWindowDrag(e.Pointer);
+                return;
+            }
+            if (!GetCursorPos(out var cur)) return;
+            int nx = dragStartWinPos.X + (cur.X - dragStartCursor.X);
+            int ny = dragStartWinPos.Y + (cur.Y - dragStartCursor.Y);
+            window.AppWindow.Move(new PointInt32(nx, ny));
+            e.Handled = true;
+        };
+        el.PointerReleased += (_, e) =>
+        {
+            if (windowDragging && e.Pointer.PointerId == dragPointerId)
+            {
+                EndWindowDrag(e.Pointer);
+                e.Handled = true;
+            }
+        };
+        el.PointerCanceled += (_, e) =>
+        {
+            if (windowDragging && e.Pointer.PointerId == dragPointerId)
+                EndWindowDrag(e.Pointer);
+        };
+        el.PointerCaptureLost += (_, _) =>
+        {
+            if (windowDragging) EndWindowDrag();
         };
     }
 
@@ -968,6 +1034,7 @@ internal sealed class OnboardingWindow : IDisposable
     {
         if (disposed || closing) return;
         closing = true;
+        EndWindowDrag();
         pollTimer.Stop();
         orb.CancelFusionIntro();
         try { window.Close(); } catch { }
@@ -979,6 +1046,7 @@ internal sealed class OnboardingWindow : IDisposable
         int clamped = Math.Clamp(nextStep, 1, 3);
         if (clamped != step) orb.CancelFusionIntro();
         step = clamped;
+        step3HoveredMode = null;
         lastError = null;
         step1Panel.Visibility = step == 1 ? Visibility.Visible : Visibility.Collapsed;
         step2Panel.Visibility = step == 2 ? Visibility.Visible : Visibility.Collapsed;
@@ -990,10 +1058,12 @@ internal sealed class OnboardingWindow : IDisposable
     }
 
     internal OutputMode Step3SelectedMode => step3SelectedMode;
+    internal OutputMode? Step3HoveredMode => step3HoveredMode;
+    internal bool Step3UserPicked => step3UserPicked;
 
-    // Accurate sector hit-test matching painted annular ring [MiniInnerR, MiniOuterR] and excluding hub + inter-sector gaps.
-    internal bool HitTestWheelPointForSmoke(Point pt)
+    bool TryHitTestWheelSector(Point pt, out OutputMode mode)
     {
+        mode = default;
         double dx = pt.X - MiniWheelCenter;
         double dy = pt.Y - MiniWheelCenter;
         double dist = Math.Sqrt(dx * dx + dy * dy);
@@ -1009,17 +1079,35 @@ internal sealed class OnboardingWindow : IDisposable
             if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
         }
         if (bestIdx < 0 || bestDiff > halfSectorDeg - gapDeg) return false;
-        bool isPopped = GuideModes[bestIdx] == step3SelectedMode;
+        OutputMode displayMode = step3HoveredMode ?? step3SelectedMode;
+        bool isPopped = GuideModes[bestIdx] == displayMode;
         if (!isPopped && dist > MiniOuterR) return false;
-        SelectGuideMode(GuideModes[bestIdx]);
+        mode = GuideModes[bestIdx];
         return true;
+    }
+
+    // Accurate sector hit-test matching painted annular ring [MiniInnerR, MiniOuterR] and excluding hub + inter-sector gaps.
+    internal bool HitTestWheelPointForSmoke(Point pt)
+    {
+        if (!TryHitTestWheelSector(pt, out var hitMode)) return false;
+        SelectGuideMode(hitMode);
+        return true;
+    }
+
+    internal void PreviewGuideMode(OutputMode? mode)
+    {
+        if (step3HoveredMode == mode) return;
+        step3HoveredMode = mode;
+        UpdateModeWheelVisuals();
     }
 
     internal void SelectGuideMode(OutputMode mode)
     {
-        if (step3SelectedMode == mode) return;
+        bool changed = step3SelectedMode != mode || step3HoveredMode != null || !step3UserPicked;
         step3SelectedMode = mode;
-        UpdateModeWheelVisuals();
+        step3HoveredMode = null;
+        step3UserPicked = true;
+        if (changed) UpdateModeWheelVisuals();
     }
 
     void UpdateModeWheelVisuals()
@@ -1029,19 +1117,21 @@ internal sealed class OnboardingWindow : IDisposable
         modeWheelHub.Background = new SolidColorBrush(hubBg);
         modeWheelHub.BorderBrush = new SolidColorBrush(hubBorder);
 
+        OutputMode displayMode = step3HoveredMode ?? step3SelectedMode;
         string model = string.IsNullOrEmpty(lastStatus.Model) ? "DualSense" : lastStatus.Model;
-        wheelHubOrb.Update(model, step3SelectedMode, paused: false, waiting: false, direct: step3SelectedMode == OutputMode.Direct,
+        wheelHubOrb.Update(model, displayMode, paused: false, waiting: false, direct: displayMode == OutputMode.Direct,
             battery: -1, charging: false, managed: false, dark: dark);
 
-        var textAccent = ProtocolTheme.OutputTextColor(step3SelectedMode, model, paused: false, waiting: false, dark: dark);
-        wheelModeLabel.Text = ProtocolTheme.OutputFullName(step3SelectedMode);
+        var textAccent = ProtocolTheme.OutputTextColor(displayMode, model, paused: false, waiting: false, dark: dark);
+        wheelModeLabel.Text = ProtocolTheme.OutputFullName(displayMode);
         wheelModeLabel.Foreground = new SolidColorBrush(textAccent);
         wheelHintLabel.Text = L.T("长按静音键呼出轮盘", "Hold Mute for wheel");
 
         for (int i = 0; i < wheelSectors.Length; i++)
         {
             var s = wheelSectors[i];
-            bool active = s.Mode == step3SelectedMode;
+            bool active = s.Mode == displayMode;
+            bool committed = step3UserPicked && s.Mode == step3SelectedMode;
             Color modeCol = ProtocolTheme.OutputColor(s.Mode, model, paused: false, waiting: false, dark: dark);
             Color modeText = ProtocolTheme.OutputTextColor(s.Mode, model, paused: false, waiting: false, dark: dark);
             double rad = s.AngleDeg * Math.PI / 180.0;
@@ -1049,11 +1139,15 @@ internal sealed class OnboardingWindow : IDisposable
             s.Offset.Y = active ? Math.Sin(rad) * MiniPopOut : 0;
             s.Path.Fill = new SolidColorBrush(active
                 ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 64 : 46))
-                : (dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)));
+                : committed
+                    ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 32 : 24))
+                    : (dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)));
             s.Path.Stroke = new SolidColorBrush(active
                 ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 215 : 190))
-                : (dark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0)));
-            var glyphBrush = new SolidColorBrush(active
+                : committed
+                    ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 120 : 100))
+                    : (dark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0)));
+            var glyphBrush = new SolidColorBrush(active || committed
                 ? modeText
                 : (dark ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(150, 18, 22, 28)));
             s.GlyphFill.Fill = glyphBrush;
@@ -1063,17 +1157,22 @@ internal sealed class OnboardingWindow : IDisposable
         for (int i = 0; i < modeGuideRows.Length; i++)
         {
             var r = modeGuideRows[i];
-            bool active = r.Mode == step3SelectedMode;
+            bool active = r.Mode == displayMode;
+            bool committed = step3UserPicked && r.Mode == step3SelectedMode;
             Color modeCol = ProtocolTheme.OutputColor(r.Mode, model, paused: false, waiting: false, dark: dark);
             r.Dot.Fill = new SolidColorBrush(modeCol);
             r.Container.Background = new SolidColorBrush(active
                 ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 36 : 24))
-                : Color.FromArgb(0, 0, 0, 0));
+                : committed
+                    ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 18 : 12))
+                    : Color.FromArgb(0, 0, 0, 0));
             r.Container.BorderBrush = new SolidColorBrush(active
                 ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 115 : 95))
-                : Color.FromArgb(0, 0, 0, 0));
-            r.Name.Opacity = active ? 1.0 : 0.86;
-            r.Desc.Opacity = active ? 0.94 : 0.68;
+                : committed
+                    ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 78 : 64))
+                    : Color.FromArgb(0, 0, 0, 0));
+            r.Name.Opacity = active || committed ? 1.0 : 0.86;
+            r.Desc.Opacity = active ? 0.94 : (committed ? 0.82 : 0.68);
         }
     }
 
@@ -1443,6 +1542,33 @@ internal sealed class OnboardingWindow : IDisposable
         if (step == 3) UpdateModeWheelVisuals();
     }
 
+    internal ElevationSetupPlan BuildSetupPlanForSmoke()
+    {
+        bool isStore = IsStore;
+        bool elevated = IsElevated;
+        bool isEdge = ProtocolTheme.IsEdge(lastStatus.Model);
+        bool btFullReady = usbipReady && elevated;
+        bool showOc = !isStore && !isEdge && (ocUsbFound || ocActive);
+        bool wantUsbip = !isStore && (btFullDesiredOn || pendingBtDs5Retry) && !usbipReady;
+        bool wantBtDs5 = !isStore && (pendingBtDs5Retry || (btFullDesiredOn && !btFullReady));
+        bool wantOc = !isStore && !isEdge && ((showOc && ocDesiredOn && !ocActive) || (pendingOcRetry && !ocActive));
+        bool needAdmin = !isStore && !elevated && (wantUsbip || wantBtDs5 || wantOc);
+        bool isBtConnected = lastStatus.Connected && (lastStatus.Raw is Frame rf ? rf.BT : lastStatus.ProbedBluetooth);
+        OutputMode? initialMode = step3UserPicked ? step3SelectedMode : null;
+        bool initialModeBt = step3UserPicked && isBtConnected;
+        return new ElevationSetupPlan(
+            InstallUsbip: wantUsbip,
+            EnableBtDs5: wantBtDs5,
+            EnableOverclock: wantOc,
+            SetHidHide: hidInstalled ? hidDesiredOn : null,
+            SetAlwaysAdmin: needAdmin && alwaysAdminDesired,
+            MarkOobeDone: true,
+            ShowBtReadyHud: !isStore && wantBtDs5 && !(initialModeBt && initialMode != OutputMode.DS5),
+            ProfileIndex: app.index,
+            InitialMode: initialMode,
+            InitialModeBluetooth: initialModeBt);
+    }
+
     async Task OnPrimaryClickedAsync()
     {
         if (busy || app.Busy || disposed || closing) return;
@@ -1455,13 +1581,10 @@ internal sealed class OnboardingWindow : IDisposable
         lastError = null;
         bool isStore = IsStore;
         bool elevated = IsElevated;
-        bool isEdge = ProtocolTheme.IsEdge(lastStatus.Model);
-        bool btFullReady = usbipReady && elevated;
-        bool showOc = !isStore && !isEdge && (ocUsbFound || ocActive);
-        bool wantUsbip = !isStore && (btFullDesiredOn || pendingBtDs5Retry) && !usbipReady;
-        bool wantBtDs5 = !isStore && (pendingBtDs5Retry || (btFullDesiredOn && !btFullReady));
-        bool wantOc = !isStore && !isEdge && ((showOc && ocDesiredOn && !ocActive) || (pendingOcRetry && !ocActive));
-        bool needAdmin = !isStore && !elevated && (wantUsbip || wantBtDs5 || wantOc);
+        var plan = BuildSetupPlanForSmoke();
+        bool wantBtDs5 = plan.EnableBtDs5;
+        bool wantOc = plan.EnableOverclock;
+        bool needAdmin = !isStore && !elevated && (plan.InstallUsbip || wantBtDs5 || wantOc);
 
         if (needAdmin && !alwaysAdminDesired && app.AlwaysAdmin != false && !App.Testing && !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild)
         {
@@ -1472,16 +1595,6 @@ internal sealed class OnboardingWindow : IDisposable
                 return;
             }
         }
-
-        var plan = new ElevationSetupPlan(
-            InstallUsbip: wantUsbip,
-            EnableBtDs5: wantBtDs5,
-            EnableOverclock: wantOc,
-            SetHidHide: hidInstalled ? hidDesiredOn : null,
-            SetAlwaysAdmin: needAdmin && alwaysAdminDesired,
-            MarkOobeDone: true,
-            ShowBtReadyHud: !isStore && wantBtDs5,
-            ProfileIndex: app.index);
 
         if (App.Testing)
         {
@@ -1519,7 +1632,8 @@ internal sealed class OnboardingWindow : IDisposable
             }
             else
             {
-                bool retryBt = wantBtDs5 && (!outcome.UsbipOk || app.HasPendingSave || app.Edited.ModeFor(true) != OutputMode.DS5);
+                bool expectBtDs5 = wantBtDs5 && !(plan.InitialMode.HasValue && plan.InitialModeBluetooth && plan.InitialMode != OutputMode.DS5);
+                bool retryBt = wantBtDs5 && (!outcome.UsbipOk || (expectBtDs5 && (app.HasPendingSave || app.Edited.ModeFor(true) != OutputMode.DS5)));
                 bool retryOc = wantOc && !outcome.OverclockOk;
                 RefreshEnvironmentAsync();
                 ShowStep2WithError(outcome.ErrorMessage ?? L.T("部分驱动配置失败，请重试", "Setup failed — please retry"), retryBtDs5: retryBt, retryOc: retryOc);
@@ -1548,6 +1662,7 @@ internal sealed class OnboardingWindow : IDisposable
         busy = value;
         if (value)
         {
+            EndWindowDrag();
             if (!holdsAppBusy)
             {
                 holdsAppBusy = true;
@@ -1607,6 +1722,7 @@ internal sealed class OnboardingWindow : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        EndWindowDrag();
         pendingOpenIntro = false;
         orb.CancelFusionIntro();
         if (holdsAppBusy)

@@ -797,24 +797,48 @@ public partial class App
             Check(s2EnOv <= 0.5, $"OOBE Step 2 en-US zero-scroll (overflow={s2EnOv:F1})");
             await Capture(onboarding.CaptureRoot, "oobe-step2-en-dark");
 
-            // Step 3 (zh-CN, Dark, interactive 5-mode radial wheel + mode guide + wheel hit-testing)
+            // Step 3 (zh-CN, Dark, interactive 5-mode radial wheel + mode guide + wheel hit-testing + hover/commit isolation)
             SaveGeneral(General with { Language = AppLanguage.ZhCn });
             onboarding.SetStep(3);
+            Check(!onboarding.Step3UserPicked && onboarding.BuildSetupPlanForSmoke().InitialMode == null,
+                  "OOBE Step 3 does not overwrite existing profile mode until user explicitly picks one");
             onboarding.SelectGuideMode(OutputMode.DS5);
             bool hitHub = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92, 92));
             bool hitGap = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92 + 60 * Math.Cos(-54 * Math.PI / 180.0), 92 + 60 * Math.Sin(-54 * Math.PI / 180.0)));
             bool hitXbox = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92, 92 - 60));
             bool hitDs5 = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92 + 60 * Math.Cos(54 * Math.PI / 180.0), 92 + 60 * Math.Sin(54 * Math.PI / 180.0)));
-            Check(!hitHub && !hitGap && hitXbox && hitDs5 && onboarding.Step3SelectedMode == OutputMode.DS5,
+            Check(!hitHub && !hitGap && hitXbox && hitDs5 && onboarding.Step3SelectedMode == OutputMode.DS5 && onboarding.Step3UserPicked,
                   "OOBE Step 3 wheel hit-test rejects hub/gaps and selects sectors accurately");
+            // Hovering another mode previews without clobbering the committed click selection
+            onboarding.PreviewGuideMode(OutputMode.DS4);
+            Check(onboarding.Step3HoveredMode == OutputMode.DS4 && onboarding.Step3SelectedMode == OutputMode.DS5,
+                  "OOBE Step 3 hover preview preserves committed selection");
+            onboarding.PreviewGuideMode(null);
+            Check(onboarding.Step3HoveredMode == null && onboarding.Step3SelectedMode == OutputMode.DS5,
+                  "OOBE Step 3 hover exit snaps back to committed selection");
             await Task.Delay(80);
             double s3ZhOv = onboarding.GetRightBodyOverflowDip();
             Check(s3ZhOv <= 0.5 && onboarding.PipsPagerPageIndex == 2, $"OOBE Step 3 zh-CN zero-scroll & PipsPager=2 (overflow={s3ZhOv:F1})");
             await Capture(onboarding.CaptureRoot, "oobe-step3-dark");
 
-            // Step 3 (en-US, Dark, Xbox sector selected)
+            // Step 3 (en-US, Dark, Xbox sector selected) + verify setup plan applies Step 3 mode on both USB and BT transports
             SaveGeneral(General with { Language = AppLanguage.EnUs });
             onboarding.SelectGuideMode(OutputMode.XInput);
+            onboarding.Render(new Status("DualSense", "Direct", Rate: 250) { Released = true, ProbedConnected = true, ProbedBluetooth = false });
+            var usbPlan = onboarding.BuildSetupPlanForSmoke();
+            Check(usbPlan.InitialMode == OutputMode.XInput && !usbPlan.InitialModeBluetooth,
+                  "OOBE Step 3 USB plan carries explicitly selected InitialMode");
+            var prevUsbMode = Edited.Mode;
+            var prevBtMode = Edited.BluetoothMode;
+            var inPlaceUsb = await ApplySetupPlanInPlaceAsync(new ElevationSetupPlan(EnableBtDs5: true, InitialMode: OutputMode.Keyboard, InitialModeBluetooth: false, MarkOobeDone: false));
+            Check(inPlaceUsb.AllOk && Edited.Mode == OutputMode.Keyboard && Edited.BluetoothMode == OutputMode.DS5,
+                  "ApplySetupPlanInPlaceAsync applies Step 3 USB mode while preserving independent BT DS5 slot");
+            var inPlaceBt = await ApplySetupPlanInPlaceAsync(new ElevationSetupPlan(EnableBtDs5: true, InitialMode: OutputMode.XInput, InitialModeBluetooth: true, MarkOobeDone: false));
+            Check(inPlaceBt.AllOk && Edited.Mode == OutputMode.Keyboard && Edited.BluetoothMode == OutputMode.XInput,
+                  "ApplySetupPlanInPlaceAsync lets explicit Step 3 BT selection win on Bluetooth transport");
+            Edited.Mode = prevUsbMode;
+            Edited.BluetoothMode = prevBtMode;
+            Save();
             await Task.Delay(80);
             double s3EnOv = onboarding.GetRightBodyOverflowDip();
             Check(s3EnOv <= 0.5 && onboarding.PipsPagerPageIndex == 2, $"OOBE Step 3 en-US zero-scroll (overflow={s3EnOv:F1})");
