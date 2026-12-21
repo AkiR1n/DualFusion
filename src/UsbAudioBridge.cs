@@ -271,12 +271,12 @@ internal sealed class UsbAudioBridge : IDisposable
         int maxDstFrames = dst.Length / dstStride;
         int outIdx = 0;
 
-        short ReadSample(int frameIdx, int ch)
+        static short ReadSample(ReadOnlySpan<byte> data, short[] prev, bool hasPrev, int chCount, int stride, int frameIdx, int ch)
         {
-            if (ch >= srcCh) return 0;
-            if (frameIdx < 0) return resampleHasPrev ? resamplePrev[ch] : (short)0;
-            int off = frameIdx * srcStride + ch * 2;
-            return BinaryPrimitives.ReadInt16LittleEndian(src.Slice(off, 2));
+            if (ch >= chCount) return 0;
+            if (frameIdx < 0) return hasPrev ? prev[ch] : (short)0;
+            int off = frameIdx * stride + ch * 2;
+            return BinaryPrimitives.ReadInt16LittleEndian(data.Slice(off, 2));
         }
 
         double pos = resamplePhase;
@@ -290,8 +290,8 @@ internal sealed class UsbAudioBridge : IDisposable
             int dOff = outIdx * dstStride;
             for (int c = 0; c < dstCh; c++)
             {
-                short a = ReadSample(i0, c);
-                short b = ReadSample(i1, c);
+                short a = ReadSample(src, resamplePrev, resampleHasPrev, srcCh, srcStride, i0, c);
+                short b = ReadSample(src, resamplePrev, resampleHasPrev, srcCh, srcStride, i1, c);
                 int interp = (int)Math.Round(a + (b - a) * frac);
                 BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(dOff + c * 2, 2), (short)Math.Clamp(interp, short.MinValue, short.MaxValue));
             }
@@ -304,7 +304,7 @@ internal sealed class UsbAudioBridge : IDisposable
         for (int c = 0; c < Math.Min(4, srcCh); c++)
             resamplePrev[c] = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(lastOff + c * 2, 2));
         resampleHasPrev = true;
-        resamplePhase = pos - srcFrames;
+        resamplePhase = Math.Max(-1.0, pos - srcFrames);
         return outIdx;
     }
 
