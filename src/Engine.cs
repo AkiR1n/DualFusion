@@ -1694,6 +1694,7 @@ sealed class Engine : IDisposable
                                                 bool WaitOrCancel(int ms) => !StillCurrent() || WaitHandle.WaitAny(waits, ms) == 0 || !StillCurrent();
                                                 string mountedVirtualRenderId = "";
                                                 string mountedVirtualCaptureId = "";
+                                                bool allowQuadAutoConfig = !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged;
                                                 void TryRestoreDefaultsOnceOnMount()
                                                 {
                                                     if (!StillCurrent()) return;
@@ -1708,14 +1709,14 @@ sealed class Engine : IDisposable
                                                         Log.Write($"已自动还原被虚拟手柄抢占的系统默认音频 (播放={rr}, 录音={rc})");
                                                     }
                                                 }
-                                                void RefreshCompositeWarning(ref bool volOk, bool allowRestore)
+                                                void RefreshCompositeWarning(ref bool volOk, bool isMountWindow)
                                                 {
                                                     if (!StillCurrent()) return;
                                                     var ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
                                                     if (!StillCurrent()) return;
                                                     if (ah.RenderId.Length > 0) mountedVirtualRenderId = ah.RenderId;
                                                     if (ah.CaptureId.Length > 0) mountedVirtualCaptureId = ah.CaptureId;
-                                                    if (allowRestore)
+                                                    if (isMountWindow)
                                                     {
                                                         TryRestoreDefaultsOnceOnMount();
                                                         ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
@@ -1725,6 +1726,23 @@ sealed class Engine : IDisposable
                                                     {
                                                         var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
                                                         if (ok) volOk = true;
+                                                    }
+                                                    // Only attempt automatic 4ch promotion on Desktop builds strictly inside the initial mount window
+                                                    // against the exact inspected endpoint ID so user overrides later in the session are never reverted.
+                                                    if (isMountWindow && allowQuadAutoConfig && ah.HasRender && !ah.Quadraphonic && ah.RenderId.Length > 0)
+                                                    {
+                                                        var (isQuad, changed, qMsg) = AudioGuard.TryEnsureQuadraphonicById(ah.RenderId, allowSystemFormatChange: true);
+                                                        if (!StillCurrent()) return;
+                                                        if (changed)
+                                                        {
+                                                            Log.Write("已自动将虚拟 DualSense 声卡切换为四声道 (4ch Quadraphonic)");
+                                                            ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
+                                                            if (!StillCurrent()) return;
+                                                        }
+                                                        else if (!isQuad && !string.IsNullOrEmpty(qMsg))
+                                                        {
+                                                            Log.Write("自动切换虚拟声卡四声道未生效：" + qMsg);
+                                                        }
                                                     }
                                                     if (!volOk && !ah.HasRender)
                                                     {
@@ -1747,6 +1765,22 @@ sealed class Engine : IDisposable
                                                     {
                                                         var phys = AudioGuard.Inspect(preferVirtual: false, strictScope: true);
                                                         if (!StillCurrent()) return;
+                                                        if (isMountWindow && allowQuadAutoConfig && phys.HasRender && !phys.Quadraphonic && phys.RenderId.Length > 0)
+                                                        {
+                                                            var (isQuad, changed, qMsg) = AudioGuard.TryEnsureQuadraphonicById(phys.RenderId, allowSystemFormatChange: true);
+                                                            if (!StillCurrent()) return;
+                                                            if (changed)
+                                                            {
+                                                                Log.Write("已自动将实体 DualSense USB 声卡切换为四声道 (4ch Quadraphonic)");
+                                                                usbBridge?.RequestReopen();
+                                                                phys = AudioGuard.Inspect(preferVirtual: false, strictScope: true);
+                                                                if (!StillCurrent()) return;
+                                                            }
+                                                            else if (!isQuad && !string.IsNullOrEmpty(qMsg))
+                                                            {
+                                                                Log.Write("自动切换实体 USB 声卡四声道未生效：" + qMsg);
+                                                            }
+                                                        }
                                                         if (phys.InspectFailed)
                                                             btAudioWarning = L.T("无法读取实体手柄 USB 声卡状态，请点击重新检测", "Unable to inspect physical USB controller audio; click Re-check");
                                                         else if (phys.RenderState == EndpointState.Disabled)
@@ -1772,7 +1806,7 @@ sealed class Engine : IDisposable
                                                     }
                                                 }
 
-                                                // Mount window (~3.5s): set virtual endpoint volume=100% & undo Windows auto-hijack ONLY on mount.
+                                                // Mount window (~3.5s): set virtual endpoint volume=100%, auto-Quad (Desktop only) & undo Windows auto-hijack ONLY on mount.
                                                 int[] delays = [500, 900, 1600];
                                                 bool volOk = false;
                                                 foreach (int ms in delays)
@@ -1789,14 +1823,22 @@ sealed class Engine : IDisposable
                                                     if (ok) { volOk = true; break; }
                                                 }
                                                 if (volOk && WaitOrCancel(500)) return;
-                                                RefreshCompositeWarning(ref volOk, allowRestore: true);
-                                                // Post-mount monitoring: never fight deliberate user default-device changes, only refresh warnings.
+                                                try { RefreshCompositeWarning(ref volOk, isMountWindow: true); }
+                                                catch (Exception ex) { Log.Write("复合 DS5 初始音频检测异常：" + ex.Message); }
+                                                // Post-mount monitoring: never fight deliberate user default-device/format changes, only refresh warnings;
+                                                // per-iteration try/catch keeps monitoring alive across transient audio-service restarts.
                                                 while (StillCurrent())
                                                 {
                                                     int pollMs = btAudioWarning.Length > 0 ? 3500 : 15000;
                                                     if (WaitOrCancel(pollMs)) return;
-                                                    AudioGuard.InvalidateCache();
-                                                    RefreshCompositeWarning(ref volOk, allowRestore: false);
+                                                    try
+                                                    {
+                                                        AudioGuard.InvalidateCache();
+                                                        RefreshCompositeWarning(ref volOk, isMountWindow: false);
+                                                    }
+                                                    catch (OperationCanceledException) { return; }
+                                                    catch (ObjectDisposedException) { return; }
+                                                    catch (Exception ex) { Log.Write("复合 DS5 音频轮询异常：" + ex.Message); }
                                                 }
                                             }
                                             catch (OperationCanceledException) { }

@@ -63,8 +63,8 @@ internal sealed class AudioGuard : IDisposable
     [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
     sealed class PolicyConfigClient { }
 
-    // Standard Windows 7/10/11 IPolicyConfig COM vtable; only SetDefaultEndpoint (slot 13 incl. IUnknown) is called,
-    // while preceding slots use opaque nint placeholders to preserve exact vtable offsets cleanly.
+    // Standard Windows 7/10/11 IPolicyConfig COM vtable; SetDeviceFormat (slot 6) and SetDefaultEndpoint (slot 13, incl. IUnknown)
+    // are used on Desktop builds, while preceding/unused slots use opaque nint placeholders to preserve exact vtable offsets cleanly.
     [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IPolicyConfig
     {
@@ -173,6 +173,107 @@ internal sealed class AudioGuard : IDisposable
                 try { Marshal.ReleaseComObject(rawPolicy); } catch { }
         }
         return (restoredRender, restoredCapture);
+    }
+
+    static readonly Guid KsDataFormatSubtypePcm = new("00000001-0000-0010-8000-00aa00389b71");
+    static readonly Guid KsDataFormatSubtypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
+    const uint QuadChannelMask = 0x00000033u; // FL | FR | BL | BR
+
+    // Exact 40-byte native WAVEFORMATEXTENSIBLE for 4-channel Quadraphonic (0x33) 48 kHz audio.
+    internal static byte[] BuildQuadWaveFormatExtensibleBytes(int sampleRate = 48000, ushort bitsPerSample = 16, bool ieeeFloat = false)
+    {
+        var bytes = new byte[40];
+        ushort channels = 4;
+        ushort blockAlign = (ushort)(channels * (bitsPerSample / 8));
+        uint avgBytesPerSec = (uint)sampleRate * blockAlign;
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(0, 2), 0xFFFE); // WAVE_FORMAT_EXTENSIBLE
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(2, 2), channels);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), (uint)sampleRate);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8, 4), avgBytesPerSec);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(12, 2), blockAlign);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(14, 2), bitsPerSample);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(16, 2), 22); // cbSize
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(18, 2), bitsPerSample); // wValidBitsPerSample
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), QuadChannelMask);
+        (ieeeFloat ? KsDataFormatSubtypeIeeeFloat : KsDataFormatSubtypePcm).TryWriteBytes(bytes.AsSpan(24, 16));
+        return bytes;
+    }
+
+    // Desktop-only (NEVER called on Microsoft Store / MSIX builds, keeping Store strictly read-only per Store Policy 10.2.8):
+    // Promotes a specific already-inspected DualSense playback endpoint from Windows' default 2ch Stereo to 4ch Quadraphonic (0x33)
+    // via IPolicyConfig::SetDeviceFormat (slot 6, universal 3-arg signature across Win7/10/11) so ch3/ch4 HD haptics work immediately.
+    // Avoids SetPropertyValue (whose bFxStore parameter differs across historical headers) and never alters FullRangeSpeakers.
+    public static (bool IsQuad, bool Changed, string Message) TryEnsureQuadraphonicById(string? endpointId, bool allowSystemFormatChange = true)
+    {
+        if (!allowSystemFormatChange || StoreEnv.IsStoreBuild || StoreEnv.IsPackaged || string.IsNullOrWhiteSpace(endpointId))
+            return (false, false, "");
+
+        string targetId = endpointId.Trim();
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            using var initialDev = en.GetDevice(targetId);
+            if (initialDev == null || initialDev.State != DeviceState.Active || !IsDualSense(initialDev))
+                return (false, false, "endpoint unavailable");
+            using (var client = initialDev.AudioClient)
+            {
+                var mix = client.MixFormat;
+                if (IsQuadraphonic(mix.Channels, ReadChannelMask(mix)))
+                    return (true, false, "");
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, false, ex.Message);
+        }
+
+        object? rawPolicy = null;
+        nint pPcm = 0, pFloat = 0;
+        try
+        {
+            byte[] pcmBytes = BuildQuadWaveFormatExtensibleBytes(48000, 16, ieeeFloat: false);
+            byte[] floatBytes = BuildQuadWaveFormatExtensibleBytes(48000, 32, ieeeFloat: true);
+
+            pPcm = Marshal.AllocHGlobal(pcmBytes.Length);
+            pFloat = Marshal.AllocHGlobal(floatBytes.Length);
+            Marshal.Copy(pcmBytes, 0, pPcm, pcmBytes.Length);
+            Marshal.Copy(floatBytes, 0, pFloat, floatBytes.Length);
+
+            rawPolicy = new PolicyConfigClient();
+            var policy = (IPolicyConfig)rawPolicy;
+            int hr = policy.SetDeviceFormat(targetId, pPcm, pFloat);
+            if (hr < 0)
+                return (false, false, $"SetDeviceFormat hr=0x{hr:X8}");
+
+            // Allow Windows Audio Service brief settling time before reading back the exact same endpoint.
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (attempt > 0) Thread.Sleep(100);
+                InvalidateCache();
+                using var en = new MMDeviceEnumerator();
+                using var verifyDev = en.GetDevice(targetId);
+                if (verifyDev != null && verifyDev.State == DeviceState.Active)
+                {
+                    using var client = verifyDev.AudioClient;
+                    var mix = client.MixFormat;
+                    uint mask = ReadChannelMask(mix);
+                    if (mix.Channels == 4 && (mask == QuadChannelMask || mask == 0x603u))
+                        return (true, true, L.T("已自动配置为四声道 (4ch Quadraphonic)", "Automatically configured to Quadraphonic (4ch)"));
+                }
+            }
+            return (false, false, $"SetDeviceFormat hr=0x{hr:X8} (readback not 4ch)");
+        }
+        catch (Exception ex)
+        {
+            return (false, false, ex.Message);
+        }
+        finally
+        {
+            if (pPcm != 0) Marshal.FreeHGlobal(pPcm);
+            if (pFloat != 0) Marshal.FreeHGlobal(pFloat);
+            if (rawPolicy != null && Marshal.IsComObject(rawPolicy))
+                try { Marshal.ReleaseComObject(rawPolicy); } catch { }
+        }
     }
 
     static readonly AudioHealth Empty = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "");

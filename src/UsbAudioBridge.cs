@@ -39,6 +39,7 @@ internal sealed class UsbAudioBridge : IDisposable
     bool playbackStarted;
     volatile bool outputStoppedByError;
     volatile bool closeRequested;
+    volatile bool reopenRequested;
     long lastRetryTick;
     long lastHapticTick;
     long bridgedChunks;
@@ -75,6 +76,13 @@ internal sealed class UsbAudioBridge : IDisposable
     {
         if (disposed) return;
         try { wake.Set(); } catch { }
+    }
+
+    public void RequestReopen()
+    {
+        if (disposed) return;
+        reopenRequested = true;
+        SignalWake();
     }
 
     void OnStreamingChanged(HMAudioOutput sender, bool streaming)
@@ -136,6 +144,13 @@ internal sealed class UsbAudioBridge : IDisposable
         {
             while (!stop.WaitOne(0))
             {
+                if (reopenRequested)
+                {
+                    reopenRequested = false;
+                    while (queue.TryDequeue(out _)) { }
+                    CloseOutput();
+                    lastRetryTick = 0;
+                }
                 if (outputStoppedByError)
                 {
                     outputStoppedByError = false;
@@ -152,6 +167,14 @@ internal sealed class UsbAudioBridge : IDisposable
                 while (!stop.WaitOne(0) && queue.TryDequeue(out var chunk))
                 {
                     processed = true;
+                    if (reopenRequested)
+                    {
+                        reopenRequested = false;
+                        while (queue.TryDequeue(out _)) { }
+                        CloseOutput();
+                        lastRetryTick = 0;
+                        break;
+                    }
                     if (outputStoppedByError)
                     {
                         outputStoppedByError = false;

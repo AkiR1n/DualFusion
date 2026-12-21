@@ -1746,6 +1746,103 @@ static class Tests
                         var snapDef = AudioGuard.CaptureNonDualSenseDefaults();
                         Check(!emptyRest.RestoredRender && !emptyRest.RestoredCapture && snapDef.RenderConsole != null,
                               "AudioGuard default-audio snapshot & restore handle default/empty snapshots safely");
+
+                        // Exact 40-byte native WAVEFORMATEXTENSIBLE golden ABI buffers (48 kHz 4ch Quadraphonic 0x33, PCM16 & IEEE float32)
+                        byte[] expectedQuadPcm =
+                        [
+                            0xFE, 0xFF, 0x04, 0x00, 0x80, 0xBB, 0x00, 0x00,
+                            0x00, 0xDC, 0x05, 0x00, 0x08, 0x00, 0x10, 0x00,
+                            0x16, 0x00, 0x10, 0x00, 0x33, 0x00, 0x00, 0x00,
+                            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+                        ];
+                        byte[] expectedQuadFloat =
+                        [
+                            0xFE, 0xFF, 0x04, 0x00, 0x80, 0xBB, 0x00, 0x00,
+                            0x00, 0xB8, 0x0B, 0x00, 0x10, 0x00, 0x20, 0x00,
+                            0x16, 0x00, 0x20, 0x00, 0x33, 0x00, 0x00, 0x00,
+                            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+                        ];
+                        var qPcm = AudioGuard.BuildQuadWaveFormatExtensibleBytes(48000, 16, ieeeFloat: false);
+                        var qFlt = AudioGuard.BuildQuadWaveFormatExtensibleBytes(48000, 32, ieeeFloat: true);
+                        var skippedQuad = AudioGuard.TryEnsureQuadraphonicById(null, allowSystemFormatChange: true);
+                        var disabledQuad = AudioGuard.TryEnsureQuadraphonicById("dummy", allowSystemFormatChange: false);
+                        Check(qPcm.SequenceEqual(expectedQuadPcm) && qFlt.SequenceEqual(expectedQuadFloat) &&
+                              !skippedQuad.Changed && !disabledQuad.Changed,
+                              "AudioGuard Quadraphonic 40B WAVEFORMATEXTENSIBLE golden ABI bytes & guard checks match exactly");
+
+                        // Subtle micro-haptics (-47.4 dBFS @ 80% gain, sub-0.5 LSB where hard rounding output zero) survive 8-bit error diffusion,
+                        // while constant DC bias (+32) is rejected by the 6 Hz DC blocker and zero drain decays cleanly without phantom replay.
+                        {
+                            var subtle512 = new short[BluetoothPacer.TickInputFrames * 2];
+                            var out64 = new byte[64];
+                            BluetoothPacer.BiquadState sL = default, sR = default;
+                            int nonZeroSubtleL = 0, nonZeroSubtleR = 0;
+                            for (int chunk = 0; chunk < 3; chunk++)
+                            {
+                                for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                                {
+                                    int sampleIdx = chunk * BluetoothPacer.TickInputFrames + i;
+                                    short sampleVal = (short)Math.Round(Math.Sin(2.0 * Math.PI * 110.0 * sampleIdx / 48000.0) * 140.0);
+                                    subtle512[i * 2] = sampleVal;
+                                    subtle512[i * 2 + 1] = sampleVal;
+                                }
+                                if (BluetoothPacer.DownsampleHaptics512To32(subtle512, out64, 0.8, ref sL, ref sR))
+                                {
+                                    for (int k = 0; k < 64; k += 2)
+                                    {
+                                        if (out64[k] != 0) nonZeroSubtleL++;
+                                        if (out64[k + 1] != 0) nonZeroSubtleR++;
+                                    }
+                                }
+                            }
+                            var silent512 = new short[BluetoothPacer.TickInputFrames * 2];
+                            BluetoothPacer.BiquadState zL = default, zR = default;
+                            bool silentActive = BluetoothPacer.DownsampleHaptics512To32(silent512, out64, 1.0, ref zL, ref zR);
+                            bool allZero = true;
+                            for (int k = 0; k < 64; k++) if (out64[k] != 0) { allZero = false; break; }
+
+                            // DC bias (+32 counts sustained) must be rejected by DC blocker so it cannot hold BT traffic awake.
+                            var dc512 = new short[BluetoothPacer.TickInputFrames * 2];
+                            Array.Fill(dc512, (short)32);
+                            BluetoothPacer.BiquadState dcL = default, dcR = default;
+                            bool dcTailActive = false;
+                            for (int chunk = 0; chunk < 40; chunk++)
+                            {
+                                bool act = BluetoothPacer.DownsampleHaptics512To32(dc512, out64, 0.8, ref dcL, ref dcR);
+                                if (chunk >= 30 && act) dcTailActive = true;
+                            }
+
+                            Check(nonZeroSubtleL >= 4 && nonZeroSubtleR >= 4 && !silentActive && allZero && !dcTailActive,
+                                  $"BluetoothPacer subtle micro-haptics survive error diffusion (L={nonZeroSubtleL}, R={nonZeroSubtleR}), DC bias blocked & silence bit-exact");
+                        }
+
+                        // Tray focus grace window, shell-transition allowlist & admin-only pipe ACL + peer path check
+                        Check(TrayCoordinator.ShouldDeferDismissForGrace(1000, 1380, isPinned: false) &&
+                              !TrayCoordinator.ShouldDeferDismissForGrace(1380, 1380, isPinned: false) &&
+                              !TrayCoordinator.ShouldDeferDismissForGrace(1000, 1380, isPinned: true) &&
+                              !TrayCoordinator.ShouldDeferDismissForGrace(1000, 0, isPinned: false) &&
+                              TrayCoordinator.IsShellTransitionTarget("TopLevelWindowForOverflowXamlIsland", "") &&
+                              TrayCoordinator.IsShellTransitionTarget("", @"C:\Windows\SystemApps\StartMenuExperienceHost.exe") &&
+                              !TrayCoordinator.IsShellTransitionTarget("Chrome_WidgetWin_1", @"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                              "TrayCoordinator grace & shell-transition allowlist protect tray/Start handoff without stealing focus from real apps");
+                        {
+                            var pipeAcl = Shell.CreateAdminOnlyPipeSecurity();
+                            var rules = pipeAcl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(System.Security.Principal.SecurityIdentifier));
+                            var adminSid = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+                            Check(rules.Count == 1 &&
+                                  rules[0] is System.IO.Pipes.PipeAccessRule par &&
+                                  par.IdentityReference.Equals(adminSid) &&
+                                  par.PipeAccessRights.HasFlag(System.IO.Pipes.PipeAccessRights.ReadWrite),
+                                  "Shell.CreateAdminOnlyPipeSecurity grants pipe ReadWrite exclusively to BuiltinAdministrators");
+                        }
+                        Check(Shell.IsSameBinaryPeer(Environment.ProcessId + 1, @"C:\Apps\DualFusion.exe", @"c:\apps\dualfusion.exe") &&
+                              !Shell.IsSameBinaryPeer(Environment.ProcessId, @"C:\Apps\DualFusion.exe", @"C:\Apps\DualFusion.exe") &&
+                              !Shell.IsSameBinaryPeer(0, @"C:\Apps\DualFusion.exe", @"C:\Apps\DualFusion.exe") &&
+                              !Shell.IsSameBinaryPeer(Environment.ProcessId + 1, @"C:\Apps\Other.exe", @"C:\Apps\DualFusion.exe") &&
+                              !Shell.IsSameBinaryPeer(Environment.ProcessId + 1, "", @"C:\Apps\DualFusion.exe"),
+                              "Shell.IsSameBinaryPeer strictly verifies peer PID and matching executable path");
                     }
                 }
             }

@@ -2497,9 +2497,11 @@ internal sealed class QuickFlyout : UserControl
         UpdateWindowTargetSize();
     }
 
+    enum FooterNoticeKind { None, SaveError, Audio, StoreDs5Admin, DriverSetup, Generic }
+
     (string Model, bool Bt, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
     (string Rate, bool CanOc, bool OcOn, bool OcBusy, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
-    (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
+    (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, FooterNoticeKind Kind, OutputMode Mode, bool IsBt, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
 
     internal void Render(Status s, string warning)
     {
@@ -2660,12 +2662,54 @@ internal sealed class QuickFlyout : UserControl
         bool editingOther = app.active != null && Edited != app.active;
         bool btNoUsbAudio = connected && isBt && lastAudio.RenderState == EndpointState.Missing && lastAudio.CaptureState == EndpointState.Missing;
         bool canRumble = !paused && !s.Released && s.Virtual && s.Raw != null && Edited.Rumble > 0;
-        // Actionable-only footer badge (Scheme A): ignores transient reconnect/auto-switch chatter & never shifts window height!
+        // Actionable-only footer badge (Scheme A): classify the exact displayed warning cleanly so save/audio/driver errors
+        // always receive their matching remedy and Store DS5/DSE prerequisite prompts preserve target mode & transport.
         bool needDs5Admin = committed is OutputMode.DS5 or OutputMode.DSE && !VirtualSense.Elevated;
         bool problem = warning != "" || needDs5Admin;
         string message = warning != "" ? warning
-            : needDs5Admin ? L.F("{0} 需要管理员权限与 HIDMaestro 驱动。", "{0} requires Administrator privileges and the HIDMaestro driver.", ProtocolTheme.OutputFullName(committed))
+            : needDs5Admin ? (StoreEnv.IsStoreBuild
+                ? L.F("{0} 需要 USB/IP 驱动与管理员权限运行（开始菜单右键 DualFusion → 以管理员身份运行即可尝试自动接管）。",
+                      "{0} requires the USB/IP driver and Administrator privileges (right-click DualFusion in Start → Run as administrator to take over).",
+                      ProtocolTheme.OutputFullName(committed))
+                : L.F("{0} 需要管理员权限与 HIDMaestro 驱动。", "{0} requires Administrator privileges and the HIDMaestro driver.", ProtocolTheme.OutputFullName(committed)))
             : "";
+
+        FooterNoticeKind noticeKind = FooterNoticeKind.None;
+        if (message != "")
+        {
+            if (warning != "")
+            {
+                bool isSaveMsg = warning.Contains("保存") || warning.Contains("save", StringComparison.OrdinalIgnoreCase);
+                bool isAudioMsg = warning.Contains("声音") || warning.Contains("声卡") || warning.Contains("默认音频")
+                    || warning.Contains("扬声器")
+                    || warning.Contains("Sound", StringComparison.OrdinalIgnoreCase)
+                    || warning.Contains("audio", StringComparison.OrdinalIgnoreCase)
+                    || warning.Contains("Quadraphonic", StringComparison.OrdinalIgnoreCase);
+                bool isDs5AdminMsg = StoreEnv.IsStoreBuild && needDs5Admin &&
+                    (warning.Contains("管理员", StringComparison.OrdinalIgnoreCase)
+                     || warning.Contains("Admin", StringComparison.OrdinalIgnoreCase)
+                     || warning.Contains("USB/IP", StringComparison.OrdinalIgnoreCase)
+                     || warning.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
+                     || warning.Contains("DualSense", StringComparison.OrdinalIgnoreCase)
+                     || warning.Contains("DS5", StringComparison.OrdinalIgnoreCase)
+                     || warning.Contains("DSE", StringComparison.OrdinalIgnoreCase));
+                bool isDriverMsg = warning.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
+                    || warning.Contains("ViGEm", StringComparison.OrdinalIgnoreCase)
+                    || warning.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
+                    || warning.Contains("USB/IP", StringComparison.OrdinalIgnoreCase)
+                    || warning.Contains("驱动")
+                    || warning.Contains("driver", StringComparison.OrdinalIgnoreCase);
+                noticeKind = isSaveMsg ? FooterNoticeKind.SaveError
+                    : isAudioMsg ? FooterNoticeKind.Audio
+                    : isDs5AdminMsg ? FooterNoticeKind.StoreDs5Admin
+                    : isDriverMsg ? FooterNoticeKind.DriverSetup
+                    : FooterNoticeKind.Generic;
+            }
+            else if (needDs5Admin)
+            {
+                noticeKind = StoreEnv.IsStoreBuild ? FooterNoticeKind.StoreDs5Admin : FooterNoticeKind.DriverSetup;
+            }
+        }
 
         bool btCompositeUi = connected && isBt && committed is OutputMode.DS5 or OutputMode.DSE;
         if (btCompositeUi != lastBtCompositeUi)
@@ -2677,7 +2721,7 @@ internal sealed class QuickFlyout : UserControl
             virtualSpeakerVal.Text = FormatVirtualVolumeText(Edited.Speaker, btCompositeUi);
         }
 
-        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, problem, btNoUsbAudio, canRumble);
+        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, noticeKind, committed, isBt, problem, btNoUsbAudio, canRumble);
         if (lastStatusKey != statusKey)
         {
             lastStatusKey = statusKey;
@@ -2705,35 +2749,39 @@ internal sealed class QuickFlyout : UserControl
             directBtHost.Visibility = btNoUsbAudio ? Visibility.Visible : Visibility.Collapsed;
             rumbleTestBtn.IsEnabled = canRumble;
 
-            if (message != "")
+            if (noticeKind != FooterNoticeKind.None)
             {
                 var warnBrush = new SolidColorBrush(dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
                 noticeBadgeIcon.Foreground = warnBrush;
                 noticeBadgeLabel.Foreground = warnBrush;
-                bool isDriverMsg = message.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("ViGEm", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("驱动")
-                    || message.Contains("driver", StringComparison.OrdinalIgnoreCase);
-                bool isAudioMsg = message.Contains("声音") || message.Contains("声卡") || message.Contains("默认音频")
-                    || message.Contains("扬声器")
-                    || message.Contains("Sound", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("audio", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("Quadraphonic", StringComparison.OrdinalIgnoreCase);
-                bool isSaveMsg = message.Contains("保存") || message.Contains("save", StringComparison.OrdinalIgnoreCase);
-                noticeBadgeLabel.Text = needDs5Admin || isDriverMsg ? L.T("功能未就绪", "Setup needed")
-                    : isAudioMsg ? L.T("音频提醒", "Audio notice")
-                    : isSaveMsg ? L.T("保存失败", "Save failed")
-                    : L.T("状态提示", "Notice");
+                noticeBadgeLabel.Text = noticeKind switch
+                {
+                    FooterNoticeKind.StoreDs5Admin or FooterNoticeKind.DriverSetup => L.T("功能未就绪", "Setup needed"),
+                    FooterNoticeKind.Audio => L.T("音频提醒", "Audio notice"),
+                    FooterNoticeKind.SaveError => L.T("保存失败", "Save failed"),
+                    _ => L.T("状态提示", "Notice")
+                };
                 noticeFlyoutBody.Text = message;
-                if (needDs5Admin || isDriverMsg)
+                if (noticeKind == FooterNoticeKind.StoreDs5Admin)
+                {
+                    var capturedMode = committed;
+                    bool capturedBt = isBt;
+                    noticeActionBtn.Content = L.T("如何开启", "How to enable");
+                    noticeActionHandler = () =>
+                    {
+                        _ = app.OpenStoreDs5PrereqDialogAsync(capturedMode, capturedBt, XamlRoot, RequestedTheme);
+                    };
+                    noticeActionBtn.Visibility = Visibility.Visible;
+                    noticeRecheckBtn.Visibility = Visibility.Collapsed;
+                }
+                else if (noticeKind == FooterNoticeKind.DriverSetup)
                 {
                     noticeActionBtn.Content = L.T("打开功能体检", "Open Setup");
                     noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenOnboarding(manual: true); };
                     noticeActionBtn.Visibility = Visibility.Visible;
                     noticeRecheckBtn.Visibility = Visibility.Collapsed;
                 }
-                else if (isAudioMsg)
+                else if (noticeKind == FooterNoticeKind.Audio)
                 {
                     noticeActionBtn.Content = L.T("打开声音设置", "Sound Settings");
                     noticeActionHandler = () => AudioGuard.OpenSoundControlPanel();

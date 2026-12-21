@@ -22,6 +22,7 @@ internal enum HandoffActionKind
 internal sealed class HandoffState
 {
     internal required Mutex Mutex;
+    internal Mutex? ElevatedMutex;
     internal required EventWaitHandle UpdateRequest;
     internal required Engine Engine;
     internal required Shell Shell;
@@ -71,6 +72,15 @@ internal static class HeadlessHost
     const int WakeRadialOpen = 1;
     const int WakeMicTap = 2;
 
+    static SingleInstanceLease? preAcquiredLease;
+
+    internal static SingleInstanceLease? TakePreAcquiredLease()
+    {
+        var lease = preAcquiredLease;
+        preAcquiredLease = null;
+        return lease;
+    }
+
     internal static bool TryRun(string[] args, Stopwatch startupSw, out HandoffState? handoff)
     {
         handoff = null;
@@ -85,26 +95,12 @@ internal static class HeadlessHost
         bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray"));
         bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray"));
 
-        // Ultra-fast duplicate-instance wake (<20 ms, zero WinUI load!) for non-restart launches.
+        SingleInstanceLease lease = default;
+        // Ultra-fast duplicate-instance wake & authenticated elevated takeover (<20 ms, zero WinUI load!) for non-restart launches.
         if (!restart)
         {
-            bool alreadyRunning = false;
-            try
-            {
-                if (Mutex.TryOpenExisting(@"Local\DualFusion.Desktop", out var existing))
-                {
-                    existing.Dispose();
-                    alreadyRunning = true;
-                }
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Elevated DualFusion instance already owns the session mutex.
-                alreadyRunning = true;
-            }
-            catch { }
-
-            if (alreadyRunning)
+            lease = Shell.TryAcquireSingleInstance(allowTakeover: !explicitBackground);
+            if (!lease.Acquired)
             {
                 if (!explicitBackground)
                 {
@@ -121,13 +117,17 @@ internal static class HeadlessHost
         }
 
         var general = CoreRuntime.LoadGeneralOptions();
-        bool trayLaunch = CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
+        bool trayLaunch = !lease.TookOverFromStandard && CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
         bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
-        if (firstLaunch || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch)
+        if (firstLaunch || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch)
+        {
+            if (lease.Acquired) preAcquiredLease = lease;
             return false;
+        }
 
         // ---- Enter pure-Win32 Zero-WinUI silent tray mode ----
-        Mutex? mutex = null;
+        Mutex? mutex = lease.DesktopMutex;
+        Mutex? elevatedMutex = lease.ElevatedMutex;
         Engine? engine = null;
         Shell? shell = null;
         ForegroundMonitor? fgMon = null;
@@ -135,21 +135,24 @@ internal static class HeadlessHost
 
         try
         {
-            if (restart) CoreRuntime.AwaitPrevious(args);
-
-            bool owner;
-            try { mutex = new Mutex(true, @"Local\DualFusion.Desktop", out owner); }
-            catch (UnauthorizedAccessException) { owner = false; }
-            if (!owner || mutex == null)
+            if (restart)
             {
-                mutex?.Dispose();
-                if (!explicitBackground) { Shell.WakeExisting(); Environment.ExitCode = 0; }
-                else Environment.ExitCode = 32;
-                return true;
+                CoreRuntime.AwaitPrevious(args);
+                lease = Shell.TryAcquireSingleInstance(allowTakeover: false);
+                if (!lease.Acquired || lease.DesktopMutex == null)
+                {
+                    lease.Dispose();
+                    if (!explicitBackground) { Shell.WakeExisting(); Environment.ExitCode = 0; }
+                    else Environment.ExitCode = 32;
+                    return true;
+                }
+                mutex = lease.DesktopMutex;
+                elevatedMutex = lease.ElevatedMutex;
             }
+            if (mutex == null) return false;
             Mutex ownedMutex = mutex;
 
-            bool paused = (trayLaunch || restart) && args.Contains("--paused");
+            bool paused = lease.InheritedPaused || ((trayLaunch || restart) && args.Contains("--paused"));
             bool? alwaysAdmin = CoreRuntime.LoadPermission();
             bool setup = trayLaunch && args.Contains("--setup-start");
             bool elevated = VirtualSense.Elevated;
@@ -158,6 +161,7 @@ internal static class HeadlessHost
             if (CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged || StoreEnv.IsStoreBuild) &&
                 CoreRuntime.TryRequestAdminSync(tray: true, paused))
             {
+                try { elevatedMutex?.Dispose(); } catch { }
                 ownedMutex.Dispose();
                 Environment.ExitCode = 0;
                 return true;
@@ -194,6 +198,7 @@ internal static class HeadlessHost
             var state = new HandoffState
             {
                 Mutex = ownedMutex,
+                ElevatedMutex = elevatedMutex,
                 UpdateRequest = updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId),
                 Engine = engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, IsPaused = paused },
                 Shell = null!,
@@ -310,6 +315,7 @@ internal static class HeadlessHost
             }
 
             shell = new Shell(HandleTrayAction, testing: false);
+            shell.BindAdminTakeoverHandler(() => Task.FromResult(new TakeoverDecision(Accepted: !loopExited, Paused: paused)));
             state.Shell = shell;
             if (!shell.HasTray)
             {
@@ -528,6 +534,7 @@ internal static class HeadlessHost
                 try { shell.Dispose(); } catch { }
                 try { engine.Dispose(); } catch { }
                 Log.Write("DualFusion 静默退出（全程未加载 WinUI）");
+                try { elevatedMutex?.Dispose(); } catch { }
                 try { ownedMutex.Dispose(); } catch { }
                 handoff = state;
                 return true;
@@ -556,6 +563,7 @@ internal static class HeadlessHost
             try { fgMon?.Dispose(); } catch { }
             try { shell?.Dispose(); } catch { }
             try { engine?.Dispose(); } catch { }
+            try { elevatedMutex?.Dispose(); } catch { }
             try { mutex?.Dispose(); } catch { }
             return false;
         }

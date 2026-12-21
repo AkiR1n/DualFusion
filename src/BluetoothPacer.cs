@@ -271,6 +271,7 @@ internal sealed class BluetoothPacer : IDisposable
     {
         testPhaseAud = 0;
         testSpeakerTicksLeft = Math.Clamp(durationMs / 10, 10, 300);
+        needVoiceCoilInit = true;
         SignalWake();
     }
 
@@ -508,7 +509,7 @@ internal sealed class BluetoothPacer : IDisposable
         if (hasHaptics) hapticPeakPct = Math.Clamp(peakH * 100 / 32767, 0, 100);
         Volatile.Write(ref audWrite, aw);
         if (hasHaptics) Volatile.Write(ref hapWrite, hw);
-        if (peakA > 16 || peakH > 16) SignalWake();
+        if (peakA > 16 || peakH > 20) SignalWake();
     }
 
     void SafeWrite(byte[] data, int count, ref long counter)
@@ -542,6 +543,12 @@ internal sealed class BluetoothPacer : IDisposable
         WaitHandle[] idleWaits = [stop, wakeEvent];
         WaitHandle[]? tickWaits = waitTimer != null ? [stop, waitTimer] : null;
         bool idleSleep = false;
+        const int SpeakerHoldoverTicks = 140; // ~1.5 s: keeps 0x36 steady across speaker pauses without flapping to 0x32
+        const int HapticsHoldoverTicks = 140; // ~1.5 s: keeps DSP voice-coil buffer warm across hoofbeats/footsteps/sword draws
+        int audioHoldTicks = 0;
+        int hapHoldTicks = 0;
+        bool wasTestingSpeaker = false;
+        bool hapFilterActive = false;
 
         try
         {
@@ -617,9 +624,9 @@ internal sealed class BluetoothPacer : IDisposable
                 }
             }
 
-            // 2. Drain 512 stereo frames of haptics & audio (or synthesize built-in hardware self-test waveforms)
-            bool gotHap = PopFrames(hapticRing, ref hapRead, ref hapWrite, hap512, TickInputFrames);
-            bool gotAud = PopFrames(audioRing, ref audRead, ref audWrite, aud512, TickInputFrames);
+            // 2. Drain 512 stereo frames of haptics & audio (paired trim keeps speaker/haptics aligned within ~42ms jitter budget)
+            bool gotHap, gotAud;
+            PopPairedFrames(hapticRing, ref hapRead, ref hapWrite, hap512, audioRing, ref audRead, ref audWrite, aud512, TickInputFrames, out gotHap, out gotAud);
             if (!gotHap) Array.Clear(hap512);
             if (!gotAud) Array.Clear(aud512);
 
@@ -653,11 +660,37 @@ internal sealed class BluetoothPacer : IDisposable
                 gotAud = true;
                 audioPeakPct = 60;
             }
+            if (wasTestingSpeaker && !testingSpeaker)
+            {
+                // Restore configured speaker routing/volume after temporary 85% speaker self-test completes.
+                needVoiceCoilInit = true;
+            }
+            wasTestingSpeaker = testingSpeaker;
 
             int rumbleScale = testingHaptics ? Math.Max(cfgRumblePct, 80) : cfgRumblePct;
-            bool hapNonSilent = gotHap && rumbleScale > 0 &&
-                DownsampleHaptics512To32(hap512, hap64, rumbleScale * 0.01, ref lpfL, ref lpfR);
-            if (!hapNonSilent) Array.Clear(hap64);
+            bool hapNonSilent = false;
+            if (rumbleScale <= 0)
+            {
+                if (hapFilterActive) { lpfL = default; lpfR = default; hapFilterActive = false; }
+                Array.Clear(hap64);
+            }
+            else if (gotHap)
+            {
+                hapFilterActive = true;
+                hapNonSilent = DownsampleHaptics512To32(hap512, hap64, rumbleScale * 0.01, ref lpfL, ref lpfR);
+                if (!hapNonSilent) Array.Clear(hap64);
+            }
+            else if (hapFilterActive && hapHoldTicks > 0)
+            {
+                // Advance biquad & error state across brief underrun gaps with zeros so filter tail decays naturally instead of freezing.
+                hapNonSilent = DownsampleHaptics512To32(hap512, hap64, rumbleScale * 0.01, ref lpfL, ref lpfR);
+                if (!hapNonSilent) Array.Clear(hap64);
+            }
+            else
+            {
+                if (hapFilterActive) { lpfL = default; lpfR = default; hapFilterActive = false; }
+                Array.Clear(hap64);
+            }
 
             // Implicit bandwidth switch: Effective Speaker == 0% => Haptics-only (0x32/0x33), > 0% => Audio+Haptics (0x36).
             // When DualFusion slider is "Auto" (-1), follow Windows UAC speaker volume/mute seamlessly!
@@ -676,6 +709,13 @@ internal sealed class BluetoothPacer : IDisposable
             }
             bool duplexMic = IsMicDuplexActive;
 
+            if (!wantAudio) audioHoldTicks = 0;
+            else if (audNonSilent || testingSpeaker) audioHoldTicks = SpeakerHoldoverTicks;
+            else if (audioHoldTicks > 0) audioHoldTicks--;
+
+            if (hapNonSilent || testingHaptics) hapHoldTicks = HapticsHoldoverTicks;
+            else if (hapHoldTicks > 0) hapHoldTicks--;
+
             // 3. Merge voice-coil & audio routing init into the same atomic state block when HD haptics/audio activates
             if ((hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit) && (!voiceCoilActive || needVoiceCoilInit))
             {
@@ -693,7 +733,11 @@ internal sealed class BluetoothPacer : IDisposable
             }
 
             // 4. Send ONE unified Bluetooth output packet with a single monotonic seq (multiplexing 0x90 state inside 0x36/0x33!)
-            if (wantAudio && (audNonSilent || testingSpeaker || (hapNonSilent && audioStreaming) || duplexMic))
+            // Keep pure haptics (when speaker channels are quiet) on low-latency Report 0x32/0x33 (bufferDepth=0x20)
+            // instead of wrapping silent Opus in Report 0x36 (bufferDepth=0x50), and hold steady across brief gaps
+            // so rhythmic micro-haptics (horse hooves, sword unsheathing, wind) never hit a flushed DSP buffer.
+            bool useAudioReport36 = wantAudio && (audioHoldTicks > 0 || duplexMic);
+            if (useAudioReport36)
             {
                 silentTicks = 0;
                 int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
@@ -706,7 +750,7 @@ internal sealed class BluetoothPacer : IDisposable
                 }
             }
 
-            if (hapNonSilent || duplexMic)
+            if (hapNonSilent || hapHoldTicks > 0 || duplexMic)
             {
                 silentTicks = 0;
                 if (hasState)
@@ -737,13 +781,18 @@ internal sealed class BluetoothPacer : IDisposable
                 }
                 // Enter zero-CPU event-driven sleep once silent, with instant wake on new audio/haptics/state/mic.
                 if (!audioStreaming && !duplexMic && !needVoiceCoilInit &&
+                    audioHoldTicks == 0 && hapHoldTicks == 0 &&
                     testHapticsTicksLeft == 0 && testSpeakerTicksLeft == 0 && testTriggerTicksLeft == 0 &&
                     Volatile.Read(ref hapWrite) == Volatile.Read(ref hapRead) &&
                     Volatile.Read(ref audWrite) == Volatile.Read(ref audRead))
                 {
                     bool pendingNow;
                     lock (stateGate) pendingNow = hasPendingState;
-                    if (!pendingNow) idleSleep = true;
+                    if (!pendingNow)
+                    {
+                        if (hapFilterActive) { lpfL = default; lpfR = default; hapFilterActive = false; }
+                        idleSleep = true;
+                    }
                 }
             }
             }
@@ -754,17 +803,32 @@ internal sealed class BluetoothPacer : IDisposable
         }
     }
 
-    static bool PopFrames(short[] ring, ref int readIdx, ref int writeIdx, short[] dest, int needed)
+    // Paired ring consumer: trims audio & haptics rings coherently against a ~42.6ms (4*512) max backlog budget
+    // so speaker audio and 4ch voice-coil haptics stay in sync without growing latency.
+    static void PopPairedFrames(
+        short[] hapRing, ref int hapR, ref int hapW, short[] hapDest,
+        short[] audRing, ref int audR, ref int audW, short[] audDest,
+        int needed, out bool gotHap, out bool gotAud)
     {
-        int r = Volatile.Read(ref readIdx);
-        int w = Volatile.Read(ref writeIdx);
-        int avail = w - r;
-        if (avail <= 0) return false;
-        if (avail > needed * 3)
+        int hr = Volatile.Read(ref hapR);
+        int hw = Volatile.Read(ref hapW);
+        int ar = Volatile.Read(ref audR);
+        int aw = Volatile.Read(ref audW);
+        int hAvail = hw - hr;
+        int aAvail = aw - ar;
+        int maxBacklog = needed * 4;
+        if (hAvail > maxBacklog || aAvail > maxBacklog)
         {
-            r = w - needed;
-            avail = needed;
+            if (hAvail > needed) { hr = hw - needed; hAvail = needed; }
+            if (aAvail > needed) { ar = aw - needed; aAvail = needed; }
         }
+        gotHap = DrainRingSlice(hapRing, hr, hAvail, ref hapR, hapDest, needed);
+        gotAud = DrainRingSlice(audRing, ar, aAvail, ref audR, audDest, needed);
+    }
+
+    static bool DrainRingSlice(short[] ring, int r, int avail, ref int readIdx, short[] dest, int needed)
+    {
+        if (avail <= 0) return false;
         int take = Math.Min(avail, needed);
         for (int i = 0; i < take; i++)
         {
@@ -782,10 +846,14 @@ internal sealed class BluetoothPacer : IDisposable
 
     public struct BiquadState
     {
+        public double HpX, HpY; // 1st-order ~6 Hz DC blocker (prevents constant PCM bias from sustaining false pulses)
         public double X1, X2, Y1, Y2;
+        public double Err;      // Leaky 1st-order noise-shaped quantization error feedback for subtle micro-haptics
     }
 
-    // 2nd-order Butterworth LPF (fc = 1150 Hz @ 48 kHz, Q = 0.7071) + 16:1 decimation -> 32 stereo 8-bit signed PCM frames.
+    // 1st-order ~6 Hz DC blocker + 2nd-order Butterworth LPF (fc = 1150 Hz @ 48 kHz, Q = 0.7071) + 16:1 decimation -> 32 stereo 8-bit signed PCM frames.
+    // Uses leaky 1st-order error diffusion on non-silent AC samples so subtle textures (grass hoofbeats, katana draw)
+    // survive 8-bit quantization without dead-zone clipping while DC bias and true silence settle to bit-exact zero.
     public static bool DownsampleHaptics512To32(
         ReadOnlySpan<short> pcm512Stereo,
         Span<byte> out64,
@@ -793,25 +861,59 @@ internal sealed class BluetoothPacer : IDisposable
         ref BiquadState stL,
         ref BiquadState stR)
     {
+        const double hpR = 0.9992; // fc ~= 6.1 Hz @ 48 kHz (>60 dB DC rejection, >99.9% passband at >=30 Hz)
         const double b0 = 0.00512927, b1 = 0.01025853, b2 = 0.00512927;
         const double a1 = -1.78731102, a2 = 0.80782809;
+        const double subtleFloor = 1e-4;
 
         bool active = false;
         int outIdx = 0;
         for (int i = 0; i < TickInputFrames; i++)
         {
-            double inL = pcm512Stereo[i * 2] / 32768.0;
+            double rawL = pcm512Stereo[i * 2] / 32768.0;
+            double inL = rawL - stL.HpX + hpR * stL.HpY;
+            stL.HpX = rawL; stL.HpY = inL;
             double yL = b0 * inL + b1 * stL.X1 + b2 * stL.X2 - a1 * stL.Y1 - a2 * stL.Y2;
             stL.X2 = stL.X1; stL.X1 = inL; stL.Y2 = stL.Y1; stL.Y1 = yL;
 
-            double inR = pcm512Stereo[i * 2 + 1] / 32768.0;
+            double rawR = pcm512Stereo[i * 2 + 1] / 32768.0;
+            double inR = rawR - stR.HpX + hpR * stR.HpY;
+            stR.HpX = rawR; stR.HpY = inR;
             double yR = b0 * inR + b1 * stR.X1 + b2 * stR.X2 - a1 * stR.Y1 - a2 * stR.Y2;
             stR.X2 = stR.X1; stR.X1 = inR; stR.Y2 = stR.Y1; stR.Y1 = yR;
 
             if ((i & 15) == 15)
             {
-                int qL = (int)Math.Round(Math.Clamp(yL * gain, -1.0, 1.0) * 127.0);
-                int qR = (int)Math.Round(Math.Clamp(yR * gain, -1.0, 1.0) * 127.0);
+                double sL = Math.Clamp(yL * gain, -1.0, 1.0);
+                int qL;
+                if (Math.Abs(sL) < subtleFloor)
+                {
+                    stL.Err *= 0.5;
+                    if (Math.Abs(stL.Err) < 0.05) stL.Err = 0.0;
+                    qL = 0;
+                }
+                else
+                {
+                    double targetL = sL * 127.0 + stL.Err;
+                    qL = Math.Clamp((int)Math.Round(targetL), -127, 127);
+                    stL.Err = Math.Clamp((targetL - qL) * 0.85, -1.0, 1.0);
+                }
+
+                double sR = Math.Clamp(yR * gain, -1.0, 1.0);
+                int qR;
+                if (Math.Abs(sR) < subtleFloor)
+                {
+                    stR.Err *= 0.5;
+                    if (Math.Abs(stR.Err) < 0.05) stR.Err = 0.0;
+                    qR = 0;
+                }
+                else
+                {
+                    double targetR = sR * 127.0 + stR.Err;
+                    qR = Math.Clamp((int)Math.Round(targetR), -127, 127);
+                    stR.Err = Math.Clamp((targetR - qR) * 0.85, -1.0, 1.0);
+                }
+
                 if (qL != 0 || qR != 0) active = true;
                 out64[outIdx++] = unchecked((byte)(sbyte)qL);
                 out64[outIdx++] = unchecked((byte)(sbyte)qR);

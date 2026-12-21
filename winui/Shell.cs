@@ -1,8 +1,32 @@
 using System;
+using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace DualFusion;
+
+internal readonly record struct TakeoverDecision(bool Accepted, bool Paused);
+
+internal readonly record struct SingleInstanceLease(
+    bool Acquired,
+    Mutex? DesktopMutex,
+    Mutex? ElevatedMutex,
+    bool TookOverFromStandard,
+    bool InheritedPaused) : IDisposable
+{
+    public void Dispose()
+    {
+        try { ElevatedMutex?.Dispose(); } catch { }
+        try { DesktopMutex?.Dispose(); } catch { }
+    }
+}
 
 // Pure-Win32 tray icon, global hotkey, tray wheel scroll, and WM_DEVICECHANGE host.
 // Owns its own lightweight hidden top-level Win32 window (ZERO WinUI / WinRT / D3D11 dependencies!),
@@ -109,6 +133,9 @@ internal sealed class Shell : IDisposable
     [DllImport("user32.dll")] static extern bool DestroyMenu(nint menu);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out WinPoint point);
     [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(nint hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(nint hwnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int MessageBox(nint h, string text, string title, uint flags);
     [DllImport("user32.dll")] internal static extern bool ReleaseCapture();
@@ -122,6 +149,9 @@ internal sealed class Shell : IDisposable
     [DllImport("user32.dll")] static extern bool ChangeWindowMessageFilterEx(nint hwnd, uint message, uint action, nint pChangeFilterStruct);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint dwProcessId);
 
+    public const string DesktopMutexName = @"Local\DualFusion.Desktop";
+    public const string ElevatedMutexName = @"Local\DualFusion.Elevated";
+    static string TakeoverPipeName => $"DualFusion.AdminTakeover.S{Process.GetCurrentProcess().SessionId}";
     static readonly uint WakeMessage = RegisterWindowMessage("DualFusion.Wake");
     static readonly string HostClassName = "DualFusion.TrayHost." + Environment.ProcessId;
     static WndProcDelegate? activeWndProc;
@@ -133,6 +163,9 @@ internal sealed class Shell : IDisposable
     readonly uint recreated = RegisterWindowMessage("TaskbarCreated");
     readonly bool testingMode;
     Action<int> dispatch;
+    Func<Task<TakeoverDecision>>? takeoverHandler;
+    CancellationTokenSource? takeoverCts;
+    Task? takeoverTask;
     long lastWakeTick;
     Notice data;
     nint hostHwnd;
@@ -233,6 +266,153 @@ internal sealed class Shell : IDisposable
 
     public void RebindDispatch(Action<int> newDispatch) => dispatch = newDispatch;
 
+    public void BindAdminTakeoverHandler(Func<Task<TakeoverDecision>>? handler)
+    {
+        takeoverHandler = handler;
+        if (testingMode || VirtualSense.Elevated || disposed || handler == null) return;
+        if (takeoverCts != null) return;
+        takeoverCts = new CancellationTokenSource();
+        var token = takeoverCts.Token;
+        takeoverTask = Task.Run(() => RunAdminTakeoverServerAsync(token));
+    }
+
+    internal static PipeSecurity CreateAdminOnlyPipeSecurity()
+    {
+        var ps = new PipeSecurity();
+        // Kernel ACL gate: ONLY elevated tokens with enabled BuiltinAdministrators SID can connect (ReadWrite).
+        // Standard UAC-filtered user tokens carry BuiltinAdministrators as deny-only and are rejected with ACCESS_DENIED.
+        ps.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            PipeAccessRights.ReadWrite,
+            AccessControlType.Allow));
+        return ps;
+    }
+
+    async Task RunAdminTakeoverServerAsync(CancellationToken ct)
+    {
+        int selfSession = Process.GetCurrentProcess().SessionId;
+        string selfUserSid = "";
+        try { using var me = WindowsIdentity.GetCurrent(); selfUserSid = me.User?.Value ?? ""; } catch { }
+        string? selfPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(selfUserSid) || string.IsNullOrEmpty(selfPath)) return;
+
+        while (!ct.IsCancellationRequested && !disposed)
+        {
+            NamedPipeServerStream? server = null;
+            try
+            {
+                server = NamedPipeServerStreamAcl.Create(
+                    TakeoverPipeName,
+                    PipeDirection.InOut,
+                    1,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
+                    0,
+                    0,
+                    CreateAdminOnlyPipeSecurity());
+
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || disposed) break;
+
+                // Authenticate OS-reported peer PID, session, executable image, user SID, and enabled Administrator group.
+                bool authenticated = false;
+                uint clientPid = 0;
+                if (GetNamedPipeClientProcessId(server.SafePipeHandle, out clientPid) &&
+                    IsSameBinaryPeer(unchecked((int)clientPid), Native.ImagePath(unchecked((int)clientPid)), selfPath))
+                {
+                    bool sameSession = false;
+                    try
+                    {
+                        using var peerProc = Process.GetProcessById(unchecked((int)clientPid));
+                        sameSession = peerProc.SessionId == selfSession;
+                    }
+                    catch { sameSession = false; }
+
+                    bool sameUserAndAdmin = false;
+                    if (sameSession)
+                    {
+                        try
+                        {
+                            server.RunAsClient(() =>
+                            {
+                                using var id = WindowsIdentity.GetCurrent();
+                                sameUserAndAdmin =
+                                    string.Equals(id.User?.Value, selfUserSid, StringComparison.OrdinalIgnoreCase) &&
+                                    new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+                            });
+                        }
+                        catch { sameUserAndAdmin = false; }
+                    }
+                    authenticated = sameSession && sameUserAndAdmin;
+                }
+
+                using var reader = new StreamReader(server, Encoding.UTF8, false, 128, leaveOpen: true);
+                using var writer = new StreamWriter(server, new UTF8Encoding(false), 128, leaveOpen: true) { AutoFlush = true };
+
+                if (!authenticated)
+                {
+                    try { await writer.WriteLineAsync("DENY").ConfigureAwait(false); } catch { }
+                    continue;
+                }
+
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(1200);
+                string? req = null;
+                try { req = await reader.ReadLineAsync(readCts.Token).ConfigureAwait(false); } catch { }
+                if (!string.Equals(req, "TAKEOVER", StringComparison.Ordinal))
+                {
+                    try { await writer.WriteLineAsync("DENY").ConfigureAwait(false); } catch { }
+                    continue;
+                }
+
+                var handler = takeoverHandler;
+                if (handler == null || !server.IsConnected)
+                {
+                    try { await writer.WriteLineAsync("BUSY").ConfigureAwait(false); } catch { }
+                    continue;
+                }
+
+                TakeoverDecision decision;
+                try { decision = await handler().ConfigureAwait(false); }
+                catch { decision = new(false, false); }
+
+                if (!decision.Accepted || !server.IsConnected)
+                {
+                    try { await writer.WriteLineAsync("BUSY").ConfigureAwait(false); } catch { }
+                    continue;
+                }
+
+                Log.Write($"已验证同程序管理员实例 (pid={clientPid})，正在交接退出");
+                await writer.WriteLineAsync(decision.Paused ? "ACK:1" : "ACK:0").ConfigureAwait(false);
+                // Handler triggers graceful quit right after ACK is flushed to the connected requester.
+                dispatch(4);
+                break;
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                Log.Write("管理员交接管道初始化被拒绝（已安全关闭自动交接）：" + ex.Message);
+                break;
+            }
+            catch (IOException)
+            {
+                try { await Task.Delay(120, ct).ConfigureAwait(false); } catch { break; }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("管理员交接服务异常：" + ex.Message);
+                try { await Task.Delay(300, ct).ConfigureAwait(false); } catch { break; }
+            }
+            finally
+            {
+                try { server?.Dispose(); } catch { }
+            }
+        }
+    }
+
     public void PostAppWake(int code = 0)
     {
         if (!disposed && hostHwnd != 0)
@@ -253,10 +433,170 @@ internal sealed class Shell : IDisposable
         timerRunning = false;
     }
 
+    // Safe non-blocking foreground activation (NEVER uses AttachThreadInput across arbitrary processes,
+    // avoiding Raymond Chen's hung-foreground-queue deadlock on the WinUI thread).
+    internal static bool BringToForegroundSafe(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        BringWindowToTop(hwnd);
+        return SetForegroundWindow(hwnd);
+    }
+
+    internal static string GetWindowClassName(nint hwnd)
+    {
+        if (hwnd == 0) return "";
+        try
+        {
+            var sb = new StringBuilder(128);
+            int len = GetClassNameW(hwnd, sb, sb.Capacity);
+            return len > 0 ? sb.ToString(0, len) : "";
+        }
+        catch { return ""; }
+    }
+
+    public static bool IsExistingInstanceElevated()
+    {
+        try
+        {
+            if (Mutex.TryOpenExisting(ElevatedMutexName, out var m))
+            {
+                m.Dispose();
+                return true;
+            }
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // Shared atomic single-instance acquisition used by both HeadlessHost and App:
+    // - ALWAYS disposes any non-owner mutex handle immediately (never keeps a duplicate handle alive across wait).
+    // - When an elevated interactive launch collides with a running standard instance, performs an authenticated
+    //   named-pipe handshake (kernel Admin-only DACL + PID/image/session/SID check) and waits for acknowledged exit
+    //   before atomically acquiring DesktopMutex.
+    public static SingleInstanceLease TryAcquireSingleInstance(bool allowTakeover, int takeoverTimeoutMs = 4500)
+    {
+        static bool TryCreateOwned(out Mutex? desktop, out Mutex? elevated)
+        {
+            desktop = null;
+            elevated = null;
+            bool owner = false;
+            try
+            {
+                desktop = new Mutex(true, DesktopMutexName, out owner);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                owner = false;
+            }
+            if (!owner || desktop == null)
+            {
+                try { desktop?.Dispose(); } catch { }
+                desktop = null;
+                return false;
+            }
+            if (VirtualSense.Elevated)
+            {
+                try
+                {
+                    var elev = new Mutex(true, ElevatedMutexName, out bool elevOwner);
+                    if (elevOwner) elevated = elev;
+                    else elev.Dispose();
+                }
+                catch { }
+            }
+            return true;
+        }
+
+        if (TryCreateOwned(out var desk, out var elev))
+            return new SingleInstanceLease(true, desk, elev, TookOverFromStandard: false, InheritedPaused: false);
+
+        if (!allowTakeover || !VirtualSense.Elevated || IsExistingInstanceElevated())
+            return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
+
+        long deadline = Environment.TickCount64 + Math.Clamp(takeoverTimeoutMs, 1000, 10000);
+        bool acked = false;
+        bool inheritedPaused = false;
+
+        // Retry connecting briefly in case the standard instance is still binding its pipe server or finishing headless->UI handoff.
+        long connectDeadline = Math.Min(deadline, Environment.TickCount64 + 1400);
+        while (Environment.TickCount64 < connectDeadline && !acked)
+        {
+            try
+            {
+                using var client = new NamedPipeClientStream(".", TakeoverPipeName, PipeDirection.InOut, PipeOptions.None, TokenImpersonationLevel.Identification);
+                int remain = (int)Math.Max(150, connectDeadline - Environment.TickCount64);
+                client.Connect(Math.Min(remain, 400));
+                using var writer = new StreamWriter(client, new UTF8Encoding(false), 128, leaveOpen: true) { AutoFlush = true };
+                using var reader = new StreamReader(client, Encoding.UTF8, false, 128, leaveOpen: true);
+                writer.WriteLine("TAKEOVER");
+                var readTask = reader.ReadLineAsync();
+                int waitMs = (int)Math.Max(200, deadline - Environment.TickCount64);
+                if (readTask.Wait(waitMs))
+                {
+                    string? reply = readTask.Result;
+                    if (reply == "ACK:0" || reply == "ACK:1")
+                    {
+                        acked = true;
+                        inheritedPaused = reply == "ACK:1";
+                        break;
+                    }
+                    // Explicit BUSY or DENY: do not retry or force shutdown.
+                    return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
+                }
+                // Requester timed out waiting for ACK: disconnect immediately and abort takeover.
+                return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
+            }
+            catch (TimeoutException)
+            {
+                Thread.Sleep(70);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(70);
+            }
+            catch
+            {
+                return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
+            }
+        }
+
+        if (!acked)
+            return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
+
+        // Standard instance acknowledged shutdown; atomically acquire DesktopMutex as soon as it releases it.
+        while (Environment.TickCount64 < deadline)
+        {
+            if (TryCreateOwned(out desk, out elev))
+                return new SingleInstanceLease(true, desk, elev, TookOverFromStandard: true, InheritedPaused: inheritedPaused);
+            Thread.Sleep(50);
+        }
+        return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
+    }
+
+    internal static bool IsSameBinaryPeer(int senderPid, string? senderPath, string? selfPath) =>
+        senderPid > 0 &&
+        senderPid != Environment.ProcessId &&
+        !string.IsNullOrEmpty(senderPath) &&
+        !string.IsNullOrEmpty(selfPath) &&
+        string.Equals(senderPath, selfPath, StringComparison.OrdinalIgnoreCase);
+
     public static void WakeExisting()
     {
+        if (WakeMessage == 0) return;
         try { AllowSetForegroundWindow(AsfwAny); } catch { }
-        if (WakeMessage != 0) try { PostMessageW(HwndBroadcast, WakeMessage, 0, 0); } catch { }
+        try
+        {
+            if (PostMessageW(HwndBroadcast, WakeMessage, 0, 0))
+                Thread.Sleep(40);
+        }
+        catch { }
     }
 
     public void SetTrayScrollEnabled(bool enabled)
@@ -472,6 +812,24 @@ internal sealed class Shell : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        takeoverHandler = null;
+        if (takeoverCts != null)
+        {
+            var cts = takeoverCts;
+            takeoverCts = null;
+            try { cts.Cancel(); } catch { }
+            if (takeoverTask != null)
+            {
+                try { takeoverTask.Wait(300); } catch { }
+                if (takeoverTask.IsCompleted) { try { cts.Dispose(); } catch { } }
+                else _ = takeoverTask.ContinueWith(_ => { try { cts.Dispose(); } catch { } }, TaskScheduler.Default);
+                takeoverTask = null;
+            }
+            else
+            {
+                try { cts.Dispose(); } catch { }
+            }
+        }
         StopTimer();
         SetTrayScrollEnabled(false);
         foreach (int id in ids) if (id != 0 && !testingMode) Native.UnregisterHotKey(data.hwnd, id);

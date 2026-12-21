@@ -42,6 +42,7 @@ internal sealed class TrayCoordinator : IDisposable
     internal const int PrimaryMaxHeightDip = 580;
     internal const int CompanionWidthDip = 476;
     internal const int CompanionHeightDip = 556;
+    internal const int ShowFocusGraceMs = 380;
     const int PairGapDip = 8;
     const int EdgeMarginDip = 12;
 
@@ -78,7 +79,10 @@ internal sealed class TrayCoordinator : IDisposable
 
     int transferDepth;
     int dismissGen;
-    bool recheckQueued;
+    int queuedDismissGen = -1;
+    int armedTimerGen = -1;
+    int nullFgRetries;
+    bool deferredDismissWhileTransfer;
     bool pinned;
     bool companionOwned;
     bool userDragged;
@@ -87,6 +91,8 @@ internal sealed class TrayCoordinator : IDisposable
     bool companionWarmed;
     bool disposed;
     long lastDismissedTick = -1000;
+    long showGraceUntil;
+    int showRecoveryAttempts;
     int primaryWidthDip = PrimaryWidthDip;
     int primaryHeightDip = PrimaryBaseHeightDip;
     CompanionRoute currentRoute = CompanionRoute.None;
@@ -128,7 +134,7 @@ internal sealed class TrayCoordinator : IDisposable
         recheckTimer = dispatcher.CreateTimer();
         recheckTimer.Interval = TimeSpan.FromMilliseconds(50);
         recheckTimer.IsRepeating = false;
-        recheckTimer.Tick += (_, _) => EvaluateDismiss(dismissGen, allowRetry: false);
+        recheckTimer.Tick += (_, _) => EvaluateDismiss(armedTimerGen, allowRetry: false);
 
         primary.Activated += (_, e) =>
         {
@@ -177,6 +183,12 @@ internal sealed class TrayCoordinator : IDisposable
             if (released) return;
             released = true;
             owner.transferDepth = Math.Max(0, owner.transferDepth - 1);
+            if (owner.transferDepth == 0 && owner.deferredDismissWhileTransfer)
+            {
+                owner.deferredDismissWhileTransfer = false;
+                if (owner.IsAnyVisible && !owner.disposed)
+                    owner.ScheduleDismissCheck();
+            }
         }
     }
 
@@ -232,8 +244,10 @@ internal sealed class TrayCoordinator : IDisposable
         GlassBackdrop.ApplyChrome(primaryHwnd, darkChrome, GlassBackdrop.IsHighContrast());
         if (!App.Testing && activate)
         {
+            showGraceUntil = Environment.TickCount64 + ShowFocusGraceMs;
+            showRecoveryAttempts = 0;
             primary.Activate();
-            Shell.SetForegroundWindow(primaryHwnd);
+            Shell.BringToForegroundSafe(primaryHwnd);
         }
         if (IsCompanionVisible) PlaceCompanion();
         VisibilityChanged?.Invoke(true);
@@ -300,8 +314,10 @@ internal sealed class TrayCoordinator : IDisposable
         GlassBackdrop.ApplyChrome(companionHwnd, darkChrome, GlassBackdrop.IsHighContrast());
         if (!App.Testing)
         {
+            showGraceUntil = Environment.TickCount64 + ShowFocusGraceMs;
+            showRecoveryAttempts = 0;
             cwWin.Activate();
-            Shell.SetForegroundWindow(companionHwnd);
+            Shell.BringToForegroundSafe(companionHwnd);
         }
     }
 
@@ -324,8 +340,10 @@ internal sealed class TrayCoordinator : IDisposable
 
         if (restorePrimaryFocus && IsPrimaryVisible && !App.Testing)
         {
+            showGraceUntil = Environment.TickCount64 + ShowFocusGraceMs;
+            showRecoveryAttempts = 0;
             primary.Activate();
-            Shell.SetForegroundWindow(primaryHwnd);
+            Shell.BringToForegroundSafe(primaryHwnd);
         }
     }
 
@@ -335,6 +353,10 @@ internal sealed class TrayCoordinator : IDisposable
         CancelDismissCheck();
         dragging = false;
         userDragged = false;
+        deferredDismissWhileTransfer = false;
+        showGraceUntil = 0;
+        showRecoveryAttempts = 0;
+        nullFgRetries = 0;
         if (recordDismissTime) lastDismissedTick = Environment.TickCount64;
         GroupDismissing?.Invoke();
         backRoute = null;
@@ -461,20 +483,39 @@ internal sealed class TrayCoordinator : IDisposable
     void CancelDismissCheck()
     {
         dismissGen++;
+        armedTimerGen = -1;
+        nullFgRetries = 0;
         recheckTimer.Stop();
+    }
+
+    void ArmRecheckTimer(int gen)
+    {
+        if (disposed || !IsAnyVisible || gen != dismissGen) return;
+        armedTimerGen = gen;
+        recheckTimer.Stop();
+        recheckTimer.Start();
     }
 
     void ScheduleDismissCheck()
     {
-        if (App.Testing || disposed || dragging || transferDepth > 0 || !IsAnyVisible) return;
-        dismissGen++;
-        if (recheckQueued) return;
-        recheckQueued = true;
-        dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        if (App.Testing || disposed || dragging || !IsAnyVisible) return;
+        if (transferDepth > 0)
         {
-            recheckQueued = false;
-            EvaluateDismiss(dismissGen, allowRetry: true);
-        });
+            deferredDismissWhileTransfer = true;
+            return;
+        }
+        int gen = ++dismissGen;
+        nullFgRetries = 0;
+        if (queuedDismissGen == gen) return;
+        queuedDismissGen = gen;
+        if (!dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            if (queuedDismissGen == gen) queuedDismissGen = -1;
+            EvaluateDismiss(gen, allowRetry: true);
+        }))
+        {
+            if (queuedDismissGen == gen) queuedDismissGen = -1;
+        }
     }
 
     void EvaluateDismiss(int gen, bool allowRetry)
@@ -491,23 +532,93 @@ internal sealed class TrayCoordinator : IDisposable
         nint fg = GetForegroundWindow();
         if (fg == 0)
         {
-            // Transitional null foreground: give Windows one 50 ms grace check, never hide immediately.
-            if (allowRetry)
+            // Transitional null foreground: give Windows bounded 50 ms grace checks (max 4 retries = 200 ms), never hide immediately.
+            if (allowRetry || (nullFgRetries < 4 && (ShouldDeferDismissForGrace(Environment.TickCount64, showGraceUntil, pinned) || nullFgRetries < 2)))
             {
-                recheckTimer.Stop();
-                recheckTimer.Start();
+                nullFgRetries++;
+                ArmRecheckTimer(gen);
             }
             return;
         }
+        nullFgRetries = 0;
 
         if (BelongsToGroup(fg))
             return;
+
+        // ONLY defer/recover focus during the brief post-show grace window when foreground belongs to a Windows Shell
+        // transition window (tray ^ overflow, taskbar, Start Menu, or Store host). An intentional click/Alt+Tab into
+        // another user application dismisses & cancels pending mode candidates immediately without stealing focus!
+        if (ShouldDeferDismissForGrace(Environment.TickCount64, showGraceUntil, pinned) && IsShellFocusTransition(fg))
+        {
+            if (showRecoveryAttempts < 2 && !App.Testing)
+            {
+                showRecoveryAttempts++;
+                using (BeginTransfer())
+                {
+                    try
+                    {
+                        if (IsCompanionVisible && companion != null && companionHwnd != 0)
+                        {
+                            companion.Activate();
+                            Shell.BringToForegroundSafe(companionHwnd);
+                        }
+                        else if (IsPrimaryVisible)
+                        {
+                            primary.Activate();
+                            Shell.BringToForegroundSafe(primaryHwnd);
+                        }
+                    }
+                    catch { }
+                }
+                if (!IsAnyVisible || disposed) return;
+                // Capture the post-transfer generation so the follow-up check validates whether recovery succeeded.
+                ArmRecheckTimer(dismissGen);
+                return;
+            }
+            ArmRecheckTimer(gen);
+            return;
+        }
 
         // Always notify genuine deactivation (even when Pinned) so any pending 2.5s mode countdown cancels cleanly.
         GroupDeactivated?.Invoke();
         if (!pinned)
             HideAll(recordDismissTime: true);
     }
+
+    internal static bool IsShellTransitionTarget(string? className, string? exePath)
+    {
+        if (!string.IsNullOrEmpty(className))
+        {
+            if (className.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                className.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase) ||
+                className.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                className.Equals("Progman", StringComparison.OrdinalIgnoreCase) ||
+                className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        if (!string.IsNullOrEmpty(exePath))
+        {
+            string exe = System.IO.Path.GetFileName(exePath);
+            if (exe.Equals("StartMenuExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
+                exe.Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase) ||
+                exe.Equals("SearchHost.exe", StringComparison.OrdinalIgnoreCase) ||
+                exe.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    static bool IsShellFocusTransition(nint fgHwnd)
+    {
+        if (fgHwnd == 0) return true;
+        string cls = Shell.GetWindowClassName(fgHwnd);
+        string exe = Native.WindowImagePath(fgHwnd);
+        return IsShellTransitionTarget(cls, exe);
+    }
+
+    internal static bool ShouldDeferDismissForGrace(long nowTick, long graceUntilTick, bool isPinned) =>
+        !isPinned && graceUntilTick > 0 && nowTick < graceUntilTick;
 
     bool BelongsToGroup(nint hwnd)
     {

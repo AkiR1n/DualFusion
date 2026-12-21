@@ -85,6 +85,7 @@ public partial class App : Application
 
     readonly HandoffState? initialHandoff;
     Mutex? mutex;
+    Mutex? elevatedMutex;
     EventWaitHandle? updateRequest;
     ForegroundMonitor? foregroundMonitor;
     GameBarMonitor? gameBarMonitor;
@@ -110,6 +111,7 @@ public partial class App : Application
     internal OverlayHud? hud;
     internal RadialOverlay? radial;
     internal OnboardingWindow? onboarding;
+    ContentDialog? activeStoreGuideDialog;
     bool onboardingAutoChecked;
     Shell? shell;
     DispatcherQueueTimer? timer;
@@ -370,6 +372,7 @@ public partial class App : Application
                 // Phase 3 seamless handoff from zero-WinUI HeadlessHost: adopt all live resources without disconnecting controller!
                 var h = initialHandoff;
                 mutex = h.Mutex;
+                elevatedMutex = h.ElevatedMutex;
                 updateRequest = h.UpdateRequest;
                 engine = h.Engine;
                 shell = h.Shell;
@@ -425,19 +428,11 @@ public partial class App : Application
                 {
                     if (restart) AwaitPrevious(command);
                     LoadGeneral();
-                    trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
-                    bool owner;
-                    try
+                    var lease = HeadlessHost.TakePreAcquiredLease()
+                        ?? Shell.TryAcquireSingleInstance(allowTakeover: !restart && !explicitBackground);
+                    if (!lease.Acquired || lease.DesktopMutex == null)
                     {
-                        mutex = new Mutex(true, @"Local\DualFusion.Desktop", out owner);
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        // Existing elevated DualFusion instance holds the session mutex.
-                        owner = false;
-                    }
-                    if (!owner)
-                    {
+                        lease.Dispose();
                         if (!explicitBackground)
                         {
                             Shell.WakeExisting();
@@ -449,7 +444,10 @@ public partial class App : Application
                         }
                         Exit(); return;
                     }
-                    Paused = (trayLaunch || restart) && command.Contains("--paused");
+                    mutex = lease.DesktopMutex;
+                    elevatedMutex = lease.ElevatedMutex;
+                    trayLaunch = !lease.TookOverFromStandard && StartInTray(mode, General.Silent, trayLaunch);
+                    Paused = lease.InheritedPaused || ((trayLaunch || restart) && command.Contains("--paused"));
                     AlwaysAdmin = CoreRuntime.LoadPermission();
                     bool setup = trayLaunch && command.Contains("--setup-start");
                     bool elevated = VirtualSense.Elevated;
@@ -579,6 +577,7 @@ public partial class App : Application
             if (shell != null)
             {
                 shell.RebindDispatch(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"));
+                shell.BindAdminTakeoverHandler(EvaluateAdminTakeoverAsync);
                 shell.DeviceChanged += () => TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
@@ -587,6 +586,7 @@ public partial class App : Application
             {
                 Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
                 shell = new(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"), testing: false);
+                shell.BindAdminTakeoverHandler(EvaluateAdminTakeoverAsync);
                 shell.DeviceChanged += () =>
                 {
                     engine?.NotifyDeviceChange();
@@ -1376,6 +1376,77 @@ public partial class App : Application
     // - Ready (USB/IP + Admin) -> instant switch to BT DS5 (0 popups)
     // - GitHub edition missing prereqs -> single implicit UAC handoff (0 custom confirm dialogs)
     // - Microsoft Store edition -> Store-compliant live 2-step checklist dialog
+    Task<TakeoverDecision> EvaluateAdminTakeoverAsync()
+    {
+        if (quitting) return Task.FromResult(new TakeoverDecision(true, Paused));
+        var tcs = new TaskCompletionSource<TakeoverDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool enqueued = quickWindow.DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                if (quitting)
+                {
+                    tcs.TrySetResult(new TakeoverDecision(true, Paused));
+                    return;
+                }
+                // Never interrupt unrelated modal work (overclocking, updater, driver setup, dialogs other than our Store admin guide).
+                if (Busy && activeStoreGuideDialog == null)
+                {
+                    tcs.TrySetResult(new TakeoverDecision(false, Paused));
+                    return;
+                }
+                // Persist pending draft & config BEFORE acknowledging takeover; refuse takeover on validation/save failure so work is never lost.
+                if (Draft.IsDirty && !SaveDraft())
+                {
+                    tcs.TrySetResult(new TakeoverDecision(false, Paused));
+                    return;
+                }
+                if (dirty) Save();
+                if (dirty)
+                {
+                    tcs.TrySetResult(new TakeoverDecision(false, Paused));
+                    return;
+                }
+                if (activeStoreGuideDialog != null)
+                {
+                    try { activeStoreGuideDialog.Hide(); } catch { }
+                    activeStoreGuideDialog = null;
+                }
+                tcs.TrySetResult(new TakeoverDecision(true, Paused));
+            }
+            catch
+            {
+                tcs.TrySetResult(new TakeoverDecision(false, Paused));
+            }
+        });
+        if (!enqueued) tcs.TrySetResult(new TakeoverDecision(false, Paused));
+        return tcs.Task;
+    }
+
+    internal async Task OpenStoreDs5PrereqDialogAsync(OutputMode targetMode, bool bluetooth, XamlRoot? xamlRoot = null, ElementTheme theme = ElementTheme.Default)
+    {
+        if (Busy || quitting || Testing) return;
+        CancelModeCandidate();
+        var root = xamlRoot ?? quickView?.XamlRoot;
+        if (root == null)
+        {
+            OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+            return;
+        }
+        Busy = true;
+        try
+        {
+            string title = bluetooth
+                ? L.F("{0} · 蓝牙全功能模式", "{0} · Wireless Full Mode", ProtocolTheme.OutputFullName(targetMode))
+                : L.F("{0} · 虚拟复合模式", "{0} · Virtual Composite Mode", ProtocolTheme.OutputFullName(targetMode));
+            await ShowStoreUsbipDialogAsync(root, theme, title, switchMode: targetMode, bluetoothOverride: bluetooth);
+        }
+        finally
+        {
+            Busy = false;
+        }
+    }
+
     internal async Task EnableBluetoothFullModeAsync(XamlRoot? xamlRoot = null, ElementTheme theme = ElementTheme.Default)
     {
         if (Busy || quitting) return;
@@ -1409,7 +1480,7 @@ public partial class App : Application
                     OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
                     return;
                 }
-                await ShowStoreUsbipDialogAsync(root, theme, L.T("蓝牙全功能模式", "Wireless Full Mode"), switchToBtDs5: true);
+                await ShowStoreUsbipDialogAsync(root, theme, L.T("蓝牙全功能模式", "Wireless Full Mode"), switchMode: OutputMode.DS5, bluetoothOverride: true);
                 return;
             }
 
@@ -1459,7 +1530,7 @@ public partial class App : Application
                     OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
                     return;
                 }
-                await ShowStoreUsbipDialogAsync(root, theme, L.T("Xbox One 扳机震动 (GIP)", "Xbox One Impulse Triggers (GIP)"), switchToBtDs5: false);
+                await ShowStoreUsbipDialogAsync(root, theme, L.T("Xbox One 扳机震动 (GIP)", "Xbox One Impulse Triggers (GIP)"), switchMode: null, bluetoothOverride: null);
                 return;
             }
 
@@ -1482,7 +1553,7 @@ public partial class App : Application
         }
     }
 
-    async Task ShowStoreUsbipDialogAsync(XamlRoot xamlRoot, ElementTheme theme, string dialogTitle, bool switchToBtDs5)
+    async Task ShowStoreUsbipDialogAsync(XamlRoot xamlRoot, ElementTheme theme, string dialogTitle, OutputMode? switchMode, bool? bluetoothOverride)
     {
         var usbipState = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         var usbipBtn = new Button
@@ -1516,12 +1587,12 @@ public partial class App : Application
             Spacing = 2,
             Children =
             {
-                new TextBlock { Text = L.T("2. 退出后以管理员身份重新启动", "2. Exit and relaunch as Administrator"), FontSize = 12.5, FontWeight = FontWeights.SemiBold },
+                new TextBlock { Text = L.T("2. 以管理员身份启动 DualFusion", "2. Launch DualFusion as Administrator"), FontSize = 12.5, FontWeight = FontWeights.SemiBold },
                 new TextBlock
                 {
                     Text = elevated
                         ? L.T("✓ 当前已是管理员权限", "✓ Running as Administrator")
-                        : L.T("请先点下方退出当前实例，再于开始菜单右键 DualFusion → 以管理员身份运行", "Exit this instance first, then right-click DualFusion in Start → Run as administrator"),
+                        : L.T("在开始菜单右键 DualFusion →「以管理员身份运行」可尝试自动接管当前实例；若仍保持标准权限，请先点下方「退出 DualFusion」再重新启动。", "Right-click DualFusion in Start → Run as administrator to take over automatically; if standard mode stays open, click Exit DualFusion below first."),
                     FontSize = 12,
                     Opacity = 0.78,
                     TextWrapping = TextWrapping.Wrap
@@ -1538,7 +1609,7 @@ public partial class App : Application
             PrimaryButtonText = L.T("立即启用", "Enable Now"),
             SecondaryButtonText = elevated ? "" : L.T("退出 DualFusion", "Exit DualFusion"),
             CloseButtonText = L.T("稍后", "Later"),
-            DefaultButton = elevated ? ContentDialogButton.Primary : ContentDialogButton.Secondary,
+            DefaultButton = elevated ? ContentDialogButton.Primary : ContentDialogButton.Close,
             IsPrimaryButtonEnabled = false
         };
 
@@ -1572,24 +1643,35 @@ public partial class App : Application
         };
         liveTimer.Start();
         ContentDialogResult res;
+        activeStoreGuideDialog = dialog;
         try
         {
             res = await dialog.ShowAsync();
         }
         finally
         {
+            if (ReferenceEquals(activeStoreGuideDialog, dialog)) activeStoreGuideDialog = null;
             dialogClosed = true;
             liveTimer.Stop();
         }
         if (res == ContentDialogResult.Primary)
         {
-            if (switchToBtDs5) Mode(OutputMode.DS5, bluetoothOverride: true);
+            if (switchMode is OutputMode target) Mode(target, bluetoothOverride: bluetoothOverride);
             else if (engine != null) engine.Restart = true;
         }
         else if (res == ContentDialogResult.Secondary && !elevated)
         {
-            SaveDraft();
+            if (Draft.IsDirty && !SaveDraft())
+            {
+                await ShowMessageAsync(xamlRoot, theme, "DualFusion", saveError != "" ? saveError : L.T("请先修正并保存当前方案后再退出。", "Fix and save current profile edits before exiting."));
+                return;
+            }
             if (dirty) Save();
+            if (dirty)
+            {
+                await ShowMessageAsync(xamlRoot, theme, "DualFusion", saveError != "" ? saveError : L.T("配置保存失败，已取消退出。", "Failed to save settings; exit canceled."));
+                return;
+            }
             Quit();
         }
     }
@@ -1633,6 +1715,8 @@ public partial class App : Application
         companion?.Dispose();
         companionWindow?.Close(); quickWindow?.Close();
         if (!Testing && mutex != null) Log.Write("DualFusion 退出");
+        try { elevatedMutex?.Dispose(); } catch { }
+        elevatedMutex = null;
         mutex?.Dispose(); Exit();
     }
 
