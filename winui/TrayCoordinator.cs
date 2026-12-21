@@ -38,8 +38,9 @@ internal sealed class TrayCoordinator : IDisposable
     internal const int PrimaryWidthDip = 392;
     internal const int PrimaryMinWidthDip = 320;
     internal const int PrimaryBaseHeightDip = 496;
+    internal const int PrimaryGuideHeightDip = 590;
     internal const int PrimaryMinHeightDip = 320;
-    internal const int PrimaryMaxHeightDip = 580;
+    internal const int PrimaryMaxHeightDip = 620;
     internal const int CompanionWidthDip = 476;
     internal const int CompanionHeightDip = 556;
     const int PairGapDip = 8;

@@ -16,7 +16,8 @@ internal enum HandoffActionKind
     OpenRadialFromGamepad = 3,
     ToggleRadial = 4,
     NotifyHud = 5,
-    StepTrayScroll = 6
+    StepTrayScroll = 6,
+    OpenBtGuide = 7
 }
 
 internal sealed class HandoffState
@@ -299,6 +300,9 @@ internal static class HeadlessHost
                     case 6:
                         RequestUiHandoff(HandoffActionKind.ToggleRadial);
                         break;
+                    case 7:
+                        RequestUiHandoff(HandoffActionKind.OpenBtGuide);
+                        break;
                 }
             }
 
@@ -353,6 +357,11 @@ internal static class HeadlessHost
                 var s = engine.Current;
                 bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
                 lastTransportBt = effBt;
+                if (effBt == true && !general.BtGuideCompleted)
+                {
+                    if (CoreRuntime.MarkBtGuideCompletedIfNeeded(ref general))
+                        state.General = general;
+                }
 
                 var reqMode = active?.ModeFor(effBt == true);
                 var reportKey = (s.Model, effBt, s.Released, s.Mode, s.Managed, paused, reqMode, s.Warning.Length > 0);

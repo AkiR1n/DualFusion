@@ -1682,7 +1682,27 @@ public sealed partial class Dashboard
 
         CoreDriversSection();
 
-        SettingsSection(Page, L.T("设备与接管", "Hardware & Cloaking"));
+        var btGuideBtn = new Button
+        {
+            Height = 24,
+            Padding = new(8, 0, 8, 0),
+            CornerRadius = new(4),
+            FontSize = 11.5,
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                Children =
+                {
+                    new FontIcon { Glyph = "\uE702", FontFamily = GlassBackdrop.IconFont, FontSize = 11, VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = L.T("蓝牙配对指南", "BT Pairing Guide"), VerticalAlignment = VerticalAlignment.Center }
+                }
+            }
+        };
+        Describe(btGuideBtn, L.T("打开 DualSense 蓝牙配对指南", "Open DualSense Bluetooth pairing guide"));
+        btGuideBtn.Click += (_, _) => app.OpenBluetoothGuide();
+        SettingsSection(Page, L.T("设备与接管", "Hardware & Cloaking"), btGuideBtn);
         AddOverclockRow();
 
         var toggleHid = new Button

@@ -72,6 +72,7 @@ public partial class App : Application
     internal Profile Edited => Config.Profiles[index];
     internal readonly ModeCandidateController ModeCandidate = new();
     internal readonly ProfileDraftSession Draft = new();
+    internal readonly BluetoothGuideSession BtGuide = new();
     internal Profile? active;
     internal bool Paused, Busy, Manage;
     internal bool PreviewingProfile { get; private set; }
@@ -318,6 +319,7 @@ public partial class App : Application
                 lowBatteryNotified = h.LowBatteryNotified;
                 lastTransportBt = h.LastTransportBt;
                 trayLaunch = true;
+                BtGuide.Load(General.BtGuideCompleted, General.BtGuideDismissed);
                 LoadLoginState();
                 StartUpdates();
             }
@@ -354,6 +356,7 @@ public partial class App : Application
                 {
                     if (restart) AwaitPrevious(command);
                     LoadGeneral();
+                    BtGuide.Load(General.BtGuideCompleted, General.BtGuideDismissed);
                     trayLaunch = StartInTray(mode, General.Silent, trayLaunch);
                     bool owner;
                     try
@@ -497,6 +500,7 @@ public partial class App : Application
             if (shell != null)
             {
                 shell.RebindDispatch(id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)));
+                shell.DeviceChanged += () => quickWindow.DispatcherQueue.TryEnqueue(() => quickView?.OnSystemDeviceChanged());
                 shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
                 shell.SetTrayScrollEnabled(General.TrayScroll);
             }
@@ -504,7 +508,11 @@ public partial class App : Application
             {
                 Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
                 shell = new(id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)), testing: false);
-                shell.DeviceChanged += () => engine?.NotifyDeviceChange();
+                shell.DeviceChanged += () =>
+                {
+                    engine?.NotifyDeviceChange();
+                    quickWindow.DispatcherQueue.TryEnqueue(() => quickView?.OnSystemDeviceChanged());
+                };
                 shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 RegisterShortcuts();
@@ -593,6 +601,9 @@ public partial class App : Application
                 break;
             case HandoffActionKind.StepTrayScroll:
                 OnTrayIconScrolled(h.TrayScrollSteps);
+                break;
+            case HandoffActionKind.OpenBtGuide:
+                OpenBluetoothGuide();
                 break;
         }
     }
@@ -947,6 +958,95 @@ public partial class App : Application
                 OpenCompanion(CompanionRoute.Log, toggleIfSame: false);
                 break;
             case 6: ToggleRadialOverlay(fromGamepad: false); break;
+            case 7: OpenBluetoothGuide(); break;
+        }
+    }
+
+    internal void OpenBluetoothGuide()
+    {
+        if (Busy) return;
+        CancelModeCandidate();
+        BtGuide.OpenManual();
+        ShowQuick();
+        quickView?.OnBluetoothGuideStateChanged(forceProbe: true);
+    }
+
+    internal void ToggleBluetoothGuide()
+    {
+        if (Busy) return;
+        CancelModeCandidate();
+        var s = CurrentStatusSnapshot;
+        bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+        BtGuide.ToggleFromButton(s.Connected, isBt, Paused);
+        quickView?.OnBluetoothGuideStateChanged(forceProbe: BtGuide.ShouldShow(s.Connected, isBt, Paused));
+    }
+
+    internal void DismissBluetoothGuide()
+    {
+        if (BtGuide.Dismiss())
+            SaveGeneral(General with { BtGuideDismissed = true });
+        quickView?.OnBluetoothGuideStateChanged(forceProbe: false);
+    }
+
+    internal void CompleteBluetoothGuide()
+    {
+        BtGuide.CompleteAndClose();
+        quickView?.OnBluetoothGuideStateChanged(forceProbe: false);
+    }
+
+    internal void ObserveBluetoothConnectionForGuide(bool connected, bool isBluetooth)
+    {
+        bool displayed = quickView?.IsBluetoothGuideVisible == true && Coordinator?.IsPrimaryVisible == true;
+        if (BtGuide.ObserveConnection(connected, isBluetooth, displayed))
+            SaveGeneral(General with { BtGuideCompleted = true });
+    }
+
+    internal async Task InstallUsbipFromGuideAsync()
+    {
+        if (Busy) return;
+        if (StoreEnv.IsStoreBuild)
+        {
+            OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+            return;
+        }
+        if (Testing) return;
+        Busy = true;
+        try
+        {
+            bool confirmed = await ConfirmAsync(quickView?.XamlRoot, quickView?.RequestedTheme ?? ElementTheme.Default,
+                L.T("安装蓝牙全功能驱动 (USB/IP)", "Install BT Full Features Driver (USB/IP)"),
+                L.T("将请求管理员权限安装微软签名的 USB/IP 复合设备驱动，用于在蓝牙下启用高清触觉、自适应扳机、扬声器/耳机与无线麦？",
+                    "Request Administrator privileges to install the Microsoft-signed USB/IP composite driver for wireless HD haptics, adaptive triggers, audio & mic?"));
+            if (!confirmed) return;
+            using var setup = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--install-usbip") { UseShellExecute = true, Verb = "runas" });
+        }
+        catch (Exception ex)
+        {
+            Log.Write("蓝牙引导安装 USB/IP：" + ex.Message);
+        }
+        finally
+        {
+            Busy = false;
+        }
+    }
+
+    internal async Task ElevateFromGuideAsync()
+    {
+        if (Busy) return;
+        if (StoreEnv.IsStoreBuild)
+        {
+            OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+            return;
+        }
+        if (Testing) return;
+        Busy = true;
+        try
+        {
+            await RequestAdminAsync(settings: false);
+        }
+        finally
+        {
+            Busy = false;
         }
     }
 
@@ -1521,6 +1621,7 @@ public partial class App : Application
         }
 
         bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+        ObserveBluetoothConnectionForGuide(s.Connected, effBt == true);
         if (effBt != lastTransportBt)
         {
             bool prevBt = lastTransportBt == true;

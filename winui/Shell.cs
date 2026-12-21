@@ -452,6 +452,7 @@ internal sealed class Shell : IDisposable
                 {
                     AppendMenu(menu, 0, 1, L.T("打开主面板", "Open Panel"));
                     AppendMenu(menu, 0, 6, L.T("轮盘浮窗", "Radial Menu"));
+                    AppendMenu(menu, 0, 7, L.T("蓝牙配对指南", "Bluetooth Pairing Guide"));
                     AppendMenu(menu, 0, 2, L.T("软件设置", "Settings"));
                     AppendMenu(menu, 0, 3, L.T("暂停 / 恢复", "Pause / Resume"));
                     AppendMenu(menu, 0x800, 0, "");

@@ -75,6 +75,28 @@ internal static class CoreRuntime
         return opts;
     }
 
+    internal static void SaveGeneralOptionsToFile(GeneralOptions opts, string filePath)
+    {
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = filePath + ".tmp";
+        File.WriteAllText(tmp, System.Text.Json.JsonSerializer.Serialize(opts));
+        File.Move(tmp, filePath, true);
+    }
+
+    internal static bool MarkBtGuideCompletedIfNeeded(ref GeneralOptions general, string? filePath = null)
+    {
+        if (general.BtGuideCompleted) return false;
+        var next = general with { BtGuideCompleted = true };
+        try
+        {
+            SaveGeneralOptionsToFile(next, filePath ?? GeneralFile);
+        }
+        catch (Exception ex) { Log.Write("蓝牙引导状态保存：" + ex.GetType().Name); }
+        general = next;
+        return true;
+    }
+
     internal static TriggerPair LoadTriggers()
     {
         try

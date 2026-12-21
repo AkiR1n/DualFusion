@@ -95,6 +95,8 @@ internal sealed record GeneralOptions
     public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.MuteHold;
     public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
+    public bool BtGuideCompleted {get;init;}
+    public bool BtGuideDismissed {get;init;}
     public Shortcut[] Bindings {get;init;}=[new(3,123),default,default,default,default];
     internal static GeneralOptions Parse(string json){
         var prefs=JsonSerializer.Deserialize<GeneralOptions>(json)??throw new InvalidDataException();
@@ -172,6 +174,7 @@ public partial class App
             File.Move(GeneralFile+".tmp",GeneralFile,true);
         }
         General=next;
+        BtGuide.Load(next.BtGuideCompleted,next.BtGuideDismissed);
         L.Set(next.Language);
         if(engine!=null)engine.RadialMode=next.RadialTrigger;
         shell?.SetTrayScrollEnabled(next.TrayScroll);

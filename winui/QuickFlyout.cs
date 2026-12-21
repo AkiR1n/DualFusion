@@ -23,7 +23,7 @@ namespace DualFusion;
 // Frameless high-transparency acrylic surface with living Dual-Orb, progressive directional fill
 // (1.0s hover / 0.2s leave), labeled hover protocol rail, borderless USB Hz + 1000Hz overclock
 // indicator, compact icon-driven Direct/Virtual/Keyboard controls, and consolidated footer.
-internal sealed class QuickFlyout : UserControl
+internal sealed partial class QuickFlyout : UserControl
 {
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -39,6 +39,7 @@ internal sealed class QuickFlyout : UserControl
     readonly Border bloomLayer;
     readonly Grid rootGrid;
     readonly Grid frameLayout;
+    readonly Grid modeSlotHost;
 
     // Header (36 DIP)
     readonly Grid dragHeader;
@@ -548,6 +549,8 @@ internal sealed class QuickFlyout : UserControl
         ToolTipService.SetToolTip(shieldPill, L.T("隐藏实体手柄", "Hide physical controller"));
         shieldPill.Click += async (_, _) => await ToggleHidHideAsync();
 
+        InitBluetoothGuideUi();
+
         telemetryRow = new Grid { ColumnSpacing = 8, MinHeight = 26 };
         telemetryRow.ColumnDefinitions.Add(new ColumnDefinition());
         telemetryShieldCol = new ColumnDefinition { Width = GridLength.Auto };
@@ -555,6 +558,8 @@ internal sealed class QuickFlyout : UserControl
         telemetryRow.Children.Add(hwContainer);
         Grid.SetColumn(shieldPill, 1);
         telemetryRow.Children.Add(shieldPill);
+        Grid.SetColumn(btGuideReopenPill, 1);
+        telemetryRow.Children.Add(btGuideReopenPill);
 
         sectionDivider = new Border { Height = 1, Margin = new Thickness(0, 2, 0, 2) };
         footerDivider = new Border { Height = 1, Margin = new Thickness(0, 2, 0, 0) };
@@ -1232,7 +1237,7 @@ internal sealed class QuickFlyout : UserControl
             Spacing = 2,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { radialBtn, reconnectBtn, SettingsBtn, quitBtn }
+            Children = { btGuideFooterBtn, radialBtn, reconnectBtn, SettingsBtn, quitBtn }
         });
 
         // Fixed top hero section keeps the DualCircleOrb at an invariant Y-offset across all modes
@@ -1251,14 +1256,15 @@ internal sealed class QuickFlyout : UserControl
 
         // Stretch-hosted mode slot keeps inline controls top-aligned and the 32px dual popout bar
         // pinned to the exact same bottom Y-coordinate across Virtual, Direct (USB/BT), and Keyboard modes.
-        var modeSlotHost = new Grid
+        modeSlotHost = new Grid
         {
             VerticalAlignment = VerticalAlignment.Stretch,
             Children =
             {
                 virtualSection,
                 directSection,
-                keyboardSection
+                keyboardSection,
+                btGuideSection
             }
         };
 
@@ -1392,6 +1398,7 @@ internal sealed class QuickFlyout : UserControl
         lastVisualKey = default;
         lastTelemetryKey = default;
         lastStatusKey = default;
+        ApplyBluetoothGuideLanguage();
         ApplyAudioHealth();
         ApplyMicButtons();
         Sync();
@@ -1661,6 +1668,7 @@ internal sealed class QuickFlyout : UserControl
         nextAudioCheckTick = 0;
         audioRetryStep = 0;
         nextOcCheckTick = 0;
+        OnBluetoothGuidePrimaryOpened();
         Sync();
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
     }
@@ -1675,6 +1683,7 @@ internal sealed class QuickFlyout : UserControl
         railHovered = false;
         railFocused = false;
         UpdateRailVisibility();
+        OnBluetoothGuidePrimaryHidden();
     }
 
     void RebuildProtocolRail(OutputMode[] modes)
@@ -2294,7 +2303,9 @@ internal sealed class QuickFlyout : UserControl
     {
         if (app.Coordinator == null) return;
         // Rock-solid invariant height across all modes & warnings (Scheme A: notices live quietly in the footer!).
-        int baseH = TrayCoordinator.PrimaryBaseHeightDip;
+        int baseH = IsBluetoothGuideVisible
+            ? TrayCoordinator.PrimaryGuideHeightDip
+            : TrayCoordinator.PrimaryBaseHeightDip;
         if (previewStatusLine.Visibility == Visibility.Visible) baseH += 22;
         app.Coordinator.SetPrimarySize(TrayCoordinator.PrimaryWidthDip, baseH);
     }
@@ -2334,6 +2345,7 @@ internal sealed class QuickFlyout : UserControl
 
         lastVisualKey = default;
         lastTelemetryKey = default;
+        ApplyBluetoothGuideLook();
         ApplyAudioHealth();
         ApplyMicButtons();
     }
@@ -2431,10 +2443,7 @@ internal sealed class QuickFlyout : UserControl
         pauseIcon.Glyph = app.Paused ? "\uE768" : "\uE769";
         ToolTipService.SetToolTip(pauseButton, app.Paused ? L.T("继续", "Resume") : L.T("暂停", "Pause"));
 
-        bool isVirtual = mode is not (OutputMode.Direct or OutputMode.Keyboard);
-        virtualSection.Visibility = isVirtual ? Visibility.Visible : Visibility.Collapsed;
-        directSection.Visibility = mode == OutputMode.Direct ? Visibility.Visible : Visibility.Collapsed;
-        keyboardSection.Visibility = mode == OutputMode.Keyboard ? Visibility.Visible : Visibility.Collapsed;
+        UpdateModeSectionVisibility();
 
         ApplyMicButtons();
         lastTelemetryKey = default;
@@ -2444,7 +2453,7 @@ internal sealed class QuickFlyout : UserControl
     }
 
     (string Model, bool Bt, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
-    (string Rate, bool CanOc, bool OcOn, bool OcBusy, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
+    (string Rate, bool CanOc, bool OcOn, bool OcBusy, bool Paused, bool Connected, bool ShowHid, bool ShowBtReopen, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
     (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
 
     internal void Render(Status s, string warning)
@@ -2502,6 +2511,8 @@ internal sealed class QuickFlyout : UserControl
 
         // ---- Unified Frameless USB Hz + 1000Hz Overclock Telemetry (dirty-gated to avoid 40ms UI churn) ----
         bool isBt = s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+        RenderBluetoothGuide(s, paused, connected, isBt);
+
         bool isEdge = ProtocolTheme.IsEdge(model);
         string linkLabel = isBt ? L.T("蓝牙", "BT") : "USB";
         string rateText;
@@ -2526,8 +2537,10 @@ internal sealed class QuickFlyout : UserControl
         bool canInlineOc = !paused && connected && !isBt && !isEdge;
         bool ocOn = canInlineOc && (lastOc?.FilterEnabled == true || s.Rate >= 700);
         bool showHidHide = !paused && connected && committed is not (OutputMode.Direct or OutputMode.Keyboard);
+        bool showBtReopen = !paused && !connected && !IsBluetoothGuideVisible;
+        bool showTelemetryRight = showHidHide || showBtReopen;
 
-        var teleKey = (rateText, canInlineOc, ocOn, ocToggleBusy, paused, connected, showHidHide, s.Managed, app.Manage, model, orbMode, dark, bat, chg, accentColor);
+        var teleKey = (rateText, canInlineOc, ocOn, ocToggleBusy, paused, connected, showHidHide, showBtReopen, s.Managed, app.Manage, model, orbMode, dark, bat, chg, accentColor);
         if (lastTelemetryKey != teleKey)
         {
             lastTelemetryKey = teleKey;
@@ -2581,10 +2594,11 @@ internal sealed class QuickFlyout : UserControl
             }
 
             shieldPill.Visibility = showHidHide ? Visibility.Visible : Visibility.Collapsed;
-            telemetryShieldCol.Width = showHidHide ? GridLength.Auto : new GridLength(0);
-            telemetryRow.ColumnSpacing = showHidHide ? 8 : 0;
-            hwContainer.HorizontalAlignment = showHidHide ? HorizontalAlignment.Left : HorizontalAlignment.Center;
-            hwRateBtn.HorizontalAlignment = showHidHide ? HorizontalAlignment.Left : HorizontalAlignment.Center;
+            btGuideReopenPill.Visibility = showBtReopen ? Visibility.Visible : Visibility.Collapsed;
+            telemetryShieldCol.Width = showTelemetryRight ? GridLength.Auto : new GridLength(0);
+            telemetryRow.ColumnSpacing = showTelemetryRight ? 8 : 0;
+            hwContainer.HorizontalAlignment = showTelemetryRight ? HorizontalAlignment.Left : HorizontalAlignment.Center;
+            hwRateBtn.HorizontalAlignment = showTelemetryRight ? HorizontalAlignment.Left : HorizontalAlignment.Center;
             if (showHidHide)
             {
                 shieldText.Text = s.Managed ? L.T("已隐藏实体手柄", "Physical hidden") : app.Manage ? L.T("正在隐藏…", "Hiding…") : L.T("未隐藏", "Visible");
@@ -2715,6 +2729,7 @@ internal sealed class QuickFlyout : UserControl
 
     internal void Dispose()
     {
+        DisposeBluetoothGuide();
         railHideTimer.Stop();
         fillTimer.Stop();
         savedFadeTimer.Stop();

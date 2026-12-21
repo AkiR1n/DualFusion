@@ -1430,6 +1430,163 @@ static class Tests
                     Volatile.Read(ref frames)>end+40,2000),"HID resumed after overlay");
                 Check(Volatile.Read(ref losses)==0,"same XInput session throughout");
             }
+            // ---- First-Run Bluetooth Connection Guide: Matcher, State Machine, Persistence & Bilingual Copy ----
+            {
+                var savedLang=L.Current;
+                try{
+                    // 1. Device identifier & name matching (VID_054C + PID_0CE6/0DF2 or DualSense name; reject DS4/headphones)
+                    Check(BluetoothMatcher.FormatMacHex(0x0000AABBCCDDEEFFUL)=="AABBCCDDEEFF","BT MAC hex formatting");
+                    Check(BluetoothMatcher.TryMatchDualSense("Wireless Controller",@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\7&1&0&AABBCCDDEEFF",out bool e1) && !e1,
+                        "BT matcher recognizes DS5 by BTHENUM VID_054C/PID_0CE6 even with generic name");
+                    Check(BluetoothMatcher.TryMatchDualSense("Wireless Controller",@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0DF2\7&1&0&112233445566",out bool e2) && e2,
+                        "BT matcher recognizes DualSense Edge by BTHENUM VID_054C/PID_0DF2");
+                    Check(BluetoothMatcher.TryMatchDualSense("DualSense Wireless Controller",null,out bool e3) && !e3,
+                        "BT matcher recognizes DualSense by Bluetooth name");
+                    Check(BluetoothMatcher.TryMatchDualSense("DualSense Edge Wireless Controller",null,out bool e4) && e4,
+                        "BT matcher recognizes DualSense Edge by Bluetooth name");
+                    Check(!BluetoothMatcher.TryMatchDualSense("Wireless Controller",@"BTHENUM\{00001124}_VID&0002054C_PID&09CC\7&1",out _),
+                        "BT matcher rejects DualShock 4 (PID_09CC)");
+                    Check(!BluetoothMatcher.TryMatchDualSense("WH-1000XM5",@"BTHENUM\{0000110B}_VID&0002054C_PID&0D58\7&1",out _),
+                        "BT matcher rejects Sony Bluetooth headphones");
+                    Check(!BluetoothMatcher.TryMatchDualSense("Wireless Controller",null,out _) && !BluetoothMatcher.TryMatchDualSense("",null,out _),
+                        "BT matcher rejects generic Wireless Controller without DualSense VID/PID");
+                    Check(BluetoothService.NativeDeviceInfoStructSize==560 && BluetoothService.NativeSearchParamsStructSize==40,
+                        "Win32 BluetoothAPIs.dll x64 struct sizes match ABI (560 / 40)");
+
+                    // 2. Session state machine: first-run trigger, BT completion handoff, veteran silence, dismiss, manual reopen
+                    var sess=new BluetoothGuideSession();
+                    sess.Load(completed:false,dismissed:false);
+                    Check(sess.ShouldShow(connected:false,isBluetooth:false,paused:false),"first-run auto-shows when disconnected");
+                    Check(!sess.ShouldShow(connected:false,isBluetooth:false,paused:true),"first-run hidden while paused");
+                    Check(!sess.ShouldShow(connected:true,isBluetooth:false,paused:false),"first-run does not hijack wired USB mode");
+
+                    // First BT connection while guide is visibly shown -> completes once AND latches Step 3 completion card
+                    Check(sess.ObserveConnection(connected:true,isBluetooth:true,guideCurrentlyDisplayed:true) && sess.Completed && sess.ShowingStep3Completion,
+                        "BT connect while guide displayed marks Completed and latches Step 3 completion card");
+                    Check(sess.ShouldShow(connected:true,isBluetooth:true,paused:false),"Step 3 card remains visible until user clicks Done");
+                    Check(!sess.ObserveConnection(connected:true,isBluetooth:true,guideCurrentlyDisplayed:true),"repeat BT tick does not re-trigger newlyCompleted");
+                    sess.CompleteAndClose();
+                    Check(!sess.ShouldShow(connected:true,isBluetooth:true,paused:false) && !sess.ShouldShow(connected:false,isBluetooth:false,paused:false),
+                        "after Done, guide never auto-shows again on disconnect or reconnect");
+
+                    // Veteran silent BT connect (guide not displayed) -> marks completed without popping Step 3
+                    var silentSess=new BluetoothGuideSession();
+                    silentSess.Load(completed:false,dismissed:false);
+                    Check(silentSess.ObserveConnection(connected:true,isBluetooth:true,guideCurrentlyDisplayed:false) && silentSess.Completed && !silentSess.ShowingStep3Completion,
+                        "silent BT connect marks Completed without popping guide");
+                    Check(!silentSess.ShouldShow(connected:true,isBluetooth:true,paused:false) && !silentSess.ShouldShow(connected:false,isBluetooth:false,paused:false),
+                        "veteran user stays undisturbed after silent BT completion");
+
+                    // Persistent Dismiss ("Don't show again") vs transient footer button toggle vs Manual Reopen
+                    var disSess=new BluetoothGuideSession();
+                    disSess.Load(completed:false,dismissed:false);
+                    disSess.ToggleFromButton(connected:false,isBluetooth:false,paused:false);
+                    Check(!disSess.Dismissed && !disSess.ShouldShow(connected:false,isBluetooth:false,paused:false),
+                        "footer button toggle hides first-run card for session without persisting Dismissed");
+                    disSess.ToggleFromButton(connected:false,isBluetooth:false,paused:false);
+                    Check(disSess.ShouldShow(connected:false,isBluetooth:false,paused:false),"footer button toggles guide back open");
+                    Check(disSess.Dismiss() && disSess.Dismissed && !disSess.ShouldShow(connected:false,isBluetooth:false,paused:false),
+                        "Dismiss persists Dismissed and hides guide");
+                    Check(!disSess.Dismiss(),"repeat Dismiss is idempotent");
+                    disSess.OpenManual();
+                    Check(disSess.ShouldShow(connected:false,isBluetooth:false,paused:false) && disSess.ShouldShow(connected:true,isBluetooth:false,paused:false),
+                        "manual reopen works even after Dismiss in disconnected and wired USB states");
+
+                    // 3. Stage, Step, Action & Bilingual copy derivation across all 10 stages
+                    foreach(var lang in new[]{AppLanguage.ZhCn,AppLanguage.EnUs}){
+                        L.Set(lang);
+                        var evalSess=new BluetoothGuideSession();
+                        var noAdapter=evalSess.Evaluate(new BluetoothGuideInput(false,false,"",false,OutputMode.Direct,false,false,false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.NoAdapter,false,false,false)));
+                        Check(noAdapter.Stage==BluetoothGuideStage.NoAdapter && noAdapter.BannerTone==BluetoothGuideTone.Warning &&
+                            noAdapter.Step1.Status==GuideStepStatus.Blocked && !noAdapter.CanScanInApp &&
+                            noAdapter.BannerText.Contains("5.0+") && noAdapter.BannerText.Contains("USB"),
+                            $"BT guide NoAdapter derivation ({lang})");
+
+                        var radioOffToggle=evalSess.Evaluate(new BluetoothGuideInput(false,false,"",false,OutputMode.Direct,false,false,false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOff,CanToggleRadio:true,false,false)));
+                        Check(radioOffToggle.Stage==BluetoothGuideStage.RadioOff && radioOffToggle.BannerAction==BluetoothGuideAction.TurnOnBluetooth &&
+                            radioOffToggle.Step1.Status==GuideStepStatus.Blocked && !radioOffToggle.CanScanInApp,
+                            $"BT guide RadioOff one-click toggle derivation ({lang})");
+
+                        var radioOffSettings=evalSess.Evaluate(new BluetoothGuideInput(false,false,"",false,OutputMode.Direct,false,false,false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOff,CanToggleRadio:false,false,false)));
+                        Check(radioOffSettings.Stage==BluetoothGuideStage.RadioOff && radioOffSettings.BannerAction==BluetoothGuideAction.OpenBluetoothSettings,
+                            $"BT guide RadioOff fallback to ms-settings ({lang})");
+
+                        var pairedOff=evalSess.Evaluate(new BluetoothGuideInput(false,false,"",false,OutputMode.Direct,false,false,false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,HasPairedDualSense:true,PairedDualSenseConnected:false,"DualSense Edge Wireless Controller",PairedIsEdge:true)));
+                        Check(pairedOff.Stage==BluetoothGuideStage.PairedDisconnected && pairedOff.BannerAction==BluetoothGuideAction.OpenBluetoothSettings &&
+                            pairedOff.BannerText.Contains("DualSense Edge") && pairedOff.BannerText.Contains("PS") &&
+                            pairedOff.Step1.Status==GuideStepStatus.Done && pairedOff.Step2.Status==GuideStepStatus.Done && pairedOff.Step3.Status==GuideStepStatus.Active,
+                            $"BT guide PairedDisconnected reconnect guidance ({lang})");
+
+                        var readyPair=evalSess.Evaluate(new BluetoothGuideInput(false,false,"",false,OutputMode.Direct,false,false,false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,false,false)));
+                        Check(readyPair.Stage==BluetoothGuideStage.ReadyToPair && readyPair.CanScanInApp &&
+                            readyPair.Step1.Status==GuideStepStatus.Active && readyPair.Step2.Status==GuideStepStatus.Active &&
+                            readyPair.Step1.Detail.Contains("Create") && readyPair.Step1.Detail.Contains("PS") && readyPair.IsFirstRunDismissable,
+                            $"BT guide ReadyToPair 3-step copy ({lang})");
+
+                        var usbHint=evalSess.Evaluate(new BluetoothGuideInput(true,false,"DualSense",false,OutputMode.Direct,false,false,false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,false,false)));
+                        Check(usbHint.Stage==BluetoothGuideStage.UsbConnectedHint && usbHint.BannerText.Contains("USB"),
+                            $"BT guide UsbConnectedHint when opened while wired ({lang})");
+
+                        var needDs5=evalSess.Evaluate(new BluetoothGuideInput(true,true,"DualSense",false,OutputMode.Direct,UsbipAvailable:true,Elevated:true,IsStoreBuild:false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,true,true)));
+                        Check(needDs5.Stage==BluetoothGuideStage.ConnectedNeedDs5Mode && needDs5.BannerTone==BluetoothGuideTone.Success &&
+                            needDs5.Step3Action==BluetoothGuideAction.SwitchToDs5Mode && !needDs5.IsFirstRunDismissable,
+                            $"BT guide Step 3 ConnectedNeedDs5Mode ({lang})");
+
+                        var needDriverDesktop=evalSess.Evaluate(new BluetoothGuideInput(true,true,"DualSense",false,OutputMode.DS5,UsbipAvailable:false,Elevated:true,IsStoreBuild:false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,true,true)));
+                        var needDriverStore=evalSess.Evaluate(new BluetoothGuideInput(true,true,"DualSense",false,OutputMode.DS5,UsbipAvailable:false,Elevated:false,IsStoreBuild:true,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,true,true)));
+                        Check(needDriverDesktop.Stage==BluetoothGuideStage.ConnectedNeedDriver && needDriverDesktop.Step3Action==BluetoothGuideAction.InstallUsbipDriver &&
+                            needDriverStore.Stage==BluetoothGuideStage.ConnectedNeedDriver && needDriverStore.Step3Action==BluetoothGuideAction.OpenDriversSettings,
+                            $"BT guide Step 3 ConnectedNeedDriver desktop & Store ({lang})");
+
+                        var needAdminDesktop=evalSess.Evaluate(new BluetoothGuideInput(true,true,"DualSense",false,OutputMode.DS5,UsbipAvailable:true,Elevated:false,IsStoreBuild:false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,true,true)));
+                        var needAdminStore=evalSess.Evaluate(new BluetoothGuideInput(true,true,"DualSense",false,OutputMode.DS5,UsbipAvailable:true,Elevated:false,IsStoreBuild:true,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,true,true)));
+                        Check(needAdminDesktop.Stage==BluetoothGuideStage.ConnectedNeedAdmin && needAdminDesktop.Step3Action==BluetoothGuideAction.RestartAsAdmin &&
+                            needAdminStore.Stage==BluetoothGuideStage.ConnectedNeedAdmin && needAdminStore.Step3Action==BluetoothGuideAction.OpenDriversSettings,
+                            $"BT guide Step 3 ConnectedNeedAdmin desktop & Store ({lang})");
+
+                        var allReady=evalSess.Evaluate(new BluetoothGuideInput(true,true,"DualSense Edge",false,OutputMode.DS5,UsbipAvailable:true,Elevated:true,IsStoreBuild:false,
+                            new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn,false,true,true)));
+                        Check(allReady.Stage==BluetoothGuideStage.ConnectedReady && allReady.BannerTone==BluetoothGuideTone.Success &&
+                            allReady.Step1.Status==GuideStepStatus.Done && allReady.Step2.Status==GuideStepStatus.Done && allReady.Step3.Status==GuideStepStatus.Done &&
+                            allReady.Step3Action==BluetoothGuideAction.CompleteGuide && allReady.Step3.Detail.Contains("10") && allReady.Step3.Detail.Contains("PS"),
+                            $"BT guide Step 3 ConnectedReady with reconnect & 10s power-off tip ({lang})");
+                    }
+
+                    // 4. Persistence round-trip & atomic file save/load in isolated temp directory
+                    var tmpDir=Path.Combine(Path.GetTempPath(),"DualFusion-BtGuideTest-"+Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(tmpDir);
+                    try{
+                        string tmpGeneral=Path.Combine(tmpDir,"general.json");
+                        var opts=new GeneralOptions();
+                        Check(!opts.BtGuideCompleted && !opts.BtGuideDismissed,"GeneralOptions BT guide flags default false");
+                        Check(CoreRuntime.MarkBtGuideCompletedIfNeeded(ref opts,tmpGeneral) && opts.BtGuideCompleted,
+                            "MarkBtGuideCompletedIfNeeded atomically persists BtGuideCompleted");
+                        Check(!CoreRuntime.MarkBtGuideCompletedIfNeeded(ref opts,tmpGeneral),
+                            "MarkBtGuideCompletedIfNeeded is idempotent once completed");
+                        var loadedPersist=BluetoothGuidePersistence.LoadFromGeneralFile(tmpGeneral);
+                        var parsedGeneral=GeneralOptions.Parse(File.ReadAllText(tmpGeneral));
+                        Check(loadedPersist.Completed && !loadedPersist.Dismissed && parsedGeneral.BtGuideCompleted && !parsedGeneral.BtGuideDismissed,
+                            "BtGuideCompleted survives general.json atomic save and reload");
+                        var dismissedRt=GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(new GeneralOptions{BtGuideDismissed=true}));
+                        Check(!dismissedRt.BtGuideCompleted && dismissedRt.BtGuideDismissed,"BtGuideDismissed JSON round-trip");
+                        var legacyOpts=GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
+                        Check(!legacyOpts.BtGuideCompleted && !legacyOpts.BtGuideDismissed,"legacy general.json without BT guide fields defaults safely to false");
+                    }finally{
+                        try{Directory.Delete(tmpDir,true);}catch{}
+                    }
+                }finally{L.Set(savedLang);}
+            }
             if(mode=="--device" || mode=="--loopback"){
                 var d=Reports.Find();using var stream=Reports.Open(d);
                 var raw=new byte[d.GetMaxInputReportLength()];

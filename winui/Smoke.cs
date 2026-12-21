@@ -683,6 +683,105 @@ public partial class App
             Save();
         }
 
+        // ---- First-Run Bluetooth Connection Guide: Inline Zero-Scroll Card, Stages, Dismiss & Manual Reopen ----
+        {
+            Coordinator.CloseCompanion();
+            ShowQuick();
+            SaveGeneral(General with { Language = AppLanguage.ZhCn, BtGuideCompleted = false, BtGuideDismissed = false });
+            BtGuide.Load(completed: false, dismissed: false);
+            BtGuide.CompleteAndClose();
+            Mode(OutputMode.Direct); Save();
+
+            // 1. Auto-show on first run when disconnected (ReadyToPair, zh-CN, zero-scroll)
+            quickView.SetBluetoothGuideTestState(new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn, false, false, false));
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(120);
+            double zhOverflow = quickView.GetGuideOverflowDip();
+            Check(quickView.IsBluetoothGuideVisible && zhOverflow <= 0.5,
+                  $"BT guide auto-shows on first-run disconnect with zero overflow in zh-CN (overflow={zhOverflow:F1})");
+            await Capture(quickView, "tray-bt-guide-ready-dark");
+
+            // 2. Prerequisite states: NoAdapter, RadioOff (one-click toggle), PairedDisconnected
+            quickView.SetBluetoothGuideTestState(new BluetoothEnvSnapshot(BluetoothRadioStatus.NoAdapter, false, false, false));
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(60);
+            await Capture(quickView, "tray-bt-guide-noadapter-dark");
+
+            quickView.SetBluetoothGuideTestState(new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOff, CanToggleRadio: true, false, false));
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(60);
+            await Capture(quickView, "tray-bt-guide-radiooff-dark");
+
+            quickView.SetBluetoothGuideTestState(new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn, false, HasPairedDualSense: true, PairedDualSenseConnected: false, "DualSense Wireless Controller", PairedIsEdge: false));
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(60);
+            await Capture(quickView, "tray-bt-guide-paired-dark");
+
+            // 3. English (en-US) zero-scroll & visual capture
+            SaveGeneral(General with { Language = AppLanguage.EnUs });
+            quickView.SetBluetoothGuideTestState(new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn, false, false, false));
+            quickView.Render(new Status("", "Waiting for DualSense"), "");
+            await Task.Delay(120);
+            double enOverflow = quickView.GetGuideOverflowDip();
+            Check(quickView.IsBluetoothGuideVisible && enOverflow <= 0.5,
+                  $"BT guide renders with zero overflow in en-US (overflow={enOverflow:F1})");
+            await Capture(quickView, "tray-bt-guide-ready-en-dark");
+
+            // 4. Step 3 live Bluetooth arrival handoff: Need DS5 mode -> Ready (green) + auto-mark Completed
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            quickView.SetBluetoothGuideTestState(new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn, false, false, false));
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(60);
+            Check(quickView.IsBluetoothGuideVisible, "BT guide stays visibly displayed before BT controller connects");
+
+            quickView.SetBluetoothGuideTestState(
+                new BluetoothEnvSnapshot(BluetoothRadioStatus.RadioOn, false, true, true, "DualSense Wireless Controller"),
+                usbipAvailable: true, elevated: true, isStoreBuild: false);
+            var btDirectStatus = new Status("DualSense", "直连", Rate: 250) { Released = true, ProbedConnected = true, ProbedBluetooth = true, PassiveBattery = 82, PassiveFresh = true, PassiveFull = true };
+            ObserveBluetoothConnectionForGuide(connected: true, isBluetooth: true);
+            quickView.Render(btDirectStatus, "");
+            await Task.Delay(90);
+            Check(General.BtGuideCompleted && BtGuide.Completed && quickView.IsBluetoothGuideVisible,
+                  "BT connection auto-persists Completed while keeping Step 3 completion card visible");
+            await Capture(quickView, "tray-bt-guide-step3-switch-dark");
+
+            Mode(OutputMode.DS5, bluetoothOverride: true); Save();
+            quickView.Render(btDirectStatus with { Released = false, Mode = OutputMode.DS5, Raw = Demo.Raw!.Value with { BT = true, Battery = 82 } }, "");
+            await Task.Delay(90);
+            double step3Overflow = quickView.GetGuideOverflowDip();
+            Check(quickView.IsBluetoothGuideVisible && step3Overflow <= 0.5,
+                  $"BT guide Step 3 Ready green state renders cleanly (overflow={step3Overflow:F1})");
+            await Capture(quickView, "tray-bt-guide-step3-ready-dark");
+
+            // 5. Done exits guide; disconnect no longer auto-shows; reopen pill appears and manual reopen works
+            CompleteBluetoothGuide();
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(80);
+            Check(!quickView.IsBluetoothGuideVisible && quickView.BtGuideReopenPill.Visibility == Visibility.Visible,
+                  "completed guide stays closed on disconnect and exposes BT Guide reopen pill");
+            await Capture(quickView, "tray-bt-guide-reopen-pill-dark");
+            Click(quickView.BtGuideReopenPill);
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(80);
+            Check(quickView.IsBluetoothGuideVisible, "BT Guide reopen pill manually reopens guide");
+
+            // 6. Dismiss ("Don't show again") persists BtGuideDismissed and hides guide
+            SaveGeneral(General with { BtGuideCompleted = false, BtGuideDismissed = false });
+            BtGuide.Load(completed: false, dismissed: false);
+            BtGuide.CompleteAndClose();
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(60);
+            Check(quickView.IsBluetoothGuideVisible, "fresh state auto-shows guide before Dismiss test");
+            Click(quickView.BtGuideDismissBtn);
+            quickView.Render(new Status("", "等待 DualSense 接入"), "");
+            await Task.Delay(60);
+            Check(General.BtGuideDismissed && !quickView.IsBluetoothGuideVisible && quickView.BtGuideReopenPill.Visibility == Visibility.Visible,
+                  "Dismiss persists BtGuideDismissed, hides guide, and keeps reopen pill visible");
+
+            Edited.BluetoothMode = null;
+            SaveGeneral(General with { BtGuideCompleted = false, BtGuideDismissed = false });
+        }
+
         Coordinator.CloseCompanion();
         SaveGeneral(General with { Language = AppLanguage.System });
 
