@@ -141,9 +141,13 @@ Function .onInit
   StrCmp $3 "${VERSION}" reportChild
     StrCpy $2 32
   reportChild:
+  ${If} $2 != 0
+    MessageBox MB_ICONSTOP "DualFusion 提权安装未完成（错误码：$2）。$\r$\n请关闭正在运行的 DualFusion 或放行驱动安装提示后重试，也可查看 %LocalAppData%\DualFusion\setup.log。" /SD IDOK
+  ${EndIf}
   SetErrorLevel $2
   Quit
   levelError:
+    MessageBox MB_ICONSTOP "无法初始化 DualFusion 安装程序（权限检查失败或安全软件拦截）。请以标准用户重试，或查看 %LocalAppData%\DualFusion\setup.log。" /SD IDOK
     SetErrorLevel 740
     Quit
   levelOK:
@@ -366,12 +370,15 @@ Section "DualFusion"
           Exec '"$INSTDIR\DualFusion.exe" --tray'
       ${EndIf}
     ${EndIf}
-    StrCmp $Stage "" stop
+    StrCmp $Stage "" showFailMsg
     StrCpy $RemoveRoot "$Stage"
     !insertmacro RemovePayload
     Delete "$Stage\Uninstall.exe"
     RMDir "$Stage"
-  stop:
+  showFailMsg:
+    ${If} $Verify != 1
+      MessageBox MB_ICONSTOP "DualFusion 安装未完成（阶段：$FailStep，错误码：$FailErr）。$\r$\n请关闭正在运行的 DualFusion 或放行驱动安装提示后重试，也可查看 %LocalAppData%\DualFusion\setup.log。" /SD IDOK
+    ${EndIf}
     SetErrorLevel 1
     Quit
   done:

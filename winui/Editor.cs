@@ -1865,12 +1865,22 @@ public sealed partial class Dashboard
                 {
                     if (syncing) return;
                     draft.OverrideNativeTriggers = overrideToggle.IsOn;
+                    if (draft.OverrideNativeTriggers && !app.Triggers.Enabled &&
+                        (draft.TriggerEffects == null || !draft.TriggerEffects.Enabled ||
+                         (draft.TriggerEffects.Left.Style == TriggerStyle.Off && draft.TriggerEffects.Right.Style == TriggerStyle.Off)))
+                    {
+                        var seeded = new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15);
+                        draft.Resistance = 0;
+                        draft.TriggerEffects = new TriggerPair(true, seeded, seeded) { Synchronized = true };
+                        overrideBody.Children.Clear();
+                        AdaptiveControls(overrideBody, draft);
+                    }
                     overrideBody.Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed;
                     MarkDraftDirty();
                 };
                 triggerStack.Children.Add(MakeInlineRow("\uE7FC",
                     L.T("手动覆盖游戏原生扳机", "Override native game triggers"),
-                    L.T("关闭时 100% 透传游戏原生自适应扳机（推荐）", "Off = full native game trigger passthrough (recommended)"),
+                    L.T("关闭时 100% 透传游戏原生自适应扳机（推荐）；开启后可强制使用自定义阻尼/预设", "Off = full native game triggers (recommended); On = force custom resistance/presets"),
                     overrideToggle, compact: true));
                 AdaptiveControls(overrideBody, draft);
                 triggerStack.Children.Add(overrideBody);
@@ -2033,7 +2043,13 @@ public sealed partial class Dashboard
                 app.NotifyHud(turningOn ? L.T("USB 1000Hz 已开启", "USB 1000Hz Enabled") : L.T("已恢复默认 250Hz", "Restored Stock 250Hz"), msg);
                 RefreshComponents(false);
             }
-            catch (Exception ex) { detailText.Text = L.T("操作未完成：", "Failed: ") + ex.Message; }
+            catch (Exception ex)
+            {
+                Log.Write($"USB 1000Hz {(turningOn ? "开启" : "恢复")}失败：{ex}");
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme,
+                    turningOn ? L.T("无法开启 1000Hz", "Failed to Enable 1000Hz") : L.T("无法恢复 250Hz", "Failed to Restore 250Hz"),
+                    ex.Message);
+            }
             finally { await RefreshOc(); }
         });
 
@@ -2050,7 +2066,11 @@ public sealed partial class Dashboard
                 app.NotifyHud(L.T("超频驱动已卸载", "Overclock Driver Uninstalled"), msg);
                 RefreshComponents(false);
             }
-            catch (Exception ex) { detailText.Text = L.T("卸载未完成：", "Uninstall failed: ") + ex.Message; }
+            catch (Exception ex)
+            {
+                Log.Write("卸载 HIDUSBF 失败：" + ex);
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("卸载未完成", "Uninstall Failed"), ex.Message);
+            }
             finally { await RefreshOc(); }
         });
 

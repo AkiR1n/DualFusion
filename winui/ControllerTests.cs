@@ -102,7 +102,13 @@ public sealed partial class Dashboard
             try{
                 if(global){
                     app.SetTriggers(pair);
-                    state.Text=pair.Enabled?L.T("全局覆盖已保存","Global override saved"):L.T("已关闭","Off");
+                    // Only after global persistence succeeds, sync an unsaved DS5 override toggle so it takes effect immediately.
+                    if(pair.Enabled && profile.OverrideNativeTriggers && !Edited.OverrideNativeTriggers){
+                        Edited.OverrideNativeTriggers=true;
+                        app.Draft.Baseline.OverrideNativeTriggers=true;
+                        app.Change();
+                    }
+                    state.Text=pair.Enabled?L.T("全局覆盖已保存并生效","Global override active"):L.T("已关闭","Off");
                 }else{
                     profile.Resistance=0;
                     profile.TriggerEffects=pair;
@@ -142,34 +148,71 @@ public sealed partial class Dashboard
         };
         Visible();
 
+        var sideUpdaters=new Action<TriggerSetting>[2];
+        var presetRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Margin=new Thickness(0,0,0,2)};
+        void AddPreset(string text,TriggerSetting preset){
+            var b=new Button{Content=text,Height=24,Padding=new Thickness(8,0,8,0),CornerRadius=new CornerRadius(4),FontSize=11.5};
+            b.Click+=(_,_)=>{
+                values[0]=preset;
+                values[1]=preset;
+                sideUpdaters[0]?.Invoke(preset);
+                sideUpdaters[1]?.Invoke(preset);
+                if(global && enabled!=null){
+                    bool wantOn=preset.Style!=TriggerStyle.Off;
+                    if(enabled.IsOn!=wantOn)enabled.IsOn=wantOn;
+                    else Commit(wantOn);
+                }else{
+                    Commit(true);
+                }
+            };
+            presetRow.Children.Add(b);
+        }
+        AddPreset(L.T("关闭","Off"),new(TriggerStyle.Off,20,35,15));
+        AddPreset(L.T("轻阻尼","Light"),new(TriggerStyle.Constant,10,35,15));
+        AddPreset(L.T("重阻尼","Heavy"),new(TriggerStyle.Constant,10,80,15));
+        AddPreset(L.T("枪械击发","Weapon"),new(TriggerStyle.Weapon,20,75,15));
+        AddPreset(L.T("弓弦","Bow"),new(TriggerStyle.Bow,10,75,15));
+        AddPreset(L.T("脉冲","Pulse"),new(TriggerStyle.Pulse,20,65,20));
+        options.Children.Insert(0,presetRow);
+
         void Side(int i,string label){
             var panel=new StackPanel{Spacing=4};
             Grid.SetColumn(panel,i);sides.Children.Add(panel);
             Header(panel,label);
-            var choice=EffectMode[i]=new PageComboBox{ItemsSource=new[]{L.T("关闭","Off"),L.T("固定阻力","Constant"),L.T("渐进阻力","Progressive"),L.T("脉冲振动","Pulse")},
+            var choice=EffectMode[i]=new PageComboBox{ItemsSource=new[]{L.T("关闭","Off"),L.T("固定阻力","Constant"),L.T("渐进阻力","Progressive"),L.T("脉冲振动","Pulse"),L.T("枪械击发","Weapon"),L.T("弓弦回弹","Bow")},
                 SelectedIndex=(int)values[i].Style,HorizontalAlignment=HorizontalAlignment.Stretch};
             Describe(choice,label+L.T("效果"," effect"));panel.Children.Add(choice);
             var parameters=new StackPanel{Spacing=2};
             var parameterHost=new ContentControl{Content=parameters,HorizontalContentAlignment=HorizontalAlignment.Stretch};
             panel.Children.Add(parameterHost);
-            Grid Range(string name,int min,int max,int step,int value,string unit,Action<int> change){
+            bool applyingPreset=false;
+            (Grid Row,PageSlider Slider,TextBlock Num,string Unit) Range(string name,int min,int max,int step,int value,string unit,Action<int> change){
                 var slider=new PageSlider{Minimum=min,Maximum=max,StepFrequency=step,Value=value};
                 Describe(slider,label+" "+name);
                 var row=Row(parameters,name,L.IsEnglish?52:38,slider);
                 var number=new TextBlock{Text=value+unit,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
                 row.ColumnDefinitions.Add(new(){Width=new(44)});Grid.SetColumn(number,2);row.Children.Add(number);
-                slider.ValueChanged+=(_,e)=>{int n=(int)e.NewValue;number.Text=n+unit;change(n);ScheduleCommit();};
-                return row;
+                slider.ValueChanged+=(_,e)=>{int n=(int)e.NewValue;number.Text=n+unit;if(applyingPreset)return;change(n);ScheduleCommit();};
+                return (row,slider,number,unit);
             }
-            Range(L.T("起点","Start"),0,90,10,values[i].Start,"%",n=>values[i]=values[i] with{Start=n});
-            Range(L.T("强度","Force"),1,100,1,values[i].Strength,"%",n=>values[i]=values[i] with{Strength=n});
-            var rate=Range(L.T("频率","Freq"),1,40,1,values[i].Frequency," Hz",n=>values[i]=values[i] with{Frequency=n});
+            var startCtrl=Range(L.T("起点","Start"),0,90,10,values[i].Start,"%",n=>values[i]=values[i] with{Start=n});
+            var forceCtrl=Range(L.T("强度","Force"),1,100,1,values[i].Strength,"%",n=>values[i]=values[i] with{Strength=n});
+            var rateCtrl=Range(L.T("频率","Freq"),1,40,1,values[i].Frequency," Hz",n=>values[i]=values[i] with{Frequency=n});
             void SyncSide(){
                 parameterHost.IsEnabled=choice.SelectedIndex>0;
-                rate.Visibility=choice.SelectedIndex==3?Visibility.Visible:Visibility.Collapsed;
+                rateCtrl.Row.Visibility=choice.SelectedIndex==(int)TriggerStyle.Pulse?Visibility.Visible:Visibility.Collapsed;
             }
+            sideUpdaters[i]=s=>{
+                applyingPreset=true;
+                choice.SelectedIndex=(int)s.Style;
+                startCtrl.Slider.Value=s.Start;startCtrl.Num.Text=s.Start+startCtrl.Unit;
+                forceCtrl.Slider.Value=s.Strength;forceCtrl.Num.Text=s.Strength+forceCtrl.Unit;
+                rateCtrl.Slider.Value=s.Frequency;rateCtrl.Num.Text=s.Frequency+rateCtrl.Unit;
+                applyingPreset=false;
+                SyncSide();
+            };
             choice.SelectionChanged+=(_,_)=>{
-                if(choice.SelectedIndex<0)return;
+                if(applyingPreset || choice.SelectedIndex<0)return;
                 values[i]=values[i] with{Style=(TriggerStyle)choice.SelectedIndex};
                 SyncSide();ScheduleCommit();
             };

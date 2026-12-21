@@ -109,13 +109,34 @@ sealed class RadialDetector
     }
 }
 
-enum TriggerStyle { Off, Constant, Progressive, Pulse }
+enum TriggerStyle { Off, Constant, Progressive, Pulse, Weapon, Bow }
 sealed record TriggerSetting(TriggerStyle Style=TriggerStyle.Off,int Start=20,int Strength=35,int Frequency=15)
 {
     public bool Valid=>Enum.IsDefined(Style) && Start is >=0 and <=90 && Strength is >=1 and <=100 && Frequency is >=1 and <=40;
     public void Encode(Span<byte> effect){
         effect.Clear();
         if(!Valid || Style==TriggerStyle.Off){effect[0]=5;return;}
+        if(Style==TriggerStyle.Weapon){
+            int startZone=Math.Clamp(Start/10,2,7);
+            int endZone=Math.Clamp(startZone+2,startZone+1,8);
+            ushort zones=(ushort)((1<<startZone)|(1<<endZone));
+            byte force=(byte)Math.Clamp((Strength*8+50)/100-1,0,7);
+            effect[0]=0x25;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(effect[1..],zones);
+            effect[3]=force;
+            return;
+        }
+        if(Style==TriggerStyle.Bow){
+            int startZone=Math.Clamp(Start/10,0,7);
+            int endZone=Math.Clamp(startZone+4,startZone+1,8);
+            ushort zones=(ushort)((1<<startZone)|(1<<endZone));
+            byte force=(byte)Math.Clamp((Strength*8+50)/100-1,0,7);
+            byte snap=(byte)Math.Clamp(force>0?force-1:0,0,7);
+            effect[0]=0x22;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(effect[1..],zones);
+            effect[3]=(byte)(force|(snap<<3));
+            return;
+        }
         int first=Start/10,mask=0;
         uint forces=0;
         for(int zone=first;zone<10;zone++){

@@ -15,14 +15,25 @@ internal sealed class GameBarMonitor : IDisposable
 {
     internal const string Switch = "--gamebar-monitor";
     readonly CancellationTokenSource stop = new();
+    int disposed;
     internal Task Completion { get; }
 
     internal GameBarMonitor(Action<bool> changed, Action<string> log, string arguments = Switch, int timeoutMs = 3000)
     {
-        Completion = Task.Run(() => ListenAsync(changed, log, arguments, TimeSpan.FromMilliseconds(timeoutMs), stop.Token));
+        var token = stop.Token;
+        Completion = Task.Run(() => ListenAsync(changed, log, arguments, TimeSpan.FromMilliseconds(timeoutMs), token))
+            .ContinueWith(t =>
+            {
+                try { stop.Dispose(); } catch { }
+                if (t.IsFaulted && t.Exception != null) _ = t.Exception;
+            }, TaskScheduler.Default);
     }
 
-    public void Dispose() => stop.Cancel();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        try { stop.Cancel(); } catch (ObjectDisposedException) { }
+    }
 
     static async Task ListenAsync(Action<bool> changed, Action<string> log, string arguments,
         TimeSpan timeout, CancellationToken stop)
@@ -44,6 +55,7 @@ internal sealed class GameBarMonitor : IDisposable
             // Before assignment, parent exit closes stdin. Afterwards the job owns cleanup,
             // including when activation never returns and the child cannot process EOF.
             if (!AssignProcessToJobObject(job, process.SafeHandle)) throw new Win32Exception();
+            Task<string?>? pendingRead = null;
             try
             {
                 input.WriteLine("start");
@@ -51,7 +63,10 @@ internal sealed class GameBarMonitor : IDisposable
                 while (true)
                 {
                     stop.ThrowIfCancellationRequested();
-                    string? line = await output.ReadLineAsync().WaitAsync(timeout, stop);
+                    pendingRead = output.ReadLineAsync();
+                    string? line = await pendingRead.WaitAsync(timeout, stop);
+                    pendingRead = null;
+                    if (stop.IsCancellationRequested) break;
                     if (line is not ("0" or "1")) throw new IOException("监听进程退出或响应无效");
                     bool next = line == "1";
                     if (redirected == next) continue;
@@ -61,9 +76,13 @@ internal sealed class GameBarMonitor : IDisposable
             }
             finally
             {
-                // Unblock any pending pipe read before disposing the reader.
+                // Unblock any pending pipe read before disposing the reader, and observe it cleanly.
                 job.Dispose();
                 process.WaitForExit(1500);
+                if (pendingRead != null)
+                {
+                    try { await pendingRead.WaitAsync(TimeSpan.FromMilliseconds(500)); } catch { }
+                }
             }
         }
         catch (Exception ex)

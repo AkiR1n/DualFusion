@@ -1360,7 +1360,7 @@ internal sealed class RadialOverlay : IDisposable
         catch { }
     }
 
-    static PathGeometry? BuildNodeGlyphFill(OutputMode mode)
+    internal static PathGeometry? BuildNodeGlyphFill(OutputMode mode)
     {
         var origin = new Point(17.0, 17.0);
         if (mode == OutputMode.Direct)
@@ -1379,7 +1379,7 @@ internal sealed class RadialOverlay : IDisposable
         return OrbGeometry.OutputGlyphFill(mode, origin, isCore: false);
     }
 
-    static PathGeometry? BuildNodeGlyphStroke(OutputMode mode) =>
+    internal static PathGeometry? BuildNodeGlyphStroke(OutputMode mode) =>
         OrbGeometry.OutputGlyphStroke(mode, new Point(17.0, 17.0), isCore: false);
 
     void StepPreview(int delta)

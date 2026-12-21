@@ -830,7 +830,7 @@ public partial class App : Application
             if (res.Ok)
             {
                 engine?.NotifyManualMicToggle();
-                engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten);
+                engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten, directWrite: !ledWritten);
                 quickView?.NotifyMicStateChanged(res.Muted);
                 NotifyHud(res.Muted ? L.T("手柄麦克风已静音", "Controller Mic Muted") : L.T("手柄麦克风已开启", "Controller Mic Unmuted"), (active ?? Edited).Title, 1400);
             }
@@ -1087,6 +1087,8 @@ public partial class App : Application
         }
         EnsureFastTimer();
         nextInfo = 0;
+        if (!Testing && engine != null && CurrentWarningText != "")
+            engine.RecheckCompositeAudio();
         Coordinator.ShowPrimary(activate: true);
         Dashboard.Rise(quickView);
         OfferPermission(quickView, quickWindow);

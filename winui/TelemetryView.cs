@@ -552,7 +552,11 @@ internal sealed class TelemetryView
                 var cur = app.engine?.Current;
                 bool isBt = cur != null && (cur.Raw is Frame rf ? rf.BT : cur.ProbedBluetooth);
                 var eff = app.engine?.Desired.ForTransport(isBt);
-                if (app.engine is { Current: { Virtual: true, Raw: not null } } eng && !app.Paused && eff is { Virtual: true })
+                if (app.Paused)
+                {
+                    ShowTempFooter(L.T("手柄已暂停，请先恢复后再测试震动", "Controller paused — resume to test rumble"), 2600);
+                }
+                else if (app.engine is { } eng && cur is { Virtual: true, Raw: not null } && eff is { Virtual: true })
                 {
                     if (eff.Rumble == 0)
                     {
@@ -563,11 +567,27 @@ internal sealed class TelemetryView
                     app.quickView.Orb.TriggerRumbleShake(320);
                     ShowTempFooter($"{label} · {eff.Rumble}%");
                 }
-                else if (app.engine is { Current: { Released: true, ProbedConnected: true, ProbedBluetooth: false } } && !App.Testing)
+                else if (cur is { Connected: true } && eff is { Virtual: true })
+                {
+                    ShowTempFooter(cur.Warning.Length > 0
+                        ? L.T("虚拟模式驱动或权限未就绪，请先打开功能体检", "Virtual mode not ready — open Setup Check")
+                        : L.T("正在等待虚拟手柄就绪，请稍候重试", "Waiting for virtual controller to initialize"), 3500);
+                }
+                else if (cur is { Released: true, ProbedConnected: true, ProbedBluetooth: false } && eff?.Mode == OutputMode.Direct && !App.Testing)
                 {
                     ShowTempFooter(L.T("正在触发直连触觉测试…", "Testing direct USB haptics…"), 3000);
                     try { ShowTempFooter(await System.Threading.Tasks.Task.Run(AudioGuard.PlayQuadHapticsTest)); }
                     catch (Exception ex) { ShowTempFooter(L.T("触觉测试失败：", "Haptics test failed: ") + ex.Message); }
+                }
+                else if (cur is { ProbedConnected: true, ProbedBluetooth: true })
+                {
+                    ShowTempFooter(cur.Warning.Length > 0
+                        ? L.T("蓝牙全功能驱动/权限未就绪，请打开功能体检", "BT full mode not ready — open Setup Check")
+                        : L.T("蓝牙直连暂不支持测震，请切至全功能（DS5 / Xbox）模式", "Switch to Wireless Full (DS5 / Xbox) to test BT rumble"), 3500);
+                }
+                else if (cur is { Connected: true } && eff?.Mode == OutputMode.Keyboard)
+                {
+                    ShowTempFooter(L.T("键盘模式不支持测震，请切至虚拟手柄模式", "Keyboard mode has no rumble; switch to a virtual controller mode"), 3000);
                 }
                 else
                 {

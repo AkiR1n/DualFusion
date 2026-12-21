@@ -195,6 +195,9 @@ sealed class Engine : IDisposable
     readonly ManualResetEvent stop=new(false);
     readonly CancellationTokenSource stopCts=new();
     readonly AutoResetEvent engineWake=new(false);
+    readonly object compositeWakeGate=new();
+    AutoResetEvent? activeCompositeWake;
+    long compositeSessionGen;
     volatile string btAudioWarning="";
     readonly object radialGate=new();
     readonly RadialDetector radialDetector=new();
@@ -235,10 +238,24 @@ sealed class Engine : IDisposable
     int deviceChangeEpoch;
     volatile BluetoothPacer? activeBtPacer;
     public void Wake() { try { engineWake.Set(); } catch { } }
+    void SignalCompositeAudioWake()
+    {
+        lock (compositeWakeGate)
+        {
+            try { activeCompositeWake?.Set(); } catch { }
+        }
+    }
     public void NotifyDeviceChange()
     {
         AudioGuard.InvalidateCache();
         Interlocked.Increment(ref deviceChangeEpoch);
+        SignalCompositeAudioWake();
+        Wake();
+    }
+    public void RecheckCompositeAudio()
+    {
+        AudioGuard.InvalidateCache();
+        SignalCompositeAudioWake();
         Wake();
     }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
@@ -258,6 +275,7 @@ sealed class Engine : IDisposable
     long deviceGenCounter;
     long manualMicGen;
     long micLedGen;
+    long directMicLedGen;
     int desiredMicLed = -1; // -1 = unset, 0 = LED off (unmuted), 1 = solid orange (muted)
     volatile bool radialOpening;
     volatile bool radialOpen;
@@ -267,13 +285,14 @@ sealed class Engine : IDisposable
     public bool RadialOpen => radialOpen;
     public long ActiveRadialEpoch => Interlocked.Read(ref activeRadialEpoch);
     public void NotifyManualMicToggle() => Interlocked.Increment(ref manualMicGen);
-    public void SetMicLed(bool muted, bool alreadyWritten = false, bool force = false)
+    public void SetMicLed(bool muted, bool alreadyWritten = false, bool force = false, bool directWrite = false)
     {
         int next = muted ? 1 : 0;
         int prev = Interlocked.Exchange(ref desiredMicLed, next);
         if (!alreadyWritten && (force || prev != next))
         {
             Interlocked.Increment(ref micLedGen);
+            if (directWrite) Interlocked.Increment(ref directMicLedGen);
             Wake();
         }
     }
@@ -502,7 +521,7 @@ sealed class Engine : IDisposable
                     long lastDirectShortcutTick=0;
                     long lastDirectKeyFailLog=0;
                     long seenMicGen = Interlocked.Read(ref manualMicGen);
-                    long seenLedGen = Interlocked.Read(ref micLedGen);
+                    long seenDirectLedGen = Interlocked.Read(ref directMicLedGen);
                     int lastSpeaker = initial.Speaker;
                     bool lastMuteMic = initial.MuteMic;
                     string directWarning="";
@@ -542,8 +561,6 @@ sealed class Engine : IDisposable
                     long devGen = Interlocked.Read(ref deviceGenCounter);
                     if(probe.Connected){
                         ApplyDirectAudio(initial);
-                        if(!probe.Bluetooth && Volatile.Read(ref desiredMicLed) is int initLed and >=0)
-                            Reports.TryWriteMicLed(probe.Path, initLed==1, probe.Bluetooth);
                     }
 
                     rateMeter.Reset();
@@ -731,10 +748,10 @@ sealed class Engine : IDisposable
                             seenMicGen = curMicGen;
                             directAudio.NoteManualMicOverride();
                         }
-                        long curLedGen = Interlocked.Read(ref micLedGen);
-                        if (curLedGen != seenLedGen)
+                        long curDirectLedGen = Interlocked.Read(ref directMicLedGen);
+                        if (curDirectLedGen != seenDirectLedGen)
                         {
-                            seenLedGen = curLedGen;
+                            seenDirectLedGen = curDirectLedGen;
                             if (probe.Connected && !probe.Bluetooth && Volatile.Read(ref desiredMicLed) is int ledVal and >= 0)
                                 Reports.TryWriteMicLed(probe.Path, ledVal == 1, probe.Bluetooth);
                         }
@@ -866,8 +883,6 @@ sealed class Engine : IDisposable
                                 probe = updated;
                                 directAudio.ClearManualMicOverride();
                                 ApplyDirectAudio(currentProfile);
-                                if (!updated.Bluetooth && Volatile.Read(ref desiredMicLed) is int reconLed and >= 0)
-                                    Reports.TryWriteMicLed(updated.Path, reconLed == 1, updated.Bluetooth);
                                 forcePublish = true;
                             }
                             else if (!updated.Connected && probe.Connected)
@@ -957,7 +972,7 @@ sealed class Engine : IDisposable
                 string? ds5PreErr = null;
                 if (isSonyPre)
                 {
-                    bool wantCompPre = devBt && VirtualSense.IsUsbipAvailable();
+                    bool wantCompPre = VirtualSense.IsUsbipAvailable();
                     ds5PrereqOk = VirtualSense.CheckPrerequisites(wantCompPre, out ds5PreErr);
                 }
                 bool canFallbackXbox = initial.Managed && VirtualSense.IsVigemAvailable();
@@ -1292,6 +1307,9 @@ sealed class Engine : IDisposable
         string filterWarning=initialFilterWarning;
         ITarget? target=null;
         BluetoothPacer? btPacer=null;
+        UsbAudioBridge? usbBridge=null;
+        CancellationTokenSource? compositeAudioCts=null;
+        Task? compositeAudioTask=null;
         var direct02Gate = new object();
         var direct02Pending = new byte[47];
         var direct02Scratch = new byte[47];
@@ -1299,6 +1317,7 @@ sealed class Engine : IDisposable
         bool direct02Active = false;
         bool direct02HasPending = false;
         bool direct02TouchedTriggers = false, direct02TouchedLight = false, direct02TouchedMotors = false;
+        bool usbLegacyRumbleLatched = false;
         int direct02LoggedFirst = 0;
         long lastDirect02Write = -100;
         void EnqueueDirect02(ReadOnlySpan<byte> body47)
@@ -1368,7 +1387,10 @@ sealed class Engine : IDisposable
                 int n=Reports.WriteTo(outBuf,bt,seq++,p,next,led,triggers,vib,micLed,micMuted);
                 if(btPacer!=null)btPacer.EnqueueCustomState31(outBuf.AsSpan(0,n));
                 else stream.Write(outBuf,n);
-                if(vib)motors=next;
+                if(vib){
+                    motors=next;
+                    if(!bt)usbLegacyRumbleLatched=true;
+                }
                 if(led)lit=p.Light!=0;
                 if(triggers)resist=p.HasResistance;
                 feedbackError=false;
@@ -1390,6 +1412,28 @@ sealed class Engine : IDisposable
             pendingImpulse = false;
             hwImpulseActive = false;
             lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
+            Interlocked.Increment(ref compositeSessionGen);
+            if(compositeAudioCts!=null){
+                var ctsToCancel=compositeAudioCts;
+                var taskToWait=compositeAudioTask;
+                compositeAudioCts=null;
+                compositeAudioTask=null;
+                try{ctsToCancel.Cancel();}catch{}
+                SignalCompositeAudioWake();
+                if(taskToWait!=null){
+                    try{taskToWait.Wait(400);}catch{}
+                }
+                // Defer CTS disposal until worker exits so WaitHandle is never disposed while in use.
+                if(taskToWait==null || taskToWait.IsCompleted){
+                    try{ctsToCancel.Dispose();}catch{}
+                }else{
+                    _ = taskToWait.ContinueWith(_ => { try { ctsToCancel.Dispose(); } catch { } }, TaskScheduler.Default);
+                }
+            }
+            if(usbBridge!=null){
+                try{usbBridge.Dispose();}catch(Exception e){Log.Write(e.Message);}
+                usbBridge=null;
+            }
             if(btPacer!=null){
                 activeBtPacer=null;
                 try{btPacer.Dispose();}catch(Exception e){Log.Write(e.Message);}
@@ -1398,6 +1442,12 @@ sealed class Engine : IDisposable
             bool clearLed = lit || direct02TouchedLight;
             bool clearVib = motors!=0 || direct02TouchedMotors;
             if(clearLed || clearTrig || clearVib)Write(new(),0,clearLed,clearTrig,clearVib);
+            if(!bt && usbLegacyRumbleLatched){
+                try{
+                    stream.Write(Reports.MakeUsbRestoreAudioHaptics());
+                    usbLegacyRumbleLatched=false;
+                }catch{}
+            }
             direct02TouchedLight = direct02TouchedTriggers = direct02TouchedMotors = false;
             if(target!=null){
                 try{target.Dispose();}catch(Exception e){Log.Write(e.Message);}
@@ -1583,7 +1633,10 @@ sealed class Engine : IDisposable
                         }
                         if (effective.Rumble != last.Rumble || effective.Light != last.Light)
                             pendingFeedback = true;
-                        btPacer?.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
+                        bool liveOverTrig = effective.HasResistance || effective.Adaptive != null;
+                        bool liveOverLight = effective.Light != 0;
+                        bool liveKeepMicLed = Volatile.Read(ref desiredMicLed) >= 0;
+                        btPacer?.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1, liveOverTrig, liveOverLight, liveKeepMicLed);
                         last = desired;
                     }
                     else
@@ -1597,63 +1650,166 @@ sealed class Engine : IDisposable
                         effective=desired;
                         if(desired.Virtual && target==null){
                             bool isSonyOut = desired.Mode is OutputMode.DSE or OutputMode.DS5;
-                            bool wantComposite = isSonyOut && bt && VirtualSense.IsUsbipAvailable();
+                            bool wantComposite = isSonyOut && VirtualSense.IsUsbipAvailable();
                             bool prereqOk = !isSonyOut || VirtualSense.CheckPrerequisites(wantComposite, out _);
                             if(bt && !f.Full && prereqOk)stream.EnableMotion();
                             try{
                                 if(isSonyOut){
+                                    DefaultAudioSnapshot savedDefaults = wantComposite ? AudioGuard.CaptureNonDualSenseDefaults() : default;
                                     var vs = new VirtualSense(desired.Mode==OutputMode.DSE, composite: wantComposite);
                                     target = vs;
                                     if(wantComposite){
-                                        btPacer = new BluetoothPacer(stream, vs.UsbAudio);
-                                        activeBtPacer = btPacer;
-                                        vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
-                                        btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1);
-                                        Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");
-                                        // Staged retries ensure slow usbaudio.sys mounts (>700ms) never stay at default -100dB (0%),
-                                        // strictly targeting the virtual endpoint (never touching a physical USB DualSense),
-                                        // and warn if Windows hijacked default audio or left the virtual endpoint in 2ch Stereo.
-                                        var capturedPacer = btPacer;
-                                        var stopToken = stopCts.Token;
-                                        _ = Task.Run(async () =>
+                                        bool initOverTrig = effective.HasResistance || effective.Adaptive != null;
+                                        bool initOverLight = effective.Light != 0;
+                                        bool initKeepMicLed = Volatile.Read(ref desiredMicLed) >= 0;
+                                        if(bt){
+                                            btPacer = new BluetoothPacer(stream, vs.UsbAudio);
+                                            activeBtPacer = btPacer;
+                                            // Configure overrides BEFORE subscribing so initial game 0x02 packets cannot slip through unmasked.
+                                            btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1, initOverTrig, initOverLight, initKeepMicLed);
+                                            vs.FullOutputReceived += btPacer.EnqueueStatePassthrough;
+                                            Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(btPacer.IsOpusAvailable ? "ON" : "OFF")}）");
+                                        }else{
+                                            usbBridge = new UsbAudioBridge(vs.UsbAudio);
+                                            lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
+                                            direct02LoggedFirst = 0;
+                                            direct02Active = true;
+                                            vs.FullOutputReceived += EnqueueDirect02;
+                                            Log.Write($"有线复合 {desired.ModeName} 已启动（4ch 音频无损直通 + 0x02 扳机/反馈透传）");
+                                        }
+                                        // Staged mount init + mount-window-only default-audio anti-hijack + dynamic re-check until session ends.
+                                        long mySessionGen = Interlocked.Increment(ref compositeSessionGen);
+                                        var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+                                        compositeAudioCts = sessionCts;
+                                        var sessionToken = sessionCts.Token;
+                                        bool isBtSession = bt;
+                                        compositeAudioTask = Task.Run(() =>
                                         {
+                                            using var localWake = new AutoResetEvent(false);
+                                            lock (compositeWakeGate) activeCompositeWake = localWake;
                                             try
                                             {
-                                                int[] delays = [600, 1200, 2200];
+                                                bool StillCurrent() => !sessionToken.IsCancellationRequested && Interlocked.Read(ref compositeSessionGen) == mySessionGen;
+                                                WaitHandle[] waits = [sessionToken.WaitHandle, localWake];
+                                                bool WaitOrCancel(int ms) => !StillCurrent() || WaitHandle.WaitAny(waits, ms) == 0 || !StillCurrent();
+                                                string mountedVirtualRenderId = "";
+                                                string mountedVirtualCaptureId = "";
+                                                void TryRestoreDefaultsOnceOnMount()
+                                                {
+                                                    if (!StillCurrent()) return;
+                                                    var (rr, rc) = AudioGuard.RestoreHijackedDefaults(
+                                                        savedDefaults,
+                                                        virtualOnly: true,
+                                                        expectedRenderId: mountedVirtualRenderId.Length > 0 ? mountedVirtualRenderId : null,
+                                                        expectedCaptureId: mountedVirtualCaptureId.Length > 0 ? mountedVirtualCaptureId : null);
+                                                    if (rr || rc)
+                                                    {
+                                                        AudioGuard.InvalidateCache();
+                                                        Log.Write($"已自动还原被虚拟手柄抢占的系统默认音频 (播放={rr}, 录音={rc})");
+                                                    }
+                                                }
+                                                void RefreshCompositeWarning(ref bool volOk, bool allowRestore)
+                                                {
+                                                    if (!StillCurrent()) return;
+                                                    var ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
+                                                    if (!StillCurrent()) return;
+                                                    if (ah.RenderId.Length > 0) mountedVirtualRenderId = ah.RenderId;
+                                                    if (ah.CaptureId.Length > 0) mountedVirtualCaptureId = ah.CaptureId;
+                                                    if (allowRestore)
+                                                    {
+                                                        TryRestoreDefaultsOnceOnMount();
+                                                        ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
+                                                        if (!StillCurrent()) return;
+                                                    }
+                                                    if (!volOk && ah.HasRender)
+                                                    {
+                                                        var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
+                                                        if (ok) volOk = true;
+                                                    }
+                                                    if (!volOk && !ah.HasRender)
+                                                    {
+                                                        Log.Write($"{(isBtSession ? "蓝牙" : "有线")}复合 DS5 虚拟音频端点挂载超时 (state={ah.RenderState})");
+                                                        btAudioWarning = "";
+                                                    }
+                                                    else if (ah.DefaultRenderHijacked)
+                                                    {
+                                                        string msg = L.T("系统默认音频已切到虚拟手柄，请在 Windows 声音设置切回电脑音箱/耳机", "Windows default audio switched to virtual controller; switch back to PC speakers/headset in Sound settings");
+                                                        if (btAudioWarning != msg) Log.Write("复合 DS5 音频提醒：" + msg);
+                                                        btAudioWarning = msg;
+                                                    }
+                                                    else if (ah.HasRender && !ah.Quadraphonic)
+                                                    {
+                                                        string msg = L.F("虚拟手柄声卡当前为 {0} 声道，请在声音控制面板改为四声道以启用完整触觉", "Virtual controller audio is {0}ch; set Quadraphonic (4ch) in Sound Control Panel for full haptics", ah.Channels);
+                                                        if (btAudioWarning != msg) Log.Write($"复合 DS5 虚拟声卡当前为 {ah.Channels} 声道 (mask=0x{ah.ChannelMask:X})");
+                                                        btAudioWarning = msg;
+                                                    }
+                                                    else if (!isBtSession)
+                                                    {
+                                                        var phys = AudioGuard.Inspect(preferVirtual: false, strictScope: true);
+                                                        if (!StillCurrent()) return;
+                                                        if (phys.InspectFailed)
+                                                            btAudioWarning = L.T("无法读取实体手柄 USB 声卡状态，请点击重新检测", "Unable to inspect physical USB controller audio; click Re-check");
+                                                        else if (phys.RenderState == EndpointState.Disabled)
+                                                            btAudioWarning = L.T("实体手柄 USB 扬声器已在 Windows 中禁用，请在声音设置中启用", "Physical USB controller speaker is disabled in Windows Sound settings");
+                                                        else if (phys.RenderState == EndpointState.Ambiguous)
+                                                            btAudioWarning = L.T("检测到多个实体手柄 USB 扬声器，请只连接一只手柄", "Multiple physical USB controller speakers detected; connect only one");
+                                                        else if (!phys.HasRender)
+                                                            btAudioWarning = L.T("未找到实体手柄 USB 声卡，无法直通扬声器与 4ch 触觉（请检查声音设置）", "Physical USB controller audio not found; speaker & 4ch haptics cannot bridge");
+                                                        else if (!phys.Quadraphonic)
+                                                        {
+                                                            string msg = L.F("实体手柄 USB 声卡当前为 {0} 声道，扬声器已直通；改为四声道可启用完整触觉", "Physical USB controller audio is {0}ch (speaker active); set Quadraphonic (4ch) for full haptics", phys.Channels);
+                                                            if (btAudioWarning != msg) Log.Write("有线复合 DS5 提示：" + msg);
+                                                            btAudioWarning = msg;
+                                                        }
+                                                        else
+                                                        {
+                                                            btAudioWarning = "";
+                                                        }
+                                                    }
+                                                    else
+                                                    {
+                                                        btAudioWarning = "";
+                                                    }
+                                                }
+
+                                                // Mount window (~3.5s): set virtual endpoint volume=100% & undo Windows auto-hijack ONLY on mount.
+                                                int[] delays = [500, 900, 1600];
                                                 bool volOk = false;
                                                 foreach (int ms in delays)
                                                 {
-                                                    await Task.Delay(ms, stopToken).ConfigureAwait(false);
-                                                    if (!ReferenceEquals(activeBtPacer, capturedPacer)) return;
+                                                    if (WaitOrCancel(ms)) return;
+                                                    AudioGuard.InvalidateCache();
+                                                    var preAh = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
+                                                    if (!StillCurrent()) return;
+                                                    if (preAh.RenderId.Length > 0) mountedVirtualRenderId = preAh.RenderId;
+                                                    if (preAh.CaptureId.Length > 0) mountedVirtualCaptureId = preAh.CaptureId;
+                                                    TryRestoreDefaultsOnceOnMount();
+                                                    if (!StillCurrent()) return;
                                                     var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
                                                     if (ok) { volOk = true; break; }
                                                 }
-                                                if (stopToken.IsCancellationRequested || !ReferenceEquals(activeBtPacer, capturedPacer)) return;
-                                                var ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
-                                                if (!ReferenceEquals(activeBtPacer, capturedPacer)) return;
-                                                if (!volOk && !ah.HasRender)
+                                                if (volOk && WaitOrCancel(500)) return;
+                                                RefreshCompositeWarning(ref volOk, allowRestore: true);
+                                                // Post-mount monitoring: never fight deliberate user default-device changes, only refresh warnings.
+                                                while (StillCurrent())
                                                 {
-                                                    Log.Write($"蓝牙复合 DS5 虚拟音频端点挂载超时 (state={ah.RenderState})");
-                                                }
-                                                else if (ah.DefaultRenderHijacked)
-                                                {
-                                                    string msg = L.T("系统默认音频已切到虚拟手柄，请在 Windows 声音设置切回电脑音箱/耳机", "Windows default audio switched to virtual controller; switch back to PC speakers/headset in Sound settings");
-                                                    btAudioWarning = msg;
-                                                    Log.Write("蓝牙复合 DS5 警告：" + msg);
-                                                }
-                                                else if (ah.HasRender && !ah.Quadraphonic)
-                                                {
-                                                    string msg = L.F("虚拟手柄声卡当前为 {0} 声道，请在声音控制面板改为四声道以启用完整触觉", "Virtual controller audio is {0}ch; set Quadraphonic (4ch) in Sound Control Panel for full haptics", ah.Channels);
-                                                    btAudioWarning = msg;
-                                                    Log.Write($"蓝牙复合 DS5 虚拟声卡当前为 {ah.Channels} 声道 (mask=0x{ah.ChannelMask:X})，部分游戏需在 Windows 声音控制面板设为四声道");
-                                                }
-                                                else
-                                                {
-                                                    btAudioWarning = "";
+                                                    int pollMs = btAudioWarning.Length > 0 ? 3500 : 15000;
+                                                    if (WaitOrCancel(pollMs)) return;
+                                                    AudioGuard.InvalidateCache();
+                                                    RefreshCompositeWarning(ref volOk, allowRestore: false);
                                                 }
                                             }
                                             catch (OperationCanceledException) { }
-                                            catch (Exception ex) { Log.Write("蓝牙复合音频初始化检查异常：" + ex.Message); }
+                                            catch (ObjectDisposedException) { }
+                                            catch (Exception ex) { Log.Write("复合 DS5 音频监控异常：" + ex.Message); }
+                                            finally
+                                            {
+                                                lock (compositeWakeGate)
+                                                {
+                                                    if (ReferenceEquals(activeCompositeWake, localWake))
+                                                        activeCompositeWake = null;
+                                                }
+                                            }
                                         });
                                     }else{
                                         lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
@@ -1663,7 +1819,8 @@ sealed class Engine : IDisposable
                                         if(bt){
                                             warning = L.T("蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless full features");
                                         }else{
-                                            Log.Write($"有线虚拟 {desired.ModeName} 已启动（支持游戏 0x02 反馈与自适应扳机透传）");
+                                            warning = L.T("有线 DS5 喇叭与 4ch 触觉需 USB/IP 驱动（设置 → 驱动），或切回直连模式","Wired DS5 speaker & 4ch haptics need USB/IP driver (Settings → Drivers), or use Direct mode");
+                                            Log.Write($"有线虚拟 {desired.ModeName} 已启动（纯 HID 模式，未装 USB/IP，无虚拟声卡桥接）");
                                         }
                                     }
                                 }else{
@@ -1899,13 +2056,17 @@ sealed class Engine : IDisposable
                                 got02=true;
                             }
                         }
+                        bool usbVoiceCoil = !bt && usbBridge?.IsHapticsActive == true;
                         if(got02){
                             bool overrideTrig=fbProfile.HasResistance || fbProfile.Adaptive!=null || wantLoadTest;
                             bool overrideLed=fbProfile.Light!=0;
                             bool keepMicLed=Volatile.Read(ref desiredMicLed)>=0;
-                            if(Reports.TryPrepareUsbPassthroughBody47(direct02Prepared,direct02Scratch,fbProfile.Rumble,
+                            bool hadGameRumble = (direct02Scratch[0] & 0x03) != 0 || (direct02Scratch[38] & 0x04) != 0;
+                            bool preparedOk = Reports.TryPrepareUsbPassthroughBody47(direct02Prepared,direct02Scratch,fbProfile.Rumble,
                                 overrideTriggers:overrideTrig,overrideLight:overrideLed,
-                                suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed)){
+                                suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed,
+                                voiceCoilActive:usbVoiceCoil);
+                            if(preparedOk){
                                 try{
                                     int pktLen=bt?Reports.WriteBtState31(outBuf,seq++,direct02Prepared):Reports.WriteUsbState02(outBuf,direct02Prepared);
                                     stream.Write(outBuf,pktLen);
@@ -1913,14 +2074,38 @@ sealed class Engine : IDisposable
                                     feedbackError=false;
                                     if((direct02Prepared[0]&0x0C)!=0)direct02TouchedTriggers=true;
                                     if((direct02Prepared[1]&0x1C)!=0)direct02TouchedLight=true;
-                                    if((direct02Prepared[0]&0x03)!=0)direct02TouchedMotors=direct02Prepared[2]!=0 || direct02Prepared[3]!=0;
+                                    bool sentRumbleFlag = (direct02Prepared[0]&0x03)!=0 || (direct02Prepared[38]&0x04)!=0;
+                                    if(sentRumbleFlag){
+                                        direct02TouchedMotors=direct02Prepared[2]!=0 || direct02Prepared[3]!=0;
+                                        if(!bt)usbLegacyRumbleLatched=true;
+                                    }else if(!bt && usbVoiceCoil && usbLegacyRumbleLatched){
+                                        stream.Write(Reports.MakeUsbRestoreAudioHaptics());
+                                        usbLegacyRumbleLatched=false;
+                                        direct02TouchedMotors=false;
+                                    }
                                 }catch(Exception e){
                                     if(!feedbackError)Log.Write(e.Message);
                                     feedbackError=true;
                                     lastDirect02Write=now;
                                     warning=L.T("手柄反馈写入失败：","Controller feedback write failed: ")+e.Message;
                                 }
+                            }else if(!bt && usbVoiceCoil && usbLegacyRumbleLatched && hadGameRumble){
+                                // Game sent a zero-motor rumble stop packet while 4ch PCM haptics are active;
+                                // filtering stripped all flags, so explicitly restore USB audio-haptics mode!
+                                try{
+                                    stream.Write(Reports.MakeUsbRestoreAudioHaptics());
+                                    usbLegacyRumbleLatched=false;
+                                    direct02TouchedMotors=false;
+                                    lastDirect02Write=now;
+                                }catch{}
                             }
+                        }else if(!bt && usbVoiceCoil && usbLegacyRumbleLatched && !isTestPulse && motors==0){
+                            try{
+                                stream.Write(Reports.MakeUsbRestoreAudioHaptics());
+                                usbLegacyRumbleLatched=false;
+                                direct02TouchedMotors=false;
+                                lastDirect02Write=now;
+                            }catch{}
                         }
                     }
                     int minFbGap=bt?16:6;
@@ -1941,8 +2126,11 @@ sealed class Engine : IDisposable
                             : (motors!=next || (next!=0 && (fbChange || now-feedback>200)));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
                         bool sendMicLed = (!bt || btPacer!=null) && pendingMicLed && desiredLed >= 0;
-                        if(btPacer!=null && (pendingMicLed || change))
-                            btPacer.UpdateConfig(p, filter.Active, desiredLed == 1);
+                        if(btPacer!=null && (pendingMicLed || change || loadChanged))
+                            btPacer.UpdateConfig(p, filter.Active, desiredLed == 1,
+                                overrideTriggers: fbProfile.HasResistance || fbProfile.Adaptive != null || wantLoadTest,
+                                overrideLight: fbProfile.Light != 0,
+                                suppressGameMicLed: desiredLed >= 0);
                         if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
                             bool wroteOk = Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1);
                             if(wroteOk){

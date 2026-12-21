@@ -45,8 +45,136 @@ internal sealed record AudioHealth(
     string CaptureId = "",
     bool HasUnpluggedRender = false);
 
+internal readonly record struct DefaultAudioSnapshot(
+    string RenderConsole,
+    string RenderMultimedia,
+    string RenderCommunications,
+    string CaptureConsole,
+    string CaptureMultimedia,
+    string CaptureCommunications)
+{
+    public static readonly DefaultAudioSnapshot Empty = new("", "", "", "", "", "");
+    public bool HasAnyRender => !string.IsNullOrEmpty(RenderConsole) || !string.IsNullOrEmpty(RenderMultimedia) || !string.IsNullOrEmpty(RenderCommunications);
+    public bool HasAnyCapture => !string.IsNullOrEmpty(CaptureConsole) || !string.IsNullOrEmpty(CaptureMultimedia) || !string.IsNullOrEmpty(CaptureCommunications);
+}
+
 internal sealed class AudioGuard : IDisposable
 {
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
+    sealed class PolicyConfigClient { }
+
+    // Standard Windows 7/10/11 IPolicyConfig COM vtable; only SetDefaultEndpoint (slot 13 incl. IUnknown) is called,
+    // while preceding slots use opaque nint placeholders to preserve exact vtable offsets cleanly.
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        [PreserveSig] int GetMixFormat([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, out nint ppFormat);
+        [PreserveSig] int GetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bDefault, out nint ppFormat);
+        [PreserveSig] int ResetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName);
+        [PreserveSig] int SetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, nint pEndpointFormat, nint pMixFormat);
+        [PreserveSig] int GetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bDefault, out long pmftDefaultPeriod, out long pmftMinimumPeriod);
+        [PreserveSig] int SetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, ref long pmftPeriod);
+        [PreserveSig] int GetShareMode([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, nint pMode);
+        [PreserveSig] int SetShareMode([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, nint pMode);
+        [PreserveSig] int GetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bFxStore, nint key, nint pv);
+        [PreserveSig] int SetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bFxStore, nint key, nint pv);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, Role eRole);
+        [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bVisible);
+    }
+
+    public static DefaultAudioSnapshot CaptureNonDualSenseDefaults()
+    {
+        static string ReadNonDsDefault(MMDeviceEnumerator en, DataFlow flow, Role role)
+        {
+            try
+            {
+                if (!en.HasDefaultAudioEndpoint(flow, role)) return "";
+                using var dev = en.GetDefaultAudioEndpoint(flow, role);
+                if (dev.State != DeviceState.Active) return "";
+                return ReadMeta(dev).IsDualSense ? "" : dev.ID;
+            }
+            catch { return ""; }
+        }
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            return new DefaultAudioSnapshot(
+                ReadNonDsDefault(en, DataFlow.Render, Role.Console),
+                ReadNonDsDefault(en, DataFlow.Render, Role.Multimedia),
+                ReadNonDsDefault(en, DataFlow.Render, Role.Communications),
+                ReadNonDsDefault(en, DataFlow.Capture, Role.Console),
+                ReadNonDsDefault(en, DataFlow.Capture, Role.Multimedia),
+                ReadNonDsDefault(en, DataFlow.Capture, Role.Communications));
+        }
+        catch { return DefaultAudioSnapshot.Empty; }
+    }
+
+    internal static bool IsRoleHijackedByDualSense(
+        MMDeviceEnumerator en, DataFlow flow, Role role, bool virtualOnly, string? expectedEndpointId = null)
+    {
+        try
+        {
+            if (!en.HasDefaultAudioEndpoint(flow, role)) return false;
+            using var cur = en.GetDefaultAudioEndpoint(flow, role);
+            if (!string.IsNullOrEmpty(expectedEndpointId))
+                return string.Equals(cur.ID, expectedEndpointId, StringComparison.OrdinalIgnoreCase);
+            var meta = ReadMeta(cur);
+            if (!meta.IsDualSense) return false;
+            return !virtualOnly || meta.IsPhysical == false;
+        }
+        catch { return false; }
+    }
+
+    public static (bool RestoredRender, bool RestoredCapture) RestoreHijackedDefaults(
+        DefaultAudioSnapshot snap,
+        bool virtualOnly = true,
+        string? expectedRenderId = null,
+        string? expectedCaptureId = null)
+    {
+        if (!snap.HasAnyRender && !snap.HasAnyCapture) return (false, false);
+        bool restoredRender = false, restoredCapture = false;
+        object? rawPolicy = null;
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            IPolicyConfig? policy = null;
+            bool TryRestore(DataFlow flow, Role role, string? savedId, string? expectedId)
+            {
+                if (string.IsNullOrEmpty(savedId)) return false;
+                if (!IsRoleHijackedByDualSense(en, flow, role, virtualOnly, expectedId)) return false;
+                try
+                {
+                    using var saved = en.GetDevice(savedId);
+                    if (saved == null || saved.State != DeviceState.Active) return false;
+                }
+                catch { return false; }
+                if (policy == null)
+                {
+                    rawPolicy = new PolicyConfigClient();
+                    policy = (IPolicyConfig)rawPolicy;
+                }
+                return policy.SetDefaultEndpoint(savedId, role) == 0;
+            }
+
+            if (TryRestore(DataFlow.Render, Role.Console, snap.RenderConsole, expectedRenderId)) restoredRender = true;
+            if (TryRestore(DataFlow.Render, Role.Multimedia, snap.RenderMultimedia, expectedRenderId)) restoredRender = true;
+            if (TryRestore(DataFlow.Render, Role.Communications, snap.RenderCommunications, expectedRenderId)) restoredRender = true;
+            if (TryRestore(DataFlow.Capture, Role.Console, snap.CaptureConsole, expectedCaptureId)) restoredCapture = true;
+            if (TryRestore(DataFlow.Capture, Role.Multimedia, snap.CaptureMultimedia, expectedCaptureId)) restoredCapture = true;
+            if (TryRestore(DataFlow.Capture, Role.Communications, snap.CaptureCommunications, expectedCaptureId)) restoredCapture = true;
+        }
+        catch (Exception ex)
+        {
+            Log.Write("自动还原默认音频设备失败：" + ex.Message);
+        }
+        finally
+        {
+            if (rawPolicy != null && Marshal.IsComObject(rawPolicy))
+                try { Marshal.ReleaseComObject(rawPolicy); } catch { }
+        }
+        return (restoredRender, restoredCapture);
+    }
+
     static readonly AudioHealth Empty = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "");
     static readonly AudioHealth Failed = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "",
         EndpointState.Error, EndpointState.Error, false, false, true);
@@ -225,7 +353,7 @@ internal sealed class AudioGuard : IDisposable
             if (Reports.IsVirtualBusId(devNode)) isPhysical = false;
             else
             {
-                try { isPhysical = Reports.IsPhysicalInstanceId(devNode); }
+                try { isPhysical = Reports.TryClassifyInstanceId(devNode); }
                 catch { isPhysical = null; }
             }
         }
@@ -712,6 +840,29 @@ internal sealed class AudioGuard : IDisposable
         finally
         {
             foreach (var (d, _) in found) { try { d.Dispose(); } catch { } }
+        }
+    }
+
+    internal static MMDevice? OpenPhysicalRenderEndpointForBridge(out int channels, out uint channelMask, out string? error)
+    {
+        channels = 0;
+        channelMask = 0u;
+        var (dev, err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+        error = err;
+        if (dev == null) return null;
+        try
+        {
+            using var client = dev.AudioClient;
+            var mix = client.MixFormat;
+            channels = mix.Channels;
+            channelMask = ReadChannelMask(mix);
+            return dev;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            dev.Dispose();
+            return null;
         }
     }
 

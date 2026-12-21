@@ -430,7 +430,7 @@ internal static class HeadlessHost
                             if (r.Ok)
                             {
                                 engine.NotifyManualMicToggle();
-                                engine.SetMicLed(r.Muted, alreadyWritten: wrote, force: !wrote);
+                                engine.SetMicLed(r.Muted, alreadyWritten: wrote, force: !wrote, directWrite: !wrote);
                             }
                             if (general.HudEnabled && !loopExited)
                             {

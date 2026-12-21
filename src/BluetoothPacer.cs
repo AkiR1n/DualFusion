@@ -132,6 +132,9 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool cfgMicMuted;
     volatile bool cfgAllowBtMic;
     volatile bool cfgHidHideActive;
+    volatile bool cfgOverrideTriggers;
+    volatile bool cfgOverrideLight;
+    volatile bool cfgSuppressGameMicLed;
     volatile bool audioStreaming;
     volatile bool micStreaming;
     volatile int hostSpeakerPct = 85;
@@ -284,15 +287,21 @@ internal sealed class BluetoothPacer : IDisposable
         SignalWake();
     }
 
-    public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted)
+    public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted, bool overrideTriggers = false, bool overrideLight = false, bool suppressGameMicLed = false)
     {
         bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted || cfgAllowBtMic != p.AllowBtMic;
-        cfgRumblePct = Math.Clamp(p.Rumble, 0, 100);
-        cfgSpeakerVol = p.Speaker;
-        cfgAudioRoute = (int)p.BtAudio;
-        cfgMicMuted = micMuted;
-        cfgAllowBtMic = p.AllowBtMic;
-        cfgHidHideActive = hidHideActive;
+        lock (stateGate)
+        {
+            cfgRumblePct = Math.Clamp(p.Rumble, 0, 100);
+            cfgSpeakerVol = p.Speaker;
+            cfgAudioRoute = (int)p.BtAudio;
+            cfgMicMuted = micMuted;
+            cfgAllowBtMic = p.AllowBtMic;
+            cfgHidHideActive = hidHideActive;
+            cfgOverrideTriggers = overrideTriggers;
+            cfgOverrideLight = overrideLight;
+            cfgSuppressGameMicLed = suppressGameMicLed;
+        }
         if (routeOrVolChanged && (voiceCoilActive || IsMicDuplexActive))
         {
             needVoiceCoilInit = true;
@@ -351,16 +360,24 @@ internal sealed class BluetoothPacer : IDisposable
             voiceCoilActive = false;
 
         Span<byte> prepared = stackalloc byte[47];
-        Reports.PreparePassthroughBody47(prepared, usbBody47, cfgRumblePct,
-            voiceCoilActive: voiceCoilActive,
-            preserveMic: IsMicDuplexActive && !(cfgMicMuted || hostMicMuted));
+        bool merged = false;
         lock (stateGate)
         {
-            if (!hasPendingState) Array.Clear(pendingBody47);
-            MergeStateBody47(pendingBody47, prepared);
-            hasPendingState = true;
+            Reports.PreparePassthroughBody47(prepared, usbBody47, cfgRumblePct,
+                voiceCoilActive: voiceCoilActive,
+                preserveMic: IsMicDuplexActive && !(cfgMicMuted || hostMicMuted),
+                overrideTriggers: cfgOverrideTriggers,
+                overrideLight: cfgOverrideLight,
+                suppressGameMicLed: cfgSuppressGameMicLed);
+            if (prepared[0] != 0 || prepared[1] != 0 || prepared[38] != 0)
+            {
+                if (!hasPendingState) Array.Clear(pendingBody47);
+                MergeStateBody47(pendingBody47, prepared);
+                hasPendingState = true;
+                merged = true;
+            }
         }
-        SignalWake();
+        if (merged) SignalWake();
     }
 
     public void EnqueueCustomState31(ReadOnlySpan<byte> btReport78)

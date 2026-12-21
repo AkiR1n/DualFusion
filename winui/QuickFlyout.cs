@@ -97,6 +97,7 @@ internal sealed class QuickFlyout : UserControl
     readonly Flyout noticeFlyout;
     readonly TextBlock noticeFlyoutBody;
     readonly Button noticeActionBtn;
+    readonly Button noticeRecheckBtn;
     Action? noticeActionHandler;
 
     // Frameless Mode-Adaptive Inline Settings: Virtual (Xbox / DS4 / DS5)
@@ -586,13 +587,37 @@ internal sealed class QuickFlyout : UserControl
             noticeFlyout?.Hide();
             noticeActionHandler?.Invoke();
         };
+        noticeRecheckBtn = new Button
+        {
+            Content = L.T("重新检测", "Re-check"),
+            Height = 28,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 12,
+            Visibility = Visibility.Collapsed
+        };
+        noticeRecheckBtn.Click += (_, _) =>
+        {
+            noticeFlyout?.Hide();
+            AudioGuard.InvalidateCache();
+            app.engine?.RecheckCompositeAudio();
+            nextAudioCheckTick = 0;
+            RefreshAudioHealthAsync(force: true);
+        };
+        var noticeBtnRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Children = { noticeRecheckBtn, noticeActionBtn }
+        };
         noticeFlyout = new Flyout
         {
             Placement = FlyoutPlacementMode.TopEdgeAlignedLeft,
             Content = new StackPanel
             {
                 Spacing = 10,
-                Children = { noticeFlyoutBody, noticeActionBtn }
+                Children = { noticeFlyoutBody, noticeBtnRow }
             }
         };
         noticeBadgeIcon = new FontIcon
@@ -1334,6 +1359,7 @@ internal sealed class QuickFlyout : UserControl
         ToolTipService.SetToolTip(shieldPill, L.T("隐藏实体手柄", "Hide physical controller"));
         AutomationProperties.SetName(noticeBadgeBtn, L.T("查看状态提示", "View status notice"));
         ToolTipService.SetToolTip(noticeBadgeBtn, L.T("查看详情", "View details"));
+        noticeRecheckBtn.Content = L.T("重新检测", "Re-check");
         AutomationProperties.SetName(RumbleSlider, L.T("震动强度", "Rumble intensity"));
         AutomationProperties.SetName(rumbleTestBtn, L.T("振动测试", "Rumble test"));
         ToolTipService.SetToolTip(rumbleTestBtn, L.T("振动测试", "Rumble test"));
@@ -1972,7 +1998,7 @@ internal sealed class QuickFlyout : UserControl
             if (res.Ok)
             {
                 app.engine?.NotifyManualMicToggle();
-                app.engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten);
+                app.engine?.SetMicLed(res.Muted, alreadyWritten: ledWritten, force: !ledWritten, directWrite: !ledWritten);
                 lastAudio = lastAudio with { CaptureState = EndpointState.Unique, HasCapture = true, MicMuteValid = true, MicMuted = res.Muted };
                 app.NotifyHud(
                     res.Muted ? L.T("手柄麦克风已静音", "Controller Mic Muted") : L.T("手柄麦克风已开启", "Controller Mic Unmuted"),
@@ -2690,7 +2716,10 @@ internal sealed class QuickFlyout : UserControl
                     || message.Contains("驱动")
                     || message.Contains("driver", StringComparison.OrdinalIgnoreCase);
                 bool isAudioMsg = message.Contains("声音") || message.Contains("声卡") || message.Contains("默认音频")
-                    || message.Contains("Sound", StringComparison.OrdinalIgnoreCase);
+                    || message.Contains("扬声器")
+                    || message.Contains("Sound", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("audio", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("Quadraphonic", StringComparison.OrdinalIgnoreCase);
                 bool isSaveMsg = message.Contains("保存") || message.Contains("save", StringComparison.OrdinalIgnoreCase);
                 noticeBadgeLabel.Text = needDs5Admin || isDriverMsg ? L.T("功能未就绪", "Setup needed")
                     : isAudioMsg ? L.T("音频提醒", "Audio notice")
@@ -2702,17 +2731,20 @@ internal sealed class QuickFlyout : UserControl
                     noticeActionBtn.Content = L.T("打开功能体检", "Open Setup");
                     noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenOnboarding(manual: true); };
                     noticeActionBtn.Visibility = Visibility.Visible;
+                    noticeRecheckBtn.Visibility = Visibility.Collapsed;
                 }
                 else if (isAudioMsg)
                 {
                     noticeActionBtn.Content = L.T("打开声音设置", "Sound Settings");
                     noticeActionHandler = () => AudioGuard.OpenSoundControlPanel();
                     noticeActionBtn.Visibility = Visibility.Visible;
+                    noticeRecheckBtn.Visibility = Visibility.Visible;
                 }
                 else
                 {
                     noticeActionHandler = null;
                     noticeActionBtn.Visibility = Visibility.Collapsed;
+                    noticeRecheckBtn.Visibility = Visibility.Collapsed;
                 }
                 noticeBadgeBtn.Visibility = Visibility.Visible;
                 savedBadge.Visibility = Visibility.Collapsed;

@@ -15,10 +15,13 @@ using Windows.Foundation;
 using Windows.Graphics;
 using Windows.UI;
 
+using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
+
 namespace DualFusion;
 
-// Centered 596x336 landscape 2-step OOBE card matching DualFusion's native Fluent 2 styling:
-// living DualCircleOrb anchor on the left, 1px hairline, frameless minimal rows on the right.
+// Centered 596x336 landscape 3-step OOBE card matching DualFusion's native Fluent 2 styling:
+// living DualCircleOrb anchor on the left (morphing into an interactive 5-mode radial wheel on Step 3),
+// 1px hairline, frameless minimal rows on the right.
 internal sealed class OnboardingWindow : IDisposable
 {
     internal const int WidthDip = 596;
@@ -49,18 +52,60 @@ internal sealed class OnboardingWindow : IDisposable
 
     // Left anchor
     readonly Ellipse brandDot;
+    readonly StackPanel leftCenter;
     readonly DualCircleOrb orb;
     readonly TextBlock leftTitle;
     readonly TextBlock leftSub;
+
+    // Step 3 interactive mini radial wheel (reusing RadialOverlay 5-sector ring + DualCircleOrb Core)
+    static readonly OutputMode[] GuideModes = [OutputMode.XInput, OutputMode.Direct, OutputMode.DS5, OutputMode.Keyboard, OutputMode.DS4];
+    static readonly double[] GuideAngles = [-90, -18, 54, 126, 198];
+    const double MiniWheelSize = 184;
+    const double MiniWheelCenter = 92;
+    const double MiniInnerR = 39;
+    const double MiniOuterR = 82;
+    const double MiniGlyphR = 60.5;
+    const double MiniPopOut = 4.5;
+
+    sealed class WheelGuideSector
+    {
+        public OutputMode Mode;
+        public double AngleDeg;
+        public Canvas Layer = null!;
+        public TranslateTransform Offset = null!;
+        public XamlPath Path = null!;
+        public XamlPath GlyphFill = null!;
+        public XamlPath GlyphStroke = null!;
+    }
+    sealed class GuideModeRow
+    {
+        public OutputMode Mode;
+        public Border Container = null!;
+        public Ellipse Dot = null!;
+        public TextBlock Name = null!;
+        public TextBlock Desc = null!;
+    }
+
+    readonly StackPanel modeWheelCenter;
+    readonly Grid modeWheelHitHost;
+    readonly Border modeWheelHub;
+    readonly DualCircleOrb wheelHubOrb;
+    readonly TextBlock wheelModeLabel;
+    readonly TextBlock wheelHintLabel;
+    readonly WheelGuideSector[] wheelSectors = new WheelGuideSector[5];
+    readonly GuideModeRow[] modeGuideRows = new GuideModeRow[5];
+    readonly TextBlock step3FooterTip;
+    OutputMode step3SelectedMode = OutputMode.DS5;
 
     // Right header
     readonly TextBlock rightTitle;
     readonly Button closeBtn;
 
-    // Right body container + 2 step panels
+    // Right body container + 3 step panels
     readonly Grid bodyHost;
     readonly Grid step1Panel;
     readonly Grid step2Panel;
+    readonly Grid step3Panel;
 
     // Step 1 controls
     readonly Ellipse usbDot;
@@ -232,7 +277,7 @@ internal sealed class OnboardingWindow : IDisposable
             TextTrimming = TextTrimming.CharacterEllipsis
         };
 
-        var leftCenter = new StackPanel
+        leftCenter = new StackPanel
         {
             Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -242,10 +287,147 @@ internal sealed class OnboardingWindow : IDisposable
             Children = { orb, leftTitle, leftSub }
         };
 
+        // ---- Step 3 interactive 5-sector mini radial wheel (reuses RadialOverlay geometry + DualCircleOrb Core) ----
+        var sectorsHost = new Canvas { Width = MiniWheelSize, Height = MiniWheelSize, IsHitTestVisible = false };
+        double halfSectorDeg = 180.0 / GuideModes.Length;
+        for (int i = 0; i < GuideModes.Length; i++)
+        {
+            OutputMode m = GuideModes[i];
+            double angle = GuideAngles[i];
+            double rad = angle * Math.PI / 180.0;
+            double gx = MiniWheelCenter + MiniGlyphR * Math.Cos(rad);
+            double gy = MiniWheelCenter + MiniGlyphR * Math.Sin(rad);
+
+            var sectorPath = new XamlPath
+            {
+                Width = MiniWheelSize,
+                Height = MiniWheelSize,
+                Stretch = Stretch.None,
+                StrokeThickness = 1.0,
+                Data = OrbGeometry.AnnularSector(
+                    MiniWheelCenter, MiniWheelCenter,
+                    MiniInnerR, MiniOuterR,
+                    angle - halfSectorDeg, angle + halfSectorDeg,
+                    cornerR: 7.0, parallelHalfGap: 2.4),
+                IsHitTestVisible = false
+            };
+
+            var glyphFill = new XamlPath
+            {
+                Width = 34,
+                Height = 34,
+                Stretch = Stretch.None,
+                StrokeThickness = 0,
+                Data = RadialOverlay.BuildNodeGlyphFill(m),
+                IsHitTestVisible = false
+            };
+            var glyphStroke = new XamlPath
+            {
+                Width = 34,
+                Height = 34,
+                Stretch = Stretch.None,
+                StrokeThickness = 2.75,
+                StrokeLineJoin = PenLineJoin.Round,
+                Data = RadialOverlay.BuildNodeGlyphStroke(m),
+                IsHitTestVisible = false
+            };
+            var glyphCanvas = new Canvas
+            {
+                Width = 34,
+                Height = 34,
+                UseLayoutRounding = false,
+                RenderTransform = new ScaleTransform { ScaleX = 0.64, ScaleY = 0.64, CenterX = 17, CenterY = 17 },
+                IsHitTestVisible = false,
+                Children = { glyphFill, glyphStroke }
+            };
+            Canvas.SetLeft(glyphCanvas, gx - 17.0);
+            Canvas.SetTop(glyphCanvas, gy - 17.0);
+
+            var offset = new TranslateTransform();
+            var layer = new Canvas
+            {
+                Width = MiniWheelSize,
+                Height = MiniWheelSize,
+                UseLayoutRounding = false,
+                RenderTransform = offset,
+                IsHitTestVisible = false,
+                Children = { sectorPath, glyphCanvas }
+            };
+            sectorsHost.Children.Add(layer);
+            wheelSectors[i] = new WheelGuideSector
+            {
+                Mode = m,
+                AngleDeg = angle,
+                Layer = layer,
+                Offset = offset,
+                Path = sectorPath,
+                GlyphFill = glyphFill,
+                GlyphStroke = glyphStroke
+            };
+        }
+
+        wheelHubOrb = new DualCircleOrb(OrbSize.Core)
+        {
+            IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        modeWheelHub = new Border
+        {
+            Width = 72,
+            Height = 72,
+            CornerRadius = new CornerRadius(36),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+            Child = wheelHubOrb
+        };
+
+        modeWheelHitHost = new Grid
+        {
+            Width = MiniWheelSize,
+            Height = MiniWheelSize,
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { sectorsHost, modeWheelHub }
+        };
+        modeWheelHitHost.PointerMoved += (_, e) => HitTestWheelPointForSmoke(e.GetCurrentPoint(modeWheelHitHost).Position);
+        modeWheelHitHost.PointerPressed += (_, e) =>
+        {
+            if (HitTestWheelPointForSmoke(e.GetCurrentPoint(modeWheelHitHost).Position))
+                e.Handled = true;
+        };
+
+        wheelModeLabel = new TextBlock
+        {
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center
+        };
+        wheelHintLabel = new TextBlock
+        {
+            FontSize = 11,
+            Opacity = 0.68,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center
+        };
+        modeWheelCenter = new StackPanel
+        {
+            Spacing = 4,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 22, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Children = { modeWheelHitHost, wheelModeLabel, wheelHintLabel }
+        };
+
         var leftColumn = new Grid
         {
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-            Children = { brandRow, leftCenter }
+            Children = { brandRow, leftCenter, modeWheelCenter }
         };
         AttachDrag(leftColumn);
 
@@ -430,7 +612,68 @@ internal sealed class OnboardingWindow : IDisposable
         Grid.SetRow(step2QuietRow, 1);
         step2Panel.Children.Add(step2QuietRow);
 
-        bodyHost = new Grid { Children = { step1Panel, step2Panel } };
+        // ---- Step 3: Mode Guide (5 interactive frameless rows linked with left radial wheel) ----
+        var step3Rows = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+        for (int i = 0; i < GuideModes.Length; i++)
+        {
+            OutputMode m = GuideModes[i];
+            var dot = new Ellipse { Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center };
+            var name = new TextBlock
+            {
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Width = 54,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var desc = new TextBlock
+            {
+                FontSize = 11.5,
+                Opacity = 0.78,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            var rowGrid = new Grid { ColumnSpacing = 8 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition());
+            rowGrid.Children.Add(dot);
+            Grid.SetColumn(name, 1);
+            rowGrid.Children.Add(name);
+            Grid.SetColumn(desc, 2);
+            rowGrid.Children.Add(desc);
+
+            var border = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 6, 9, 6),
+                MinHeight = 34,
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                Child = rowGrid
+            };
+            OutputMode capturedMode = m;
+            border.PointerEntered += (_, _) => SelectGuideMode(capturedMode);
+            border.PointerPressed += (_, e) => { SelectGuideMode(capturedMode); e.Handled = true; };
+
+            modeGuideRows[i] = new GuideModeRow { Mode = m, Container = border, Dot = dot, Name = name, Desc = desc };
+            step3Rows.Children.Add(border);
+        }
+        step3FooterTip = new TextBlock
+        {
+            FontSize = 11,
+            Opacity = 0.62,
+            Margin = new Thickness(9, 4, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        step3Panel = new Grid { RowSpacing = 2, Padding = new Thickness(0, 2, 0, 4), Visibility = Visibility.Collapsed };
+        step3Panel.RowDefinitions.Add(new RowDefinition());
+        step3Panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        step3Panel.Children.Add(step3Rows);
+        Grid.SetRow(step3FooterTip, 1);
+        step3Panel.Children.Add(step3FooterTip);
+
+        bodyHost = new Grid { Children = { step1Panel, step2Panel, step3Panel } };
 
         // ---- Right footer (44 DIP): Back/Skip (left) + native WinUI PipsPager (center) + Primary CTA (right) ----
         backOrSkipBtn = new Button
@@ -449,12 +692,12 @@ internal sealed class OnboardingWindow : IDisposable
         {
             if (busy) return;
             if (step == 1) app.CloseOnboarding(markDone: true, openQuickAfter: true);
-            else SetStep(1);
+            else SetStep(step - 1);
         };
 
         pipsPager = new PipsPager
         {
-            NumberOfPages = 2,
+            NumberOfPages = 3,
             SelectedPageIndex = 0,
             Orientation = Orientation.Horizontal,
             PreviousButtonVisibility = PipsPagerButtonVisibility.Collapsed,
@@ -733,14 +976,105 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void SetStep(int nextStep)
     {
-        int clamped = nextStep == 2 ? 2 : 1;
+        int clamped = Math.Clamp(nextStep, 1, 3);
         if (clamped != step) orb.CancelFusionIntro();
         step = clamped;
         lastError = null;
         step1Panel.Visibility = step == 1 ? Visibility.Visible : Visibility.Collapsed;
         step2Panel.Visibility = step == 2 ? Visibility.Visible : Visibility.Collapsed;
+        step3Panel.Visibility = step == 3 ? Visibility.Visible : Visibility.Collapsed;
+        leftCenter.Visibility = step == 3 ? Visibility.Collapsed : Visibility.Visible;
+        modeWheelCenter.Visibility = step == 3 ? Visibility.Visible : Visibility.Collapsed;
         if (step == 2 && !App.Testing) RefreshEnvironmentAsync();
         UpdateVisuals();
+    }
+
+    internal OutputMode Step3SelectedMode => step3SelectedMode;
+
+    // Accurate sector hit-test matching painted annular ring [MiniInnerR, MiniOuterR] and excluding hub + inter-sector gaps.
+    internal bool HitTestWheelPointForSmoke(Point pt)
+    {
+        double dx = pt.X - MiniWheelCenter;
+        double dy = pt.Y - MiniWheelCenter;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+        if (dist < MiniInnerR || dist > MiniOuterR + MiniPopOut) return false;
+        double deg = Math.Atan2(dy, dx) * 180.0 / Math.PI;
+        double halfSectorDeg = 180.0 / GuideModes.Length;
+        double gapDeg = Math.Atan2(2.4, Math.Max(dist, MiniInnerR)) * 180.0 / Math.PI;
+        int bestIdx = -1;
+        double bestDiff = double.MaxValue;
+        for (int i = 0; i < GuideAngles.Length; i++)
+        {
+            double diff = Math.Abs(((deg - GuideAngles[i] + 540.0) % 360.0) - 180.0);
+            if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+        }
+        if (bestIdx < 0 || bestDiff > halfSectorDeg - gapDeg) return false;
+        bool isPopped = GuideModes[bestIdx] == step3SelectedMode;
+        if (!isPopped && dist > MiniOuterR) return false;
+        SelectGuideMode(GuideModes[bestIdx]);
+        return true;
+    }
+
+    internal void SelectGuideMode(OutputMode mode)
+    {
+        if (step3SelectedMode == mode) return;
+        step3SelectedMode = mode;
+        UpdateModeWheelVisuals();
+    }
+
+    void UpdateModeWheelVisuals()
+    {
+        var hubBg = dark ? Color.FromArgb(228, 30, 32, 38) : Color.FromArgb(240, 248, 250, 253);
+        var hubBorder = dark ? Color.FromArgb(42, 255, 255, 255) : Color.FromArgb(32, 0, 0, 0);
+        modeWheelHub.Background = new SolidColorBrush(hubBg);
+        modeWheelHub.BorderBrush = new SolidColorBrush(hubBorder);
+
+        string model = string.IsNullOrEmpty(lastStatus.Model) ? "DualSense" : lastStatus.Model;
+        wheelHubOrb.Update(model, step3SelectedMode, paused: false, waiting: false, direct: step3SelectedMode == OutputMode.Direct,
+            battery: -1, charging: false, managed: false, dark: dark);
+
+        var textAccent = ProtocolTheme.OutputTextColor(step3SelectedMode, model, paused: false, waiting: false, dark: dark);
+        wheelModeLabel.Text = ProtocolTheme.OutputFullName(step3SelectedMode);
+        wheelModeLabel.Foreground = new SolidColorBrush(textAccent);
+        wheelHintLabel.Text = L.T("长按静音键呼出轮盘", "Hold Mute for wheel");
+
+        for (int i = 0; i < wheelSectors.Length; i++)
+        {
+            var s = wheelSectors[i];
+            bool active = s.Mode == step3SelectedMode;
+            Color modeCol = ProtocolTheme.OutputColor(s.Mode, model, paused: false, waiting: false, dark: dark);
+            Color modeText = ProtocolTheme.OutputTextColor(s.Mode, model, paused: false, waiting: false, dark: dark);
+            double rad = s.AngleDeg * Math.PI / 180.0;
+            s.Offset.X = active ? Math.Cos(rad) * MiniPopOut : 0;
+            s.Offset.Y = active ? Math.Sin(rad) * MiniPopOut : 0;
+            s.Path.Fill = new SolidColorBrush(active
+                ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 64 : 46))
+                : (dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0)));
+            s.Path.Stroke = new SolidColorBrush(active
+                ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 215 : 190))
+                : (dark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0)));
+            var glyphBrush = new SolidColorBrush(active
+                ? modeText
+                : (dark ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(150, 18, 22, 28)));
+            s.GlyphFill.Fill = glyphBrush;
+            s.GlyphStroke.Stroke = glyphBrush;
+        }
+
+        for (int i = 0; i < modeGuideRows.Length; i++)
+        {
+            var r = modeGuideRows[i];
+            bool active = r.Mode == step3SelectedMode;
+            Color modeCol = ProtocolTheme.OutputColor(r.Mode, model, paused: false, waiting: false, dark: dark);
+            r.Dot.Fill = new SolidColorBrush(modeCol);
+            r.Container.Background = new SolidColorBrush(active
+                ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 36 : 24))
+                : Color.FromArgb(0, 0, 0, 0));
+            r.Container.BorderBrush = new SolidColorBrush(active
+                ? ProtocolTheme.WithAlpha(modeCol, (byte)(dark ? 115 : 95))
+                : Color.FromArgb(0, 0, 0, 0));
+            r.Name.Opacity = active ? 1.0 : 0.86;
+            r.Desc.Opacity = active ? 0.94 : 0.68;
+        }
     }
 
     internal void OnDeviceChanged()
@@ -754,11 +1088,11 @@ internal sealed class OnboardingWindow : IDisposable
         usbSub.Text = L.T("插线即用 · 触觉与音频", "Plug & play · haptics & audio");
         btTitle.Text = L.T("蓝牙无线", "Bluetooth");
         hidTitle.Text = L.T("防双输入（HidHide）", "HidHide Cloaking");
-        hidSub.Text = L.T("虚拟模式隐藏实体手柄", "Hide physical pad in virtual modes");
+        hidSub.Text = L.T("虚拟模式防双输入（建议安装）", "Prevent double input (recommended)");
         hidDownloadBtn.Content = L.T("下载 ↗", "Get ↗");
         btFullTitle.Text = L.T("蓝牙全功能（DS5）", "Wireless Full (DS5)");
         vigemTitle.Text = "ViGEmBus";
-        vigemSub.Text = L.T("Xbox / DS4 驱动", "Xbox / DS4 driver");
+        vigemSub.Text = L.T("Xbox / DS4 驱动（建议与 HidHide 都装）", "Xbox / DS4 driver (install with HidHide)");
         vigemDownloadBtn.Content = L.T("下载 ↗", "Get ↗");
         ocTitle.Text = "USB 1000Hz";
         ocSub.Text = L.T("免关内存完整性", "HVCI-safe overclock");
@@ -767,6 +1101,22 @@ internal sealed class OnboardingWindow : IDisposable
         AutomationProperties.SetName(pipsPager, L.T("引导步骤", "Setup step"));
         busyTitle.Text = L.T("正在配置…", "Applying…");
         busySub.Text = L.T("单次 UAC 自动完成并打开主面板", "1 UAC prompt → DualFusion");
+
+        string[] modeNames = [L.T("Xbox", "Xbox"), L.T("直连", "Direct"), "DS5", L.T("键盘", "Keys"), "DS4"];
+        string[] modeDescs =
+        [
+            L.T("最通用 · 兼容绝大部分游戏与扳机震动", "Universal · most PC games & impulse"),
+            L.T("原生零延迟 · 有线满血触觉与喇叭", "Zero latency · native wired haptics"),
+            L.T("蓝牙满血 / 有线改键 · 触觉喇叭陀螺仪", "BT full / wired remap · haptics & gyro"),
+            L.T("鼠键映射 · 无手柄游戏与桌面操控", "Key & mouse · desktop or non-pad games"),
+            L.T("经典兼容 · 老款 PS 移植（含触控/陀螺）", "Classic · older PS ports (touch & gyro)")
+        ];
+        for (int i = 0; i < modeGuideRows.Length; i++)
+        {
+            modeGuideRows[i].Name.Text = modeNames[i];
+            modeGuideRows[i].Desc.Text = modeDescs[i];
+        }
+        step3FooterTip.Text = L.T("有线与蓝牙独立记住模式 · 主面板也可随时切换", "Wired & BT remember modes separately");
         UpdateVisuals();
     }
 
@@ -913,8 +1263,13 @@ internal sealed class OnboardingWindow : IDisposable
             leftSub.Opacity = 0.65;
         }
 
-        // ---- Step 1 visuals ----
-        rightTitle.Text = step == 1 ? L.T("连接手柄", "Connect Controller") : L.T("核心功能", "Core Features");
+        // ---- Step header ----
+        rightTitle.Text = step switch
+        {
+            1 => L.T("连接手柄", "Connect Controller"),
+            2 => L.T("核心功能", "Core Features"),
+            _ => L.T("模式怎么选", "Choose Your Mode")
+        };
 
         usbDot.Fill = new SolidColorBrush(isUsb ? green : cyan);
         usbStatusText.Text = isUsb ? L.T("✓ 已连接", "✓ Connected") : L.T("即插即用", "Instant");
@@ -1080,19 +1435,20 @@ internal sealed class OnboardingWindow : IDisposable
             if (pipsPager.SelectedPageIndex != step - 1)
                 pipsPager.SelectedPageIndex = step - 1;
             backOrSkipBtn.Content = step == 1 ? L.T("跳过", "Skip") : L.T("上一步", "Back");
-            primaryBtn.Content = step == 1
+            primaryBtn.Content = step < 3
                 ? L.T("下一步", "Next")
                 : (needUac ? L.T("一键完成", "Apply & Start") : L.T("开始使用", "Start"));
         }
         finally { syncing = false; }
+        if (step == 3) UpdateModeWheelVisuals();
     }
 
     async Task OnPrimaryClickedAsync()
     {
         if (busy || app.Busy || disposed || closing) return;
-        if (step == 1)
+        if (step < 3)
         {
-            SetStep(2);
+            SetStep(step + 1);
             return;
         }
 
@@ -1112,8 +1468,7 @@ internal sealed class OnboardingWindow : IDisposable
             try { app.SetPermission(false); }
             catch (Exception ex)
             {
-                lastError = ex.Message;
-                UpdateVisuals();
+                ShowStep2WithError(ex.Message);
                 return;
             }
         }
@@ -1164,12 +1519,10 @@ internal sealed class OnboardingWindow : IDisposable
             }
             else
             {
-                pendingBtDs5Retry = wantBtDs5 && (!outcome.UsbipOk || app.HasPendingSave || app.Edited.ModeFor(true) != OutputMode.DS5);
-                pendingOcRetry = wantOc && !outcome.OverclockOk;
-                if (pendingOcRetry) ocDesiredOn = true;
-                lastError = outcome.ErrorMessage ?? L.T("部分驱动配置失败，请重试", "Setup failed — please retry");
+                bool retryBt = wantBtDs5 && (!outcome.UsbipOk || app.HasPendingSave || app.Edited.ModeFor(true) != OutputMode.DS5);
+                bool retryOc = wantOc && !outcome.OverclockOk;
                 RefreshEnvironmentAsync();
-                UpdateVisuals();
+                ShowStep2WithError(outcome.ErrorMessage ?? L.T("部分驱动配置失败，请重试", "Setup failed — please retry"), retryBtDs5: retryBt, retryOc: retryOc);
             }
         }
         finally
@@ -1241,7 +1594,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal double GetRightBodyOverflowDip()
     {
-        var activePanel = step == 1 ? step1Panel : step2Panel;
+        var activePanel = step == 1 ? step1Panel : step == 2 ? step2Panel : step3Panel;
         activePanel.UpdateLayout();
         bodyHost.UpdateLayout();
         double w = bodyHost.ActualWidth > 0 ? bodyHost.ActualWidth : 343;

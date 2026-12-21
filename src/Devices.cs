@@ -81,22 +81,48 @@ static class Reports
         ReadOnlySpan<byte> usbBody47,
         int rumblePct,
         bool voiceCoilActive = false,
-        bool preserveMic = false)
+        bool preserveMic = false,
+        bool overrideTriggers = false,
+        bool overrideLight = false,
+        bool suppressGameRumble = false,
+        bool suppressGameMicLed = false)
     {
         dst47.Clear();
         int copyLen = Math.Min(47, usbBody47.Length);
         usbBody47[..copyLen].CopyTo(dst47);
         // Scale classic rumble amplitudes by user Rumble slider (0..100%)
-        if ((dst47[0] & 0x03) != 0)
+        bool hasClassicRumble = (dst47[0] & 0x03) != 0;
+        bool hasEnhancedRumble = (dst47[38] & 0x04) != 0;
+        if (hasClassicRumble || hasEnhancedRumble)
         {
-            int scale = Math.Clamp(rumblePct, 0, 100);
-            dst47[2] = (byte)(dst47[2] * scale / 100);
-            dst47[3] = (byte)(dst47[3] * scale / 100);
-            // Games like ZZZ send valid_flag0=0x0D (compatible_vibration | R/L triggers) with motors=(0,0) during HD haptics.
-            // Clearing classic rumble bits when motors are 0 prevents firmware from fighting 0x32/0x36 voice-coil haptics.
-            if (voiceCoilActive && dst47[2] == 0 && dst47[3] == 0)
+            if (suppressGameRumble)
+            {
                 dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x04);
+                dst47[2] = 0;
+                dst47[3] = 0;
+            }
+            else
+            {
+                int scale = Math.Clamp(rumblePct, 0, 100);
+                dst47[2] = (byte)(dst47[2] * scale / 100);
+                dst47[3] = (byte)(dst47[3] * scale / 100);
+                // Games like ZZZ send valid_flag0=0x0D (compatible_vibration | R/L triggers) with motors=(0,0) during HD haptics.
+                // Clearing both classic (valid_flag0 0x03) and enhanced (valid_flag2 0x04) rumble bits when motors are 0
+                // prevents firmware from fighting 0x32/0x36 voice-coil haptics.
+                if (voiceCoilActive && dst47[2] == 0 && dst47[3] == 0)
+                {
+                    dst47[0] = (byte)(dst47[0] & ~0x03);
+                    dst47[38] = (byte)(dst47[38] & ~0x04);
+                }
+            }
         }
+        if (overrideTriggers)
+            dst47[0] = (byte)(dst47[0] & ~0x0C);
+        if (overrideLight)
+            dst47[1] = (byte)(dst47[1] & ~0x0C);
+        if (suppressGameMicLed)
+            dst47[1] = (byte)(dst47[1] & ~0x01);
         // In BT composite audio mode, DualFusion owns BT audio routing & DAC volume; don't let USB 0x02 reset BT audio flags.
         if (voiceCoilActive)
         {
@@ -120,18 +146,22 @@ static class Reports
         bool overrideTriggers = false,
         bool overrideLight = false,
         bool suppressGameRumble = false,
-        bool suppressGameMicLed = false)
+        bool suppressGameMicLed = false,
+        bool voiceCoilActive = false)
     {
         dst47.Clear();
         if (usbBody47.Length < 4) return false;
         int copyLen = Math.Min(47, usbBody47.Length);
         usbBody47[..copyLen].CopyTo(dst47);
 
-        if ((dst47[0] & 0x03) != 0)
+        bool hasClassicRumble = (dst47[0] & 0x03) != 0;
+        bool hasEnhancedRumble = (dst47[38] & 0x04) != 0;
+        if (hasClassicRumble || hasEnhancedRumble)
         {
             if (suppressGameRumble)
             {
                 dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x04);
                 dst47[2] = 0;
                 dst47[3] = 0;
             }
@@ -140,6 +170,11 @@ static class Reports
                 int scale = Math.Clamp(rumblePct, 0, 100);
                 dst47[2] = (byte)(dst47[2] * scale / 100);
                 dst47[3] = (byte)(dst47[3] * scale / 100);
+                if (voiceCoilActive && dst47[2] == 0 && dst47[3] == 0)
+                {
+                    dst47[0] = (byte)(dst47[0] & ~0x03);
+                    dst47[38] = (byte)(dst47[38] & ~0x04);
+                }
             }
         }
         if (overrideTriggers)
@@ -150,6 +185,20 @@ static class Reports
             dst47[1] = (byte)(dst47[1] & ~0x01);
 
         return dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0;
+    }
+
+    // Restores physical USB DualSense / DualSense Edge out of legacy/enhanced rumble latch
+    // (valid_flag0 bits 0..1 = 0, valid_flag2 bit 2 = 0) and resets motor power reduction to 0x00
+    // so native 4-channel USB audio haptics & speaker work immediately.
+    public static byte[] MakeUsbRestoreAudioHaptics()
+    {
+        var data = new byte[48];
+        data[0] = 0x02;
+        data[1] = 0x00;  // valid_flag0: clear COMPATIBLE_VIBRATION (0x01) & UseRumbleNotHaptics (0x02)
+        data[2] = 0x40;  // valid_flag1: motor_power_reduction valid
+        data[37] = 0x00; // body[36] = 0x00 -> 100% voice-coil & trigger power
+        data[39] = 0x00; // body[38] (valid_flag2): clear COMPATIBLE_VIBRATION2 (0x04)
+        return data;
     }
 
     public static int WriteUsbState02(Span<byte> dst48, ReadOnlySpan<byte> body47)
@@ -361,29 +410,32 @@ static class Reports
             || key.Contains("ALKAID");
     }
 
-    // Follow a devnode's parent chain to its hardware root.
-    // Virtual personas (HIDMaestro / ViGEm / USBIP ROOT\USB\000x) spoof Sony VID/PID under USB\ROOT_HUB30,
-    // so ALWAYS reject any ROOT\ ancestor and require a real PCI\ or ACPI\ hardware root.
-    public static bool IsPhysicalInstanceId(string instanceId)
+    // Follow a devnode's parent chain to distinguish:
+    //   true  = confirmed physical hardware root (PCI\ or ACPI\ bus, no virtual ancestor)
+    //   false = confirmed virtual bus (ROOT\, HIDMAESTRO, VIGEM, USBIP, etc.)
+    //   null  = unknown / devnode lookup failed (never misclassify unresolved physical devices as virtual!)
+    public static bool? TryClassifyInstanceId(string? instanceId)
     {
-        if (string.IsNullOrWhiteSpace(instanceId)) return false;
+        if (string.IsNullOrWhiteSpace(instanceId)) return null;
         string self = instanceId.Trim().ToUpperInvariant();
         if (IsVirtualBusId(self)) return false;
-        if (CM_Locate_DevNodeW(out var node, instanceId.Trim(), 0) != 0) return false;
+        if (CM_Locate_DevNodeW(out var node, instanceId.Trim(), 0) != 0) return null;
         var id = new System.Text.StringBuilder(512);
         bool sawBus = self.StartsWith(@"USB\") || self.StartsWith(@"BTHENUM\") || self.StartsWith(@"BTHLEDEVICE\");
         bool sawHardwareRoot = false;
         for (int i = 0; i < 16 && CM_Get_Parent(out var parent, node, 0) == 0; i++)
         {
             node = parent;
-            if (CM_Get_Device_IDW(node, id, id.Capacity, 0) != 0) return false;
+            if (CM_Get_Device_IDW(node, id, id.Capacity, 0) != 0) return null;
             string key = id.ToString().ToUpperInvariant();
             if (IsVirtualBusId(key)) return false;
             if (key.StartsWith(@"USB\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\")) sawBus = true;
             if (key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")) { sawHardwareRoot = true; break; }
         }
-        return sawBus && sawHardwareRoot;
+        return sawBus && sawHardwareRoot ? true : null;
     }
+
+    public static bool IsPhysicalInstanceId(string instanceId) => TryClassifyInstanceId(instanceId) == true;
 
     public static bool IsPhysical(string path){
         var parts=path.Split('#');

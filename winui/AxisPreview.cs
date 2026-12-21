@@ -180,13 +180,27 @@ internal sealed class AxisPreview : StackPanel
         limits[i].Width=width*profile.Trigger/100;
         var activeTrigger=ActiveTrigger(i);
         if(activeTrigger is { } setting && width>0){
-            double start=Math.Clamp(setting.Start,0,90)/100d;
+            double start,end;
+            if(setting.Style==TriggerStyle.Weapon){
+                int sz=Math.Clamp(setting.Start/10,2,7);
+                int ez=Math.Clamp(sz+2,sz+1,8);
+                start=sz/9.0;
+                end=Math.Min(1.0,ez/9.0);
+            }else if(setting.Style==TriggerStyle.Bow){
+                int sz=Math.Clamp(setting.Start/10,0,7);
+                int ez=Math.Clamp(sz+4,sz+1,8);
+                start=sz/9.0;
+                end=Math.Min(1.0,ez/9.0);
+            }else{
+                start=Math.Clamp(setting.Start,0,90)/100d;
+                end=1.0;
+            }
             double left=width*start;
-            bool pulse=setting.Style==TriggerStyle.Pulse;
-            resistance[i].Background=pulse?amberResist:purpleResist;
-            resistance[i].BorderBrush=pulse?amberEdge:purpleEdge;
+            bool amber=setting.Style is TriggerStyle.Pulse or TriggerStyle.Weapon;
+            resistance[i].Background=amber?amberResist:purpleResist;
+            resistance[i].BorderBrush=amber?amberEdge:purpleEdge;
             resistance[i].Margin=new(left,0,0,0);
-            resistance[i].Width=Math.Max(0,width-left);
+            resistance[i].Width=Math.Max(0,width*Math.Max(0,end-start));
             resistance[i].Visibility=Visibility.Visible;
         }else{
             resistance[i].Visibility=Visibility.Collapsed;

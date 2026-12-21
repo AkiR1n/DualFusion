@@ -1679,6 +1679,73 @@ static class Tests
                         dSess.MergeInto(dBase);
                         Check(!dSess.IsDirty && dBase.Chords.Count == 1 && !dBase.XboxImpulseTriggers && dBase.ImpulseStrength == 55 && dBase.TouchSwipe && dBase.TouchSwipeKeys[0] == winShot,
                               "ProfileDraftSession merges all v0.4.3 fields cleanly");
+
+                        // Hotfix batch: USB 0x02 audio-haptics restore, wired composite voice-coil guard, BT overrideTriggers/overrideLight,
+                        // valid_flag2 (0x04) enhanced rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
+                        // TryClassifyInstanceId unknown-devnode safety, and default(DefaultAudioSnapshot) safety
+                        var usbRestore = Reports.MakeUsbRestoreAudioHaptics();
+                        Check(usbRestore.Length == 48 && usbRestore[0] == 0x02 && usbRestore[1] == 0x00 &&
+                              usbRestore[2] == 0x40 && usbRestore[37] == 0x00 && usbRestore[39] == 0x00,
+                              "Reports.MakeUsbRestoreAudioHaptics clears classic (0x03) & enhanced (0x04) rumble latches and restores actuator power");
+
+                        var wiredBody = new byte[47];
+                        wiredBody[0] = 0xFD; // audio routing + triggers + 0x01|0x02 with motors=(0,0)
+                        wiredBody[1] = 0x05; // light + mic LED
+                        wiredBody[2] = 0; wiredBody[3] = 0;
+                        wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + enhanced rumble (0x04)
+                        var wiredPrep = new byte[47];
+                        Check(Reports.TryPrepareUsbPassthroughBody47(wiredPrep, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
+                              (wiredPrep[0] & 0x03) == 0 && (wiredPrep[0] & 0x0C) == 0 && (wiredPrep[0] & 0xF0) == 0xF0 &&
+                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x04) == 0 && (wiredPrep[38] & 0x02) == 0x02,
+                              "TryPrepareUsbPassthroughBody47 strips classic (0x03) & enhanced (0x04) zero-motor rumble while preserving USB audio routing");
+
+                        var btPrep = new byte[47];
+                        Reports.PreparePassthroughBody47(btPrep, wiredBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
+                        Check((btPrep[0] & 0x0F) == 0 && (btPrep[1] & 0x0D) == 0 && (btPrep[1] & 0x40) != 0 && (btPrep[38] & 0x04) == 0,
+                              "PreparePassthroughBody47 blocks game triggers/light/micLed and enhanced rumble when Bluetooth DS5 override is active");
+
+                        byte[] srcStereo2 = [1, 2, 3, 4, 5, 6, 7, 8];
+                        var dstQuad2 = new byte[16];
+                        UsbAudioBridge.PackToQuad(srcStereo2, 2, 2, dstQuad2);
+                        Check(dstQuad2[0] == 1 && dstQuad2[3] == 4 && dstQuad2[4] == 0 && dstQuad2[7] == 0 && dstQuad2[8] == 5 && dstQuad2[11] == 8 && dstQuad2[15] == 0,
+                              "UsbAudioBridge.PackToQuad zero-pads ch2/ch3 when input is 2ch");
+
+                        byte[] srcQuad2 = [10, 20, 30, 40, 50, 60, 70, 80, 11, 21, 31, 41, 51, 61, 71, 81];
+                        var dstStereo2 = new byte[8];
+                        UsbAudioBridge.PackToStereo(srcQuad2, 4, 2, dstStereo2);
+                        Check(dstStereo2.SequenceEqual(new byte[] { 10, 20, 30, 40, 11, 21, 31, 41 }),
+                              "UsbAudioBridge.PackToStereo extracts ch0/ch1 speaker channels cleanly for 2ch fallback");
+
+                        // Exact Sony DualSense hardware bytes: Weapon (Start=20,Strength=75 -> 25 14 00 05 00...), Bow (Start=10,Strength=75 -> 22 22 00 25 00...)
+                        var wEff = new byte[11];
+                        new TriggerSetting(TriggerStyle.Weapon, Start: 20, Strength: 75).Encode(wEff);
+                        var wMax = new byte[11];
+                        new TriggerSetting(TriggerStyle.Weapon, Start: 90, Strength: 100).Encode(wMax);
+                        var bEff = new byte[11];
+                        new TriggerSetting(TriggerStyle.Bow, Start: 10, Strength: 75).Encode(bEff);
+                        var bMax = new byte[11];
+                        new TriggerSetting(TriggerStyle.Bow, Start: 90, Strength: 1).Encode(bMax);
+                        Check(wEff.SequenceEqual(new byte[] { 0x25, 0x14, 0x00, 0x05, 0, 0, 0, 0, 0, 0, 0 }) &&
+                              wMax.SequenceEqual(new byte[] { 0x25, 0x80, 0x01, 0x07, 0, 0, 0, 0, 0, 0, 0 }) &&
+                              bEff.SequenceEqual(new byte[] { 0x22, 0x22, 0x00, 0x25, 0, 0, 0, 0, 0, 0, 0 }) &&
+                              bMax.SequenceEqual(new byte[] { 0x22, 0x80, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0 }),
+                              "TriggerSetting.Encode matches exact DualSense Weapon (0x25) & Bow (0x22) bytes including zone boundaries");
+
+                        var wbPair = new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 20, 75), new TriggerSetting(TriggerStyle.Bow, 10, 80));
+                        var wbProf = new Profile { Mode = OutputMode.DS5, OverrideNativeTriggers = true, TriggerEffects = wbPair };
+                        var wbLoaded = Profile.FromSingleJson(wbProf.ToSingleJson());
+                        Check(wbLoaded.TriggerEffects == wbPair && wbLoaded.OverrideNativeTriggers,
+                              "Profile JSON round-trips Weapon and Bow trigger styles cleanly");
+
+                        // Unresolved devnode must classify as null (unknown), NEVER false (virtual), while ROOT\ classifies as false
+                        Check(Reports.TryClassifyInstanceId(@"ROOT\USB\0000") == false &&
+                              Reports.TryClassifyInstanceId(@"USB\VID_054C&PID_0CE6\NONEXISTENT_DEVNODE_TEST") == null,
+                              "Reports.TryClassifyInstanceId distinguishes confirmed virtual vs unknown devnodes");
+
+                        var emptyRest = AudioGuard.RestoreHijackedDefaults(default);
+                        var snapDef = AudioGuard.CaptureNonDualSenseDefaults();
+                        Check(!emptyRest.RestoredRender && !emptyRest.RestoredCapture && snapDef.RenderConsole != null,
+                              "AudioGuard default-audio snapshot & restore handle default/empty snapshots safely");
                     }
                 }
             }

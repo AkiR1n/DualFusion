@@ -797,9 +797,39 @@ public partial class App
             Check(s2EnOv <= 0.5, $"OOBE Step 2 en-US zero-scroll (overflow={s2EnOv:F1})");
             await Capture(onboarding.CaptureRoot, "oobe-step2-en-dark");
 
-            // Step 1 (zh-CN, Light)
+            // Step 3 (zh-CN, Dark, interactive 5-mode radial wheel + mode guide + wheel hit-testing)
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            onboarding.SetStep(3);
+            onboarding.SelectGuideMode(OutputMode.DS5);
+            bool hitHub = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92, 92));
+            bool hitGap = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92 + 60 * Math.Cos(-54 * Math.PI / 180.0), 92 + 60 * Math.Sin(-54 * Math.PI / 180.0)));
+            bool hitXbox = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92, 92 - 60));
+            bool hitDs5 = onboarding.HitTestWheelPointForSmoke(new Windows.Foundation.Point(92 + 60 * Math.Cos(54 * Math.PI / 180.0), 92 + 60 * Math.Sin(54 * Math.PI / 180.0)));
+            Check(!hitHub && !hitGap && hitXbox && hitDs5 && onboarding.Step3SelectedMode == OutputMode.DS5,
+                  "OOBE Step 3 wheel hit-test rejects hub/gaps and selects sectors accurately");
+            await Task.Delay(80);
+            double s3ZhOv = onboarding.GetRightBodyOverflowDip();
+            Check(s3ZhOv <= 0.5 && onboarding.PipsPagerPageIndex == 2, $"OOBE Step 3 zh-CN zero-scroll & PipsPager=2 (overflow={s3ZhOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step3-dark");
+
+            // Step 3 (en-US, Dark, Xbox sector selected)
+            SaveGeneral(General with { Language = AppLanguage.EnUs });
+            onboarding.SelectGuideMode(OutputMode.XInput);
+            await Task.Delay(80);
+            double s3EnOv = onboarding.GetRightBodyOverflowDip();
+            Check(s3EnOv <= 0.5 && onboarding.PipsPagerPageIndex == 2, $"OOBE Step 3 en-US zero-scroll (overflow={s3EnOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step3-en-dark");
+
+            // Step 3 (zh-CN, Light)
             SaveGeneral(General with { Language = AppLanguage.ZhCn });
             SetTheme(false, save: false);
+            onboarding.SelectGuideMode(OutputMode.Direct);
+            await Task.Delay(80);
+            double s3LightOv = onboarding.GetRightBodyOverflowDip();
+            Check(s3LightOv <= 0.5, $"OOBE Step 3 Light zero-scroll (overflow={s3LightOv:F1})");
+            await Capture(onboarding.CaptureRoot, "oobe-step3-light");
+
+            // Step 1 (zh-CN, Light)
             onboarding.SetStep(1);
             await Task.Delay(80);
             double s1LightOv = onboarding.GetRightBodyOverflowDip();
