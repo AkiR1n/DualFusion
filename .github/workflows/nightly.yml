@@ -188,7 +188,9 @@ jobs:
           $tag = '${{ steps.check.outputs.tag }}'
           $head = '${{ steps.check.outputs.head }}'
           $setup = "DualFusion-$version-Setup.exe"
+          $portable = "DualFusion-$version-Portable.zip"
           if (!(Test-Path -LiteralPath $setup)) { throw "Missing $setup" }
+          if (!(Test-Path -LiteralPath $portable)) { throw "Missing $portable" }
 
           $prevTag = (git tag --sort=-creatordate | Where-Object { $_ -match '^v\d+\.\d+\.\d+(?:-preview\.\d+)?$' } | Select-Object -First 1)
           $range = if ($prevTag) { "$prevTag..HEAD" } else { "-n 10 HEAD" }
@@ -197,7 +199,7 @@ jobs:
           $notes = @(
             "### Nightly Preview Build ($version)"
             ""
-            "基于同步后的 ``preview`` 分支构建。在「软件设置 → 关于 → 更新渠道」选择「预览版（含正式版）」即可收到更新。"
+            "基于同步后的 ``preview`` 分支构建。提供安装版（Setup.exe）与绿色便携版（Portable.zip，配置保存在同目录 ``data/``）。在「软件设置 → 关于 → 更新渠道」选择「预览版（含正式版）」即可收到更新。"
             ""
             "#### 包含提交"
             $commits
@@ -209,7 +211,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (git rev-parse origin/preview) -ne $head) {
             throw "Branches changed during build. Skipping stale preview."
           }
-          gh release create $tag $setup --target $head --title "DualFusion $version (Nightly)" --prerelease --notes $notes
+          gh release create $tag $setup $portable --target $head --title "DualFusion $version (Nightly)" --prerelease --notes $notes
           if ($LASTEXITCODE -ne 0) { throw "Preview publication failed" }
 
           # Keep only the 5 most recent preview releases

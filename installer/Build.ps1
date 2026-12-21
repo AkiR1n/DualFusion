@@ -74,9 +74,16 @@ try {
     $out = Join-Path $root "DualFusion-$version-Setup.exe"
     & $MakeNsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DNUMERIC=$coreVersion.$revision" "/DHOSTDIR=$hostDir" "/DPAYLOAD=$payload" "/DMANIFEST=$manifest" "/DSIZEKB=$size" "/DOUTPUT=$out" "$PSScriptRoot\DualFusion.nsi"
     if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed' }
+    $portableOut = Join-Path $root "DualFusion-$version-Portable.zip"
+    if (Test-Path -LiteralPath $portableOut) { Remove-Item -LiteralPath $portableOut -Force }
+    Set-Content -LiteralPath (Join-Path $payload 'portable.flag') -Value 'portable' -NoNewline -Encoding ASCII
+    Compress-Archive -Path "$payload\*" -DestinationPath $portableOut -CompressionLevel Optimal -Force
+    Remove-Item -LiteralPath (Join-Path $payload 'portable.flag') -Force
     Write-Output "Payload $payload"
     Write-Output "Setup $out"
     Get-FileHash -LiteralPath $out | ForEach-Object Hash
+    Write-Output "Portable $portableOut"
+    Get-FileHash -LiteralPath $portableOut | ForEach-Object Hash
 } finally {
     Pop-Location
 }

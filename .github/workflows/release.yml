@@ -52,17 +52,22 @@ jobs:
           $projectXml = [xml](Get-Content -LiteralPath winui\DualFusion.csproj -Raw)
           $version = $projectXml.Project.PropertyGroup.Version
           $setup = "DualFusion-$version-Setup.exe"
+          $portable = "DualFusion-$version-Portable.zip"
           if (!(Test-Path -LiteralPath $setup)) { throw "Missing $setup" }
+          if (!(Test-Path -LiteralPath $portable)) { throw "Missing $portable" }
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
           Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Output "setup=$setup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "portable=$portable" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Output "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: DualFusion-${{ steps.build.outputs.version }}-Setup
-          path: ${{ steps.build.outputs.setup }}
+          path: |
+            ${{ steps.build.outputs.setup }}
+            ${{ steps.build.outputs.portable }}
 
       - name: Attach installer to GitHub Release
         env:
@@ -72,6 +77,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.build.outputs.version }}'
           $setup = '${{ steps.build.outputs.setup }}'
+          $portable = '${{ steps.build.outputs.portable }}'
           $inputTag = '${{ inputs.tag }}'
           $tag = if ($inputTag) { $inputTag } elseif ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { "v$version" }
           $prerelease = $version -match '-preview\.'
@@ -87,12 +93,12 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            $argsList = @('release', 'create', $tag, $setup, '--title', "DualFusion $version")
+            $argsList = @('release', 'create', $tag, $setup, $portable, '--title', "DualFusion $version")
             if ($prerelease) { $argsList += '--prerelease' } else { $argsList += '--latest' }
             if ($hasNotes) { $argsList += @('--notes-file', $notesFile) } else { $argsList += '--generate-notes' }
             & gh @argsList
           } else {
-            gh release upload $tag $setup --clobber
+            gh release upload $tag $setup $portable --clobber
             if ($hasNotes) { gh release edit $tag --title "DualFusion $version" --notes-file $notesFile }
           }
 

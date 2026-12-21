@@ -38,7 +38,7 @@ internal static class ElevatedStartupTask
     // 0 = unknown, 1 = confirmed absent, 2 = confirmed present
     static volatile int cachedState;
 
-    static bool Allowed => !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged;
+    static bool Allowed => !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged && CoreRuntime.IsInstalled;
 
     internal static bool CachedExists => Allowed && cachedState == 2;
 
@@ -354,8 +354,8 @@ internal static class ElevatedStartupTask
     // enforcing registry ownership before every mutation and refusing silent partial states.
     internal static void SyncStartup(bool enable, bool alwaysAdmin, string exePath)
     {
-        if (!CoreRuntime.IsInstalled)
-            throw new InvalidOperationException(L.T("请先安装 DualFusion。", "Please install DualFusion first."));
+        if (StoreEnv.IsStoreBuild || StoreEnv.IsPackaged || !CoreRuntime.CanConfigureStartup)
+            throw new InvalidOperationException(L.T("请先安装 DualFusion 或使用便携版。", "Please install DualFusion or use the Portable edition."));
         string command = LoginCommand(exePath);
 
         lock (Gate)

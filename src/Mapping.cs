@@ -111,15 +111,22 @@ sealed class Mapper
     }
 
     internal static bool UsesTouchClickAsMouse(Profile p) =>
-        p.TouchMouse && p.Keys[17] == 9 && p.Hold[17] < 0 && !p.IsTouchSplit;
+        p.TouchMouse
+        && p.Keys[17] == 9
+        && p.HybridKeys[17] == 0
+        && p.Hold[17] < 0
+        && p.HoldHybridKeys[17] == 0
+        && !(p.Shift > 0 && (p.Alternate[17] >= 0 || p.AltHybridKeys[17] > 0))
+        && !p.IsTouchSplit
+        && (p.Chords == null || !p.Chords.Exists(c => c.KeyA == 17 || c.KeyB == 17));
 
-    void Pointer(Frame f,Profile p,double dt,ref int dx,ref int dy,out int wheelY,out int wheelX,out byte mouseButtons){
+    void Pointer(Frame f,Profile p,double dt,ref int dx,ref int dy,out int wheelY,out int wheelX,out byte mouseButtons,bool allowPhysicalClick=true){
         wheelY=0;wheelX=0;mouseButtons=0;
         if(!p.TouchMouse){ResetPointer();return;}
 
         bool continuous=dt>0 && dt<=.05;
         double safeDt=continuous?dt:0.004;
-        bool physClick=f.Held(17);
+        bool physClick=allowPhysicalClick && f.Held(17);
 
         // Slot continuity: a contact can move between slot 1 and slot 2 while still on the surface.
         bool second=f.Finger2>=0 && (f.Finger<0 || f.Finger2==lastId);
@@ -339,6 +346,163 @@ sealed class Mapper
     // Links a deferred hold action to its source on the threshold frame.
     public int HoldStarted {get;private set;}
     public int ActiveHybridBits {get;private set;}
+    public bool SuppressNativeTouchClick {get;private set;}
+    readonly System.Collections.Generic.List<int> activeKeyCodes=new(8);
+    public System.Collections.Generic.IReadOnlyList<int> ActiveKeyCodes=>activeKeyCodes;
+    int chordLatchedSources;
+    // Touchpad 4-way swipe gesture state (active when TouchSwipe == true && !TouchMouse)
+    int swipeFingerId=-1,swipeStartX,swipeStartY;
+    bool swipeFired;
+    int swipePadTarget,swipeKeyCode;
+    double swipePadRemaining,swipeKeyRemaining;
+
+    void UpdateTouchSwipe(Frame f, Profile p, double dt, ref int btn, ref int lt, ref int rt)
+    {
+        double safeDt = dt > 0 && dt <= 0.1 ? dt : 0.004;
+        if (p.TouchMouse || !p.TouchSwipe)
+        {
+            swipeFingerId = -1;
+            swipeFired = false;
+            swipePadRemaining = 0;
+            swipeKeyRemaining = 0;
+            return;
+        }
+        // Support a sole finger occupying either Touch slot 1 or Touch slot 2 seamlessly.
+        bool hasSlot1 = f.Finger >= 0;
+        bool hasSlot2 = f.Finger2 >= 0;
+        int fid = hasSlot1 ? f.Finger : hasSlot2 ? f.Finger2 : -1;
+        int fx = hasSlot1 ? f.TouchX : f.TouchX2;
+        int fy = hasSlot1 ? f.TouchY : f.TouchY2;
+        bool single = f.Contacts == 1 && fid >= 0 && !f.Held(17);
+        if (single)
+        {
+            if (fid != swipeFingerId)
+            {
+                swipeFingerId = fid;
+                swipeStartX = fx;
+                swipeStartY = fy;
+                swipeFired = false;
+            }
+            else if (!swipeFired)
+            {
+                int ddx = fx - swipeStartX;
+                int ddy = fy - swipeStartY;
+                int absX = Math.Abs(ddx);
+                int absY = Math.Abs(ddy);
+                int dir = -1;
+                if (absX >= 280 && absX >= absY * 1.8) dir = ddx < 0 ? 2 : 3;
+                else if (absY >= 240 && absY >= absX * 1.8) dir = ddy < 0 ? 0 : 1;
+                if (dir >= 0)
+                {
+                    swipeFired = true;
+                    int k = p.TouchSwipeKeys != null && dir < p.TouchSwipeKeys.Length ? p.TouchSwipeKeys[dir] : 0;
+                    int t = p.TouchSwipeTargets != null && dir < p.TouchSwipeTargets.Length ? p.TouchSwipeTargets[dir] : 0;
+                    if (k > 0)
+                    {
+                        swipeKeyCode = k;
+                        swipeKeyRemaining = 0.045;
+                    }
+                    else if (t > 0)
+                    {
+                        swipePadTarget = t;
+                        swipePadRemaining = 0.120;
+                    }
+                }
+            }
+        }
+        else
+        {
+            swipeFingerId = -1;
+            swipeFired = false;
+        }
+
+        if (swipeKeyRemaining > 0)
+        {
+            activeKeyCodes.Add(swipeKeyCode);
+            swipeKeyRemaining -= safeDt;
+            if (swipeKeyRemaining <= 0) { swipeKeyRemaining = 0; swipeKeyCode = 0; }
+        }
+        if (swipePadRemaining > 0)
+        {
+            if (swipePadTarget == 15) lt = 255;
+            else if (swipePadTarget == 16) rt = 255;
+            else if (swipePadTarget > 0 && swipePadTarget < Masks.Length) btn |= Masks[swipePadTarget];
+            swipePadRemaining -= safeDt;
+            if (swipePadRemaining <= 0) { swipePadRemaining = 0; swipePadTarget = 0; }
+        }
+    }
+
+    // Lightweight Direct-mode shortcut evaluator (fires keyboard/combo shortcuts from Normal/Shift/Hold/Chords/Swipes
+    // on passive RawInput frames without touching or blocking the physical DualSense HID).
+    public System.Collections.Generic.IReadOnlyList<int> EvaluateShortcutsOnly(Frame f, Profile p, double dt)
+    {
+        activeKeyCodes.Clear();
+        ActiveHybridBits = 0;
+        if (!p.HasHybridKeys) { chordLatchedSources = 0; return activeKeyCodes; }
+        double safeDt = dt > 0 ? Math.Min(dt, 0.1) : 0.016;
+        int physMask = f.Bits;
+        if (f.LT < 128) physMask &= ~(1 << 14);
+        if (f.RT < 128) physMask &= ~(1 << 15);
+        chordLatchedSources &= physMask;
+
+        int chordConsumed = 0;
+        if (p.Chords is { Count: > 0 })
+        {
+            for (int c = 0; c < p.Chords.Count; c++)
+            {
+                var ch = p.Chords[c];
+                if (ch.TargetKey <= 0) continue;
+                int pairMask = (1 << ch.KeyA) | (1 << ch.KeyB);
+                if ((chordConsumed & pairMask) != 0) continue; // Deterministic priority for overlapping chords
+                if ((physMask & pairMask) == pairMask)
+                {
+                    chordConsumed |= pairMask;
+                    chordLatchedSources |= pairMask;
+                    activeKeyCodes.Add(ch.TargetKey);
+                }
+            }
+        }
+        int suppressed = chordConsumed | chordLatchedSources;
+        for (int i = 0; i < p.Keys.Length; i++)
+        {
+            if ((suppressed & (1 << i)) != 0) { heldFor[i] = 0; tapFor[i] = 0; continue; }
+            int normKey = p.HybridKeys != null && i < p.HybridKeys.Length ? p.HybridKeys[i] : 0;
+            int altKey = p.AltHybridKeys != null && i < p.AltHybridKeys.Length ? p.AltHybridKeys[i] : 0;
+            int holdKey = p.HoldHybridKeys != null && i < p.HoldHybridKeys.Length ? p.HoldHybridKeys[i] : 0;
+            if (normKey == 0 && altKey == 0 && holdKey == 0) continue;
+            bool down = (physMask & (1 << i)) != 0;
+            bool useAlt = p.Shift > 0 && f.Held(p.Shift - 1) && altKey > 0;
+            if (holdKey > 0)
+            {
+                if (down)
+                {
+                    heldFor[i] += safeDt * 1000.0;
+                    tapFor[i] = 0;
+                    if (heldFor[i] >= p.HoldMs) activeKeyCodes.Add(holdKey);
+                }
+                else
+                {
+                    if (heldFor[i] > 0 && heldFor[i] < p.HoldMs && (useAlt ? altKey : normKey) > 0)
+                        tapFor[i] = 0.045;
+                    heldFor[i] = 0;
+                    if (tapFor[i] > 0)
+                    {
+                        int tapCode = useAlt ? altKey : normKey;
+                        if (tapCode > 0) activeKeyCodes.Add(tapCode);
+                        tapFor[i] -= safeDt;
+                    }
+                }
+            }
+            else if (down)
+            {
+                int k = useAlt ? altKey : normKey;
+                if (k > 0) activeKeyCodes.Add(k);
+            }
+        }
+        int dummyBtn = 0, dummyLt = 0, dummyRt = 0;
+        UpdateTouchSwipe(f, p, safeDt, ref dummyBtn, ref dummyLt, ref dummyRt);
+        return activeKeyCodes;
+    }
     internal static double Response(double radius,int dead,int curve,int outer=100){
         double z=dead*.01;
         double hi=Math.Clamp(outer,dead+5,100)*.01;
@@ -376,6 +540,7 @@ sealed class Mapper
     {
         HoldStarted=0;
         ActiveHybridBits=0;
+        activeKeyCodes.Clear();
         var pointerDt=dt;
         var l=Stick(f.LX,f.LY,p.Left,p.Curve,p.LeftOuter);
         var r=Stick(f.RX,f.RY,p.Right,p.Curve,p.RightOuter);
@@ -387,25 +552,61 @@ sealed class Mapper
         if(!p.RapidTrigger){rtActive[0]=rtActive[1]=false;rtPeak[0]=rtPeak[1]=0;rtTrough[0]=rtTrough[1]=0;}
         double turboPeriod=1.0/Math.Clamp(p.TurboHz,4,25);
         int btn=0,lt=0,rt=0,dx=0,dy=0;
+        int physMask = f.Bits;
+        if (rapidLT >= 0 ? rapidLT == 0 : TriggerValue(f.LT, p.Trigger) < 128) physMask &= ~(1 << 14);
+        if (rapidRT >= 0 ? rapidRT == 0 : TriggerValue(f.RT, p.Trigger) < 128) physMask &= ~(1 << 15);
+        chordLatchedSources &= physMask;
+
+        int chordConsumed=0;
+        if(p.Chords is {Count:>0}){
+            for(int c=0;c<p.Chords.Count;c++){
+                var ch=p.Chords[c];
+                if(ch.TargetGamepad==0 && ch.TargetKey==0)continue;
+                int pairMask=(1<<ch.KeyA)|(1<<ch.KeyB);
+                if((chordConsumed & pairMask)!=0)continue; // First chord wins on overlap
+                if((physMask & pairMask)==pairMask){
+                    chordConsumed|=pairMask;
+                    chordLatchedSources|=pairMask;
+                    if(ch.TargetKey>0)activeKeyCodes.Add(ch.TargetKey);
+                    else if(ch.TargetGamepad==15)lt=255;
+                    else if(ch.TargetGamepad==16)rt=255;
+                    else if(ch.TargetGamepad>0 && ch.TargetGamepad<Masks.Length)btn|=Masks[ch.TargetGamepad];
+                }
+            }
+        }
+        int suppressed = chordConsumed | chordLatchedSources;
+        bool touchShiftActive = p.Shift > 0 && f.Held(p.Shift - 1) && (p.Alternate[17] >= 0 || p.AltHybridKeys[17] > 0);
+        bool touchClickNative = !p.Xbox
+            && !mouseClickOwnsPad
+            && (suppressed & (1 << 17)) == 0
+            && p.Keys[17] == 9 && p.HybridKeys[17] == 0
+            && p.Hold[17] < 0 && p.HoldHybridKeys[17] == 0
+            && !touchShiftActive;
+        SuppressNativeTouchClick = !touchClickNative;
+
         for(int i=0;i<p.Keys.Length;i++)
         {
+            if((suppressed & (1<<i))!=0){heldFor[i]=0;tapFor[i]=0;turboClock[i]=0;continue;}
             if(mouseClickOwnsPad && i is 17 or 23 or 24)continue;
             bool down=i==14 && rapidLT>=0 ? rapidLT>0 : i==15 && rapidRT>=0 ? rapidRT>0 : f.Held(i);
-            bool useAlt=p.Shift>0 && f.Held(p.Shift-1) && p.Alternate[i]>=0;
-            int target=useAlt?p.Alternate[i]:p.Keys[i];
-            bool isHybrid=!useAlt && p.HybridKeys is {Length:>0} && i<p.HybridKeys.Length && p.HybridKeys[i]>0;
+            int normHybrid=p.HybridKeys is {Length:>0} && i<p.HybridKeys.Length ? p.HybridKeys[i] : 0;
+            int altHybrid=p.AltHybridKeys is {Length:>0} && i<p.AltHybridKeys.Length ? p.AltHybridKeys[i] : 0;
+            int holdHybrid=p.HoldHybridKeys is {Length:>0} && i<p.HoldHybridKeys.Length ? p.HoldHybridKeys[i] : 0;
+            bool useAlt=p.Shift>0 && f.Held(p.Shift-1) && (p.Alternate[i]>=0 || altHybrid>0);
+            int target=useAlt?(p.Alternate[i]>=0?p.Alternate[i]:0):p.Keys[i];
+            int activeHybrid=useAlt?altHybrid:normHybrid;
+            bool hasHold=p.Hold[i]>=0 || holdHybrid>0;
             // In Sony modes the default touch click is its own button, not Share.
-            if(i==17 && !p.Xbox && !isHybrid && target==9 && p.Keys[17]==9 && p.Hold[17]<0 && !useAlt)continue;
+            if(i==17 && !p.Xbox && activeHybrid==0 && target==9 && p.Keys[17]==9 && !hasHold && !useAlt)continue;
             int v=i==14?(rapidLT>=0?rapidLT:f.LT):i==15?(rapidRT>=0?rapidRT:f.RT):255;
-            bool usingHoldTarget=false;
-            if(p.Hold[i]>=0){
+            if(hasHold){
                 if(down && v>=128){
                     bool pending=heldFor[i]<p.HoldMs;
                     heldFor[i]+=dt*1000;tapFor[i]=0;
                     if(heldFor[i]<p.HoldMs){turboClock[i]=0;continue;}
-                    if(pending && p.Hold[i]>0)HoldStarted|=1<<i;
-                    target=p.Hold[i];
-                    usingHoldTarget=true;
+                    if(pending && (p.Hold[i]>0 || holdHybrid>0))HoldStarted|=1<<i;
+                    target=p.Hold[i]>=0?p.Hold[i]:0;
+                    activeHybrid=holdHybrid;
                 }else{
                     if(heldFor[i]>0 && heldFor[i]<p.HoldMs)tapFor[i]=.045;
                     heldFor[i]=0;
@@ -421,14 +622,18 @@ sealed class Mapper
                 turboClock[i]+=Math.Clamp(dt,0,0.1);
                 if(phase>=turboPeriod*0.5)continue;
             }else turboClock[i]=0;
-            if(isHybrid && !usingHoldTarget){
-                if(v>=128)ActiveHybridBits|=1<<i;
+            if(activeHybrid>0){
+                if(v>=128){
+                    ActiveHybridBits|=1<<i;
+                    activeKeyCodes.Add(activeHybrid);
+                }
                 continue;
             }
             if(target==15)lt=Math.Max(lt,v);
             else if(target==16)rt=Math.Max(rt,v);
             else if(v>=128)btn|=Masks[target];
         }
+        UpdateTouchSwipe(f,p,pointerDt,ref btn,ref lt,ref rt);
         bool gyroActive=false;
         if(f.Full && p.Gyro>0){
             var gMode=p.EffectiveGyroMode;
@@ -457,7 +662,7 @@ sealed class Mapper
             else {mx+=gx*dt*12; my-=gy*dt*12; dx=(int)mx;dy=(int)my;mx-=dx;my-=dy;}
         }
         else gx=gy=mx=my=0;
-        Pointer(f,p,pointerDt,ref dx,ref dy,out int wheelY,out int wheelX,out byte mouseButtons);
+        Pointer(f,p,pointerDt,ref dx,ref dy,out int wheelY,out int wheelX,out byte mouseButtons,allowPhysicalClick:mouseClickOwnsPad);
         return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy,wheelY,wheelX,mouseButtons);
     }
 }

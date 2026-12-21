@@ -6,7 +6,7 @@ SetCompressorDictSize 32
 SetDatablockOptimize on
 CRCCheck force
 AutoCloseWindow true
-SilentInstall silent
+SilentInstall normal
 SilentUnInstall normal
 Name "DualFusion"
 Caption "安装 DualFusion"

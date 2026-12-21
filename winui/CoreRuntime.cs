@@ -39,10 +39,12 @@ internal static class CoreRuntime
     internal static string TriggerFile => Path.Combine(Settings.Folder, "adaptive-triggers.json");
     internal static string PermissionFile => Path.Combine(Settings.Folder, "startup-permission.txt");
 
-    internal static bool IsInstalled => string.Equals(
+    internal static bool IsInstalled => !IsStoreBuild && !IsPackaged && !Settings.IsPortable && string.Equals(
         Environment.ProcessPath,
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "DualFusion", "DualFusion.exe"),
         StringComparison.OrdinalIgnoreCase);
+
+    internal static bool CanConfigureStartup => !IsStoreBuild && !IsPackaged && (IsInstalled || Settings.IsPortable);
 
     internal static bool StartInTray(string mode, bool silent, bool forced) =>
         forced || (mode is "" or "--login" && silent);

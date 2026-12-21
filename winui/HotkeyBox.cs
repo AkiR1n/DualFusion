@@ -281,9 +281,10 @@ internal static class HotkeyBox
         return dialog;
     }
 
-    internal static Button CreateKeyboardCaptureButton(Action<int> onCaptured)
+    internal static Button CreateKeyboardCaptureButton(Action<int> onCaptured, bool allowCombos = true)
     {
         bool capturing = false;
+        int pendingBareModVk = 0;
 
         var icon = new FontIcon
         {
@@ -293,7 +294,7 @@ internal static class HotkeyBox
         };
         var label = new TextBlock
         {
-            Text = L.T("按键盘直接录入…", "Press a key to bind…"),
+            Text = allowCombos ? L.T("按键盘录入（支持组合键）…", "Press key or shortcut…") : L.T("按键盘直接录入…", "Press a key to bind…"),
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
@@ -321,15 +322,18 @@ internal static class HotkeyBox
         void SetCapturing(bool active, string? hint = null)
         {
             capturing = active;
+            if (!active) pendingBareModVk = 0;
             if (active)
             {
-                label.Text = hint ?? L.T("请按下任意支持的键盘按键…", "Press any supported key…");
+                label.Text = hint ?? (allowCombos
+                    ? L.T("请按下单键或组合键（如 Alt+F10）…", "Press a key or combo (e.g. Alt+F10)…")
+                    : L.T("请按下任意支持的键盘按键…", "Press any supported key…"));
                 button.BorderBrush = new SolidColorBrush(ProtocolTheme.Keyboard);
                 button.Background = new SolidColorBrush(ProtocolTheme.WithAlpha(ProtocolTheme.Keyboard, 34));
             }
             else
             {
-                label.Text = L.T("按键盘直接录入…", "Press a key to bind…");
+                label.Text = allowCombos ? L.T("按键盘录入（支持组合键）…", "Press key or shortcut…") : L.T("按键盘直接录入…", "Press a key to bind…");
                 button.ClearValue(Control.BorderBrushProperty);
                 button.ClearValue(Control.BackgroundProperty);
             }
@@ -357,14 +361,46 @@ internal static class HotkeyBox
             e.Handled = true;
 
             int vk = NormalizeVirtualKey(e.Key);
-            if (vk != 0 && KeyboardOutput.Labels.ContainsKey(vk))
+            bool ctrl = IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.LeftControl) || IsKeyDown(VirtualKey.RightControl);
+            bool shift = IsKeyDown(VirtualKey.Shift) || IsKeyDown(VirtualKey.LeftShift) || IsKeyDown(VirtualKey.RightShift);
+            bool alt = IsKeyDown(VirtualKey.Menu) || IsKeyDown(VirtualKey.LeftMenu) || IsKeyDown(VirtualKey.RightMenu);
+            bool win = IsKeyDown(VirtualKey.LeftWindows) || IsKeyDown(VirtualKey.RightWindows);
+
+            if (allowCombos && IsModifierKey(e.Key))
+            {
+                pendingBareModVk = vk is 16 or 17 or 18 ? vk : 0;
+                var mods = new System.Collections.Generic.List<string>(4);
+                if (ctrl || vk == 17) mods.Add("Ctrl");
+                if (shift || vk == 16) mods.Add("Shift");
+                if (alt || vk == 18) mods.Add("Alt");
+                if (win || e.Key is VirtualKey.LeftWindows or VirtualKey.RightWindows) mods.Add("Win");
+                string prefix = string.Join("+", mods);
+                SetCapturing(true, L.F("{0}+…（再按主键，松开绑单键）", "{0}+… (press key, or release for modifier)", prefix));
+                return;
+            }
+
+            pendingBareModVk = 0;
+            int packed = allowCombos ? KeyboardOutput.Pack(vk, ctrl, shift, alt, win) : vk;
+            if (packed != 0 && KeyboardOutput.IsValidBinding(packed))
             {
                 SetCapturing(false);
-                onCaptured(vk);
+                onCaptured(packed);
             }
             else
             {
                 SetCapturing(true, L.T("暂不支持该按键，请按其他键…", "Key not supported; press another…"));
+            }
+        };
+
+        button.PreviewKeyUp += (_, e) =>
+        {
+            if (!capturing || !allowCombos || pendingBareModVk == 0) return;
+            int vk = NormalizeVirtualKey(e.Key);
+            if (vk == pendingBareModVk && KeyboardOutput.IsValidBinding(vk))
+            {
+                e.Handled = true;
+                SetCapturing(false);
+                onCaptured(vk);
             }
         };
 

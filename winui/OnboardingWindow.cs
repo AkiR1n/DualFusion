@@ -967,7 +967,7 @@ internal sealed class OnboardingWindow : IDisposable
         else if (btEnv.HasPairedDualSense)
         {
             btDot.Fill = new SolidColorBrush(blue);
-            btSub.Text = L.T("已配对 · 短按 PS 键回连", "Paired · tap PS to reconnect");
+            btSub.Text = L.T("已配对 · 按 PS 回连（支持 PS+△○×□ 切主机）", "Paired · tap PS (PS+△○×□ switches host)");
             btSub.ClearValue(TextBlock.ForegroundProperty);
             btSub.Opacity = 0.72;
             btSettingsBtn.Content = L.T("蓝牙设置", "BT Settings");
@@ -977,7 +977,7 @@ internal sealed class OnboardingWindow : IDisposable
         else
         {
             btDot.Fill = new SolidColorBrush(blue);
-            btSub.Text = L.T("长按 Create + PS 3 秒快闪蓝灯", "Hold Create + PS 3s (fast blink)");
+            btSub.Text = L.T("长按 Create+PS 3 秒配对 · 支持多设备切换", "Hold Create+PS 3s · multi-host ready");
             btSub.ClearValue(TextBlock.ForegroundProperty);
             btSub.Opacity = 0.72;
             btSettingsBtn.Content = L.T("蓝牙设置", "BT Settings");
@@ -1019,7 +1019,7 @@ internal sealed class OnboardingWindow : IDisposable
                 btFullToggle.Visibility = Visibility.Collapsed;
                 if (!usbipReady)
                 {
-                    btFullSub.Text = L.T("需装 USB/IP + 管理员", "Needs USB/IP + Admin");
+                    btFullSub.Text = L.T("下载运行 .msi 安装包 + 管理员启动", "Install .msi package + run as admin");
                     btFullDownloadBtn.Visibility = Visibility.Visible;
                     btFullReadyText.Visibility = Visibility.Collapsed;
                 }

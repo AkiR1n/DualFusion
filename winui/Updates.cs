@@ -131,7 +131,7 @@ internal sealed class UpdateRound(HttpClient client, int maxRequests = 8, string
     }
 }
 
-internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
+internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash,Uri? ReleasePageUrl=null)
 {
     internal const string Latest=Dashboard.Repository+"/releases";
     internal const string Api="https://api.github.com/repos/"+Dashboard.Slug+"/releases";
@@ -146,7 +146,7 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
             {"Accept","application/vnd.github+json"}
         }
     };
-    internal static Release? Parse(string json,BuildId current,bool preview=false){
+    internal static Release? Parse(string json,BuildId current,bool preview=false,bool preferPortable=false){
         using var doc=JsonDocument.Parse(json);
         var root=doc.RootElement;
         JsonElement selected=default;
@@ -161,8 +161,13 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
             selected=item;
         }
         if(selected.ValueKind==JsonValueKind.Undefined)return null;
-        string name=$"DualFusion-{highest}-Setup.exe";
-        var asset=selected.GetProperty("assets").EnumerateArray().FirstOrDefault(a=>a.GetProperty("name").GetString()==name);
+        string setupName=$"DualFusion-{highest}-Setup.exe";
+        string portableName=$"DualFusion-{highest}-Portable.zip";
+        var assets=selected.GetProperty("assets").EnumerateArray().ToArray();
+        string name=setupName;
+        var asset=preferPortable ? assets.FirstOrDefault(a=>a.GetProperty("name").GetString()==portableName) : default;
+        if(asset.ValueKind!=JsonValueKind.Undefined) name=portableName;
+        else asset=assets.FirstOrDefault(a=>a.GetProperty("name").GetString()==setupName);
         if(asset.ValueKind==JsonValueKind.Undefined)return null;
         string url=Dashboard.Repository+"/releases/download/v"+highest+"/"+name;
         var size=asset.GetProperty("size").GetInt64();
@@ -170,14 +175,14 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash)
         if(asset.GetProperty("browser_download_url").GetString()!=url || size is <=0 or >268435456 ||
             !hash.StartsWith("sha256:",StringComparison.Ordinal) || hash.Length!=71 || !hash.Skip(7).All(Uri.IsHexDigit))
             throw new InvalidDataException();
-        return new(highest,new Uri(url),size,hash[7..]);
+        return new(highest,new Uri(url),size,hash[7..],new Uri(Dashboard.Repository+"/releases/tag/v"+highest));
     }
     internal static async Task<Release?> Check(UpdateRound round,bool preview,CancellationToken token,Uri? apiOverride=null){
         var target=apiOverride??new Uri(Api+(preview?"?per_page=100":"/latest"));
         using var response=await round.Open(target,token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         await response.Content.LoadIntoBufferAsync(8388608,token).ConfigureAwait(false);
-        return Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false),BuildId.Current,preview);
+        return Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false),BuildId.Current,preview,Settings.IsPortable);
     }
     internal async Task VerifyCopy(Stream source,Stream dest,CancellationToken token,Action<long,long>? onProgress=null,int readStallMs=45000){
         using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -257,21 +262,22 @@ public partial class App
         updateUserCanceled=true;
         try{updateJob?.Cancel();}catch{}
     }
-    static bool Installed=>string.Equals(Environment.ProcessPath,Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","DualFusion","DualFusion.exe"),
-        StringComparison.OrdinalIgnoreCase);
+    static bool Installed=>CoreRuntime.IsInstalled;
+    static bool CanCheckUpdates=>CoreRuntime.IsInstalled || Settings.IsPortable;
     void StartUpdates(){
-        if(StoreEnv.IsStoreBuild || !Installed)return;
+        if(StoreEnv.IsStoreBuild || !CanCheckUpdates)return;
         Release.Cleanup();
         try{if(File.Exists(OptionsFile))Updates=UpdateOptions.Parse(File.ReadAllText(OptionsFile));}
         catch(Exception e){Updates=new(false);Log.Write("更新偏好："+e.GetType().Name);}
+        if(Settings.IsPortable && Updates.Automatic)Updates=Updates with{Automatic=false};
         checkDue=NextCheck(Environment.TickCount64,Updates,true);
     }
     internal static long NextCheck(long now,UpdateOptions prefs,bool start)=>
-        start && prefs.Startup?now+5000:prefs.Automatic?now+Interval:long.MaxValue;
+        start && prefs.Startup?now+5000:!Settings.IsPortable && prefs.Automatic?now+Interval:long.MaxValue;
     internal void SetUpdates(UpdateOptions value){
+        if(Settings.IsPortable && value.Automatic)value=value with{Automatic=false};
         if(!Testing){
-            if(!Installed)throw new InvalidOperationException();
+            if(!CanCheckUpdates)throw new InvalidOperationException();
             Directory.CreateDirectory(Settings.Folder);
             File.WriteAllText(OptionsFile+".tmp",JsonSerializer.Serialize(value));
             File.Move(OptionsFile+".tmp",OptionsFile,true);
@@ -343,9 +349,14 @@ public partial class App
                 job.Token.ThrowIfCancellationRequested();
                 Available=latest;
                 if(Available==null){UpdateStatus=L.T("已是最新版本","Up to date");return;}
-                pendingAuto=background && Automatic;
-                UpdateStatus=L.F("发现 {0}{1}","Found {0}{1}",Available.Version,pendingAuto?L.T("，等待空闲"," (waiting until idle)"):"");
+                pendingAuto=background && Automatic && Installed;
+                UpdateStatus=L.F("发现 {0}{1}","Found {0}{1}",Available.Version,pendingAuto?L.T("，等待空闲"," (waiting until idle)"):Settings.IsPortable?L.T("（便携版请到发布页下载）"," (download Portable.zip from Releases)"):"");
                 if(background)shell?.Notify(UpdateStatus+L.T("。打开「关于」查看。",". Open About to install."));
+                return;
+            }
+            if(Settings.IsPortable){
+                StoreEnv.OpenUrl(Available?.ReleasePageUrl?.AbsoluteUri ?? Release.Latest);
+                UpdateStatus=L.T("便携版请从发布页下载 Portable.zip 解压覆盖","Download Portable.zip from Releases to update");
                 return;
             }
             if(Available is not Release release || !Installed){UpdateStatus=L.T("请从发布页下载安装包","Download the installer from Releases");return;}
@@ -521,10 +532,11 @@ public sealed partial class Dashboard
 
         CheckUpdate=new Button{Content=L.T("检查更新","Check"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12};
         CancelUpdateBtn=new Button{Content=L.T("取消","Cancel"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12,Visibility=Visibility.Collapsed};
-        InstallUpdate=new Button{Content=L.T("更新并重启","Install & Restart"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12,Style=(Style)Application.Current.Resources["AccentButtonStyle"]};
+        InstallUpdate=new Button{Content=Settings.IsPortable?L.T("前往下载 ↗","Download ↗"):L.T("更新并重启","Install & Restart"),Height=26,Padding=new(9,0,9,0),CornerRadius=new(4),FontSize=12,Style=(Style)Application.Current.Resources["AccentButtonStyle"]};
         CheckUpdate.Click+=async (_,_)=>await app.RunUpdate(false);
         CancelUpdateBtn.Click+=(_,_)=>app.CancelUpdate();
         InstallUpdate.Click+=async (_,_)=>{
+            if(Settings.IsPortable){await app.RunUpdate(true);return;}
             if(App.Testing || await app.ConfirmAsync(XamlRoot,RequestedTheme,L.T("更新并重启","Install & Restart"),L.T("安装时会短暂断开手柄并重启到托盘，确定现在更新？","Controller will briefly disconnect while updating and restarting to tray. Continue?")))
                 await app.RunUpdate(true);
         };
@@ -593,7 +605,12 @@ public sealed partial class Dashboard
             }
         };
 
-        Page.Children.Add(SettingsGroupCardCompact(row1Grid,row2,row3,row4,row5));
+        if(Settings.IsPortable){
+            AutoUpdate=null;
+            Page.Children.Add(SettingsGroupCardCompact(row1Grid,row2,row4,row5));
+        }else{
+            Page.Children.Add(SettingsGroupCardCompact(row1Grid,row2,row3,row4,row5));
+        }
         RefreshUpdate();
     }
 }

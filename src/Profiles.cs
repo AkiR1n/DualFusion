@@ -139,6 +139,14 @@ sealed record TriggerPair(bool Enabled,TriggerSetting Left,TriggerSetting Right)
         pair:throw new InvalidDataException(L.T("扳机设置无效","Invalid trigger settings"));
 }
 
+sealed record ChordBinding(int KeyA, int KeyB, int TargetGamepad = 0, int TargetKey = 0)
+{
+    public bool Valid =>
+        KeyA is >= 0 and < 25 && KeyB is >= 0 and < 25 && KeyA != KeyB
+        && TargetGamepad is >= 0 and < 18
+        && KeyboardOutput.IsValidBinding(TargetKey);
+}
+
 sealed record Profile
 {
     public string Exe { get; set; } = "";
@@ -221,6 +229,10 @@ sealed record Profile
     public GuideMethod Guide { get; set; } = GuideMethod.Auto;
     public int[] Keys { get; set; } = [3,1,2,4, 5,6,7,8, 9,10,11,12, 13,14,15,16, 17,9,0,0,0,0,0,0,0];
     public int[] HybridKeys { get; set; } = new int[Sources.Length];
+    public int[] AltHybridKeys { get; set; } = new int[Sources.Length];
+    public int[] HoldHybridKeys { get; set; } = new int[Sources.Length];
+    public const int MaxChords = 6;
+    public List<ChordBinding> Chords { get; set; } = [];
     public int TurboMask { get; set; }
     public int TurboHz { get; set; } = 12;
     public int Left { get; set; } = 8;
@@ -237,11 +249,16 @@ sealed record Profile
     public int[] Hold { get; set; } = Enumerable.Repeat(-1,25).ToArray();
     public int HoldMs { get; set; } = 400;
     public bool TouchMouse { get; set; }
+    public bool TouchSwipe { get; set; }
+    public int[] TouchSwipeTargets { get; set; } = new int[4]; // 0=Up, 1=Down, 2=Left, 3=Right
+    public int[] TouchSwipeKeys { get; set; } = new int[4];    // Keyboard/combo shortcut for Up/Down/Left/Right
     public int TouchInertia { get; set; } = 35;
     public int TouchSensitivity { get; set; } = 100;
     public bool TouchTapClick { get; set; } = true;
     public bool TouchTwoFingerScroll { get; set; } = true;
     public TouchDialMode TouchDial { get; set; } = TouchDialMode.Off;
+    public bool XboxImpulseTriggers { get; set; } = true;
+    public int ImpulseStrength { get; set; } = 80;
     public StickKeyboardMode KeyboardLeftStick { get; set; } = StickKeyboardMode.Off;
     public StickKeyboardMode KeyboardRightStick { get; set; } = StickKeyboardMode.Off;
     public int KeyboardMouseSpeed { get; set; } = 100;
@@ -285,12 +302,22 @@ sealed record Profile
     public string DefaultTitle=>Exe==""?L.T("全局默认","Global Default"):Path.GetFileName(Exe);
     public string Title=>Name.Length==0?DefaultTitle:L.ProfileName(Name);
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool HasHybridKeys => HybridKeys != null && HybridKeys.Any(k => k > 0);
+    public bool HasHybridKeys =>
+        (HybridKeys != null && HybridKeys.Any(k => k > 0))
+        || (AltHybridKeys != null && AltHybridKeys.Any(k => k > 0))
+        || (HoldHybridKeys != null && HoldHybridKeys.Any(k => k > 0))
+        || (Chords != null && Chords.Any(c => c.TargetKey > 0))
+        || (TouchSwipe && TouchSwipeKeys != null && TouchSwipeKeys.Any(k => k > 0));
     public Profile Copy() => this with
     {
         KeyboardKeys = (int[])KeyboardKeys.Clone(),
         Keys = (int[])Keys.Clone(),
         HybridKeys = (int[])(HybridKeys ?? new int[Sources.Length]).Clone(),
+        AltHybridKeys = (int[])(AltHybridKeys ?? new int[Sources.Length]).Clone(),
+        HoldHybridKeys = (int[])(HoldHybridKeys ?? new int[Sources.Length]).Clone(),
+        Chords = Chords == null ? [] : Chords.Select(c => c with { }).ToList(),
+        TouchSwipeTargets = (int[])(TouchSwipeTargets ?? new int[4]).Clone(),
+        TouchSwipeKeys = (int[])(TouchSwipeKeys ?? new int[4]).Clone(),
         Alternate = (int[])Alternate.Clone(),
         Hold = (int[])Hold.Clone()
     };
@@ -298,12 +325,13 @@ sealed record Profile
     public bool SameMappingAs(Profile? other) =>
         other != null
         && Guide == other.Guide
+        && XboxImpulseTriggers == other.XboxImpulseTriggers && ImpulseStrength == other.ImpulseStrength
         && Left == other.Left && Right == other.Right && LeftOuter == other.LeftOuter && RightOuter == other.RightOuter
         && Trigger == other.Trigger && RapidTrigger == other.RapidTrigger && Curve == other.Curve
         && TurboMask == other.TurboMask && TurboHz == other.TurboHz
         && Flip == other.Flip && Swap == other.Swap
         && Shift == other.Shift && HoldMs == other.HoldMs
-        && TouchMouse == other.TouchMouse && TouchInertia == other.TouchInertia
+        && TouchMouse == other.TouchMouse && TouchSwipe == other.TouchSwipe && TouchInertia == other.TouchInertia
         && TouchSensitivity == other.TouchSensitivity && TouchTapClick == other.TouchTapClick
         && TouchTwoFingerScroll == other.TouchTwoFingerScroll && TouchDial == other.TouchDial
         && KeyboardLeftStick == other.KeyboardLeftStick && KeyboardRightStick == other.KeyboardRightStick
@@ -314,6 +342,11 @@ sealed record Profile
         && Resistance == other.Resistance && Equals(TriggerEffects, other.TriggerEffects) && Equals(Adaptive, other.Adaptive)
         && Keys.SequenceEqual(other.Keys)
         && (HybridKeys ?? new int[Sources.Length]).SequenceEqual(other.HybridKeys ?? new int[Sources.Length])
+        && (AltHybridKeys ?? new int[Sources.Length]).SequenceEqual(other.AltHybridKeys ?? new int[Sources.Length])
+        && (HoldHybridKeys ?? new int[Sources.Length]).SequenceEqual(other.HoldHybridKeys ?? new int[Sources.Length])
+        && (Chords ?? []).SequenceEqual(other.Chords ?? [])
+        && (TouchSwipeTargets ?? new int[4]).SequenceEqual(other.TouchSwipeTargets ?? new int[4])
+        && (TouchSwipeKeys ?? new int[4]).SequenceEqual(other.TouchSwipeKeys ?? new int[4])
         && Alternate.SequenceEqual(other.Alternate)
         && Hold.SequenceEqual(other.Hold) && KeyboardKeys.SequenceEqual(other.KeyboardKeys);
 
@@ -406,12 +439,23 @@ sealed record Profile
         if (Name==null || Name.Length>MaxNameLength || Name.Any(char.IsControl))throw new InvalidDataException(L.T("方案名称无效","Invalid profile name"));
         Name=Name.Trim();
         HybridKeys ??= new int[Sources.Length];
+        AltHybridKeys ??= new int[Sources.Length];
+        HoldHybridKeys ??= new int[Sources.Length];
+        Chords ??= [];
+        TouchSwipeTargets ??= new int[4];
+        TouchSwipeKeys ??= new int[4];
         if (!Enum.IsDefined(Mode) || (BluetoothMode is OutputMode bm && !Enum.IsDefined(bm)) || !Enum.IsDefined(Guide) || !Enum.IsDefined(TouchDial)
             || !Enum.IsDefined(KeyboardLeftStick) || !Enum.IsDefined(KeyboardRightStick) || !Enum.IsDefined(BtAudio)
             || !Enum.IsDefined(GyroMode) || GyroKey is < 0 or > GyroKeyTouchRight
             || Exe == null || (Exe != "" && (!Path.IsPathFullyQualified(Exe) || !Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
-            || KeyboardKeys==null || KeyboardKeys.Length!=Sources.Length || KeyboardKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
-            || HybridKeys.Length!=Sources.Length || HybridKeys.Any(key=>!KeyboardOutput.Labels.ContainsKey(key))
+            || KeyboardKeys==null || KeyboardKeys.Length!=Sources.Length || KeyboardKeys.Any(key=>!KeyboardOutput.IsValidBinding(key))
+            || HybridKeys.Length!=Sources.Length || HybridKeys.Any(key=>!KeyboardOutput.IsValidBinding(key))
+            || AltHybridKeys.Length!=Sources.Length || AltHybridKeys.Any(key=>!KeyboardOutput.IsValidBinding(key))
+            || HoldHybridKeys.Length!=Sources.Length || HoldHybridKeys.Any(key=>!KeyboardOutput.IsValidBinding(key))
+            || Chords.Count > MaxChords || Chords.Any(c => c == null || !c.Valid)
+            || TouchSwipeTargets.Length != 4 || TouchSwipeTargets.Any(x => x < 0 || x >= Targets.Length)
+            || TouchSwipeKeys.Length != 4 || TouchSwipeKeys.Any(key => !KeyboardOutput.IsValidBinding(key))
+            || ImpulseStrength is < 0 or > 100
             || Keys == null || Keys.Length != Sources.Length || Keys.Any(x => x < 0 || x >= Targets.Length)
             || Alternate==null || Hold==null || Alternate.Length!=Keys.Length || Hold.Length!=Keys.Length
             || Alternate.Concat(Hold).Any(x=>x< -1 || x>=Targets.Length) || Shift<0 || Shift>Sources.Length || HoldMs is <150 or >1200
@@ -426,7 +470,12 @@ sealed record Profile
 }
 sealed class Settings
 {
-    public static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DualFusion");
+    public static bool ResolvePortable(string baseDir, bool isPackaged, bool isStoreBuild = false) =>
+        !isPackaged && !isStoreBuild && !string.IsNullOrEmpty(baseDir) && File.Exists(Path.Combine(baseDir, "portable.flag"));
+    public static readonly bool IsPortable = ResolvePortable(AppContext.BaseDirectory, CoreRuntime.IsPackaged, CoreRuntime.IsStoreBuild);
+    public static readonly string Folder = IsPortable
+        ? Path.Combine(AppContext.BaseDirectory, "data")
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DualFusion");
     public static readonly string FileName = Path.Combine(Folder,"profiles.json");
     public static readonly JsonSerializerOptions Format = new() { WriteIndented=true, IgnoreReadOnlyProperties=true, Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     public bool KeepRunning { get; set; }

@@ -205,12 +205,17 @@ internal sealed class ProfileDraftSession
             {
                 if (Working.Keys[i] != Baseline.Keys[i] ||
                     Working.HybridKeys[i] != Baseline.HybridKeys[i] ||
+                    Working.AltHybridKeys[i] != Baseline.AltHybridKeys[i] ||
+                    Working.HoldHybridKeys[i] != Baseline.HoldHybridKeys[i] ||
                     Working.Alternate[i] != Baseline.Alternate[i] ||
                     Working.Hold[i] != Baseline.Hold[i])
                     count++;
                 if (Working.KeyboardKeys[i] != Baseline.KeyboardKeys[i])
                     count++;
             }
+            if (!Working.Chords.SequenceEqual(Baseline.Chords)) count++;
+            if (Working.XboxImpulseTriggers != Baseline.XboxImpulseTriggers) count++;
+            if (Working.ImpulseStrength != Baseline.ImpulseStrength) count++;
             if (Working.TurboMask != Baseline.TurboMask) count++;
             if (Working.TurboHz != Baseline.TurboHz) count++;
             if (Working.Left != Baseline.Left) count++;
@@ -223,6 +228,9 @@ internal sealed class ProfileDraftSession
             if (Working.Flip != Baseline.Flip) count++;
             if (Working.Swap != Baseline.Swap) count++;
             if (Working.TouchMouse != Baseline.TouchMouse) count++;
+            if (Working.TouchSwipe != Baseline.TouchSwipe) count++;
+            if (!Working.TouchSwipeTargets.SequenceEqual(Baseline.TouchSwipeTargets)) count++;
+            if (!Working.TouchSwipeKeys.SequenceEqual(Baseline.TouchSwipeKeys)) count++;
             if (Working.TouchInertia != Baseline.TouchInertia) count++;
             if (Working.TouchSensitivity != Baseline.TouchSensitivity) count++;
             if (Working.TouchTapClick != Baseline.TouchTapClick) count++;
@@ -232,9 +240,12 @@ internal sealed class ProfileDraftSession
             if (Working.KeyboardRightStick != Baseline.KeyboardRightStick) count++;
             if (Working.KeyboardMouseSpeed != Baseline.KeyboardMouseSpeed) count++;
             if (Working.Gyro != Baseline.Gyro) count++;
+            if (Working.GyroKey != Baseline.GyroKey) count++;
+            if (Working.GyroMode != Baseline.GyroMode) count++;
             if (Working.Gain != Baseline.Gain) count++;
             if (Working.InvertGyro != Baseline.InvertGyro) count++;
             if (Working.Smooth != Baseline.Smooth) count++;
+            if (Working.OverrideNativeTriggers != Baseline.OverrideNativeTriggers) count++;
             if (Working.Resistance != Baseline.Resistance) count++;
             if (!Equals(Working.TriggerEffects, Baseline.TriggerEffects)) count++;
             if (Working.Exclusive != Baseline.Exclusive) count++;
@@ -256,10 +267,15 @@ internal sealed class ProfileDraftSession
         {
             if (Working.Keys[i] != Baseline.Keys[i]) target.Keys[i] = Working.Keys[i];
             if (Working.HybridKeys[i] != Baseline.HybridKeys[i]) target.HybridKeys[i] = Working.HybridKeys[i];
+            if (Working.AltHybridKeys[i] != Baseline.AltHybridKeys[i]) target.AltHybridKeys[i] = Working.AltHybridKeys[i];
+            if (Working.HoldHybridKeys[i] != Baseline.HoldHybridKeys[i]) target.HoldHybridKeys[i] = Working.HoldHybridKeys[i];
             if (Working.Alternate[i] != Baseline.Alternate[i]) target.Alternate[i] = Working.Alternate[i];
             if (Working.Hold[i] != Baseline.Hold[i]) target.Hold[i] = Working.Hold[i];
             if (Working.KeyboardKeys[i] != Baseline.KeyboardKeys[i]) target.KeyboardKeys[i] = Working.KeyboardKeys[i];
         }
+        if (!Working.Chords.SequenceEqual(Baseline.Chords)) target.Chords = Working.Chords.Select(c => c with { }).ToList();
+        if (Working.XboxImpulseTriggers != Baseline.XboxImpulseTriggers) target.XboxImpulseTriggers = Working.XboxImpulseTriggers;
+        if (Working.ImpulseStrength != Baseline.ImpulseStrength) target.ImpulseStrength = Working.ImpulseStrength;
 
         if (Working.TurboMask != Baseline.TurboMask) target.TurboMask = Working.TurboMask;
         if (Working.TurboHz != Baseline.TurboHz) target.TurboHz = Working.TurboHz;
@@ -274,6 +290,9 @@ internal sealed class ProfileDraftSession
         if (Working.Swap != Baseline.Swap) target.Swap = Working.Swap;
 
         if (Working.TouchMouse != Baseline.TouchMouse) target.TouchMouse = Working.TouchMouse;
+        if (Working.TouchSwipe != Baseline.TouchSwipe) target.TouchSwipe = Working.TouchSwipe;
+        if (!Working.TouchSwipeTargets.SequenceEqual(Baseline.TouchSwipeTargets)) target.TouchSwipeTargets = (int[])Working.TouchSwipeTargets.Clone();
+        if (!Working.TouchSwipeKeys.SequenceEqual(Baseline.TouchSwipeKeys)) target.TouchSwipeKeys = (int[])Working.TouchSwipeKeys.Clone();
         if (Working.TouchInertia != Baseline.TouchInertia) target.TouchInertia = Working.TouchInertia;
         if (Working.TouchSensitivity != Baseline.TouchSensitivity) target.TouchSensitivity = Working.TouchSensitivity;
         if (Working.TouchTapClick != Baseline.TouchTapClick) target.TouchTapClick = Working.TouchTapClick;
@@ -283,9 +302,12 @@ internal sealed class ProfileDraftSession
         if (Working.KeyboardRightStick != Baseline.KeyboardRightStick) target.KeyboardRightStick = Working.KeyboardRightStick;
         if (Working.KeyboardMouseSpeed != Baseline.KeyboardMouseSpeed) target.KeyboardMouseSpeed = Working.KeyboardMouseSpeed;
         if (Working.Gyro != Baseline.Gyro) target.Gyro = Working.Gyro;
+        if (Working.GyroKey != Baseline.GyroKey) target.GyroKey = Working.GyroKey;
+        if (Working.GyroMode != Baseline.GyroMode) target.GyroMode = Working.GyroMode;
         if (Working.Gain != Baseline.Gain) target.Gain = Working.Gain;
         if (Working.InvertGyro != Baseline.InvertGyro) target.InvertGyro = Working.InvertGyro;
         if (Working.Smooth != Baseline.Smooth) target.Smooth = Working.Smooth;
+        if (Working.OverrideNativeTriggers != Baseline.OverrideNativeTriggers) target.OverrideNativeTriggers = Working.OverrideNativeTriggers;
 
         if (Working.Resistance != Baseline.Resistance) target.Resistance = Working.Resistance;
         if (!Equals(Working.TriggerEffects, Baseline.TriggerEffects)) target.TriggerEffects = Working.TriggerEffects;

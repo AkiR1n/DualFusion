@@ -552,6 +552,10 @@ interface ITarget:IDisposable
     int Motors {get;}
     void Submit(Output o,ReadOnlySpan<byte> raw=default,bool touch=false);
 }
+interface IImpulseTarget:ITarget
+{
+    (int Left, int Right) GetImpulseTriggers(long nowMs);
+}
 sealed class Xbox : ITarget
 {
     readonly ViGEmClient client=new();

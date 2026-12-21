@@ -115,7 +115,7 @@ public partial class App
 {
     internal GeneralOptions General {get;private set;}=new();
     internal bool StartAtLogin {get;private set;}
-    internal bool LoginAvailable=>StoreEnv.IsPackaged || Installed || Testing;
+    internal bool LoginAvailable=>StoreEnv.IsPackaged || CoreRuntime.CanConfigureStartup || Testing;
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
     const string LoginName="DualFusion";
     internal static string LoginCommand(string path)=>"\""+path+"\" --login";
@@ -132,12 +132,12 @@ public partial class App
             _ = RefreshPackagedLoginAsync();
             return;
         }
-        if(!Installed)return;
+        if(StoreEnv.IsStoreBuild || !CoreRuntime.CanConfigureStartup)return;
         try{
             using var run=Registry.CurrentUser.OpenSubKey(RunKey);
             bool hasRun=string.Equals(run?.GetValue(LoginName) as string,LoginCommand(Environment.ProcessPath!),StringComparison.OrdinalIgnoreCase);
-            StartAtLogin=hasRun || ElevatedStartupTask.CachedExists;
-            if(!StoreEnv.IsStoreBuild){
+            StartAtLogin=hasRun || (CoreRuntime.IsInstalled && ElevatedStartupTask.CachedExists);
+            if(CoreRuntime.IsInstalled){
                 int epoch=System.Threading.Volatile.Read(ref loginMutationEpoch);
                 _ = Task.Run(()=>{
                     bool hasTask=ElevatedStartupTask.Exists();
@@ -162,14 +162,14 @@ public partial class App
         System.Threading.Interlocked.Increment(ref loginMutationEpoch);
         if(!Testing){
             if(StoreEnv.IsPackaged)throw new InvalidOperationException("Use SetLoginAsync for packaged apps.");
-            if(!Installed)throw new InvalidOperationException(L.T("请先安装 DualFusion。","Please install DualFusion first."));
+            if(!CoreRuntime.CanConfigureStartup)throw new InvalidOperationException(L.T("请先安装 DualFusion 或使用便携版。","Please install DualFusion or use the Portable edition."));
             ElevatedStartupTask.SyncStartup(enable,AlwaysAdmin==true,Environment.ProcessPath!);
         }
         StartAtLogin=enable;
     }
     internal void SyncLoginStorageForPermission(bool alwaysAdmin){
         System.Threading.Interlocked.Increment(ref loginMutationEpoch);
-        if(Testing || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild || !Installed)return;
+        if(Testing || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild || !CoreRuntime.IsInstalled)return;
         ElevatedStartupTask.SyncPermissionChange(alwaysAdmin,StartAtLogin,Environment.ProcessPath!);
     }
     internal async Task SetLoginAsync(bool enable){

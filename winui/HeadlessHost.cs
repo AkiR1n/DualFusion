@@ -75,7 +75,7 @@ internal static class HeadlessHost
     {
         handoff = null;
         string mode = args.FirstOrDefault() ?? "";
-        if (mode is "--smoke" or "--install-sony" or "--install-usbip" or "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
+        if (mode is "--smoke" or "--install-sony" or "--install-usbip" or "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test" or "--gip-test")
             return false;
 
         if (string.IsNullOrEmpty(mode) && CoreRuntime.IsPackaged && CoreRuntime.IsPackagedStartupActivation())

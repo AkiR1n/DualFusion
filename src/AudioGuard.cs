@@ -42,7 +42,8 @@ internal sealed record AudioHealth(
     bool MicMuteValid = false,
     bool InspectFailed = false,
     string RenderId = "",
-    string CaptureId = "");
+    string CaptureId = "",
+    bool HasUnpluggedRender = false);
 
 internal sealed class AudioGuard : IDisposable
 {
@@ -56,6 +57,47 @@ internal sealed class AudioGuard : IDisposable
     static volatile string? cachedRenderId;
     static volatile string? cachedCaptureId;
     static long lastInspectErrLogTick;
+    static readonly PropertyKey PkeyDeviceInstanceId = new(new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc"), 2);
+    static readonly PropertyKey PkeyDeviceHardwareId = new(new Guid("80f111c3-b103-42e1-afb6-db7a6fa8be1f"), 0);
+
+    public static void InvalidateCache()
+    {
+        EndpointMetaCache.Clear();
+        cachedRenderId = null;
+        cachedCaptureId = null;
+    }
+
+    internal static bool IsRecognizedHardwareDevNode(string? devNodeId)
+    {
+        if (string.IsNullOrWhiteSpace(devNodeId)) return false;
+        string s = devNodeId.Trim();
+        // Reject endpoint-only SWD\MMDEVAPI\... IDs so negative caching never locks out a pending USB/HID hardware ID.
+        if (s.StartsWith(@"SWD\", StringComparison.OrdinalIgnoreCase)) return false;
+        return s.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"BTHENUM\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"BTHHFENUM\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"HDAUDIO\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"INTELAUDIO\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"DISPLAY\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"ACPI\", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith(@"ROOT\", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("VID_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool ShouldCacheMeta(bool isDualSense, string? devNodeId) =>
+        isDualSense || IsRecognizedHardwareDevNode(devNodeId);
+
+    static string ReadRegStringOrMulti(object? raw) => raw switch
+    {
+        string s => s,
+        string[] arr => arr.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x) && IsDualSenseHardwareId(x))
+                        ?? arr.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x) && IsRecognizedHardwareDevNode(x))
+                        ?? arr.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))
+                        ?? "",
+        _ => ""
+    };
 
     MMDevice? renderDevice;
     MMDevice? captureDevice;
@@ -153,6 +195,26 @@ internal sealed class AudioGuard : IDisposable
         }
 
         string devNode = ExtractDevNodeId(regInst);
+        if (!IsRecognizedHardwareDevNode(devNode))
+        {
+            // COM PropertyStore fallback when direct HKLM MMDevices lookup returned empty or SWD-only instance ID
+            // (prevents missing DualSense speakers named "Wireless Controller" on Win10/older firmware/restricted registry).
+            try
+            {
+                var props = d.Properties;
+                string comInst = props?.Contains(PkeyDeviceInstanceId) == true ? ReadRegStringOrMulti(props[PkeyDeviceInstanceId].Value) : "";
+                if (!IsRecognizedHardwareDevNode(ExtractDevNodeId(comInst)) && props?.Contains(PkeyDeviceHardwareId) == true)
+                {
+                    string hwStr = ReadRegStringOrMulti(props[PkeyDeviceHardwareId].Value);
+                    if (!string.IsNullOrWhiteSpace(hwStr)) comInst = hwStr;
+                }
+                string extracted = ExtractDevNodeId(comInst);
+                if (IsRecognizedHardwareDevNode(extracted) || (string.IsNullOrEmpty(devNode) && !string.IsNullOrEmpty(extracted)))
+                    devNode = extracted;
+            }
+            catch { }
+        }
+
         bool hwMatch = IsDualSenseHardwareId(devNode);
         bool nameMatch = !string.IsNullOrEmpty(displayName) && displayName.Contains("DualSense", StringComparison.OrdinalIgnoreCase);
         bool isDs = hwMatch || nameMatch;
@@ -169,9 +231,9 @@ internal sealed class AudioGuard : IDisposable
         }
 
         var meta = new EndpointMeta(displayName, devNode, isDs, isPhysical);
-        // Only cache once hardware identity or interface name is actually populated (prevents hotplug poisoning).
-        bool stable = !string.IsNullOrEmpty(devNode) || !string.IsNullOrEmpty(regIface) || nameMatch;
-        if (stable)
+        // NEVER cache a negative result solely because regIface ("Wireless Controller") populated before devNode!
+        // Only cache once hardware identity (devNode) is confirmed or DualSense identity already matched.
+        if (ShouldCacheMeta(isDs, devNode))
         {
             if (EndpointMetaCache.Count > 256) EndpointMetaCache.Clear();
             EndpointMetaCache[id] = meta;
@@ -195,7 +257,12 @@ internal sealed class AudioGuard : IDisposable
 
             using var key = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{flow}\{guid}\Properties");
             if (key == null) return ("", "", "");
-            string inst = key.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},2") as string ?? "";
+            string inst = ReadRegStringOrMulti(key.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},2"));
+            if (!IsRecognizedHardwareDevNode(ExtractDevNodeId(inst)))
+            {
+                string hw = ReadRegStringOrMulti(key.GetValue("{80f111c3-b103-42e1-afb6-db7a6fa8be1f},0"));
+                if (!string.IsNullOrWhiteSpace(hw)) inst = hw;
+            }
             string iface = key.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},6") as string ?? "";
             string desc = key.GetValue("{a45c254e-df1c-4efd-8020-67d146a850e0},2") as string ?? "";
             string name = iface.Length > 0 && desc.Length > 0 ? $"{desc} ({iface})"
@@ -231,11 +298,11 @@ internal sealed class AudioGuard : IDisposable
     {
         var activeRenders = new List<(MMDevice Dev, EndpointMeta Meta)>();
         var activeCaptures = new List<(MMDevice Dev, EndpointMeta Meta)>();
-        int disabledRenders = 0, disabledCaptures = 0;
+        int disabledRenders = 0, disabledCaptures = 0, unpluggedRenders = 0;
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            foreach (var d in enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active | DeviceState.Disabled))
+            foreach (var d in enumerator.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active | DeviceState.Disabled | DeviceState.Unplugged))
             {
                 EndpointMeta meta;
                 DeviceState state;
@@ -263,6 +330,13 @@ internal sealed class AudioGuard : IDisposable
                         if (d.DataFlow == DataFlow.Render) disabledRenders++;
                         else if (d.DataFlow == DataFlow.Capture) disabledCaptures++;
                     }
+                    d.Dispose();
+                    continue;
+                }
+                if (state == DeviceState.Unplugged)
+                {
+                    bool scopeMatch = !strictScope || (preferVirtual ? meta.IsPhysical == false : meta.IsPhysical == true);
+                    if (scopeMatch && d.DataFlow == DataFlow.Render) unpluggedRenders++;
                     d.Dispose();
                     continue;
                 }
@@ -379,7 +453,8 @@ internal sealed class AudioGuard : IDisposable
                 deviceName,
                 renderState, captureState,
                 volumeValid, micMuteValid, false,
-                renderId, captureId);
+                renderId, captureId,
+                HasUnpluggedRender: unpluggedRenders > 0);
         }
         catch (Exception ex)
         {

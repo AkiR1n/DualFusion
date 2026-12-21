@@ -803,6 +803,21 @@ internal sealed class BluetoothPacer : IDisposable
         return active;
     }
 
+    // Smooth -3 dBFS soft-knee limiter preventing speaker clipping/crackle on loud bursts while staying
+    // bit-exact transparent for normal audio below -3 dBFS (23170).
+    public static short SoftLimitSample(double sample)
+    {
+        const double knee = 23170.0; // -3 dBFS
+        const double ceil = 32767.0;
+        const double headroom = ceil - knee;
+        double abs = Math.Abs(sample);
+        if (abs <= knee) return (short)Math.Round(sample);
+        double excess = (abs - knee) / headroom;
+        double limited = knee + headroom * Math.Tanh(excess);
+        int val = (int)Math.Round(sample >= 0 ? limited : -limited);
+        return (short)Math.Clamp(val, -32768, 32767);
+    }
+
     // Clock-ratio linear resampler: maps 512 stereo input frames (10.667 ms) -> 480 stereo output frames (10.0 ms Opus frame).
     public static bool Resample512To480(ReadOnlySpan<short> in512Stereo, Span<short> out480Stereo, double gain)
     {
@@ -817,8 +832,8 @@ internal sealed class BluetoothPacer : IDisposable
 
             double l = (in512Stereo[idx0 * 2] * (1.0 - frac) + in512Stereo[idx1 * 2] * frac) * gain;
             double r = (in512Stereo[idx0 * 2 + 1] * (1.0 - frac) + in512Stereo[idx1 * 2 + 1] * frac) * gain;
-            short sL = (short)Math.Clamp((int)Math.Round(l), -32768, 32767);
-            short sR = (short)Math.Clamp((int)Math.Round(r), -32768, 32767);
+            short sL = SoftLimitSample(l);
+            short sR = SoftLimitSample(r);
             if (Math.Abs(sL) > 16 || Math.Abs(sR) > 16) active = true;
             out480Stereo[i * 2] = sL;
             out480Stereo[i * 2 + 1] = sR;

@@ -27,9 +27,9 @@ internal static class Program
             try { Takeover.Watch(pid); return 0; }
             catch (Exception e) { Log.Write("手柄恢复失败：" + e.Message); return 1; }
         }
-        if (args.Length > 0 && args[0] is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
+        if (args.Length > 0 && args[0] is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test" or "--gip-test")
         {
-            if (args[0] == "--overclock-test" && StoreEnv.IsStoreBuild) return 5;
+            if (args[0] is "--overclock-test" or "--gip-test" && StoreEnv.IsStoreBuild) return 5;
             return Tests.Run(args[0]);
         }
         bool testing = args.Contains("--smoke");
@@ -412,9 +412,9 @@ public partial class App : Application
                     }
                     Exit(); return;
                 }
-                if (mode is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test")
+                if (mode is "--test" or "--device" or "--loopback" or "--gamebar-test" or "--overclock-test" or "--gip-test")
                 {
-                    Environment.ExitCode = mode == "--overclock-test" && StoreEnv.IsStoreBuild ? 5 : Tests.Run(mode);
+                    Environment.ExitCode = mode is "--overclock-test" or "--gip-test" && StoreEnv.IsStoreBuild ? 5 : Tests.Run(mode);
                     Exit(); return;
                 }
                 if (!Testing)
@@ -452,7 +452,7 @@ public partial class App : Application
                     bool storeIsolated = StoreEnv.IsPackaged || StoreEnv.IsStoreBuild;
                     permissionPending = setup && AlwaysAdmin == true && !elevated && !storeIsolated;
                     if (AutoRequest(AlwaysAdmin, elevated, setup, storeIsolated) && await RequestAdminAsync(trayLaunch)) return;
-                    if (elevated && AlwaysAdmin == true && !storeIsolated && Installed)
+                    if (elevated && AlwaysAdmin == true && !storeIsolated && CoreRuntime.IsInstalled)
                     {
                         string? selfExe = Environment.ProcessPath;
                         if (!string.IsNullOrEmpty(selfExe))
@@ -1405,7 +1405,7 @@ public partial class App : Application
                     OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
                     return;
                 }
-                await ShowStoreBtFullDialogAsync(root, theme);
+                await ShowStoreUsbipDialogAsync(root, theme, L.T("蓝牙全功能模式", "Wireless Full Mode"), switchToBtDs5: true);
                 return;
             }
 
@@ -1430,7 +1430,55 @@ public partial class App : Application
         }
     }
 
-    async Task ShowStoreBtFullDialogAsync(XamlRoot xamlRoot, ElementTheme theme)
+    internal async Task EnableXboxImpulseModeAsync(XamlRoot? xamlRoot = null, ElementTheme theme = ElementTheme.Default)
+    {
+        if (Busy || quitting || Testing) return;
+        Busy = true;
+        try
+        {
+            bool usbip = await Task.Run(VirtualSense.IsUsbipAvailable);
+            bool elevated = VirtualSense.Elevated;
+            if (usbip && elevated)
+            {
+                if (engine != null) engine.Restart = true;
+                NotifyHud(L.T("Xbox One 扳机震动已就绪", "Xbox One Impulse Triggers Ready"),
+                    L.T("已启用原生 Xbox One GIP 协议", "Native Xbox One GIP protocol active"), 2000, OutputMode.XInput);
+                return;
+            }
+
+            if (StoreEnv.IsStoreBuild)
+            {
+                var root = xamlRoot ?? quickView?.XamlRoot;
+                if (root == null)
+                {
+                    Busy = false;
+                    OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+                    return;
+                }
+                await ShowStoreUsbipDialogAsync(root, theme, L.T("Xbox One 扳机震动 (GIP)", "Xbox One Impulse Triggers (GIP)"), switchToBtDs5: false);
+                return;
+            }
+
+            var plan = new ElevationSetupPlan(
+                InstallUsbip: !usbip,
+                SetAlwaysAdmin: AlwaysAdmin != false,
+                ProfileIndex: index);
+
+            if (!elevated)
+            {
+                await RequestAdminAsync(tray: false, settings: false, setupPlan: plan);
+                return;
+            }
+
+            await ApplySetupPlanInPlaceAsync(plan);
+        }
+        finally
+        {
+            Busy = false;
+        }
+    }
+
+    async Task ShowStoreUsbipDialogAsync(XamlRoot xamlRoot, ElementTheme theme, string dialogTitle, bool switchToBtDs5)
     {
         var usbipState = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         var usbipBtn = new Button
@@ -1481,7 +1529,7 @@ public partial class App : Application
         {
             XamlRoot = xamlRoot,
             RequestedTheme = theme,
-            Title = L.T("蓝牙全功能模式", "Wireless Full Mode"),
+            Title = dialogTitle,
             Content = new StackPanel { Spacing = 12, Children = { row1, row2 } },
             PrimaryButtonText = L.T("立即启用", "Enable Now"),
             SecondaryButtonText = elevated ? "" : L.T("退出 DualFusion", "Exit DualFusion"),
@@ -1497,7 +1545,7 @@ public partial class App : Application
             if (dialogClosed) return;
             usbipState.Text = usbipOk
                 ? L.T("✓ 已检测到 USB/IP 驱动", "✓ USB/IP driver detected")
-                : L.T("下载并运行官方 usbip-win2 安装包（装完自动变绿）", "Install official usbip-win2 release (auto-detects)");
+                : L.T("下载发布页中的 usbip-win2 .msi 安装包运行（装完自动变绿）", "Download & run usbip-win2 .msi installer (auto-detects)");
             usbipBtn.Visibility = usbipOk ? Visibility.Collapsed : Visibility.Visible;
             dialog.IsPrimaryButtonEnabled = usbipOk && elevated;
         }
@@ -1531,7 +1579,8 @@ public partial class App : Application
         }
         if (res == ContentDialogResult.Primary)
         {
-            Mode(OutputMode.DS5, bluetoothOverride: true);
+            if (switchToBtDs5) Mode(OutputMode.DS5, bluetoothOverride: true);
+            else if (engine != null) engine.Restart = true;
         }
         else if (res == ContentDialogResult.Secondary && !elevated)
         {

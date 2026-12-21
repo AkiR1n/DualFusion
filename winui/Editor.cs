@@ -83,7 +83,47 @@ public sealed partial class Dashboard
         }
     }
 
-    Button KeyPicker(string label, string[] values, int index, Action<int> update, bool modified = false, bool isModifier = false, Profile? hybridProfile = null, int hybridSource = -1)
+    static Grid BuildShortcutPresetStrip(int currentCode, Color accent, Action<int> onPicked)
+    {
+        var presets = KeyboardOutput.Presets;
+        var grid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
+        grid.ColumnDefinitions.Add(new());
+        grid.ColumnDefinitions.Add(new());
+        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        for (int i = 0; i < presets.Length; i++)
+        {
+            var preset = presets[i];
+            bool sel = currentCode == preset.Code;
+            var btn = new Button
+            {
+                Content = new TextBlock
+                {
+                    Text = preset.Label,
+                    FontSize = 11,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                },
+                Tag = preset.Code,
+                Height = 28,
+                Padding = new Thickness(7, 0, 7, 0),
+                CornerRadius = new CornerRadius(4),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                BorderThickness = new Thickness(sel ? 2 : 1)
+            };
+            if (sel) btn.BorderBrush = new SolidColorBrush(accent);
+            ToolTipService.SetToolTip(btn, preset.Desc);
+            btn.Click += (_, _) => onPicked(preset.Code);
+            Grid.SetRow(btn, i / 2);
+            Grid.SetColumn(btn, i % 2);
+            grid.Children.Add(btn);
+        }
+        return grid;
+    }
+
+    Button KeyPicker(string label, string[] values, int index, Action<int> update, bool modified = false, bool isModifier = false,
+        Func<int>? getHybrid = null, Action<int>? setHybrid = null, Profile? turboProfile = null, int turboSource = -1)
     {
         var button = new Button
         {
@@ -93,18 +133,22 @@ public sealed partial class Dashboard
             VerticalContentAlignment = VerticalAlignment.Center
         };
         bool xbox = Edited.Xbox && !isModifier;
-        bool allowHybrid = hybridProfile != null && hybridSource >= 0 && !isModifier;
+        bool allowHybrid = getHybrid != null && setHybrid != null && !isModifier;
+        bool allowTurbo = turboProfile != null && turboSource >= 0 && !isModifier;
         void Display(int selected, bool isMod)
         {
             index = selected;
-            int hybridVk = allowHybrid ? hybridProfile!.HybridKeys[hybridSource] : 0;
-            bool hasTurbo = allowHybrid && (hybridProfile!.TurboMask & (1 << hybridSource)) != 0;
+            int hybridVk = allowHybrid ? getHybrid!() : 0;
+            bool hasTurbo = allowTurbo && (turboProfile!.TurboMask & (1 << turboSource)) != 0;
+            string shortTxt = hybridVk > 0 ? KeyboardOutput.ShortFormat(hybridVk) : "";
             UIElement inner = hybridVk > 0
                 ? new TextBlock
                 {
-                    Text = KeyboardOutput.Label(hybridVk),
-                    FontSize = 12,
+                    Text = shortTxt,
+                    FontSize = shortTxt.Length > 5 ? 10 : shortTxt.Length > 3 ? 11 : 12,
                     FontWeight = FontWeights.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(3, 0, 3, 0),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
                 }
@@ -129,7 +173,7 @@ public sealed partial class Dashboard
                 button.Content = inner;
             }
             string targetDesc = hybridVk > 0
-                ? L.T("键鼠 ", "Key ") + KeyboardOutput.Label(hybridVk)
+                ? L.T("键鼠 ", "Key ") + KeyboardOutput.Format(hybridVk)
                 : values[index];
             if (hasTurbo) targetDesc += L.T(" · 连发", " · Turbo");
             Describe(button, label + " → " + targetDesc + (isMod ? L.T("（已修改）", " (Modified)") : ""));
@@ -142,6 +186,7 @@ public sealed partial class Dashboard
         var panel = new Grid { ColumnSpacing = 6, RowSpacing = 6 };
         var hybridPanel = new StackPanel { Spacing = 6, Visibility = Visibility.Collapsed };
         var hybridGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
+        Grid? presetStrip = null;
         var flyout = new Flyout
         {
             Content = rootPanel,
@@ -183,28 +228,31 @@ public sealed partial class Dashboard
                     topBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
                     tabPadBtn = new ToggleButton { Content = L.T("手柄键", "Gamepad"), Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
-                    tabKbdBtn = new ToggleButton { Content = L.T("键盘/鼠标", "Key/Mouse"), Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
+                    tabKbdBtn = new ToggleButton { Content = L.T("键盘/快捷", "Key/Combo"), Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
                     tabPadBtn.Click += (_, _) => SwitchTab(false);
                     tabKbdBtn.Click += (_, _) => SwitchTab(true);
                     topBar.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { tabPadBtn, tabKbdBtn } });
 
-                    turboBtn = new ToggleButton
+                    if (allowTurbo)
                     {
-                        Height = 26, Padding = new(7, 0, 7, 0), FontSize = 11.5, CornerRadius = new(4),
-                        Content = new StackPanel
+                        turboBtn = new ToggleButton
                         {
-                            Orientation = Orientation.Horizontal, Spacing = 4,
-                            Children =
+                            Height = 26, Padding = new(7, 0, 7, 0), FontSize = 11.5, CornerRadius = new(4),
+                            Content = new StackPanel
                             {
-                                new FontIcon { Glyph = "\uE895", FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center },
-                                new TextBlock { Text = L.T("连发", "Turbo"), VerticalAlignment = VerticalAlignment.Center }
+                                Orientation = Orientation.Horizontal, Spacing = 4,
+                                Children =
+                                {
+                                    new FontIcon { Glyph = "\uE895", FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center },
+                                    new TextBlock { Text = L.T("连发", "Turbo"), VerticalAlignment = VerticalAlignment.Center }
+                                }
                             }
-                        }
-                    };
-                    ToolTipService.SetToolTip(turboBtn, L.T("按住连发（12 Hz）", "Hold to rapid-fire (12 Hz)"));
-                    turboBtn.Click += (_, _) => { pendingTurbo = turboBtn.IsChecked == true; };
-                    Grid.SetColumn(turboBtn, 2);
-                    topBar.Children.Add(turboBtn);
+                        };
+                        ToolTipService.SetToolTip(turboBtn, L.T("按住连发（12 Hz）", "Hold to rapid-fire (12 Hz)"));
+                        turboBtn.Click += (_, _) => { pendingTurbo = turboBtn.IsChecked == true; };
+                        Grid.SetColumn(turboBtn, 2);
+                        topBar.Children.Add(turboBtn);
+                    }
                     rootPanel.Children.Add(topBar);
                 }
 
@@ -237,7 +285,15 @@ public sealed partial class Dashboard
                     });
                     hybridPanel.Children.Add(captureBtn);
 
-                    int[] quickVks = [1, 2, 4, 32, 13, 27, 9, 8, 16, 17, 18, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 0];
+                    presetStrip = BuildShortcutPresetStrip(getHybrid!(), app.Accent, code =>
+                    {
+                        pendingHybridVk = code;
+                        pendingPick = 0;
+                        flyout.Hide();
+                    });
+                    hybridPanel.Children.Add(presetStrip);
+
+                    int[] quickVks = [1, 2, 4, 32, 13, 27, 9, 8, 16, 17, 18, 44, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 123, 0];
                     const int kCols = 6;
                     for (int c = 0; c < kCols; c++) hybridGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                     for (int i = 0; i < quickVks.Length; i++)
@@ -248,7 +304,7 @@ public sealed partial class Dashboard
                         {
                             Content = vk == 0 ? L.T("清除", "Clear") : KeyboardOutput.Label(vk),
                             Tag = vk,
-                            Width = 44, Height = 30, Padding = new(0), FontSize = 11.5, CornerRadius = new(4)
+                            Width = 44, Height = 30, Padding = new(0), FontSize = 11, CornerRadius = new(4)
                         };
                         kTile.Click += (_, _) =>
                         {
@@ -264,11 +320,21 @@ public sealed partial class Dashboard
                 }
             }
 
-            int curHybrid = allowHybrid ? hybridProfile!.HybridKeys[hybridSource] : 0;
+            int curHybrid = allowHybrid ? getHybrid!() : 0;
             if (allowHybrid)
             {
                 SwitchTab(curHybrid > 0);
-                if (turboBtn != null) turboBtn.IsChecked = (hybridProfile!.TurboMask & (1 << hybridSource)) != 0;
+                if (turboBtn != null && allowTurbo) turboBtn.IsChecked = (turboProfile!.TurboMask & (1 << turboSource)) != 0;
+                if (presetStrip != null)
+                {
+                    foreach (Button pBtn in presetStrip.Children)
+                    {
+                        bool sel = curHybrid > 0 && (int)pBtn.Tag == curHybrid;
+                        pBtn.BorderThickness = new(sel ? 2 : 1);
+                        if (sel) pBtn.BorderBrush = new SolidColorBrush(app.Accent);
+                        else pBtn.ClearValue(Control.BorderBrushProperty);
+                    }
+                }
                 foreach (Button kTile in hybridGrid.Children)
                 {
                     bool sel = curHybrid > 0 && (int)kTile.Tag == curHybrid;
@@ -288,28 +354,52 @@ public sealed partial class Dashboard
             }
         };
         // Defer profile mutation & editor rebuild until the Flyout finishes closing so WinUI never tears down the anchor mid-dismiss.
+        var expectedDraft = app.Draft.Working;
         flyout.Closed += (_, _) =>
         {
-            if (syncing) return;
+            if (syncing || !ReferenceEquals(app.Draft.Working, expectedDraft))
+            {
+                pendingPick = null;
+                pendingHybridVk = null;
+                pendingTurbo = null;
+                return;
+            }
             bool changed = false;
-            if (allowHybrid && pendingHybridVk is int chosenVk && chosenVk != hybridProfile!.HybridKeys[hybridSource])
+            if (allowHybrid && pendingHybridVk is int chosenVk && chosenVk > 0)
             {
-                hybridProfile.HybridKeys[hybridSource] = chosenVk;
-                changed = true;
+                // Apply gamepad clearing FIRST so setting TargetGamepad=0 never erases the newly picked shortcut (M1).
+                if (pendingPick is int chosenPad && chosenPad != index)
+                {
+                    update(chosenPad);
+                    changed = true;
+                }
+                if (chosenVk != getHybrid!())
+                {
+                    setHybrid!(chosenVk);
+                    changed = true;
+                }
             }
-            if (pendingPick is int chosen && chosen != index)
+            else
             {
-                update(chosen);
-                changed = true;
+                if (allowHybrid && pendingHybridVk is int clearedVk && clearedVk != getHybrid!())
+                {
+                    setHybrid!(clearedVk);
+                    changed = true;
+                }
+                if (pendingPick is int chosen && chosen != index)
+                {
+                    update(chosen);
+                    changed = true;
+                }
             }
-            if (allowHybrid && pendingTurbo is bool nextTurbo)
+            if (allowTurbo && pendingTurbo is bool nextTurbo)
             {
-                int bit = 1 << hybridSource;
-                bool wasTurbo = (hybridProfile!.TurboMask & bit) != 0;
+                int bit = 1 << turboSource;
+                bool wasTurbo = (turboProfile!.TurboMask & bit) != 0;
                 if (nextTurbo != wasTurbo)
                 {
-                    if (nextTurbo) hybridProfile.TurboMask |= bit;
-                    else hybridProfile.TurboMask &= ~bit;
+                    if (nextTurbo) turboProfile.TurboMask |= bit;
+                    else turboProfile.TurboMask &= ~bit;
                     changed = true;
                 }
             }
@@ -342,11 +432,13 @@ public sealed partial class Dashboard
         page.Children.Add(row);
     }
 
-    void Choice(Panel page, string label, string[] values, int index, Action<int> update, int width = 134, int sourceIndex = -1, bool modified = false, bool live = false, bool isModifier = false, Profile? hybridProfile = null)
+    void Choice(Panel page, string label, string[] values, int index, Action<int> update, int width = 134, int sourceIndex = -1, bool modified = false, bool live = false, bool isModifier = false,
+        Func<int>? getHybrid = null, Action<int>? setHybrid = null, Profile? turboProfile = null)
     {
         if (sourceIndex >= 0)
         {
-            MapRow(page, sourceIndex, label, KeyPicker(label, values, index, update, modified, hybridProfile: hybridProfile, hybridSource: hybridProfile != null ? sourceIndex : -1));
+            MapRow(page, sourceIndex, label, KeyPicker(label, values, index, update, modified,
+                getHybrid: getHybrid, setHybrid: setHybrid, turboProfile: turboProfile, turboSource: turboProfile != null ? sourceIndex : -1));
             return;
         }
         if (isModifier)
@@ -700,8 +792,16 @@ public sealed partial class Dashboard
             void Display()
             {
                 int code = p.KeyboardKeys[source];
-                button.Content = new TextBlock { Text = KeyboardOutput.Labels[code], FontSize = 13, Opacity = code == 0 ? .62 : 1 };
-                Describe(button, label + " → " + KeyboardOutput.Labels[code]);
+                string shortText = KeyboardOutput.ShortFormat(code);
+                button.Content = new TextBlock
+                {
+                    Text = shortText,
+                    FontSize = shortText.Length > 5 ? 10 : shortText.Length > 3 ? 11 : 12.5,
+                    Opacity = code == 0 ? .62 : 1,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(3, 0, 3, 0)
+                };
+                Describe(button, label + " → " + KeyboardOutput.Format(code));
                 button.BorderThickness = new Thickness(code != 0 ? 1.5 : 1);
                 if (code != 0) button.BorderBrush = new SolidColorBrush(app.Accent);
                 else button.ClearValue(Control.BorderBrushProperty);
@@ -709,6 +809,7 @@ public sealed partial class Dashboard
             Display();
             var container = new StackPanel { Spacing = 8, Padding = new(10), CornerRadius = new(8) };
             var choices = new Grid { RowSpacing = 4, ColumnSpacing = 4 };
+            Grid? kbPresetStrip = null;
             var flyout = new Flyout
             {
                 Content = container,
@@ -732,13 +833,20 @@ public sealed partial class Dashboard
                         p.KeyboardKeys[source] = vk; Display(); MarkDraftDirty();
                     });
                     container.Children.Add(captureBtn);
+                    kbPresetStrip = BuildShortcutPresetStrip(p.KeyboardKeys[source], app.Accent, code =>
+                    {
+                        flyout.Hide();
+                        if (syncing || p.KeyboardKeys[source] == code) return;
+                        p.KeyboardKeys[source] = code; Display(); MarkDraftDirty();
+                    });
+                    container.Children.Add(kbPresetStrip);
                     const int cols = 8;
                     for (int col = 0; col < cols; col++) choices.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                     foreach (var entry in KeyboardOutput.Labels)
                     {
                         int key = entry.Key, n = choices.Children.Count;
                         if (n % cols == 0) choices.RowDefinitions.Add(new() { Height = GridLength.Auto });
-                        var tile = new Button { Content = entry.Value, Tag = key, Width = 46, Height = 31, Padding = new(0), FontSize = 12, CornerRadius = new(4) };
+                        var tile = new Button { Content = entry.Value, Tag = key, Width = 46, Height = 31, Padding = new(0), FontSize = 11.5, CornerRadius = new(4) };
                         tile.Click += (_, _) =>
                         {
                             flyout.Hide();
@@ -748,6 +856,16 @@ public sealed partial class Dashboard
                         Grid.SetRow(tile, n / cols); Grid.SetColumn(tile, n % cols); choices.Children.Add(tile);
                     }
                     container.Children.Add(choices);
+                }
+                if (kbPresetStrip != null)
+                {
+                    foreach (Button pBtn in kbPresetStrip.Children)
+                    {
+                        bool sel = (int)pBtn.Tag == p.KeyboardKeys[source];
+                        pBtn.BorderThickness = new(sel ? 2 : 1);
+                        if (sel) pBtn.BorderBrush = new SolidColorBrush(app.Accent);
+                        else pBtn.ClearValue(Control.BorderBrushProperty);
+                    }
                 }
                 foreach (Button tile in choices.Children)
                 {
@@ -764,6 +882,12 @@ public sealed partial class Dashboard
         Hint(Page, p.Exe == "" ? L.T("全局方案会向前台窗口发送按键。", "Global profile sends keys to the active foreground window.") : L.T("切出应用时自动松键。", "Held keys release automatically when switching windows."));
     }
 
+    internal void SelectMappingLayer(int layerIdx)
+    {
+        mappingLayerIndex = Math.Clamp(layerIdx, 0, 2);
+        if (Route == CompanionRoute.Mapping) BuildEditor(force: true);
+    }
+
     // ==================== GAMEPAD MAPPING (WINUI 3 FLUENT 2: SELECTORBAR + FLAT CARDS) ====================
     void MappingPage(Profile p)
     {
@@ -775,8 +899,8 @@ public sealed partial class Dashboard
                 : new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "创建", effMode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" })
             : Profile.Targets;
 
-        int altCount = p.Alternate.Count(v => v >= 0);
-        int holdCount = p.Hold.Count(v => v >= 0);
+        int altCount = Enumerable.Range(0, sources.Length).Count(i => p.Alternate[i] >= 0 || p.AltHybridKeys[i] > 0) + p.Chords.Count;
+        int holdCount = Enumerable.Range(0, sources.Length).Count(i => p.Hold[i] >= 0 || p.HoldHybridKeys[i] > 0);
         int normalModCount = Enumerable.Range(0, sources.Length).Count(i =>
             p.Keys[i] != DefaultProfileRef.Keys[i] || p.HybridKeys[i] > 0 || (p.TurboMask & (1 << i)) != 0);
         int activeModCount = mappingLayerIndex == 0 ? normalModCount : mappingLayerIndex == 1 ? altCount : holdCount;
@@ -894,11 +1018,128 @@ public sealed partial class Dashboard
         if (optionRows.Count > 0)
             Page.Children.Add(SettingsGroupCardCompact(optionRows.ToArray()));
 
+        if (mappingLayerIndex == 1)
+        {
+            var addChordBtn = new Button
+            {
+                Content = L.T("+ 添加组合", "+ Add Chord"),
+                Height = 26,
+                Padding = new Thickness(9, 0, 9, 0),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 11.5,
+                IsEnabled = p.Chords.Count < Profile.MaxChords
+            };
+            addChordBtn.Click += (_, _) =>
+            {
+                if (p.Chords.Count >= Profile.MaxChords) return;
+                (int a, int b)[] defaults = [(12, 13), (10, 11), (8, 9), (14, 15), (0, 3), (1, 2)];
+                var pick = defaults.FirstOrDefault(pair => !p.Chords.Any(c => (c.KeyA == pair.a && c.KeyB == pair.b) || (c.KeyA == pair.b && c.KeyB == pair.a)));
+                if (pick.a == 0 && pick.b == 0) pick = (12, 13);
+                p.Chords.Add(new ChordBinding(pick.a, pick.b, 0, KeyboardOutput.PresetSteamScreenshot));
+                MarkDraftDirty();
+                BuildEditor();
+            };
+            SettingsSection(Page, L.T("双键同时组合（Chord）", "Two-Key Chords"), addChordBtn);
+            if (p.Chords.Count == 0)
+            {
+                Page.Children.Add(SettingsCard(new TextBlock
+                {
+                    Text = L.T("同时按下任意两键触发手柄键或电脑组合键（如 L3+R3 截图 / NVIDIA 即时回放，直连与虚拟模式均生效）。",
+                        "Press any two buttons together to trigger a gamepad key or PC shortcut (e.g. L3+R3 screenshot / replay; works in Direct & virtual modes)."),
+                    FontSize = 11.5,
+                    Opacity = 0.70,
+                    TextWrapping = TextWrapping.Wrap
+                }, new Thickness(12, 8, 12, 8)));
+            }
+            else
+            {
+                var chordRows = new List<FrameworkElement>(p.Chords.Count);
+                for (int cIdx = 0; cIdx < p.Chords.Count; cIdx++)
+                {
+                    int ci = cIdx;
+                    var ch = p.Chords[ci];
+                    var row = new Grid { ColumnSpacing = 5 };
+                    row.ColumnDefinitions.Add(new() { Width = new GridLength(90) });
+                    row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new() { Width = new GridLength(90) });
+                    row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new());
+                    row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+                    var boxA = new PageComboBox { ItemsSource = sources, SelectedIndex = Math.Clamp(ch.KeyA, 0, sources.Length - 1), MinWidth = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+                    var boxB = new PageComboBox { ItemsSource = sources, SelectedIndex = Math.Clamp(ch.KeyB, 0, sources.Length - 1), MinWidth = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+                    boxA.SelectionChanged += (_, _) =>
+                    {
+                        if (syncing || boxA.SelectedIndex < 0 || ci >= p.Chords.Count) return;
+                        var cur = p.Chords[ci];
+                        int na = boxA.SelectedIndex;
+                        if (na == cur.KeyA) return;
+                        int nb = na == cur.KeyB ? cur.KeyA : cur.KeyB;
+                        p.Chords[ci] = cur with { KeyA = na, KeyB = nb };
+                        MarkDraftDirty();
+                        if (nb != cur.KeyB) BuildEditor();
+                    };
+                    boxB.SelectionChanged += (_, _) =>
+                    {
+                        if (syncing || boxB.SelectedIndex < 0 || ci >= p.Chords.Count) return;
+                        var cur = p.Chords[ci];
+                        int nb = boxB.SelectedIndex;
+                        if (nb == cur.KeyB) return;
+                        int na = nb == cur.KeyA ? cur.KeyB : cur.KeyA;
+                        p.Chords[ci] = cur with { KeyA = na, KeyB = nb };
+                        MarkDraftDirty();
+                        if (na != cur.KeyA) BuildEditor();
+                    };
+
+                    var plus = new TextBlock { Text = "+", FontSize = 12, Opacity = 0.65, VerticalAlignment = VerticalAlignment.Center };
+                    var arrow = new FontIcon { Glyph = "\uE72A", FontSize = 10, Opacity = 0.58, VerticalAlignment = VerticalAlignment.Center };
+                    var picker = KeyPicker(
+                        $"{sources[ch.KeyA]} + {sources[ch.KeyB]}",
+                        targets,
+                        Math.Clamp(ch.TargetGamepad, 0, targets.Length - 1),
+                        v => { if (ci < p.Chords.Count && p.Chords[ci].KeyA == ch.KeyA && p.Chords[ci].KeyB == ch.KeyB) p.Chords[ci] = p.Chords[ci] with { TargetGamepad = v, TargetKey = 0 }; },
+                        modified: ch.TargetGamepad > 0 || ch.TargetKey > 0,
+                        getHybrid: () => ci < p.Chords.Count && p.Chords[ci].KeyA == ch.KeyA && p.Chords[ci].KeyB == ch.KeyB ? p.Chords[ci].TargetKey : 0,
+                        setHybrid: vk => { if (ci < p.Chords.Count && p.Chords[ci].KeyA == ch.KeyA && p.Chords[ci].KeyB == ch.KeyB) p.Chords[ci] = p.Chords[ci] with { TargetKey = vk, TargetGamepad = vk > 0 ? 0 : p.Chords[ci].TargetGamepad }; });
+                    picker.Height = 32;
+
+                    var delBtn = new Button
+                    {
+                        Width = 28,
+                        Height = 28,
+                        Padding = new Thickness(0),
+                        CornerRadius = new CornerRadius(4),
+                        Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+                        Content = new FontIcon { Glyph = "\uE711", FontFamily = GlassBackdrop.IconFont, FontSize = 10.5 }
+                    };
+                    Describe(delBtn, L.T("删除组合", "Remove chord"));
+                    delBtn.Click += (_, _) =>
+                    {
+                        if (ci < p.Chords.Count)
+                        {
+                            p.Chords.RemoveAt(ci);
+                            MarkDraftDirty();
+                            BuildEditor();
+                        }
+                    };
+
+                    row.Children.Add(boxA);
+                    Grid.SetColumn(plus, 1); row.Children.Add(plus);
+                    Grid.SetColumn(boxB, 2); row.Children.Add(boxB);
+                    Grid.SetColumn(arrow, 3); row.Children.Add(arrow);
+                    Grid.SetColumn(picker, 4); row.Children.Add(picker);
+                    Grid.SetColumn(delBtn, 5); row.Children.Add(delBtn);
+                    chordRows.Add(row);
+                }
+                Page.Children.Add(SettingsGroupCardCompact(chordRows.ToArray()));
+            }
+        }
+
         bool IsModified(int idx) => mappingLayerIndex switch
         {
             0 => p.Keys[idx] != DefaultProfileRef.Keys[idx] || p.HybridKeys[idx] > 0 || (p.TurboMask & (1 << idx)) != 0,
-            1 => p.Alternate[idx] >= 0,
-            _ => p.Hold[idx] >= 0
+            1 => p.Alternate[idx] >= 0 || p.AltHybridKeys[idx] > 0,
+            _ => p.Hold[idx] >= 0 || p.HoldHybridKeys[idx] > 0
         };
 
         void AddKeyGroup(Panel host, string? title, int[] indices, bool setPrimaryTiles = false, FrameworkElement? trailing = null)
@@ -919,13 +1160,16 @@ public sealed partial class Dashboard
                     var list = i == 17 && p.Virtual && !p.Xbox
                         ? targets.Select((t, n) => n == 9 ? L.T("触板按下", "Touchpad") : t).ToArray()
                         : targets;
-                    Choice(grid, sources[i], list, p.Keys[i], v => p.Keys[key] = v, 84, sourceIndex: i, modified: mod, hybridProfile: p);
+                    Choice(grid, sources[i], list, p.Keys[i], v => p.Keys[key] = v, 84, sourceIndex: i, modified: mod,
+                        getHybrid: () => p.HybridKeys[key], setHybrid: v => p.HybridKeys[key] = v, turboProfile: p);
                 }
                 else
                 {
                     var map = mappingLayerIndex == 1 ? p.Alternate : p.Hold;
+                    var hybridArr = mappingLayerIndex == 1 ? p.AltHybridKeys : p.HoldHybridKeys;
                     var list = new[] { mappingLayerIndex == 1 ? L.T("沿用普通", "Inherit") : L.T("无长按", "No Hold") }.Concat(targets).ToArray();
-                    Choice(grid, sources[i], list, map[i] + 1, v => map[key] = v - 1, 84, sourceIndex: i, modified: mod);
+                    Choice(grid, sources[i], list, map[i] + 1, v => map[key] = v - 1, 84, sourceIndex: i, modified: mod,
+                        getHybrid: () => hybridArr[key], setHybrid: v => hybridArr[key] = v);
                 }
             }
             ArrangeTiles(grid, Page.ActualWidth > 0 ? Page.ActualWidth : 396);
@@ -1310,8 +1554,8 @@ public sealed partial class Dashboard
                 BuildEditor(force: true);
             };
             Page.Children.Add(SettingsCard(
-                MakeInlineRow("\uE946", L.T("当前为原生直连，映射暂未生效", "Direct mode active — mappings paused"),
-                    L.T("配置可提前保存，切至虚拟协议后立即生效", "You can edit & save now; applies in virtual mode"), switchBtn, compact: true),
+                MakeInlineRow("\uE946", L.T("当前为原生直连，手柄键映射暂未生效", "Direct mode active — gamepad remaps paused"),
+                    L.T("键盘/组合快捷键（如截图、即时回放）直连下也生效", "Keyboard & combo shortcuts (screenshot / replay) work in Direct mode too"), switchBtn, compact: true),
                 new Thickness(10, 6, 10, 6)));
         }
 
@@ -1390,18 +1634,29 @@ public sealed partial class Dashboard
 
             Page.Children.Add(SettingsGroupCard(lightRow, muteRow));
 
-            // Section 2: Touchpad Mouse (single flat Win11 card, progressive disclosure)
-            SettingsSection(Page, L.T("触控板鼠标", "Touchpad Mouse"));
+            // Section 2: Touchpad 3-Mode (Off / Touchpad Mouse / 4-Way Swipes)
+            SettingsSection(Page, L.T("触控板", "Touchpad"));
             var touchDetails = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-            var touchToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.TouchMouse, HorizontalAlignment = HorizontalAlignment.Right };
-            touchToggle.Toggled += (_, _) =>
+            var swipeDetails = new StackPanel { Spacing = 6, Visibility = !draft.TouchMouse && draft.TouchSwipe ? Visibility.Visible : Visibility.Collapsed };
+            int touchModeIdx = draft.TouchMouse ? 1 : draft.TouchSwipe ? 2 : 0;
+            var touchModeBox = new PageComboBox
             {
-                if (syncing) return;
-                draft.TouchMouse = touchToggle.IsOn;
+                ItemsSource = new[] { L.T("关闭", "Off"), L.T("触控板鼠标", "Touchpad Mouse"), L.T("四向轻扫手势", "4-Way Swipes") },
+                SelectedIndex = touchModeIdx,
+                Width = 148
+            };
+            touchModeBox.SelectionChanged += (_, _) =>
+            {
+                if (syncing || touchModeBox.SelectedIndex < 0) return;
+                draft.TouchMouse = touchModeBox.SelectedIndex == 1;
+                draft.TouchSwipe = touchModeBox.SelectedIndex == 2;
                 touchDetails.Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed;
+                swipeDetails.Visibility = !draft.TouchMouse && draft.TouchSwipe ? Visibility.Visible : Visibility.Collapsed;
                 MarkDraftDirty();
             };
-            var touchHeaderRow = MakeInlineRow("\uE962", L.T("启用触控板鼠标", "Touchpad mouse"), L.T("左/中按左键 · 右侧或双指按右键", "Left/center LMB · right/2-finger RMB"), touchToggle, compact: true);
+            var touchHeaderRow = MakeInlineRow("\uE962", L.T("触控板功能", "Touchpad Mode"),
+                L.T("鼠标光标 · 或单指上/下/左/右轻扫触发快捷键", "Mouse cursor · or 1-finger up/down/left/right swipes"),
+                touchModeBox, compact: true);
 
             SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 20, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
             SliderRow(touchDetails, L.T("滑动惯性", "Glide Inertia"), 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
@@ -1410,7 +1665,43 @@ public sealed partial class Dashboard
             Choice(touchDetails, L.T("转盘滚轮", "Rotary Dial"), TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 140);
             Hint(touchDetails, L.T("开启转盘滚轮后，单指画圈顺时针下滚、逆时针上滚。", "Trace circles clockwise to scroll down, counter-clockwise to scroll up."));
 
-            var touchStack = new StackPanel { Spacing = 8, Children = { touchHeaderRow, touchDetails } };
+            var swipeTargets = effMode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4
+                ? (L.IsEnglish
+                    ? new[] { "None", "× Cross", "○ Circle", "□ Square", "△ Triangle", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "Create", "Options", "L1", "R1", "L3", "R3", "L2", "R2", "PS" }
+                    : new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "创建", effMode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" })
+                : Profile.Targets;
+            string[] swipeDirs = [L.T("↑ 上滑", "↑ Swipe Up"), L.T("↓ 下滑", "↓ Swipe Down"), L.T("← 左滑", "← Swipe Left"), L.T("→ 右滑", "→ Swipe Right")];
+            var swipeGrid = new Grid { ColumnSpacing = 12, RowSpacing = 6 };
+            swipeGrid.ColumnDefinitions.Add(new());
+            swipeGrid.ColumnDefinitions.Add(new());
+            swipeGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            swipeGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            for (int d = 0; d < 4; d++)
+            {
+                int dir = d;
+                var cell = new Grid { ColumnSpacing = 6 };
+                cell.ColumnDefinitions.Add(new() { Width = new GridLength(66) });
+                cell.ColumnDefinitions.Add(new());
+                cell.Children.Add(new TextBlock { Text = swipeDirs[dir], FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+                var picker = KeyPicker(
+                    swipeDirs[dir],
+                    swipeTargets,
+                    Math.Clamp(draft.TouchSwipeTargets[dir], 0, swipeTargets.Length - 1),
+                    v => { draft.TouchSwipeTargets[dir] = v; draft.TouchSwipeKeys[dir] = 0; },
+                    modified: draft.TouchSwipeTargets[dir] > 0 || draft.TouchSwipeKeys[dir] > 0,
+                    getHybrid: () => draft.TouchSwipeKeys[dir],
+                    setHybrid: vk => { draft.TouchSwipeKeys[dir] = vk; if (vk > 0) draft.TouchSwipeTargets[dir] = 0; });
+                picker.Height = 32;
+                Grid.SetColumn(picker, 1);
+                cell.Children.Add(picker);
+                Grid.SetRow(cell, dir / 2);
+                Grid.SetColumn(cell, dir % 2);
+                swipeGrid.Children.Add(cell);
+            }
+            swipeDetails.Children.Add(swipeGrid);
+            Hint(swipeDetails, L.T("单指轻扫触控板即可触发手柄按键或电脑组合键（支持截图 / 即时回放）。", "Single-finger swipes trigger gamepad buttons or PC shortcuts (screenshot / replay)."));
+
+            var touchStack = new StackPanel { Spacing = 8, Children = { touchHeaderRow, touchDetails, swipeDetails } };
             Page.Children.Add(SettingsCard(touchStack, new Thickness(12, 8, 12, 8)));
 
             // Section 3: Gyro Aim (single flat Win11 card, custom trigger key + mode, progressive disclosure when enabled)
@@ -1493,9 +1784,79 @@ public sealed partial class Dashboard
             var gyroStack = new StackPanel { Spacing = 8, Children = { gyroHeaderRow, gyroDetails } };
             Page.Children.Add(SettingsCard(gyroStack, new Thickness(12, 8, 12, 8)));
 
-            // Section 4: Mode-Aware Adaptive Triggers (Native Passthrough by default on DS5/DSE; full custom controls on Xbox/DS4)
+            // Section 4: Mode-Aware Adaptive Triggers (Native Passthrough on DS5/DSE; Xbox One GIP Impulse Triggers + custom resistance on Xbox)
             SettingsSection(Page, L.T("自适应扳机", "Adaptive Triggers"));
             var triggerStack = new StackPanel { Spacing = 8 };
+            if (effMode == OutputMode.XInput)
+            {
+                var impulseDetails = new StackPanel { Spacing = 6, Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed };
+                var impulseSetupBtn = new Button
+                {
+                    Content = L.T("去启用", "Setup"),
+                    Height = 26,
+                    Padding = new Thickness(9, 0, 9, 0),
+                    CornerRadius = new CornerRadius(4),
+                    FontSize = 11.5,
+                    Visibility = Visibility.Collapsed
+                };
+                impulseSetupBtn.Click += async (_, _) => await app.EnableXboxImpulseModeAsync(XamlRoot, RequestedTheme);
+                var impulseToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.XboxImpulseTriggers, HorizontalAlignment = HorizontalAlignment.Right };
+                impulseToggle.Toggled += (_, _) =>
+                {
+                    if (syncing) return;
+                    draft.XboxImpulseTriggers = impulseToggle.IsOn;
+                    impulseDetails.Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed;
+                    MarkDraftDirty();
+                };
+                var impulseTrailing = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Children = { impulseSetupBtn, impulseToggle }
+                };
+                var impulseRow = MakeInlineRow("\uE7FC",
+                    L.T("Xbox One 扳机震动 (GIP)", "Xbox One Impulse Triggers (GIP)"),
+                    App.Testing ? L.T("✓ 原生 Xbox One GIP 已就绪", "✓ Native Xbox One GIP ready") : L.T("正在检测 USB/IP 驱动与权限…", "Checking USB/IP driver & privileges…"),
+                    impulseTrailing, compact: true);
+                var impulseSub = (TextBlock)((StackPanel)impulseRow.Children[1]).Children[1];
+                if (!App.Testing)
+                {
+                    _ = Task.Run(() => (VirtualSense.IsUsbipAvailable(), VirtualSense.Elevated)).ContinueWith(t =>
+                    {
+                        if (t.Status != TaskStatus.RanToCompletion) return;
+                        var (usbipOk, elev) = t.Result;
+                        var snap = app.CurrentStatusSnapshot;
+                        DispatcherQueue.TryEnqueue(() =>
+                        {
+                            if (snap.XboxOneGipFallback)
+                            {
+                                impulseSub.Text = L.T("⚠ Xbox One GIP 运行时回退 Xbox 360（请检查驱动或重插手柄）", "⚠ Xbox One GIP fell back to Xbox 360 (check driver or reconnect)");
+                                impulseSetupBtn.Visibility = Visibility.Collapsed;
+                            }
+                            else if (snap.XboxOneGipActive)
+                            {
+                                impulseSub.Text = L.T("✓ 原生 Xbox One GIP 运行中（地平线 / 赛博朋克等生效）", "✓ Native Xbox One GIP active (Forza, Cyberpunk, etc.)");
+                                impulseSetupBtn.Visibility = Visibility.Collapsed;
+                            }
+                            else if (usbipOk && elev)
+                            {
+                                impulseSub.Text = L.T("✓ 原生 Xbox One GIP 已就绪（地平线 / 赛博朋克等自动生效）", "✓ Native Xbox One GIP ready (Forza, Cyberpunk, etc.)");
+                                impulseSetupBtn.Visibility = Visibility.Collapsed;
+                            }
+                            else
+                            {
+                                impulseSub.Text = L.T("需 USB/IP 驱动与管理员权限（当前回退 Xbox 360）", "Needs USB/IP driver & Admin (using Xbox 360 fallback)");
+                                impulseSetupBtn.Visibility = Visibility.Visible;
+                            }
+                        });
+                    });
+                }
+                SliderRow(impulseDetails, L.T("扳机震动强度", "Impulse Strength"), 0, 100, draft.ImpulseStrength, v => draft.ImpulseStrength = v);
+                triggerStack.Children.Add(impulseRow);
+                triggerStack.Children.Add(impulseDetails);
+                triggerStack.Children.Add(new Border { Height = 1, Background = GlassBackdrop.SubtleDividerBrush(ActualTheme == ElementTheme.Dark) });
+            }
             if (draft.SupportsNativeTriggersFor(app.CurrentTransportIsBt))
             {
                 var overrideBody = new StackPanel { Spacing = 8, Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
@@ -1778,9 +2139,18 @@ public sealed partial class Dashboard
                 FontSize = 12
             };
             usbipBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.UsbipDriverUrl);
+            var guideDocBtn = new Button
+            {
+                Content = L.T("指南 ↗", "Guide ↗"),
+                Height = 28,
+                Padding = new(8, 0, 8, 0),
+                CornerRadius = new(4),
+                FontSize = 12
+            };
+            guideDocBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.GuideUrl);
             SettingsRow(Page, "\uE7FC", L.T("虚拟手柄可选驱动", "Optional Virtual Drivers"),
-                L.T("Xbox/DS4 需 ViGEmBus；蓝牙全功能需微软签名 USB/IP", "ViGEmBus for Xbox/DS4; Microsoft-signed USB/IP for BT full features"),
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { vigemBtn, usbipBtn } }, minHeight: 46);
+                L.T("安装官方 .msi/.exe，装完自动变绿", "Run .msi/.exe (auto-detects)"),
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, Children = { vigemBtn, usbipBtn, guideDocBtn } }, minHeight: 46);
         }
         else
         {

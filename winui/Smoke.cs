@@ -683,6 +683,52 @@ public partial class App
             Save();
         }
 
+        // ---- v0.4.3 / v0.5.0: Chords, Combo Shortcuts in Keyboard mode, Xbox One Impulse Triggers & Touchpad 4-Way Swipes ----
+        {
+            Mode(OutputMode.XInput);
+            Draft.Bind(Edited);
+            Draft.Working.Chords.Clear();
+            Draft.Working.Chords.Add(new ChordBinding(12, 13, 0, KeyboardOutput.PresetNvidiaReplay));
+            Draft.Working.AltHybridKeys[8] = KeyboardOutput.PresetWinScreenshot;
+            Draft.Working.TouchMouse = false;
+            Draft.Working.TouchSwipe = true;
+            Draft.Working.TouchSwipeKeys[0] = KeyboardOutput.PresetSteamScreenshot;
+            Draft.Working.TouchSwipeKeys[1] = KeyboardOutput.PresetGameBarRecord;
+            Draft.Working.XboxImpulseTriggers = true;
+            Draft.Working.ImpulseStrength = 85;
+            SaveDraft();
+
+            OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+            companion.SelectMappingLayer(1);
+            await Task.Delay(120);
+            Check(companion.Route == CompanionRoute.Mapping && Edited.Chords.Count == 1, "Mapping Shift layer with 2-key Chords renders cleanly");
+            await Capture(companion, "companion-mapping-chords-dark");
+            companion.SelectMappingLayer(0);
+
+            OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
+            await Task.Delay(120);
+            Check(companion.Route == CompanionRoute.Feel && Edited.TouchSwipe && !Edited.TouchMouse, "Feel page with Touchpad 4-Way Swipes & Xbox One Impulse Triggers renders cleanly");
+            await Capture(companion, "companion-feel-v043-dark");
+
+            Mode(OutputMode.Keyboard);
+            Draft.Bind(Edited);
+            Draft.Working.KeyboardKeys[8] = KeyboardOutput.PresetNvidiaReplay;
+            SaveDraft();
+            OpenCompanion(CompanionRoute.KeyboardMapping, toggleIfSame: false);
+            await Task.Delay(100);
+            Check(companion.Route == CompanionRoute.KeyboardMapping, "KeyboardPage renders bit-packed combo shortcut without crashing");
+
+            Draft.Bind(Edited);
+            Draft.Working.KeyboardKeys[8] = 0;
+            Draft.Working.Chords.Clear();
+            Draft.Working.AltHybridKeys[8] = 0;
+            Draft.Working.TouchSwipe = false;
+            Array.Clear(Draft.Working.TouchSwipeKeys);
+            SaveDraft();
+            Mode(OutputMode.XInput);
+            Save();
+        }
+
         // ---- Centered Landscape 2-Step OOBE Window (zh-CN / en-US, Dark / Light, GitHub / Store, Zero-Scroll) ----
         {
             Coordinator.CloseCompanion();

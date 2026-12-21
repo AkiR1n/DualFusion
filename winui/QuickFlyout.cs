@@ -2230,7 +2230,9 @@ internal sealed class QuickFlyout : UserControl
         else if (lastAudio.RenderState != EndpointState.Unique)
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.MutedGray);
-            ch4Text.Text = L.T("未找到手柄扬声器", "Controller speaker not found");
+            ch4Text.Text = lastAudio.HasUnpluggedRender
+                ? L.T("手柄扬声器未插线（请插 USB）", "Controller speaker unplugged (use USB)")
+                : L.T("未找到手柄扬声器", "Controller speaker not found");
             SetDirectActionMode(iconOnly: false, L.T("声音设置", "Sound"), L.T("声音设置", "Sound settings"), accent: false);
         }
         else if (!lastAudio.Quadraphonic)
@@ -2292,8 +2294,18 @@ internal sealed class QuickFlyout : UserControl
     {
         int count = 0;
         for (int i = 0; i < Profile.Sources.Length; i++)
-            if (p.Keys[i] != DefaultProfileRef.Keys[i] || p.Alternate[i] >= 0 || p.Hold[i] >= 0)
+            if (p.Keys[i] != DefaultProfileRef.Keys[i]
+                || p.HybridKeys[i] > 0
+                || p.Alternate[i] >= 0 || p.AltHybridKeys[i] > 0
+                || p.Hold[i] >= 0 || p.HoldHybridKeys[i] > 0
+                || (p.TurboMask & (1 << i)) != 0)
                 count++;
+        if (p.Chords is { Count: > 0 }) count += p.Chords.Count;
+        if (p.TouchSwipe)
+        {
+            for (int d = 0; d < 4; d++)
+                if (p.TouchSwipeTargets[d] > 0 || p.TouchSwipeKeys[d] > 0) count++;
+        }
         return count;
     }
 

@@ -1440,7 +1440,288 @@ static class Tests
                         Check(AudioGuard.TryReadContainerGuidFromRegistry(null) == null && AudioGuard.TryReadContainerGuidFromRegistry("") == null,
                               "AudioGuard.TryReadContainerGuidFromRegistry handles empty devnode safely");
                     }
+                    {
+                        // v0.4.3 / v0.5.0 Phase 1: Bit-packed keyboard combo shortcuts, rising-edge atomic firing, Chords, all-layer shortcuts & Direct mode evaluator
+                        int nvidia = KeyboardOutput.Pack(121, alt: true); // Alt+F10
+                        int winShot = KeyboardOutput.Pack(44, alt: true, win: true); // Win+Alt+PrtScn
+                        Check(nvidia == KeyboardOutput.PresetNvidiaReplay && winShot == KeyboardOutput.PresetWinScreenshot &&
+                              KeyboardOutput.IsCombo(nvidia) && !KeyboardOutput.IsCombo(123) &&
+                              KeyboardOutput.IsValidBinding(nvidia) && KeyboardOutput.IsValidBinding(winShot) &&
+                              !KeyboardOutput.IsValidBinding(KeyboardOutput.ModAlt | 1) && // no modifier+mouse
+                              KeyboardOutput.Format(nvidia) == "Alt+F10" && KeyboardOutput.Format(winShot) == "Alt+Win+PrtScn",
+                              "KeyboardOutput packs, validates, and formats combo shortcuts safely");
+
+                        var comboEvents = new List<(int vk, bool down)>();
+                        int[] singleNvidia = [nvidia];
+                        int[] emptyCodes = [];
+                        using (var ko = new KeyboardOutput((vk, dn) => { comboEvents.Add((vk, dn)); return true; }))
+                        {
+                            ko.SubmitCodes(emptyCodes, true, out _); // arm on idle
+                            ko.SubmitCodes(singleNvidia, true, out _);
+                            ko.SubmitCodes(singleNvidia, true, out _); // held second frame must NOT re-fire combo
+                            ko.SubmitCodes(emptyCodes, true, out _);
+                            ko.SubmitCodes(singleNvidia, true, out _); // fresh rising edge fires again
+                            ko.Reset();
+                            ko.SubmitCodes(singleNvidia, true, out _); // held across focus loss -> Reset must NOT replay until released!
+                            ko.SubmitCodes(emptyCodes, true, out _);
+                            ko.SubmitCodes(singleNvidia, true, out _); // released then re-pressed -> fires cleanly
+                        }
+                        Check(comboEvents.Count == 12 &&
+                              comboEvents[0] == (18, true) && comboEvents[1] == (121, true) && comboEvents[2] == (121, false) && comboEvents[3] == (18, false) &&
+                              comboEvents[4] == (18, true) && comboEvents[7] == (18, false) &&
+                              comboEvents[8] == (18, true) && comboEvents[11] == (18, false),
+                              "KeyboardOutput fires combos atomically on rising edge and blocks replay after Reset (H1/H2)");
+
+                        // H1: Combo respects existing continuous Alt modifier ownership and retains failed releases for retry
+                        var ownedEv = new List<(int vk, bool down)>();
+                        using (var koOwned = new KeyboardOutput((vk, dn) => { ownedEv.Add((vk, dn)); return true; }))
+                        {
+                            koOwned.SubmitCodes(emptyCodes, true, out _);
+                            koOwned.SubmitCodes(new[] { 18 }, true, out _); // continuous Alt held
+                            koOwned.SubmitCodes(new[] { 18, nvidia }, true, out _); // Alt+F10 while Alt already held must NOT send Alt up!
+                            koOwned.SubmitCodes(new[] { 18 }, true, out _);
+                            koOwned.SubmitCodes(emptyCodes, true, out _);
+                        }
+                        Check(ownedEv.Count == 4 && ownedEv[0] == (18, true) && ownedEv[1] == (121, true) &&
+                              ownedEv[2] == (121, false) && ownedEv[3] == (18, false),
+                              "KeyboardOutput preserves continuous modifier ownership during combo fire (H1)");
+
+                        int failStep = 0;
+                        var retryEv = new List<(int vk, bool down)>();
+                        using (var koRetry = new KeyboardOutput((vk, dn) =>
+                        {
+                            failStep++;
+                            if (failStep is 2 or 3) return false; // Fail main key and immediate retry, recover on Reset
+                            retryEv.Add((vk, dn));
+                            return true;
+                        }))
+                        {
+                            koRetry.SubmitCodes(emptyCodes, true, out _);
+                            bool firstOk = koRetry.SubmitCodes(singleNvidia, true, out _);
+                            Check(!firstOk && koRetry.HasHeldKeys, "Failed partial combo retains dangling Alt modifier in held for retry (H1)");
+                            bool resetOk = koRetry.Reset();
+                            Check(resetOk && !koRetry.HasHeldKeys && retryEv.Contains((18, false)),
+                                  "Reset retries and clears dangling combo modifier after transient UIPI rejection (H1)");
+                        }
+
+                        // 2-key Chord (L3 + R3 -> Alt+F10) suppresses individual L3/R3 gamepad buttons AND latches until release (M2)
+                        var chProf = new Profile { Mode = OutputMode.XInput };
+                        chProf.Chords.Add(new ChordBinding(12, 13, 0, nvidia));
+                        chProf.Chords.Add(new ChordBinding(12, 10, 0, 123)); // overlapping chord on L3: first chord wins!
+                        chProf.HoldHybridKeys[8] = winShot; // Hold Create -> Win+Alt+PrtScn
+                        chProf.Shift = 10 + 1; // L1 Shift
+                        chProf.AltHybridKeys[8] = 123; // L1 + Create -> F12
+                        var chMap = new Mapper();
+                        var fNeutral = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                        var fChord = fNeutral with { Bits = (1 << 12) | (1 << 13) | (1 << 10) };
+                        var chOut = chMap.Apply(fChord, chProf, 0.004);
+                        bool overlapFirstWon = chMap.ActiveKeyCodes.Count == 1 && chMap.ActiveKeyCodes[0] == nvidia;
+                        // Release R3 while L3 remains held: L3 must remain latched-suppressed until released (M2)
+                        var chHoldAfter = chMap.Apply(fNeutral with { Bits = 1 << 12 }, chProf, 0.004);
+                        chMap.Apply(fNeutral, chProf, 0.004);
+                        var chFreshL3 = chMap.Apply(fNeutral with { Bits = 1 << 12 }, chProf, 0.004);
+                        Check((chOut.Buttons & (64 | 128)) == 0 && overlapFirstWon &&
+                              (chHoldAfter.Buttons & 64) == 0 && (chFreshL3.Buttons & 64) != 0,
+                              "2-key Chord enforces overlap priority and latches suppression until physical release (M2)");
+                        chMap.Apply(fNeutral, chProf, 0.004);
+                        var chSingleOut = chMap.Apply(fNeutral with { Bits = (1 << 12) | (1 << 13) }, chProf, 0.004);
+                        Check(chSingleOut.Buttons == 0 && chMap.ActiveKeyCodes.Count == 1 && chMap.ActiveKeyCodes[0] == nvidia,
+                              "2-key Chord fires PC shortcut and suppresses constituent gamepad buttons");
+
+                        // M3: TouchMouse + TouchClick hybrid shortcut does NOT also fire physical mouse click
+                        var tmProf = new Profile { Mode = OutputMode.DS5, TouchMouse = true };
+                        tmProf.HybridKeys[17] = 123; // TouchClick -> F12
+                        var tmMap = new Mapper();
+                        var tmOut = tmMap.Apply(fNeutral with { Bits = 1 << 17, Finger = 1, TouchX = 500, TouchY = 500 }, tmProf, 0.01);
+                        Check(tmOut.MouseButtons == 0 && tmMap.ActiveKeyCodes.Count == 1 && tmMap.ActiveKeyCodes[0] == 123 && tmMap.SuppressNativeTouchClick,
+                              "TouchMouse respects custom TouchClick shortcut without double-firing LMB or native touch click (M3)");
+
+                        // Direct-mode passive shortcut evaluation (Chord + Shift layer + Hold layer)
+                        var dirMap = new Mapper();
+                        var dirChord = dirMap.EvaluateShortcutsOnly(fNeutral with { Bits = (1 << 12) | (1 << 13) }, chProf, 0.016);
+                        Check(dirChord.Count == 1 && dirChord[0] == nvidia, "Direct-mode evaluator fires 2-key Chord shortcut");
+                        var fShiftCreate = fNeutral with { Bits = (1 << 10) | (1 << 8) };
+                        dirMap.EvaluateShortcutsOnly(fShiftCreate, chProf, 0.016); // pressed short -> wait release or hold
+                        var dirShiftTap = dirMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 10 }, chProf, 0.016);
+                        Check(dirShiftTap.Count == 1 && dirShiftTap[0] == 123, "Direct-mode evaluator resolves Shift-layer tap shortcut");
+                        IReadOnlyList<int> dirHold = Array.Empty<int>();
+                        for (int step = 0; step < 9; step++)
+                            dirHold = dirMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 8 }, chProf, 0.050);
+                        Check(dirHold.Count == 1 && dirHold[0] == winShot, "Direct-mode evaluator fires Hold-layer combo shortcut");
+
+                        // Phase 2: Xbox One GIP 15-byte state packing, GIP 0x09 rumble parsing & DualSense Pulse trigger translation
+                        var gip15 = new byte[15];
+                        XboxOneGip.PackState15(gip15, new Output(0x1010 | 0x0400 | 0x0100, 255, 128, 1234, -5678, 0, 0));
+                        Check((gip15[0] & 0x14) == 0x14 && (gip15[1] & 0x10) == 0x10 &&
+                              BinaryPrimitives.ReadUInt16LittleEndian(gip15.AsSpan(2, 2)) == 1023 &&
+                              BinaryPrimitives.ReadInt16LittleEndian(gip15.AsSpan(6, 2)) == 1234 &&
+                              BinaryPrimitives.ReadInt16LittleEndian(gip15.AsSpan(8, 2)) == -5678 &&
+                              (gip15[14] & 0x02) == 0x02,
+                              "XboxOneGip.PackState15 encodes buttons, 10-bit triggers, sticks, and Guide bit accurately");
+
+                        // Actual 7-byte payload observed from live Windows 11 xboxgip.sys via HIDMaestro (ReportId=0x0F stripped from Data)
+                        byte[] gipLive7 = [0x00, 0x00, 0x4B, 0x32, 0xFF, 0x00, 0xEB]; // lm=75, rm=50, dur=255, delay=0, repeat=235
+                        byte[] gipImpulse7 = [60, 80, 40, 20, 50, 0, 0];
+                        byte[] gipPrefixed8 = [0x0F, 60, 80, 40, 20, 50, 0, 0];
+                        byte[] gipInvalidShort = [0x00, 0x00, 0x4B, 0x32, 0xFF, 0x00];
+                        byte[] gipInvalidLong = [0x0F, 60, 80, 40, 20, 50, 0, 0, 0];
+                        byte[] gipInvalidHighBits = [60, 80, 40, 20, 50, 0, 0];
+                        byte[] gipInvalidLevel = [150, 0, 0, 0, 50, 0, 0];
+                        byte[] gipMismatch8 = [0x03, 60, 80, 40, 20, 50, 0, 0];
+                        Check(XboxOneGip.ParseGipRumble(0x0F, gipLive7, out byte bmLive, out byte llt, out byte lrt, out byte llm, out byte lrm, out byte ld, out byte ldel, out byte lrep) &&
+                              bmLive == 0x0F && llt == 0 && lrt == 0 && llm == 75 && lrm == 50 && ld == 255 && ldel == 0 && lrep == 235 &&
+                              XboxOneGip.ParseGipRumble(0x0F, gipImpulse7, out byte bm, out byte glt, out byte grt, out byte glm, out byte grm, out byte gd, out _, out _) &&
+                              bm == 0x0F && glt == 60 && grt == 80 && glm == 40 && grm == 20 && gd == 50 &&
+                              XboxOneGip.ParseGipRumble(0x0F, gipPrefixed8, out byte bm8, out byte lt8, out byte rt8, out _, out _, out _, out _, out _) &&
+                              bm8 == 0x0F && lt8 == 60 && rt8 == 80 &&
+                              !XboxOneGip.ParseGipRumble(0x0F, gipInvalidShort, out _, out _, out _, out _, out _, out _, out _, out _) &&
+                              !XboxOneGip.ParseGipRumble(0x0F, gipInvalidLong, out _, out _, out _, out _, out _, out _, out _, out _) &&
+                              !XboxOneGip.ParseGipRumble(0x1F, gipInvalidHighBits, out _, out _, out _, out _, out _, out _, out _, out _) &&
+                              !XboxOneGip.ParseGipRumble(0x00, gipImpulse7, out _, out _, out _, out _, out _, out _, out _, out _) &&
+                              !XboxOneGip.ParseGipRumble(0x0F, gipInvalidLevel, out _, out _, out _, out _, out _, out _, out _, out _) &&
+                              !XboxOneGip.ParseGipRumble(0x0F, gipMismatch8, out _, out _, out _, out _, out _, out _, out _, out _),
+                              "XboxOneGip.ParseGipRumble strictly validates live 7-byte and prefixed 8-byte GIP 0x09 payloads (M4)");
+
+                        // M5: Independent motor deadlines & delay/repeat cadence
+                        var chLong = XboxOneGip.MakeMotorChannel(80, duration: 50, delay: 0, repeat: 0, nowMs: 1000); // 500ms
+                        var chPulse = XboxOneGip.MakeMotorChannel(60, duration: 10, delay: 10, repeat: 1, nowMs: 1000); // 100ms on, 100ms off, 100ms on
+                        Check(XboxOneGip.EvaluateMotor(ref chPulse, 1050) == 60 &&
+                              XboxOneGip.EvaluateMotor(ref chPulse, 1150) == 0 &&
+                              XboxOneGip.EvaluateMotor(ref chPulse, 1250) == 60 &&
+                              XboxOneGip.EvaluateMotor(ref chPulse, 1310) == 0 &&
+                              XboxOneGip.EvaluateMotor(ref chLong, 1310) == 80,
+                              "XboxOneGip motor channels track independent deadlines and delay/repeat pulses (M5)");
+
+                        var impPair = XboxOneGip.BuildImpulseTriggerPair(60, 0, 80);
+                        var impOff = XboxOneGip.BuildImpulseTriggerPair(0, 0, 80);
+                        Check(impPair is { Enabled: true } && impPair.Left.Style == TriggerStyle.Pulse && impPair.Right.Style == TriggerStyle.Off && impOff == null,
+                              "XboxOneGip.BuildImpulseTriggerPair maps active impulse triggers to Pulse and zero to Off");
+
+                        // Phase 3: Touchpad 4-way Swipe gestures (including slot 2 sole contact M8) + AudioGuard M7 + BluetoothPacer soft limiter
+                        var swProf = new Profile { Mode = OutputMode.XInput, TouchMouse = false, TouchSwipe = true };
+                        swProf.TouchSwipeKeys[0] = nvidia;   // Swipe Up -> Alt+F10
+                        swProf.TouchSwipeTargets[3] = 10;    // Swipe Right -> Start
+                        var swMap = new Mapper();
+                        swMap.Apply(fNeutral with { Finger = 5, TouchX = 960, TouchY = 700 }, swProf, 0.01);
+                        swMap.Apply(fNeutral with { Finger = 5, TouchX = 970, TouchY = 360 }, swProf, 0.01); // dy = -340 -> Swipe Up
+                        Check(swMap.ActiveKeyCodes.Count == 1 && swMap.ActiveKeyCodes[0] == nvidia, "Touchpad 4-way Swipe Up triggers shortcut");
+                        swMap.Apply(fNeutral, swProf, 0.05); // release & expire
+                        swMap.Apply(fNeutral with { Finger = -1, Finger2 = 6, TouchX2 = 500, TouchY2 = 540 }, swProf, 0.01);
+                        var swRight = swMap.Apply(fNeutral with { Finger = -1, Finger2 = 6, TouchX2 = 860, TouchY2 = 550 }, swProf, 0.01); // slot 2 sole finger swipe right (M8)
+                        Check((swRight.Buttons & 16) != 0, "Touchpad 4-way Swipe Right works on sole contact in Touch slot 2 (M8)");
+
+                        Check(!AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: null) &&
+                              !AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: @"SWD\MMDEVAPI\{0.0.0.00000000}.{1234}") &&
+                              AudioGuard.ShouldCacheMeta(isDualSense: true, devNodeId: null) &&
+                              AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: @"USB\VID_045E&PID_028E\1234"),
+                              "AudioGuard.ShouldCacheMeta prevents hotplug & SWD-only negative-cache poisoning (M7)");
+
+                        Check(BluetoothPacer.SoftLimitSample(12000) == 12000 &&
+                              BluetoothPacer.SoftLimitSample(-20000) == -20000 &&
+                              BluetoothPacer.SoftLimitSample(45000) is > 23170 and <= 32767 &&
+                              BluetoothPacer.SoftLimitSample(-45000) is < -23170 and >= -32767,
+                              "BluetoothPacer.SoftLimitSample is transparent below -3 dBFS and soft-limits peaks without hard clipping");
+
+                        // Phase 4: Portable mode detection + Profile JSON/Draft round-trip for v0.4.3 fields
+                        var portTmp = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "df-port-" + Guid.NewGuid().ToString("N")));
+                        try
+                        {
+                            Check(!Settings.ResolvePortable(portTmp.FullName, isPackaged: false, isStoreBuild: false), "ResolvePortable false without portable.flag");
+                            File.WriteAllText(Path.Combine(portTmp.FullName, "portable.flag"), "");
+                            Check(Settings.ResolvePortable(portTmp.FullName, isPackaged: false, isStoreBuild: false)
+                                  && !Settings.ResolvePortable(portTmp.FullName, isPackaged: true, isStoreBuild: false)
+                                  && !Settings.ResolvePortable(portTmp.FullName, isPackaged: false, isStoreBuild: true),
+                                  "ResolvePortable enables portable folder strictly for non-packaged non-Store builds with portable.flag");
+                        }
+                        finally { try { portTmp.Delete(true); } catch { } }
+
+                        var rtProf = chProf with { TouchSwipe = true, XboxImpulseTriggers = false, ImpulseStrength = 65 };
+                        rtProf.TouchSwipeKeys[2] = KeyboardOutput.PresetGameBarRecord;
+                        var rtLoaded = Profile.FromSingleJson(rtProf.ToSingleJson());
+                        Check(rtLoaded.ContentEquals(rtProf) && rtLoaded.Chords.Count == 2 &&
+                              rtLoaded.AltHybridKeys[8] == 123 && rtLoaded.HoldHybridKeys[8] == winShot &&
+                              !rtLoaded.XboxImpulseTriggers && rtLoaded.ImpulseStrength == 65 &&
+                              rtLoaded.TouchSwipe && rtLoaded.TouchSwipeKeys[2] == KeyboardOutput.PresetGameBarRecord,
+                              "Profile JSON round-trips Chords, all-layer shortcuts, XboxOne Impulse, and TouchSwipe cleanly");
+
+                        var dBase = new Profile { Mode = OutputMode.XInput };
+                        var dSess = new ProfileDraftSession();
+                        dSess.Bind(dBase);
+                        dSess.Working.Chords.Add(new ChordBinding(12, 13, 0, nvidia));
+                        dSess.Working.XboxImpulseTriggers = false;
+                        dSess.Working.ImpulseStrength = 55;
+                        dSess.Working.TouchSwipe = true;
+                        dSess.Working.TouchSwipeKeys[0] = winShot;
+                        Check(dSess.DirtyCount >= 5, $"ProfileDraftSession tracks all v0.4.3 fields (dirty={dSess.DirtyCount})");
+                        dSess.MergeInto(dBase);
+                        Check(!dSess.IsDirty && dBase.Chords.Count == 1 && !dBase.XboxImpulseTriggers && dBase.ImpulseStrength == 55 && dBase.TouchSwipe && dBase.TouchSwipeKeys[0] == winShot,
+                              "ProfileDraftSession merges all v0.4.3 fields cleanly");
+                    }
                 }
+            }
+            if(mode=="--gip-test"){
+                Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
+                int before = Native.Count();
+                int beforeMask = 0;
+                for (int i = 0; i < 4; i++) if (Native.XInputGetState(i, out _) == 0) beforeMask |= (1 << i);
+                int rxCount = 0;
+                using (var gip = new XboxOneGip())
+                {
+                    gip.RawOutputObserver = _ => Interlocked.Increment(ref rxCount);
+                    gip.Submit(default);
+                    bool mounted = SpinWait.SpinUntil(() => Native.Count() > before, 5500);
+                    Check(mounted, $"XboxOneGip mounted live XInput device (before={before}, after={Native.Count()})");
+                    Thread.Sleep(500);
+                    int slot = -1;
+                    for (int i = 0; i < 4; i++) if ((beforeMask & (1 << i)) == 0 && Native.XInputGetState(i, out _) == 0) { slot = i; break; }
+                    if (slot < 0) for (int i = 0; i < 4; i++) if (Native.XInputGetState(i, out _) == 0) { slot = i; break; }
+                    Check(slot >= 0, $"XboxOneGip assigned XInput slot {slot}");
+
+                    var testOut = new Output(0x1000, 180, 90, 12345, -13456, 0, 0);
+                    bool inputOk = false;
+                    string inputDetail = "no report";
+                    for (int k = 0; k < 20; k++)
+                    {
+                        gip.Submit(testOut);
+                        Thread.Sleep(50);
+                        if (slot >= 0 && Native.XInputGetState(slot, out var st) == 0 &&
+                            st.Buttons == 0x1000 && Math.Abs(st.LT - 180) <= 2 && Math.Abs(st.RT - 90) <= 2 &&
+                            st.LX == 12345 && st.LY == -13456)
+                        {
+                            inputOk = true;
+                            inputDetail = $"k={k} btn=0x{st.Buttons:X4} LT={st.LT} RT={st.RT} LX={st.LX} LY={st.LY}";
+                            break;
+                        }
+                    }
+                    Check(inputOk, $"XboxOneGip live input matches XInputGetState ({inputDetail})");
+
+                    if (slot >= 0)
+                    {
+                        uint motors = 0x8000C000; // Left=75%, Right=50%
+                        int parsedMotors = 0;
+                        int stoppedMotors = -1;
+                        try
+                        {
+                            uint rrc = Native.XInputSetState(slot, ref motors);
+                            Check(rrc == 0, $"XInputSetState succeeded on GIP slot {slot} (rc={rrc})");
+                            SpinWait.SpinUntil(() => gip.Motors != 0, 1500);
+                            parsedMotors = gip.Motors;
+                        }
+                        finally
+                        {
+                            motors = 0;
+                            Native.XInputSetState(slot, ref motors);
+                        }
+                        SpinWait.SpinUntil(() => gip.Motors == 0, 1500);
+                        stoppedMotors = gip.Motors;
+                        int big = (parsedMotors >> 8) & 0xFF;
+                        int small = parsedMotors & 0xFF;
+                        Check(big is >= 180 and <= 200 && small is >= 120 and <= 135 && stoppedMotors == 0,
+                              $"XboxOneGip live rumble parsed & stopped cleanly (rx={rxCount}, on=0x{parsedMotors:X4} [L={big},R={small}], off=0x{stoppedMotors:X4})");
+                    }
+                    gip.Submit(default);
+                }
+                Check(SpinWait.SpinUntil(() => Native.Count() == before, 5500), "XboxOneGip cleanly unplugged");
             }
             if(mode=="--overclock-test"){
                 int MeasureUsbHz(){

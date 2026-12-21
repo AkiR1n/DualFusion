@@ -33,11 +33,11 @@ public sealed partial class Dashboard
     internal const string Repository="https://github.com/"+Slug;
     internal const string NewIssue=Repository+"/issues/new";
     static HyperlinkButton ProjectLink(string caption,string address){
-        var link=new HyperlinkButton{NavigateUri=new Uri(address),Padding=new(8,0,8,0),MinHeight=28,
-            VerticalContentAlignment=VerticalAlignment.Center,CornerRadius=new(4),FontSize=12,
-            Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=4,Children={
+        var link=new HyperlinkButton{NavigateUri=new Uri(address),Padding=new(5,0,5,0),MinHeight=28,
+            VerticalContentAlignment=VerticalAlignment.Center,CornerRadius=new(4),FontSize=11.5,
+            Content=new StackPanel{Orientation=Orientation.Horizontal,Spacing=3,Children={
                 new TextBlock{Text=caption,VerticalAlignment=VerticalAlignment.Center},
-                new FontIcon{Glyph="\uE8A7",FontFamily=GlassBackdrop.IconFont,FontSize=10,VerticalAlignment=VerticalAlignment.Center}}}};
+                new FontIcon{Glyph="\uE8A7",FontFamily=GlassBackdrop.IconFont,FontSize=9.5,VerticalAlignment=VerticalAlignment.Center}}}};
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link,caption);
         ToolTipService.SetToolTip(link,address);
         return link;
@@ -252,8 +252,11 @@ public sealed partial class Dashboard
         brandGrid.Children.Add(brandLogo);
 
         var titleCol=new StackPanel{Spacing=1,VerticalAlignment=VerticalAlignment.Center};
-        titleCol.Children.Add(new TextBlock{Text="DualFusion",FontSize=15.5,FontWeight=FontWeights.SemiBold});
-        titleCol.Children.Add(new TextBlock{Text=$"v{DebugReport.Version} · {L.T("DualSense 多协议融合助手","DualSense Protocol Companion")}",FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
+        titleCol.Children.Add(new TextBlock{Text=Settings.IsPortable?"DualFusion · "+L.T("便携版","Portable"):"DualFusion",FontSize=15.5,FontWeight=FontWeights.SemiBold});
+        string editionSub=Settings.IsPortable
+            ? $"v{DebugReport.Version} · {L.T("便携版 (./data)","Portable (./data)")}"
+            : $"v{DebugReport.Version} · {L.T("DualSense 助手","DualSense")}";
+        titleCol.Children.Add(new TextBlock{Text=editionSub,FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
         Grid.SetColumn(titleCol,1);
         brandGrid.Children.Add(titleCol);
 
@@ -261,7 +264,7 @@ public sealed partial class Dashboard
             Orientation=Orientation.Horizontal,
             Spacing=2,
             VerticalAlignment=VerticalAlignment.Center,
-            Children={ProjectLink(L.T("主页","GitHub"),Repository),ProjectLink(L.T("反馈","Issues"),NewIssue),ProjectLink(L.T("隐私","Privacy"),StoreEnv.PrivacyPolicyUrl)}
+            Children={ProjectLink(L.T("主页","GitHub"),Repository),ProjectLink(L.T("指南","Guide"),StoreEnv.GuideUrl),ProjectLink(L.T("反馈","Issues"),NewIssue),ProjectLink(L.T("隐私","Privacy"),StoreEnv.PrivacyPolicyUrl)}
         };
         Grid.SetColumn(links,2);
         brandGrid.Children.Add(links);
