@@ -2038,8 +2038,8 @@ public sealed partial class Dashboard
             try
             {
                 string msg = await Task.Run(() => turningOn
-                    ? Overclock.Enable1000Hz(() => app.engine?.SuspendForRestart(1200))
-                    : Overclock.RestoreDefault(() => app.engine?.SuspendForRestart(1200)));
+                    ? Overclock.Enable1000Hz(() => app.engine?.SuspendForRestart(2400))
+                    : Overclock.RestoreDefault(() => app.engine?.SuspendForRestart(2400)));
                 app.NotifyHud(turningOn ? L.T("USB 1000Hz 已开启", "USB 1000Hz Enabled") : L.T("已恢复默认 250Hz", "Restored Stock 250Hz"), msg);
                 RefreshComponents(false);
             }
@@ -2062,7 +2062,7 @@ public sealed partial class Dashboard
             detailText.Text = L.T("正在卸载…", "Uninstalling…");
             try
             {
-                string msg = await Task.Run(() => Overclock.UninstallDriver(() => app.engine?.SuspendForRestart(1200)));
+                string msg = await Task.Run(() => Overclock.UninstallDriver(() => app.engine?.SuspendForRestart(2400)));
                 app.NotifyHud(L.T("超频驱动已卸载", "Overclock Driver Uninstalled"), msg);
                 RefreshComponents(false);
             }

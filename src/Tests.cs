@@ -785,6 +785,11 @@ static class Tests
                 Check(removed.SequenceEqual(["OtherFilter"]) && !Overclock.HasFilter(removed),"Overclock.RemoveFilter preserves sibling filters");
                 Check(Overclock.EncodeMultiSz(Overclock.RemoveFilter(["hidusbf"]))==null,"Overclock empty MultiSz encodes null for clean delete");
                 Check(Overclock.NoPatchSha256.Length==64 && Overclock.TargetInterval1000Hz==4,"Overclock NoPatch SHA256 and HS 1000Hz bInterval=4 pinned");
+                Check(!Overclock.DeviceNeedsReplug(0, 0, true) &&
+                      Overclock.DeviceNeedsReplug(Overclock.DnNeedRestart, 0, true) &&
+                      Overclock.DeviceNeedsReplug(0, 0, false) &&
+                      !Overclock.DeviceNeedsReplug(Overclock.DnNeedRestart, 1, true),
+                      "Overclock.DeviceNeedsReplug detects DN_NEED_RESTART and failed PnP restarts accurately");
                 var ocHealth=Overclock.Inspect();
                 Check(ocHealth.Summary.Length>0,"Overclock.Inspect succeeds");
             }

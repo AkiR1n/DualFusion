@@ -1333,7 +1333,7 @@ public partial class App : Application
             {
                 try
                 {
-                    await Task.Run(() => Overclock.Enable1000Hz(() => engine?.SuspendForRestart(1200)));
+                    await Task.Run(() => Overclock.Enable1000Hz(() => engine?.SuspendForRestart(2400)));
                 }
                 catch (Exception ex)
                 {

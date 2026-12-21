@@ -44,6 +44,8 @@ internal static class Overclock
     const uint DifPropertyChange = 0x00000012;
     const uint DicsEnable = 0x00000001;
     const uint DicsDisable = 0x00000002;
+    const uint DicsPropChange = 0x00000003;
+    internal const uint DnNeedRestart = 0x00000100;
     const uint DnHasProblem = 0x00000400;
     const uint KeyRead = 0x00020019;
     const uint KeyReadWrite = 0x0002001F;
@@ -215,6 +217,9 @@ internal static class Overclock
     internal static string[] RemoveFilter(string[] filters, string name = ServiceName) =>
         filters.Where(f => !string.Equals(f, name, StringComparison.OrdinalIgnoreCase)).ToArray();
 
+    internal static bool DeviceNeedsReplug(uint devNodeStatus, uint cmResult, bool restartCallSucceeded) =>
+        !restartCallSucceeded || (cmResult == 0 && (devNodeStatus & DnNeedRestart) != 0);
+
     internal static string Sha256Of(string path)
     {
         using var stream = File.OpenRead(path);
@@ -357,20 +362,21 @@ internal static class Overclock
 
             // Release DualFusion HID handle cleanly before PnP restart
             beforeRestart?.Invoke();
-            Thread.Sleep(200);
+            Thread.Sleep(280);
 
+            bool anyNeedReplug = false;
             for (int i = 0; i < modified.Count; i++)
             {
                 var d = modified[i].Dev;
-                RestartDevice(set, ref d);
+                if (!RestartDevice(set, ref d)) anyNeedReplug = true;
             }
 
             // Wait for USB composite re-enumeration and verify zero device problems (auto-rollback if blocked!)
             Thread.Sleep(750);
             foreach (var entry in modified)
             {
-                if (CM_Get_DevNode_Status(out uint status, out uint problem, entry.Dev.DevInst, 0) == 0 &&
-                    (status & DnHasProblem) != 0)
+                uint cmRes = CM_Get_DevNode_Status(out uint status, out uint problem, entry.Dev.DevInst, 0);
+                if (cmRes == 0 && (status & DnHasProblem) != 0)
                 {
                     // Auto-rollback every modified DualSense immediately!
                     foreach (var rb in modified)
@@ -381,9 +387,12 @@ internal static class Overclock
                     }
                     throw new IOException(L.F("系统阻止了超频滤镜加载（设备问题码 {0}），已自动回滚至默认 250 Hz 以保护手柄。", "Windows blocked the overclock filter (code {0}); automatically rolled back to stock 250 Hz.", problem));
                 }
+                if (DeviceNeedsReplug(status, cmRes, restartCallSucceeded: true)) anyNeedReplug = true;
             }
 
-            return L.F("已为 {0} 台 DualSense 开启 USB 1000 Hz 超频（HIDUSBF NoPatch · HVCI 兼容）。", "Enabled USB 1000 Hz overclock on {0} DualSense controller(s) (HIDUSBF NoPatch · HVCI compatible).", modified.Count);
+            return anyNeedReplug
+                ? L.F("已为 {0} 台 DualSense 写入 1000 Hz 超频配置；因手柄正被系统占用，重新插拔一次 USB 线即可生效。", "Configured USB 1000 Hz overclock on {0} DualSense controller(s), but the device is busy — replug the USB cable once to apply.", modified.Count)
+                : L.F("已为 {0} 台 DualSense 开启 USB 1000 Hz 超频（HIDUSBF NoPatch · HVCI 兼容）。", "Enabled USB 1000 Hz overclock on {0} DualSense controller(s) (HIDUSBF NoPatch · HVCI compatible).", modified.Count);
         }
         catch
         {
@@ -436,34 +445,56 @@ internal static class Overclock
             finally { SetupDiDestroyDeviceInfoList(all); }
         }
 
+        bool anyNeedReplug = false;
         if (restartIds.Count > 0)
         {
             beforeRestart?.Invoke();
-            Thread.Sleep(180);
+            Thread.Sleep(280);
 
             nint present = SetupDiGetClassDevsW(0, "USB", 0, DigcfAllClasses | DigcfPresent);
             if (present != InvalidHandle)
             {
                 try
                 {
+                    var parentTargets = new List<SpDevInfoData>();
+                    var childTargets = new List<SpDevInfoData>();
                     var dev = new SpDevInfoData { CbSize = (uint)Marshal.SizeOf<SpDevInfoData>() };
                     for (uint i = 0; SetupDiEnumDeviceInfo(present, i, ref dev); i++)
                     {
                         string id = GetInstanceId(present, ref dev);
-                        if (!Reports.IsPhysicalInstanceId(id)) continue;
+                        if (!Reports.IsPhysicalInstanceId(id) || !restartIds.Contains(id)) continue;
                         string svc = GetStringProperty(present, ref dev, SpdrpService);
-                        if (restartIds.Contains(id) && IsDualSenseUsbTarget(id, svc))
-                            RestartDevice(present, ref dev);
+                        if (IsDualSenseUsbTarget(id, svc)) parentTargets.Add(dev);
+                        else if (IsDualSenseAnyUsb(id)) childTargets.Add(dev);
                     }
-                    Thread.Sleep(700);
+
+                    // Prefer restarting parent usbccgp composite device (rebuilds all child HID/audio endpoints together).
+                    // If a legacy tool only filtered a child interface (e.g. MI_03 HidUsb), restart those directly.
+                    var targets = parentTargets.Count > 0 ? parentTargets : childTargets;
+                    for (int i = 0; i < targets.Count; i++)
+                    {
+                        var d = targets[i];
+                        if (!RestartDevice(present, ref d)) anyNeedReplug = true;
+                    }
+                    if (targets.Count > 0)
+                    {
+                        Thread.Sleep(700);
+                        for (int i = 0; i < targets.Count; i++)
+                        {
+                            uint cmRes = CM_Get_DevNode_Status(out uint st, out _, targets[i].DevInst, 0);
+                            if (DeviceNeedsReplug(st, cmRes, restartCallSucceeded: true)) anyNeedReplug = true;
+                        }
+                    }
                 }
                 finally { SetupDiDestroyDeviceInfoList(present); }
             }
         }
 
-        return cleaned > 0
-            ? L.F("已清除 {0} 条 DualSense 滤镜记录并恢复原生 250 Hz。", "Removed {0} DualSense filter entry(s) and restored stock 250 Hz.", cleaned)
-            : L.T("DualSense 当前已处于默认 250 Hz 状态。", "DualSense is already at stock 250 Hz.");
+        if (cleaned == 0)
+            return L.T("DualSense 当前已处于默认 250 Hz 状态。", "DualSense is already at stock 250 Hz.");
+        return anyNeedReplug
+            ? L.T("已清除 DualSense 超频配置，但手柄正被系统占用，重新插拔一次 USB 线即可恢复 250 Hz。", "Cleared DualSense overclock config, but the controller is busy — replug the USB cable once to restore 250 Hz.")
+            : L.F("已清除 {0} 条 DualSense 滤镜记录并恢复原生 250 Hz。", "Removed {0} DualSense filter entry(s) and restored stock 250 Hz.", cleaned);
     }
 
     // ---- Clean Uninstall (NEVER deletes service if another USB device like a mouse still uses hidusbf!) ----
@@ -606,14 +637,32 @@ internal static class Overclock
         else DeleteDriverValue(set, ref dev, "bInterval");
     }
 
-    static void RestartDevice(nint set, ref SpDevInfoData dev)
+    static bool RestartDevice(nint set, ref SpDevInfoData dev)
     {
-        ChangeDeviceState(set, ref dev, DicsDisable);
+        // Prefer DICS_PROPCHANGE (DICS_FLAG_GLOBAL): atomic PnP stack stop/rebuild/start for LowerFilters changes.
+        bool propOk = ChangeDeviceState(set, ref dev, DicsPropChange, DicsFlagGlobal);
+        Thread.Sleep(300);
+        uint cmRes = CM_Get_DevNode_Status(out uint status, out _, dev.DevInst, 0);
+        if (!DeviceNeedsReplug(status, cmRes, propOk))
+            return true;
+
+        // Fallback: explicit disable + enable cycle (always re-enable in finally so the controller is never stranded).
+        bool disabled = ChangeDeviceState(set, ref dev, DicsDisable, DicsFlagConfigSpecific);
+        bool enabled = false;
+        try
+        {
+            Thread.Sleep(450);
+        }
+        finally
+        {
+            enabled = ChangeDeviceState(set, ref dev, DicsEnable, DicsFlagConfigSpecific);
+        }
         Thread.Sleep(350);
-        ChangeDeviceState(set, ref dev, DicsEnable);
+        uint cmRes2 = CM_Get_DevNode_Status(out uint status2, out _, dev.DevInst, 0);
+        return !DeviceNeedsReplug(status2, cmRes2, disabled && enabled);
     }
 
-    static void ChangeDeviceState(nint set, ref SpDevInfoData dev, uint stateChange)
+    static bool ChangeDeviceState(nint set, ref SpDevInfoData dev, uint stateChange, uint scope)
     {
         var p = new SpPropChangeParams
         {
@@ -623,11 +672,11 @@ internal static class Overclock
                 InstallFunction = DifPropertyChange
             },
             StateChange = stateChange,
-            Scope = DicsFlagConfigSpecific,
+            Scope = scope,
             HwProfile = 0
         };
-        if (SetupDiSetClassInstallParamsW(set, ref dev, ref p, (uint)Marshal.SizeOf<SpPropChangeParams>()))
-            SetupDiCallClassInstaller(DifPropertyChange, set, ref dev);
+        return SetupDiSetClassInstallParamsW(set, ref dev, ref p, (uint)Marshal.SizeOf<SpPropChangeParams>())
+            && SetupDiCallClassInstaller(DifPropertyChange, set, ref dev);
     }
 
     static string GetInstanceId(nint set, ref SpDevInfoData dev)
