@@ -38,9 +38,9 @@
 
 ## 为什么会有 DualFusion？
 
-> 起因其实很简单：**因为想狠狠吐槽朋友写的 [ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)**。  
+> 起因其实很简单：**因为想狠狠吐槽朋友写的 [D2X](https://github.com/ExusiaiSkraCovenant/D2X)**。  
 > 本来只是提提交互建议、顺手画了套双圆图标，结果越吐槽越上头，干脆撸起袖子把托盘主控、快捷轮盘、动效语言、免关内存完整性 1000Hz 超频、触控板鼠标手势、4ms 硬件静音同步和 HidHide 句柄管理全部重做了一遍，最后直接单开了这个独立项目 ✌️  
-> 也欢迎顺路去围观朋友的原版项目：[ExusiaiSkraCovenant/ControllerHelper](https://github.com/ExusiaiSkraCovenant/ControllerHelper)
+> 也欢迎顺路去围观朋友的原版项目：[ExusiaiSkraCovenant/D2X](https://github.com/ExusiaiSkraCovenant/D2X)
 
 ---
 
