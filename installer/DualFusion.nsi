@@ -396,17 +396,19 @@ Section "Uninstall"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DualFusion"
   ; Remove legacy & SID-scoped elevated Task Scheduler auto-start entries using structured Schedule.Service COM
   ; (distinguishes absent 0x80070002/3 from access-denied 0x80070005 and preserves original user SID across UAC).
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $$leaf='AutoStart-'+($$sid -replace '[^A-Za-z0-9-]',''); $$need=$$false; try{ $$ts=New-Object -ComObject Schedule.Service; $$ts.Connect(); try{ $$f=$$ts.GetFolder('\DualFusion') }catch{ $$hr=$$_.Exception.HResult; if($$hr -ne -2147024894 -and $$hr -ne -2147024893){ $$need=$$true }; $$f=$$null }; if($$f){ foreach($$n in @('AutoStart',$$leaf)){ try{ $$f.DeleteTask($$n,0) }catch{ $$hr=$$_.Exception.HResult; if($$hr -ne -2147024894 -and $$hr -ne -2147024893){ $$need=$$true } } } } }catch{ $$need=$$true }; Write-Output $$sid; if($$need){ exit 5 } else { exit 0 }"`
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $$leaf='AutoStart-'+($$sid -replace '[^A-Za-z0-9-]',''); $$need=$$false; function Test-Absent($$e){ $$x=if($$e.InnerException){$$e.InnerException}else{$$e}; $$x.HResult -in @(-2147024894,-2147024893) }; try{ $$ts=New-Object -ComObject Schedule.Service; $$ts.Connect(); try{ $$f=$$ts.GetFolder('\DualFusion') }catch{ if(!(Test-Absent $$_.Exception)){ $$need=$$true }; $$f=$$null }; if($$f){ foreach($$n in @('AutoStart',$$leaf)){ try{ $$f.DeleteTask($$n,0) }catch{ if(!(Test-Absent $$_.Exception)){ $$need=$$true } } } } }catch{ $$need=$$true }; Write-Output $$sid; if($$need){ exit 5 } else { exit 0 }"`
   Pop $0
   Pop $1
   ${If} $0 == 5
     ; Trim trailing CR/LF from captured original user SID so elevated UAC under another admin deletes the right task.
-    StrCpy $2 $1 1 -1
-    ${While} $2 == "$\r"
-    ${OrIf} $2 == "$\n"
-      StrCpy $1 $1 -1
+    trimSid:
       StrCpy $2 $1 1 -1
-    ${EndWhile}
+      StrCmp $2 "$\r" stripSid
+      StrCmp $2 "$\n" stripSid trimSidDone
+    stripSid:
+      StrCpy $1 $1 -1
+      Goto trimSid
+    trimSidDone:
     ExecShellWait "runas" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" `-NoProfile -NonInteractive -WindowStyle Hidden -Command "$$leaf='AutoStart-'+('$1' -replace '[^A-Za-z0-9-]',''); try{ $$ts=New-Object -ComObject Schedule.Service; $$ts.Connect(); $$f=$$ts.GetFolder('\DualFusion'); foreach($$n in @('AutoStart',$$leaf)){ try{ $$f.DeleteTask($$n,0) }catch{} } }catch{}"` SW_HIDE
   ${EndIf}
   DeleteRegKey HKCU "${KEY}"

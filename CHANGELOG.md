@@ -1,5 +1,40 @@
 # 更新日志 · Changelog
 
+## 0.4.2
+
+面向新手上手体验与真实用户反馈的 **体验优化与稳定性修复版本**：新增 **两步式首次/升级功能体检（OOBE）**、**虚拟模式默认开启 HidHide 防双输入**、**蓝牙全功能一键隐式配置** 与 **GitHub 版免 UAC 管理员开机启动**，并集中修复蓝牙音频/触觉、1000Hz 驱动提示及多项稳定性问题。
+
+### 上手体验与核心改进
+- **两步式功能体检（OOBE）与三层兜底**：
+  - 全新居中横版 2 步引导卡片（原生 WinUI `PipsPager` + GPU 双圆融合动效），首步实时检测 USB / 蓝牙配对与连接状态，次步集中配置 HidHide、蓝牙全功能、ViGEmBus 与可选 USB 1000Hz；升级用户亦会触发一次确认，之后可随时从「设置 → 通用 / 驱动」重新打开。
+  - **虚拟模式默认开启 HidHide 防双输入**：安装 HidHide 后默认启用并在虚拟模式自动隐藏实体手柄（需要关闭可于引导页或「设置 → 驱动」切换），减少老游戏双输入/键位错乱。
+  - **蓝牙全功能一键配置**：GitHub 独立版在任意蓝牙 DS5 入口点击后单次 UAC 自动安装 USB/IP 并启用蓝牙 DS5；Microsoft Store 版弹出实时双步清单（带一键退出以便以管理员重开）。
+  - **GitHub 独立版免 UAC 管理员开机启动**：开启「开机启动 + 总是以管理员运行」后自动通过 Windows 任务计划程序 COM 接口注册当前用户 SID 隔离的高权限登录任务，开机零 UAC 弹窗；卸载器同步安全清理。
+  - **模式白话提示与静默徽章**：悬停右侧协议球按当前有线/蓝牙链路显示直观用途说明；主面板左下角常驻不撑高窗口的状态徽章，点开可一键直达功能体检或 Windows 声音设置。
+
+### 真实反馈与稳定性修复
+- **蓝牙直连 & 复合 DS5 全面加固**：
+  - 修复有线直连 + 蓝牙 DS5 分离配置时硬件测试震动不触发的问题；蓝牙直连空闲时不再误开 `PassiveHidReader` 抢占原生游戏。
+  - 在 HidHide 接管与构造 `InputStream` 前完成 DS5/DSE 驱动与回退可行性校验，避免驱动缺失时误发蓝牙 `0x05` 切增强报告；等待前置就绪时支持 USB 热插拔即时抢占与定时重检驱动。
+  - 蓝牙复合声卡挂载改为严格虚拟作用域隔离（绝不误调物理 USB 手柄音量）与延迟阶梯重试；挂载后自动检测 **Windows 默认播放设备被切到虚拟手柄**（如《死亡搁浅 2》声音异常/回声）或 **仍处于双声道**（如《原神》无触觉），并通过状态徽章提供一键「打开声音设置」。
+- **驱动页、安装器与隐私修复**：
+  - 将 `HIDUSBF (1000Hz)` 归类为可选组件不再标红警告，1000Hz 按钮始终可点击并实时检测 USB 标准版 DualSense 给出明确提示；Microsoft Store 版驱动名称统一为 `USB/IP`。
+  - 修复 WinUI `OpacityTransition` 崩溃、NSIS 升级文件重命名竞态并进一步精简发布包冗余文件（#3）；修复自动更新在引导页打开时可能触发重启、提权保存草稿异常丢失、以及 UAC 弹窗父窗口归属问题。
+  - 诊断包 `devices.json` 严格以 `Guid.TryParse` 校验容器 ID，改用单次导出临时别名并默认脱敏自定义音频设备名。
+
+### English
+Stability, onboarding & real-user feedback fix release **DualFusion 0.4.2**:
+- **2-Step Onboarding (OOBE), Default-On HidHide & 1-Click Wireless Full Mode**:
+  - Added a centered landscape 2-step OOBE card (native WinUI `PipsPager` + GPU Dual-Orb animations) checking USB/Bluetooth pairing on Step 1 and consolidating HidHide, Wireless Full (DS5), ViGEmBus, and optional USB 1000Hz on Step 2 (re-openable anytime from Settings).
+  - HidHide cloaking now defaults ON in virtual modes when installed (opt-out available in OOBE or Settings → Drivers) to prevent double-input issues out of the box.
+  - Clicking Wireless Full Mode now runs an implicit single-UAC setup plan on the GitHub desktop edition, or shows a live 2-step checklist (with an Exit button for clean admin relaunch) on the Microsoft Store edition.
+  - Added UAC-free elevated logon autostart for the GitHub desktop edition via structured Windows Task Scheduler COM (`Schedule.Service`) with SID-scoped task cleanup in the uninstaller.
+  - Added transport-aware plain-language mode tooltips on the protocol rail and a zero-layout-shift footer notice badge with 1-click actions.
+- **Bluetooth, Audio, Driver & Stability Fixes**:
+  - Fixed Bluetooth rumble tests under split USB-Direct / BT-DS5 profiles, prevented background `PassiveHidReader` from hijacking native Bluetooth games, and gated DS5/DSE prerequisites & fallback viability before HidHide / enhanced `InputStream` creation (with instant USB preemption and periodic prerequisite re-checks).
+  - Enforced strict virtual-endpoint scoping on Bluetooth composite audio initialization and speaker chimes (never touching physical USB DualSense volume), added lifetime-safe async retries, and surfaced live warnings + 1-click Sound Control Panel shortcut when Windows switches default playback to the virtual pad or leaves it in Stereo (2ch).
+  - Marked optional `HIDUSBF` neutrally, kept the 1000Hz button always clickable with fresh live inspection, unified Store driver naming to `USB/IP`, fixed WinUI `OpacityTransition` crash and NSIS upgrade rename race (#3), prevented auto-updates from restarting while OOBE is open, fixed UAC parent HWND & draft-save failure handling, and hardened diagnostic export container GUID validation & name redaction.
+
 ## 0.4.1
 
 全面性能与内存架构升级，推出 **零 WinUI 静默托盘启动**、**事件驱动引擎底座** 与 **全链路零分配热路径**，并优化 5 档输出顺序与鼠标呼出轮盘的悬停体验。
