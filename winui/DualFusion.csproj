@@ -22,6 +22,7 @@
     <ApplicationManifest>../src/app.manifest</ApplicationManifest>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+    <SatelliteResourceLanguages>en-US;zh-CN</SatelliteResourceLanguages>
     <Nullable>enable</Nullable>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
@@ -41,10 +42,41 @@
     <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
   </ItemGroup>
-  <!-- No model inference or GPU compute in the controller application. -->
+  <!-- No model inference, WebView2, Widgets, Notifications, OAuth, debug symbol natives, or extra WinUI locales in the controller app. -->
   <Target Name="ExcludeUnusedInference" AfterTargets="ComputeFilesToPublish">
     <ItemGroup>
-      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'onnxruntime.dll' Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'DirectML.dll'" />
+      <!-- Unused AI / ML / ONNX / DirectML / NPU / Workloads / Vision / SemanticSearch / ImagingInternal -->
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'onnxruntime.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'onnxruntime_providers_shared.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'DirectML.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'Microsoft.ML.OnnxRuntime.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'NPUDetect.dll'
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.AI', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.Workloads', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.Private.Workloads', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.Vision', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.Internal.Vision', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.SemanticSearch', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Graphics.ImagingInternal', System.StringComparison.OrdinalIgnoreCase))
+        Or ('%(ResolvedFileToPublish.Extension)' == '.json' And $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('workloads', System.StringComparison.OrdinalIgnoreCase)))" />
+      <!-- Unused WebView2, Widgets, OAuth, AppNotifications & PushNotifications -->
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'WebView2Loader.dll'
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Web.WebView2', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.Widgets', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Security.Authentication.OAuth', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.AppNotifications', System.StringComparison.OrdinalIgnoreCase))
+        Or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('Microsoft.Windows.PushNotifications', System.StringComparison.OrdinalIgnoreCase))
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'PushNotificationsLongRunningTask.ProxyStub.dll'" />
+      <!-- Unused Release native debug/dump diagnostics (DebugSymbols=false) -->
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'$(Configuration)' == 'Release' And (
+        '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'mscordaccore.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'mscordbi.dll'
+        Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'createdump.exe')" />
+      <!-- Keep only zh-CN and en-US WinUI / WindowsAppSDK MUI language resources -->
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.mui'
+        And !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('zh-CN\', System.StringComparison.OrdinalIgnoreCase))
+        And !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('en-US\', System.StringComparison.OrdinalIgnoreCase))" />
     </ItemGroup>
   </Target>
   <!-- The unpackaged .NET publish pipeline omits the XAML compiler outputs. -->

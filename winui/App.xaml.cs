@@ -30,6 +30,23 @@ internal static class Program
         {
             return Tests.Run(args[0]);
         }
+        bool testing = args.Contains("--smoke");
+        if (!testing)
+        {
+            TaskScheduler.UnobservedTaskException += (_, e) =>
+            {
+                if (!UiExceptionGuard.IsFatal(e.Exception))
+                {
+                    Log.Write("后台异步任务非致命异常已记录：" + e.Exception);
+                    e.SetObserved();
+                }
+            };
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                if (e.ExceptionObject is Exception ex)
+                    Log.Write($"未捕获域异常 (terminating={e.IsTerminating}): {ex}");
+            };
+        }
         var startupSw = Stopwatch.StartNew();
         if (HeadlessHost.TryRun(args, startupSw, out var handoff))
         {
@@ -171,7 +188,52 @@ public partial class App : Application
     {
         initialHandoff = handoff;
         InitializeComponent();
-        UnhandledException += (_, e) => { Report(e.Exception); };
+        UnhandledException += OnAppUnhandledException;
+    }
+
+    readonly UiExceptionGuard uiGuard = new();
+
+    void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
+    {
+        if (Testing)
+        {
+            Report(e.Exception);
+            return;
+        }
+        bool absorb = uiGuard.TryAbsorb(e.Exception, Environment.TickCount64, out bool shouldLog, out int recentCount);
+        if (shouldLog)
+        {
+            string exInfo = e.Exception != null
+                ? $"{e.Exception.GetType().FullName} (0x{e.Exception.HResult:X8}): {e.Exception}"
+                : $"<null exception> ({e.Message})";
+            if (absorb)
+                Log.Write($"UI 非致命异常已拦截（后台手柄引擎继续运行，recent={recentCount}）：{exInfo}");
+            else
+                Log.Write($"UI 致命或高频异常（recent={recentCount}，停止拦截）：{exInfo}");
+        }
+        if (absorb)
+            e.Handled = true;
+    }
+
+    internal void SafeUi(Action action, string source)
+    {
+        if (Testing) { action(); return; }
+        try
+        {
+            action();
+        }
+        catch (Exception ex) when (!UiExceptionGuard.IsFatal(ex))
+        {
+            bool absorb = uiGuard.TryAbsorb(ex, Environment.TickCount64, out bool shouldLog, out int recentCount);
+            if (shouldLog)
+                Log.Write($"UI 回调非致命异常已拦截 ({source}, recent={recentCount})：{ex.GetType().FullName} (0x{ex.HResult:X8}): {ex}");
+            if (!absorb) throw;
+        }
+    }
+
+    internal void TryEnqueueUi(DispatcherQueue? queue, Action action, string source)
+    {
+        queue?.TryEnqueue(() => SafeUi(action, source));
     }
 
     static void Report(Exception ex)
@@ -463,10 +525,10 @@ public partial class App : Application
             // to keep cold startup fast and avoid spawning unused WinUI windows.
             if (engine != null)
             {
-                engine.RadialOpenRequested = epoch => quickWindow.DispatcherQueue.TryEnqueue(() => OpenRadialFromGamepad(epoch));
-                engine.RadialCloseRequested = epoch => quickWindow.DispatcherQueue.TryEnqueue(() => radial?.Close(epoch));
-                engine.RadialWakeUi = () => quickWindow.DispatcherQueue.TryEnqueue(() => radial?.WakeFromReducer());
-                engine.PhysicalMicTapRequested = () => quickWindow.DispatcherQueue.TryEnqueue(() => OnPhysicalMicButtonTappedAsync());
+                engine.RadialOpenRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => OpenRadialFromGamepad(epoch), "RadialOpen");
+                engine.RadialCloseRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.Close(epoch), "RadialClose");
+                engine.RadialWakeUi = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.WakeFromReducer(), "RadialWake");
+                engine.PhysicalMicTapRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalMicButtonTappedAsync(), "MicTap");
                 if (initialHandoff == null)
                 {
                     engine.Start();
@@ -496,16 +558,16 @@ public partial class App : Application
 
             if (shell != null)
             {
-                shell.RebindDispatch(id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)));
-                shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
+                shell.RebindDispatch(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"));
+                shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
             }
             else
             {
                 Log.Write($"DualFusion {DebugReport.Version} 启动，管理员={VirtualSense.Elevated}，OSBuild={Environment.OSVersion.Version.Build}，准备耗时={startupSw.ElapsedMilliseconds}ms");
-                shell = new(id => quickWindow.DispatcherQueue.TryEnqueue(() => TrayAction(id)), testing: false);
+                shell = new(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"), testing: false);
                 shell.DeviceChanged += () => engine?.NotifyDeviceChange();
-                shell.TrayScrolled += delta => quickWindow.DispatcherQueue.TryEnqueue(() => OnTrayIconScrolled(delta));
+                shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 RegisterShortcuts();
             }
@@ -517,12 +579,12 @@ public partial class App : Application
 
             // Phase 1: Win32 SetWinEventHook foreground monitor replaces 240 ms / 700 ms polling.
             foregroundMonitor ??= new ForegroundMonitor();
-            foregroundMonitor.ForegroundChanged += path => quickWindow.DispatcherQueue.TryEnqueue(() => OnForegroundChanged(path));
+            foregroundMonitor.ForegroundChanged += path => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnForegroundChanged(path), "ForegroundChanged");
 
             timer = quickWindow.DispatcherQueue.CreateTimer();
             timer.Interval = TimeSpan.FromMilliseconds(40);
             timerFast = true;
-            timer.Tick += (_, _) => Tick();
+            timer.Tick += (_, _) => SafeUi(Tick, "UiTimerTick");
             timer.Start();
 
             try { Windows.Gaming.UI.GameBar.IsInputRedirectedChanged += BarChanged; } catch (Exception) { }
@@ -1304,13 +1366,13 @@ public partial class App : Application
     {
         bool bar = BarInput();
         if (engine != null) engine.GameBarFocused = bar;
-        quickWindow?.DispatcherQueue.TryEnqueue(() =>
+        TryEnqueueUi(quickWindow?.DispatcherQueue, () =>
         {
             if (quitting || Testing) return;
             if (bar) Observe("GameBar.exe");
             else if (foregroundMonitor != null) Observe(foregroundMonitor.RefreshForegroundNow());
             Apply();
-        });
+        }, "GameBarChanged");
     }
 
     static bool BarInput()

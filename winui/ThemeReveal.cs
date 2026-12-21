@@ -51,7 +51,7 @@ public sealed partial class Dashboard
     internal async Task RevealTheme()
     {
         if (!Revealing) return;
-        var visual = ElementCompositionPreview.GetElementVisual(Root);
+        if (!CompositionMotion.TryGetVisual(Root, out var visual)) return;
         var compositor = visual.Compositor;
         double cx = Root.ActualWidth * 0.5, cy = Root.ActualHeight * 0.5;
         var circle = compositor.CreateEllipseGeometry();
@@ -69,7 +69,10 @@ public sealed partial class Dashboard
     internal void EndReveal()
     {
         if (!Revealing) return;
-        ElementCompositionPreview.GetElementVisual(Root).Clip = null;
+        if (CompositionMotion.TryGetVisual(Root, out var visual))
+        {
+            try { visual.Clip = null; } catch { }
+        }
         OldTheme.Source = null;
     }
 }

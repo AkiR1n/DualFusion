@@ -761,16 +761,19 @@ public sealed partial class Dashboard : UserControl
     internal static void Rise(FrameworkElement view)
     {
         if (!view.IsLoaded || !UiSettings.AnimationsEnabled) return;
-        var visual = ElementCompositionPreview.GetElementVisual(view);
-        var anim = visual.Compositor.CreateScalarKeyFrameAnimation();
-        anim.InsertKeyFrame(0, .32f); anim.InsertKeyFrame(1, 1);
-        anim.Duration = TimeSpan.FromMilliseconds(160);
-        visual.StartAnimation("Opacity", anim);
-        var slide = visual.Compositor.CreateVector3KeyFrameAnimation();
-        slide.InsertKeyFrame(0, new Vector3(0, 6, 0)); slide.InsertKeyFrame(1, Vector3.Zero);
-        slide.Duration = TimeSpan.FromMilliseconds(180);
-        ElementCompositionPreview.SetIsTranslationEnabled(view, true);
-        visual.StartAnimation("Translation", slide);
+        if (!CompositionMotion.TryEnableTranslation(view, out var visual)) return;
+        try
+        {
+            var anim = visual.Compositor.CreateScalarKeyFrameAnimation();
+            anim.InsertKeyFrame(0, .32f); anim.InsertKeyFrame(1, 1);
+            anim.Duration = TimeSpan.FromMilliseconds(160);
+            visual.StartAnimation("Opacity", anim);
+            var slide = visual.Compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(0, new Vector3(0, 6, 0)); slide.InsertKeyFrame(1, Vector3.Zero);
+            slide.Duration = TimeSpan.FromMilliseconds(180);
+            visual.StartAnimation("Translation", slide);
+        }
+        catch { }
     }
 
     async Task Guard(Func<Task> action)

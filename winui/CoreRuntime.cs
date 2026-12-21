@@ -246,3 +246,88 @@ internal static class CoreRuntime
         catch { return false; }
     }
 }
+
+// Pure-C# UI non-fatal exception policy & storm breaker (zero WinUI dependency so it can be
+// tested directly under --test and never forces WinUI loads during headless tray startup).
+internal sealed class UiExceptionGuard
+{
+    internal const int DefaultMaxInWindow = 8;
+    internal const long DefaultWindowMs = 5_000;
+    internal const long DefaultLogCooldownMs = 3_000;
+
+    readonly object gate = new();
+    readonly long[] timestamps;
+    readonly long windowMs;
+    readonly long logCooldownMs;
+    int count;
+    string lastKey = "";
+    long lastLogMs = long.MinValue;
+
+    internal UiExceptionGuard(int maxInWindow = DefaultMaxInWindow, long windowMs = DefaultWindowMs, long logCooldownMs = DefaultLogCooldownMs)
+    {
+        timestamps = new long[Math.Max(1, maxInWindow)];
+        this.windowMs = Math.Max(100, windowMs);
+        this.logCooldownMs = Math.Max(0, logCooldownMs);
+    }
+
+    internal static bool IsFatal(Exception? ex)
+    {
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is OutOfMemoryException or StackOverflowException or AccessViolationException
+                or SEHException or BadImageFormatException or InvalidProgramException
+                or TypeInitializationException)
+                return true;
+        }
+        return false;
+    }
+
+    internal bool TryAbsorb(Exception? ex, long nowMs, out bool shouldLog, out int recentCount)
+    {
+        shouldLog = true;
+        recentCount = 0;
+        if (IsFatal(ex))
+            return false;
+
+        lock (gate)
+        {
+            // Prune entries outside the sliding window (and tolerate clock resets).
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                long ts = timestamps[i];
+                long age = nowMs - ts;
+                if (age >= 0 && age <= windowMs)
+                {
+                    timestamps[kept] = ts;
+                    kept++;
+                }
+            }
+            count = kept;
+
+            if (count >= timestamps.Length)
+            {
+                recentCount = count + 1;
+                shouldLog = true;
+                return false;
+            }
+
+            timestamps[count] = nowMs;
+            count++;
+            recentCount = count;
+
+            string key = ex == null ? "null" : $"{ex.GetType().FullName}:0x{ex.HResult:X8}:{ex.Message}";
+            if (key == lastKey && nowMs >= lastLogMs && nowMs - lastLogMs < logCooldownMs)
+            {
+                shouldLog = false;
+            }
+            else
+            {
+                lastKey = key;
+                lastLogMs = nowMs;
+                shouldLog = true;
+            }
+            return true;
+        }
+    }
+}
