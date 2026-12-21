@@ -69,22 +69,23 @@
 
 - **Product Name**：`DualFusion`
 - **Short description（简述）**：
-  > 专为 Windows 11 打造的 DualSense / DualSense Edge 多协议手柄助手：托盘双球无缝切模式、长按快捷轮盘、摇杆/陀螺仪/键鼠映射、音频管理与专业硬件测试。
+  > 专为 Windows 10/11 打造的 DualSense / DualSense Edge 多协议手柄助手：烤漆双圆与弧形轨道切模式、蓝牙全功能、五扇区轮盘、硬件测试与 14MB 零 WinUI 静默托盘。
 - **Description（完整介绍 — 开头含 Policy 10.2.4 透明声明）**：
-  > 【可选外部驱动说明】DualFusion 开箱即支持 DualSense / DualSense Edge 原生直连音量与四声道声学触觉管理、手柄键鼠模式、游戏方案自动切换、快捷轮盘与硬件测试。如需启用虚拟 Xbox 360 / DS4 输出、隐藏实体手柄防双输入、蓝牙全功能复合设备或 1000Hz USB 轮询，可在应用内「设置 → 驱动」前往官方页面自愿安装第三方微软签名驱动（ViGEmBus、HidHide、usbip-win2、HIDUSBF）。
+  > 【可选外部驱动说明】DualFusion 开箱即支持 DualSense / DualSense Edge 原生直连音量与四声道声学触觉管理、手柄键鼠模式、游戏方案自动切换、快捷轮盘与硬件测试。如需启用虚拟 Xbox 360 / DS4 输出、隐藏实体手柄防双输入、虚拟 DS5 / 蓝牙全功能复合设备或 1000Hz USB 轮询，可在应用内「设置 → 驱动」前往官方页面自愿安装第三方微软签名驱动（ViGEmBus、HidHide、usbip-win2、HIDUSBF）。
   >
-  > DualFusion 是一款原生 WinUI 3 / Fluent 2 设计的 Sony DualSense & DualSense Edge 轻量助手，帮你在一个紧凑优雅的托盘面板中搞定 PC 端所有手柄场景：
+  > DualFusion 是一款原生 WinUI 3 / Fluent 2 设计的 Sony DualSense & DualSense Edge 轻量助手，兼容 Windows 10 / 11，帮你在一个精致紧凑的托盘面板中搞定 PC 端所有手柄场景：
   >
-  > • 双球视觉与秒级协议切换：滚动或点击右侧协议球，在「原生直连 / Xbox 360 / DualShock 4 / 键鼠模式」之间平滑切换，暂停时双球自动分离变色，状态一目了然。
-  > • 长按快捷轮盘浮窗：游戏中长按静音键即可呼出居中浮窗，右摇杆切换输出模式、左摇杆调节音量或震动、右侧快速暂停 / 隐藏手柄 / 保存当前游戏方案，并实时显示彩色电池电量。
-  > • 原生直连音频与麦克风控制：一键跟随系统音量或独立调节 DualSense 扬声器与 3.5mm 耳机，单击静音键联动控制麦克风与指示灯。
-  > • 灵活键鼠与手柄映射：支持单键重映射、组合层、长按、连发（Turbo）、触控板鼠标、左摇杆/触控板转盘滚轮、摇杆内外死区、扳机快速触发（Rapid Trigger）以及自定义按键/触控板激活的陀螺仪体感。
-  > • 专业硬件测试面板：实时检测摇杆圆度与死区推荐、256 级扳机线性、实测回报率与抖动、设备自适应按键矩阵、双指触控板轨迹与 6 轴陀螺仪校准；收起后零后台采样开销。
+  > • 全新 Tactile Jewel 双圆与 5 档秒切：滚轮或悬停弧形轨道，在「Xbox 360 / 原生直连 / 虚拟 DS5 / 键鼠 / DualShock 4」五档间以纯 GPU 动效丝滑切换；支持有线与蓝牙分别独立记忆输出模式，插线自动切回有线方案、拔线恢复蓝牙方案。
+  > • 蓝牙无线全功能（需可选驱动）：蓝牙下支持复合虚拟 DS5，无线畅享四声道声学触觉、游戏原生自适应扳机阻力、手柄扬声器 / 3.5mm 耳机与全双工无线麦克风，内置蓝牙调试与自检面板。
+  > • 五扇区游戏内快捷轮盘：游戏中长按静音键呼出，右摇杆推选切模式、左摇杆调震动/音量、右侧暂停 / 隐藏手柄 / 一键保存当前游戏方案，并实时显示彩色矢量电池电量。
+  > • 零 WinUI 静默托盘与极致轻量：托盘静默运行仅占约 14 MB 内存，不加载 WinUI 与显卡渲染库；首次点击托盘或呼出轮盘原地无缝接管不断连，事件驱动引擎大幅降低后台待机 CPU 占用。
+  > • 深度映射与专业硬件测试：支持普通 / 组合 / 长按三层改键、混合键鼠、逐键连发（Turbo）、触控板鼠标与转盘滚轮、摇杆内外死区、扳机快速触发（Rapid Trigger）、自定义触发键陀螺仪、虚拟 DS4 双指触控板与六轴体感；点主界面左球即可测摇杆圆度、256 级扳机线性、回报率与触控板轨迹，关掉即停零后台开销。
   > • 开源纯净、零遥测：不收集任何用户数据，支持浅色 / 深色跟随系统与实底 / 亚克力外观自定义。
 - **What's new in this version**：
-  > • 首次登陆 Microsoft Store（基于 DualFusion 0.3.1）
-  > • 长按快捷轮盘新增彩色矢量电池图标与百分比显示，并与 R1 改键上下对称居中对齐
-  > • 原生接入 Windows 11 StartupTask 开机自启动与 Microsoft Store 自动更新
+  > • 架构大瘦身：新增零 WinUI 静默托盘启动（常驻内存约 14 MB，首次点开/呼出轮盘原地无缝接管不断连），引擎全面事件驱动化，待机 CPU 占用降 5–11 倍
+  > • 视觉与动效全面重构：全新 Tactile Jewel 烤漆双圆、纯 GPU 光圈切换动效、弧形 5 档高频排序轨道（Xbox / 直连 / DS5 / 键盘 / DS4）与全新五扇区游戏内轮盘
+  > • 协议与连接升级：新增有线 / 蓝牙独立模式记忆与插线自动切回、有线虚拟 DS5 完整 `0x02` 透传、虚拟 DS4 双指触控板与六轴陀螺仪
+  > • 兼容性与修复：正式适配 Windows 10（19041+），根治启动卡顿与直连扬声器识别问题，修复鼠标呼出轮盘时的悬停闪烁
 - **Search terms（最多 7 个）**：
   `DualSense`, `DualSense Edge`, `PS5 手柄`, `手柄映射`, `Xbox 模拟`, `陀螺仪`, `手柄测试`
 
@@ -94,22 +95,23 @@
 
 - **Product Name**: `DualFusion`
 - **Short description**:
-  > Native Windows 11 companion for DualSense & DualSense Edge controllers — dual-orb protocol switching, in-game radial menu, gyro & keyboard/mouse mapping, audio control, and hardware diagnostics.
+  > Lightweight Windows 10/11 companion for DualSense & DualSense Edge — ceramic dual-orb 5-mode switching, 5-sector radial wheel, Bluetooth full features, hardware diagnostics, and 14 MB silent tray.
 - **Description (includes transparent Policy 10.2.4 disclosure at top)**:
-  > [Optional External Drivers Notice] Out of the box, DualFusion works without extra drivers for DualSense / DualSense Edge native direct audio & haptics control, keyboard/mouse emulation, per-game auto-profiles, the in-game radial menu, and the hardware test suite. For optional features—virtual Xbox 360 / DualShock 4 output, HidHide physical-controller cloaking, Bluetooth composite audio/haptics, or 1000Hz USB polling—DualFusion links to official third-party Microsoft-signed drivers (ViGEmBus, HidHide, usbip-win2, HIDUSBF) in Settings → Drivers.
+  > [Optional External Drivers Notice] Out of the box, DualFusion works without extra drivers for DualSense / DualSense Edge native direct audio & haptics control, keyboard/mouse emulation, per-game auto-profiles, the in-game radial menu, and the hardware test suite. For optional features—virtual Xbox 360 / DualShock 4 output, HidHide physical-controller cloaking, virtual DS5 / Bluetooth composite audio & haptics, or 1000Hz USB polling—DualFusion links to official third-party Microsoft-signed drivers (ViGEmBus, HidHide, usbip-win2, HIDUSBF) in Settings → Drivers.
   >
-  > Built with WinUI 3 and Fluent 2 for Windows 11, DualFusion puts full control of your Sony DualSense and DualSense Edge into a compact, responsive system-tray companion:
+  > Built with WinUI 3 and Fluent 2 for Windows 10 & 11, DualFusion puts full control of your Sony DualSense and DualSense Edge into an ultra-lightweight system-tray companion:
   >
-  > • Dual-Orb Protocol Switching: Hover, scroll, or click to switch seamlessly between Native Direct, Xbox 360, DualShock 4, and Keyboard/Mouse modes with tactile visual feedback.
-  > • In-Game Radial Overlay: Hold the Mute button in any game to switch modes with the right stick, adjust volume/rumble with the left stick, pause/cloak/save per-game profiles, and check live color-coded battery level.
-  > • Native DualSense Audio & Mic Control: Follow system volume or fine-tune controller speaker and 3.5mm headset levels independently, with instant Mute LED sync.
-  > • Deep Mapping, Gyro & Keyboard/Mouse: Full button remapping, shift layers, long-press actions, per-key Turbo, touchpad mouse, rotary scroll dial, inner/outer stick deadzones, trigger Rapid Trigger, and customizable gyro activation (any button or touchpad touch zone).
-  > • On-Demand Hardware Test: Real-time stick circularity & deadzone recommendation, 256-step trigger linearity, polling rate & jitter diagnostics, device-aware button matrix, dual-finger touchpad visualizer, and 6-axis gyro calibration—with zero background polling overhead when closed.
+  > • Tactile Jewel Dual-Orb & 5-Mode Switching: Scroll or use the curved arc rail to switch smoothly with pure-GPU transitions across Xbox 360, Native Direct, Virtual DS5, Keyboard/Mouse, and DualShock 4. Remembers wired USB and Bluetooth modes independently with instant USB preemption.
+  > • Wireless Full Features over Bluetooth (optional driver): Unlock composite virtual DS5 over Bluetooth for 4-channel acoustic haptics, native game adaptive triggers, controller speaker / 3.5mm headset audio, and full-duplex wireless microphone, complete with a built-in Bluetooth Debug panel.
+  > • 5-Sector In-Game Radial Wheel: Hold the Mute button in any game to switch modes with the right stick, adjust volume/rumble with the left stick, pause/cloak/save per-game profiles, and check live color-coded battery level.
+  > • Ultra-Light 14 MB Zero-WinUI Silent Tray: Starts silently in ~14 MB RAM without loading WinUI or GPU DLLs, hands off seamlessly on first click or radial summon with zero controller disconnect, and uses an event-driven core for 5×–11× lower idle CPU.
+  > • Deep Mapping & On-Demand Hardware Test: 3-layer button remapping, hybrid key/mouse, per-key Turbo, touchpad mouse & rotary dial scroll, inner/outer stick deadzones, Rapid Trigger, customizable gyro activation, and virtual DS4 2-finger touchpad + 6-axis IMU. Click the left orb for stick circularity, 256-step trigger linearity, polling rate, and touchpad diagnostics with zero background overhead when closed.
   > • Open Source & Privacy-First: Zero telemetry, zero cloud sync, and full Light/Dark/Acrylic theming.
 - **What's new in this version**:
-  > • Initial Microsoft Store release (DualFusion 0.3.1)
-  > • Color-coded vector battery indicator on the in-game Radial Overlay with symmetric centerline layout
-  > • Native Windows 11 StartupTask login support and Microsoft Store automatic updates
+  > • Zero-WinUI silent tray architecture (~14 MB idle RAM with seamless on-demand handoff and zero controller disconnect) and event-driven core reducing idle CPU by 5×–11×
+  > • Redesigned Tactile Jewel ceramic dual-orb, pure-GPU Iris Bloom transitions, frequency-ordered 5-mode arc rail (Xbox / Direct / DS5 / Keyboard / DS4), and 5-sector in-game radial wheel
+  > • Independent USB vs. Bluetooth mode memory with instant USB preemption, wired virtual DS5 passthrough, and virtual DS4 2-finger touchpad + 6-axis IMU
+  > • Added Windows 10 (19041+) support, hardened Direct-mode audio discovery & zero-freeze startup, and fixed mouse hover flicker on the radial wheel
 - **Search terms (up to 7)**:
   `DualSense`, `DualSense Edge`, `PS5 Controller`, `Controller Mapper`, `Gamepad`, `Gyro`, `Controller Test`
 

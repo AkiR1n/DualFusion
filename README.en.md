@@ -10,9 +10,9 @@ Tactile Jewel ceramic dual-orb · Pure-GPU Iris motion · Segmented radial wheel
 <p>
   <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
   <a href="https://apps.microsoft.com/detail/9N495BC83M6W"><img src="https://img.shields.io/badge/Microsoft%20Store-MSIX-0078D4?style=flat-square&logo=microsoftstore&logoColor=white" alt="Microsoft Store"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-x64-2B2D31?style=flat-square" alt="Windows 10 and 11 x64">
   <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
-  <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
 </p>
 
 [简体中文](README.md) · **English** · [Changelog](CHANGELOG.md) · [Privacy Policy](PRIVACY.md)
@@ -127,4 +127,4 @@ Run automated tests (core unit checks + 118 WinUI smoke & zero-scroll checks):
 | [**hidusbf**](https://github.com/LordOfMice/hidusbf) | USB 1000Hz polling-rate filter driver (Microsoft-signed NoPatch, HVCI-safe) |
 | [**DS4Windows**](https://github.com/Ryochan7/DS4Windows) | Classic PlayStation controller mapper for Windows |
 
-See [THIRD-PARTY.txt](THIRD-PARTY.txt) for bundled driver and library licenses.
+Licensed under the [**MIT License**](LICENSE). See [THIRD-PARTY.txt](THIRD-PARTY.txt) for bundled driver and library licenses.

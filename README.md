@@ -10,9 +10,9 @@
 <p>
   <a href="https://github.com/AkiR1n/DualFusion/releases/latest"><img src="https://img.shields.io/github/v/release/AkiR1n/DualFusion?style=flat-square&color=5B8DEF&label=Release" alt="Latest Release"></a>
   <a href="https://apps.microsoft.com/detail/9N495BC83M6W"><img src="https://img.shields.io/badge/Microsoft%20Store-MSIX-0078D4?style=flat-square&logo=microsoftstore&logoColor=white" alt="Microsoft Store"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-x64-2B2D31?style=flat-square" alt="Windows 10 and 11 x64">
   <img src="https://img.shields.io/badge/WinUI%203-.NET%2010-512BD4?style=flat-square" alt="WinUI 3 & .NET 10">
-  <img src="https://img.shields.io/badge/Connection-USB%20%2F%20Bluetooth-2EA043?style=flat-square" alt="USB and Bluetooth">
 </p>
 
 **简体中文** · [English](README.en.md) · [更新日志](CHANGELOG.md) · [隐私政策](PRIVACY.md)
@@ -151,8 +151,8 @@ dotnet publish winui -c Release -o release --no-restore
 | [**hidusbf**](https://github.com/LordOfMice/hidusbf) | USB 1000Hz 回报率超频滤镜驱动（微软签名 NoPatch，免关内存完整性） |
 | [**DS4Windows**](https://github.com/Ryochan7/DS4Windows) | 同生态经典 PlayStation PC 手柄映射工具 |
 
-第三方组件与驱动许可请见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
+本项目基于 [**MIT License**](LICENSE) 开源；第三方组件与驱动许可请见 [THIRD-PARTY.txt](THIRD-PARTY.txt)。
 
 <div align="center">
-<sub><a href="docs/GUIDE.zh-CN.md">使用指南</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="docs/RELEASING.md">发布约定</a> · <a href="THIRD-PARTY.txt">第三方声明</a></sub>
+<sub><a href="docs/GUIDE.zh-CN.md">使用指南</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="docs/RELEASING.md">发布约定</a> · <a href="LICENSE">MIT 许可</a> · <a href="THIRD-PARTY.txt">第三方声明</a></sub>
 </div>
