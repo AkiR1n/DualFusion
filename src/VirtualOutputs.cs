@@ -318,15 +318,27 @@ sealed class XboxOneGip : IImpulseTarget
         public int Cycles; // 0 = continuous up to 10s safety watchdog
     }
 
+    static long nextGeneration;
     readonly HMContext context;
     readonly HMController pad;
     readonly byte[] state15 = new byte[15];
     readonly object motorGate = new();
+    readonly long generation = Interlocked.Increment(ref nextGeneration);
+    readonly ushort vendorId, productId;
+    readonly int preExistingXInputCount;
     MotorChannel leftMain, rightMain, leftTrig, rightTrig;
-    long triggerRxPackets;
+    long leftTriggerRxPackets, rightTriggerRxPackets;
+    int handshakeObserved;
     int disposedFlag;
 
-    public long TriggerRxPackets => Interlocked.Read(ref triggerRxPackets);
+    public ImpulseTriggerTelemetry GetImpulseTelemetry() => new(
+        generation,
+        vendorId,
+        productId,
+        preExistingXInputCount,
+        Volatile.Read(ref handshakeObserved) != 0,
+        Interlocked.Read(ref leftTriggerRxPackets),
+        Interlocked.Read(ref rightTriggerRxPackets));
 
     internal static int EvaluateMotor(ref MotorChannel ch, long nowMs)
     {
@@ -468,6 +480,13 @@ sealed class XboxOneGip : IImpulseTarget
         return true;
     }
 
+    internal static bool ClassifyTriggerReceipt(byte bitmap, byte lt, byte rt, byte duration, out bool leftActive, out bool rightActive)
+    {
+        leftActive = duration > 0 && (bitmap & 0x08) != 0 && lt > 0;
+        rightActive = duration > 0 && (bitmap & 0x04) != 0 && rt > 0;
+        return leftActive || rightActive;
+    }
+
     // Translates Xbox One L/R impulse trigger intensities (0..100) into DualSense L2/R2 adaptive pulse (0x26).
     public static TriggerPair? BuildImpulseTriggerPair(int leftImpulse, int rightImpulse, int strengthPct)
     {
@@ -496,12 +515,15 @@ sealed class XboxOneGip : IImpulseTarget
         if (!VirtualSense.IsUsbipAvailable())
             throw new IOException(L.T("Xbox One 扳机震动模式需要安装 USB/IP 驱动。", "Xbox One impulse triggers require the USB/IP driver."));
 
+        preExistingXInputCount = Native.Count();
         context = new HMContext();
         try
         {
             context.LoadDefaultProfiles();
             var profile = context.GetProfile("xbox-one-s-full")
                 ?? throw new IOException(L.T("HIDMaestro 缺少 xbox-one-s-full 描述文件。", "HIDMaestro xbox-one-s-full profile not found."));
+            vendorId = profile.VendorId;
+            productId = profile.ProductId;
             pad = context.CreateController(profile);
             pad.OutputReceived += OnOutputReceived;
             Submit(default);
@@ -516,6 +538,8 @@ sealed class XboxOneGip : IImpulseTarget
     void OnOutputReceived(object? sender, HMOutputPacket packet)
     {
         if (Volatile.Read(ref disposedFlag) != 0) return;
+        if (packet.Data.Length > 0 && (packet.Source == HMOutputSource.HidOutput || packet.ReportId != 0))
+            Volatile.Write(ref handshakeObserved, 1);
         RawOutputObserver?.Invoke(packet);
         if (packet.Source != HMOutputSource.HidOutput) return;
         if (!ParseGipRumble(packet.ReportId, packet.Data.Span,
@@ -532,8 +556,11 @@ sealed class XboxOneGip : IImpulseTarget
             if ((bitmap & 0x02) != 0) leftMain = MakeMotorChannel(lm, duration, delay, repeat, now);
             if ((bitmap & 0x01) != 0) rightMain = MakeMotorChannel(rm, duration, delay, repeat, now);
         }
-        if ((bitmap & 0x0C) != 0 && (lt > 0 || rt > 0))
-            Interlocked.Increment(ref triggerRxPackets);
+        if (ClassifyTriggerReceipt(bitmap, lt, rt, duration, out bool leftRx, out bool rightRx))
+        {
+            if (leftRx) Interlocked.Increment(ref leftTriggerRxPackets);
+            if (rightRx) Interlocked.Increment(ref rightTriggerRxPackets);
+        }
     }
 
     public (int Left, int Right) GetImpulseTriggers(long nowMs)

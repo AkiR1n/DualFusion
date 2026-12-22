@@ -1900,7 +1900,7 @@ public sealed partial class Dashboard
                             RefreshImpulseStatusText();
                             bool draftMasking = draft.Resistance != 0
                                 || (draft.TriggerEffects is { Enabled: true } dp && (dp.Left.Style != TriggerStyle.Off || dp.Right.Style != TriggerStyle.Off));
-                            await app.RunXboxImpulseDebugTestAsync(left, right, draft.ImpulseStrength, draftMasking, msg => impulseTestStatus.Text = msg);
+                            await app.RunXboxImpulseDebugTestAsync(left, right, draft.ImpulseStrength, draftMasking, Edited.RuntimeKey, Edited.Title, msg => impulseTestStatus.Text = msg);
                         }
                         catch (Exception ex)
                         {

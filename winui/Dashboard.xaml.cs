@@ -288,6 +288,8 @@ public sealed partial class Dashboard : UserControl
 
     internal void ShowRoute(CompanionRoute route)
     {
+        if (route != CompanionRoute.Feel)
+            app.CancelXboxImpulseDebugTest();
         if (route == CompanionRoute.None)
         {
             FlushPendingTriggerCommit();

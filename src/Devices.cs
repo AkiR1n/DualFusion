@@ -604,10 +604,12 @@ interface ITarget:IDisposable
     int Motors {get;}
     void Submit(Output o,ReadOnlySpan<byte> raw=default,bool touch=false);
 }
+readonly record struct ImpulseTriggerTelemetry(long Generation, ushort VendorId, ushort ProductId, int PreExistingXInputCount, bool HandshakeObserved, long LeftPackets, long RightPackets);
+
 interface IImpulseTarget:ITarget
 {
     (int Left, int Right) GetImpulseTriggers(long nowMs);
-    long TriggerRxPackets { get; }
+    ImpulseTriggerTelemetry GetImpulseTelemetry();
 }
 sealed class Xbox : ITarget
 {

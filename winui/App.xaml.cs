@@ -494,6 +494,7 @@ public partial class App : Application
                 },
                 GroupDismissing = () =>
                 {
+                    CancelXboxImpulseDebugTest();
                     if (ModeCandidate.Active && !ModeCandidate.FromTray)
                         CancelModeCandidate();
                     quickView.OnPrimaryHidden();
@@ -505,6 +506,8 @@ public partial class App : Application
                 },
                 RouteChanged = route =>
                 {
+                    if (route != CompanionRoute.Feel)
+                        CancelXboxImpulseDebugTest();
                     companion?.ShowRoute(route);
                     quickView.HighlightActiveRoute(route);
                     if (engine != null)
@@ -965,7 +968,7 @@ public partial class App : Application
             }
             else
             {
-                var bound = snapshot with { Exe = gameExe, Name = "", WhileRunning = true, Guide = snapshot.Guide };
+                var bound = snapshot with { RuntimeKey = Guid.NewGuid(), Exe = gameExe, Name = "", WhileRunning = true, Guide = snapshot.Guide };
                 Config.Profiles.Add(bound);
                 targetIdx = Config.Profiles.Count - 1;
                 created = true;
@@ -1590,8 +1593,10 @@ public partial class App : Application
     }
 
     readonly SemaphoreSlim gipTestGate = new(1, 1);
+    readonly object wgiInitGate = new();
     CancellationTokenSource? gipTestCts;
-    static int wgiGamepadWatcherInit;
+    Task? activeWgiWorkerTask;
+    static bool wgiGamepadWatcherInit;
 
     internal void CancelXboxImpulseDebugTest()
     {
@@ -1603,7 +1608,7 @@ public partial class App : Application
         engine?.TestImpulseTriggers(0, 0, 0);
     }
 
-    internal async Task RunXboxImpulseDebugTestAsync(bool left, bool right, int draftStrengthPct, bool draftCustomTriggersMasking, Action<string> onStatus)
+    internal async Task RunXboxImpulseDebugTestAsync(bool left, bool right, int draftStrengthPct, bool draftCustomTriggersMasking, Guid editedProfileKey, string editedProfileTitle, Action<string> onStatus)
     {
         if (quitting || Testing) return;
         string sideLabel = (left, right) switch
@@ -1619,14 +1624,29 @@ public partial class App : Application
             onStatus(L.T("⚠ 请先连接 DualSense / Edge 手柄后再测试", "⚠ Connect a DualSense / Edge controller first"));
             return;
         }
-        if (Paused || !Manage)
+        if (Paused)
         {
             onStatus(L.T("⚠ 引擎当前已暂停，请先在主面板恢复连接", "⚠ Engine is paused; resume on the main flyout first"));
+            return;
+        }
+        if (!snap.Xbox)
+        {
+            onStatus(L.F("⚠ 当前实际输出为「{0}」模式而非 Xbox，请先切到 Xbox 模式再测试", "⚠ Live output is “{0}”, not Xbox; switch to Xbox mode first", ProtocolTheme.OutputFullName(snap.Mode)));
+            return;
+        }
+        if (snap.ActiveProfileKey != Guid.Empty && snap.ActiveProfileKey != editedProfileKey)
+        {
+            onStatus(L.F("⚠ 当前生效方案为「{0}」（正在编辑「{1}」），请切到生效方案测试", "⚠ Active profile is “{0}” (editing “{1}”); switch to active profile to test", snap.Name, editedProfileTitle));
             return;
         }
         if (draftStrengthPct <= 0)
         {
             onStatus(L.T("⚠ 扳机震动强度为 0%，请先调高上方滑条", "⚠ Impulse strength is 0%; raise the slider above"));
+            return;
+        }
+        if (XboxOneGip.BuildImpulseTriggerPair(left ? 85 : 0, right ? 85 : 0, draftStrengthPct) == null)
+        {
+            onStatus(L.F("⚠ 当前强度（{0}%）低于脉冲起振阈值（需 ≥ 4%），请调高上方滑条", "⚠ Strength ({0}%) is below pulse threshold (needs ≥ 4%); raise the slider", draftStrengthPct));
             return;
         }
 
@@ -1645,113 +1665,216 @@ public partial class App : Application
             var eng = engine;
             if (eng == null) return;
 
-            bool liveCustomMasking = Edited.Resistance != 0
-                || (Edited.TriggerEffects is { Enabled: true } ep && (ep.Left.Style != TriggerStyle.Off || ep.Right.Style != TriggerStyle.Off))
-                || (Triggers is { Enabled: true } gp && (gp.Left.Style != TriggerStyle.Off || gp.Right.Style != TriggerStyle.Off));
+            // Always clear any lingering engine-only local preview from a prior test before starting a replacement test.
+            eng.TestImpulseTriggers(0, 0, 0);
+
+            long capturedXboxGen = eng.ActiveXboxSessionGeneration;
+            bool StillValidOwner() => !ct.IsCancellationRequested && !quitting && !Paused
+                && companion?.Route == CompanionRoute.Feel
+                && Coordinator.IsCompanionVisible
+                && CurrentStatusSnapshot.Xbox
+                && Edited.RuntimeKey == editedProfileKey
+                && (CurrentStatusSnapshot.ActiveProfileKey == Guid.Empty || CurrentStatusSnapshot.ActiveProfileKey == editedProfileKey)
+                && capturedXboxGen != 0
+                && eng.ActiveXboxSessionGeneration == capturedXboxGen;
+
+            if (!StillValidOwner()) return;
+
+            var liveSnap = CurrentStatusSnapshot;
+            bool liveCustomMasking = liveSnap.ActiveHasCustomResistance;
             bool anyMasking = draftCustomTriggersMasking || liveCustomMasking;
             string maskSuffix = anyMasking
                 ? L.T("（注意：下方自定义阻尼生效时会覆盖游戏内 GIP 震动）", " (Note: custom trigger resistance below overrides in-game GIP)")
                 : "";
+            bool liveStrengthAboveThreshold = XboxOneGip.BuildImpulseTriggerPair(left ? 85 : 0, right ? 85 : 0, liveSnap.ActiveImpulseStrength) != null;
 
-            // Path A: Live XboxOneGip is mounted and saved profile allows impulse output —
-            // send REAL Windows.Gaming.Input.Gamepad.Vibration (GIP 0x09) and verify XboxOneGip actually receives 0x09 packets!
-            if (CurrentStatusSnapshot.XboxOneGipActive && Edited.ImpulseStrength > 0 && !liveCustomMasking)
+            // Path A: Live XboxOneGip is mounted and active effective profile allows impulse output —
+            // positively verify virtual Xbox One S identity (no pre-existing XInput pad, GIP handshake observed,
+            // sole XInput + WGI pad with zero enumeration errors & matching VID/PID) before writing WGI Vibration.
+            if (liveSnap.XboxOneGipActive && liveStrengthAboveThreshold && !liveCustomMasking)
             {
-                onStatus(L.F("正在通过 Windows GamingInput 发送真实 GIP 0x09（{0}）…", "Sending real Windows GIP 0x09 ({0})…", sideLabel));
-                long rxBefore = eng.XboxOneGipTriggerRxPackets;
-
-                var (wgiCount, rxDelta, errorMsg) = await Task.Run(async () =>
+                var telInitial = eng.GetXboxOneGipTelemetry();
+                if (telInitial.Generation != 0 && telInitial.VendorId != 0)
                 {
-                    var pads = new List<Windows.Gaming.Input.Gamepad>();
-                    try
-                    {
-                        if (Interlocked.CompareExchange(ref wgiGamepadWatcherInit, 1, 0) == 0)
-                            Windows.Gaming.Input.Gamepad.GamepadAdded += (_, _) => { };
+                    onStatus(L.F("正在向虚拟 Xbox One 发送真实 GIP 0x09（{0}）…", "Sending real Windows GIP 0x09 ({0})…", sideLabel));
 
-                        for (int waitMs = 0; waitMs <= 350 && !ct.IsCancellationRequested; waitMs += 35)
+                    var worker = Task.Run(async () =>
+                    {
+                        Windows.Gaming.Input.Gamepad? startedPad = null;
+                        var telAtSend = telInitial;
+                        try
                         {
-                            var live = Windows.Gaming.Input.Gamepad.Gamepads;
-                            if (live.Count > 0)
+                            // Positive identity guard #1: if any other Xbox pad existed before mount, refuse WGI to avoid vibrating physical pads.
+                            if (telInitial.PreExistingXInputCount > 0)
+                                return ("ambiguous", telAtSend, telAtSend, "");
+
+                            lock (wgiInitGate)
                             {
-                                for (int i = 0; i < live.Count; i++) pads.Add(live[i]);
-                                break;
+                                if (!wgiGamepadWatcherInit)
+                                {
+                                    Windows.Gaming.Input.Gamepad.GamepadAdded += (_, _) => { };
+                                    wgiGamepadWatcherInit = true;
+                                }
                             }
-                            await Task.Delay(35, ct);
-                        }
 
-                        if (pads.Count == 0) return (0, 0L, "");
-
-                        var vib = new Windows.Gaming.Input.GamepadVibration
-                        {
-                            LeftTrigger = left ? 0.85 : 0.0,
-                            RightTrigger = right ? 0.85 : 0.0,
-                            LeftMotor = 0.0,
-                            RightMotor = 0.0
-                        };
-                        foreach (var gp in pads)
-                        {
-                            try { gp.Vibration = vib; } catch { }
-                        }
-
-                        await Task.Delay(250, ct);
-                        long midDelta = eng.XboxOneGipTriggerRxPackets - rxBefore;
-                        if (midDelta > 0)
-                        {
-                            TryEnqueueUi(quickWindow?.DispatcherQueue, () =>
+                            Windows.Gaming.Input.Gamepad? uniquePad = null;
+                            string failReason = "none";
+                            for (int waitMs = 0; waitMs <= 420 && !ct.IsCancellationRequested; waitMs += 35)
                             {
-                                if (!ct.IsCancellationRequested)
-                                    onStatus(L.F("✓ 真实 GIP 0x09 已收包（{0} 包 · 正在驱动 {1}）", "✓ Real GIP 0x09 received ({0} pkts · pulsing {1})", midDelta, sideLabel));
-                            }, "XboxImpulseDebug");
-                            await Task.Delay(650, ct);
+                                var curTel = eng.GetXboxOneGipTelemetry();
+                                if (curTel.Generation != telInitial.Generation)
+                                    return ("replaced", curTel, curTel, "");
+
+                                int xinputCount = Native.Count();
+                                if (xinputCount > 1)
+                                    return ("ambiguous", curTel, curTel, "");
+
+                                var live = Windows.Gaming.Input.Gamepad.Gamepads;
+                                if (live.Count > 1)
+                                    return ("ambiguous", curTel, curTel, "");
+
+                                if (curTel.HandshakeObserved && xinputCount == 1 && live.Count == 1)
+                                {
+                                    var gp = live[0];
+                                    try
+                                    {
+                                        var raw = Windows.Gaming.Input.RawGameController.FromGameController(gp);
+                                        if (raw != null && raw.HardwareVendorId == curTel.VendorId && raw.HardwareProductId == curTel.ProductId)
+                                        {
+                                            uniquePad = gp;
+                                            break;
+                                        }
+                                        failReason = "mismatch";
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Log.Write("Xbox One WGI 识别手柄异常：" + ex.Message);
+                                        return ("enum_error", curTel, curTel, ex.Message);
+                                    }
+                                }
+                                await Task.Delay(35, ct);
+                            }
+
+                            if (ct.IsCancellationRequested)
+                                return ("cancelled", telAtSend, eng.GetXboxOneGipTelemetry(), "");
+                            if (uniquePad == null)
+                                return (failReason, telAtSend, eng.GetXboxOneGipTelemetry(), "");
+
+                            // Re-verify single-device invariants & refresh telemetry baseline IMMEDIATELY BEFORE Vibration write (P2-5).
+                            telAtSend = eng.GetXboxOneGipTelemetry();
+                            if (telAtSend.Generation != telInitial.Generation)
+                                return ("replaced", telAtSend, telAtSend, "");
+                            if (!telAtSend.HandshakeObserved || telAtSend.PreExistingXInputCount > 0 || Native.Count() != 1 || Windows.Gaming.Input.Gamepad.Gamepads.Count != 1)
+                                return ("ambiguous", telAtSend, telAtSend, "");
+
+                            var vib = new Windows.Gaming.Input.GamepadVibration
+                            {
+                                LeftTrigger = left ? 0.85 : 0.0,
+                                RightTrigger = right ? 0.85 : 0.0,
+                                LeftMotor = 0.0,
+                                RightMotor = 0.0
+                            };
+                            if (ct.IsCancellationRequested)
+                                return ("cancelled", telAtSend, eng.GetXboxOneGipTelemetry(), "");
+
+                            uniquePad.Vibration = vib;
+                            startedPad = uniquePad;
+
+                            await Task.Delay(250, ct);
+                            var telMid = eng.GetXboxOneGipTelemetry();
+                            if (telMid.Generation != telAtSend.Generation)
+                                return ("replaced", telAtSend, telMid, "");
+                            bool midMatched = (!left || telMid.LeftPackets > telAtSend.LeftPackets)
+                                && (!right || telMid.RightPackets > telAtSend.RightPackets);
+                            if (midMatched)
+                            {
+                                long midL = telMid.LeftPackets - telAtSend.LeftPackets;
+                                long midR = telMid.RightPackets - telAtSend.RightPackets;
+                                TryEnqueueUi(quickWindow?.DispatcherQueue, () =>
+                                {
+                                    if (!ct.IsCancellationRequested && StillValidOwner())
+                                        onStatus(L.F("✓ 已观察到真实 GIP 0x09 脉冲包（L:{0} / R:{1} · {2}）", "✓ Observed real GIP 0x09 trigger packets (L:{0} / R:{1} · {2})", midL, midR, sideLabel));
+                                }, "XboxImpulseDebug");
+                                await Task.Delay(650, ct);
+                            }
+                            return ("ok", telAtSend, eng.GetXboxOneGipTelemetry(), "");
                         }
-                        return (pads.Count, eng.XboxOneGipTriggerRxPackets - rxBefore, "");
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return (pads.Count, eng.XboxOneGipTriggerRxPackets - rxBefore, "cancelled");
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Write("Xbox One GIP WGI 调试发送异常：" + ex.Message);
-                        return (pads.Count, 0L, ex.Message);
-                    }
-                    finally
-                    {
-                        var zero = new Windows.Gaming.Input.GamepadVibration();
-                        foreach (var gp in pads)
+                        catch (OperationCanceledException)
                         {
-                            try { gp.Vibration = zero; } catch { }
+                            return ("cancelled", telAtSend, eng.GetXboxOneGipTelemetry(), "");
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Write("Xbox One GIP WGI 调试发送异常：" + ex.Message);
+                            return ("error", telAtSend, eng.GetXboxOneGipTelemetry(), ex.Message);
+                        }
+                        finally
+                        {
+                            if (startedPad != null)
+                            {
+                                try { startedPad.Vibration = new Windows.Gaming.Input.GamepadVibration(); }
+                                catch (Exception ex) { Log.Write("Xbox One GIP WGI 停止震动失败：" + ex.Message); }
+                            }
+                        }
+                    });
+                    Volatile.Write(ref activeWgiWorkerTask, worker);
+                    var (outcome, telBaseline, telAfter, errMsg) = await worker;
+                    _ = Interlocked.CompareExchange(ref activeWgiWorkerTask, null, worker);
+
+                    if (!StillValidOwner() || outcome == "cancelled") return;
+                    if (outcome == "replaced" || telAfter.Generation != telBaseline.Generation)
+                    {
+                        onStatus(L.T("⚠ 测试期间虚拟手柄已切换或重建，已自动中止本次测试", "⚠ Virtual controller was replaced during test; aborted safely"));
+                        return;
+                    }
+
+                    if (outcome == "ok")
+                    {
+                        long dL = telAfter.LeftPackets - telBaseline.LeftPackets;
+                        long dR = telAfter.RightPackets - telBaseline.RightPackets;
+                        bool sideVerified = (!left || dL > 0) && (!right || dR > 0);
+                        if (sideVerified)
+                        {
+                            string strengthNote = draftStrengthPct != liveSnap.ActiveImpulseStrength
+                                ? L.F(" · 实链按当前生效强度 {0}% 输出", " · live chain uses active {0}%", liveSnap.ActiveImpulseStrength)
+                                : "";
+                            onStatus(L.F("✓ 真实 GIP 0x09 脉冲包已收到（L:{0} / R:{1} · {2}{3}）", "✓ Real GIP 0x09 packets observed (L:{0} / R:{1} · {2}{3})", dL, dR, sideLabel, strengthNote));
+                            return;
                         }
                     }
-                });
 
-                if (ct.IsCancellationRequested || quitting || errorMsg == "cancelled") return;
-
-                if (rxDelta > 0)
-                {
-                    string strengthNote = draftStrengthPct != Edited.ImpulseStrength
-                        ? L.F(" · 实链按已保存强度 {0}% 输出", " · live chain uses saved {0}%", Edited.ImpulseStrength)
-                        : "";
-                    onStatus(L.F("✓ 真实 GIP 0x09 全链路通过（收到 {0} 包 · {1}{2}）", "✓ Real GIP 0x09 chain verified ({0} pkts · {1}{2})", rxDelta, sideLabel, strengthNote));
+                    // Fallback to direct DualSense trigger pulse while transparently explaining why real WGI was skipped/unverified.
+                    if (!StillValidOwner()) return;
+                    bool previewOk = eng.TestImpulseTriggers(left ? 85 : 0, right ? 85 : 0, 750, draftStrengthPct, expectedOwnerGen: capturedXboxGen);
+                    if (!previewOk)
+                    {
+                        onStatus(L.T("⚠ 当前未处于活动 Xbox 会话，无法触发扳机预览", "⚠ No active Xbox session for trigger preview"));
+                        return;
+                    }
+                    if (outcome is "error" or "enum_error")
+                        onStatus(L.F("⚠ WGI 访问异常（{0}），已回退本地 {1} 预览", "⚠ WGI access error ({0}); fell back to local {1} preview", errMsg, sideLabel));
+                    else if (outcome == "ambiguous")
+                        onStatus(L.F("⚠ 检测到其他 Xbox 手柄或身份不唯一，为避免误震已改用本地 {0} 预览", "⚠ Multiple Xbox pads or ambiguous WGI identity; using local {0} preview safely", sideLabel));
+                    else if (outcome is "none" or "mismatch")
+                        onStatus(L.F("⚠ 尚未在 WGI 中确认唯一虚拟 Xbox One（已回退本地 {0} 预览；请稍候或检查设备管理器）", "⚠ Virtual Xbox One not uniquely confirmed in WGI yet (local {0} preview; wait or check Device Manager)", sideLabel));
+                    else
+                        onStatus(L.F("⚠ 未收到对应侧 GIP 0x09 回包（已回退本地 {0} 预览；请确认窗口在前台）", "⚠ No matching GIP 0x09 packet observed (local {0} preview; keep window focused)", sideLabel));
                     return;
                 }
-
-                // Fallback to direct DualSense trigger pulse so hardware feel can still be verified,
-                // while transparently reporting that WGI did not deliver GIP 0x09 packets.
-                eng.TestImpulseTriggers(left ? 85 : 0, right ? 85 : 0, 750, draftStrengthPct);
-                onStatus(wgiCount == 0
-                    ? L.F("⚠ 未检测到 WGI 虚拟 Xbox One（已回退本地 {0} 预览；请稍候或检查设备管理器）", "⚠ No WGI virtual Xbox One detected (local {0} preview; wait a moment or check Device Manager)", sideLabel)
-                    : L.F("⚠ WGI 未收到 GIP 0x09 回包（已回退本地 {0} 预览；请确认窗口在前台）", "⚠ No GIP 0x09 received from WGI (local {0} preview; keep window focused)", sideLabel));
-                return;
             }
 
-            // Path B: GIP not yet active/saved (or saved custom resistance / 0% strength currently masks it) — run local hardware pulse preview
-            eng.TestImpulseTriggers(left ? 85 : 0, right ? 85 : 0, 750, draftStrengthPct);
-            if (CurrentStatusSnapshot.XboxOneGipActive && liveCustomMasking)
+            // Path B: GIP not yet active/saved (or live custom resistance / sub-threshold active strength masks it) — run local hardware pulse preview
+            if (!StillValidOwner()) return;
+            if (!eng.TestImpulseTriggers(left ? 85 : 0, right ? 85 : 0, 750, draftStrengthPct, expectedOwnerGen: capturedXboxGen))
+            {
+                onStatus(L.T("⚠ 当前未处于活动 Xbox 会话，无法触发扳机预览", "⚠ No active Xbox session for trigger preview"));
+                return;
+            }
+            if (liveSnap.XboxOneGipActive && liveCustomMasking)
             {
                 onStatus(L.F("本地 {0} 预览中（请关闭下方自定义阻尼并保存，再测真实 GIP 0x09 链路）", "Local {0} preview (disable custom trigger resistance & Save to test real GIP 0x09)", sideLabel));
             }
-            else if (CurrentStatusSnapshot.XboxOneGipActive && Edited.ImpulseStrength <= 0)
+            else if (liveSnap.XboxOneGipActive && !liveStrengthAboveThreshold)
             {
                 onStatus(L.F("本地 {0} 预览中（点击下方「保存」应用强度后可测真实 GIP 0x09 链路）", "Local {0} preview (click Save to apply strength for real GIP 0x09 test)", sideLabel));
             }
@@ -1977,6 +2100,12 @@ public partial class App : Application
         shell?.TryConsumeCommittedTakeover();
         CancelModeCandidate();
         CancelXboxImpulseDebugTest();
+        // Wait briefly for any active thread-pool WGI vibration cleanup (never blocks on UI continuation).
+        var wgiCleanup = Volatile.Read(ref activeWgiWorkerTask);
+        if (wgiCleanup != null && !wgiCleanup.IsCompleted)
+        {
+            try { wgiCleanup.Wait(300); } catch { }
+        }
         updateJob?.Cancel();
         updateRequest?.Dispose(); updateRequest = null;
         SaveAppearance();
@@ -2032,6 +2161,7 @@ public partial class App : Application
 
     internal void Select(int i)
     {
+        CancelXboxImpulseDebugTest();
         if (i < 0 || i >= Config.Profiles.Count) return;
         CancelModeCandidate();
         index = i;
@@ -2333,6 +2463,7 @@ public partial class App : Application
             : Config.Resolve(focused, active, IsPathRunningCached);
         if (!force && p == active) return;
         bool switchedAuto = !force && active != null && p != active && !PreviewingProfile;
+        if (p != active || Paused) CancelXboxImpulseDebugTest();
         if (engine != null) engine.Desired = p.Effective(Manage, Paused, Triggers);
         active = p;
         if (switchedAuto && lastHudActive != p)

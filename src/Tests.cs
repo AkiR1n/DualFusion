@@ -298,13 +298,26 @@ static class Tests
                 var tapSettled=tapM.Apply(firstContact with{Finger=-1},touch,.04);
                 Check(tapSettled.MouseButtons==0,"tap pulse auto-releases");
 
-                // 2-finger short tap -> RMB pulse
+                // 2-finger short tap -> RMB pulse (both simultaneous lift AND primary-first / secondary-first staggered lifts!)
                 var tap2M=new Mapper();
                 var twoDown=new Frame(128,128,128,128,0,0,0,0,0,100,false,true,false,400,400,10,900,400,11);
                 tap2M.Apply(twoDown,touch,.01);
                 tap2M.Apply(twoDown,touch,.04);
                 var tap2Pulse=tap2M.Apply(firstContact with{Finger=-1},touch,.01);
                 Check(tap2Pulse.MouseButtons==2,"2-finger tap emits RMB pulse");
+
+                var tap2PrimFirst=new Mapper();
+                tap2PrimFirst.Apply(twoDown,touch,.01);
+                tap2PrimFirst.Apply(twoDown,touch,.04);
+                tap2PrimFirst.Apply(twoDown with{Finger=-1},touch,.008); // primary lifts 1 frame before secondary
+                var tap2PrimOut=tap2PrimFirst.Apply(firstContact with{Finger=-1},touch,.008);
+                var tap2SecFirst=new Mapper();
+                tap2SecFirst.Apply(twoDown,touch,.01);
+                tap2SecFirst.Apply(twoDown,touch,.04);
+                tap2SecFirst.Apply(twoDown with{Finger2=-1},touch,.008); // secondary lifts 1 frame before primary
+                var tap2SecOut=tap2SecFirst.Apply(firstContact with{Finger=-1},touch,.008);
+                Check(tap2PrimOut.MouseButtons==2 && tap2SecOut.MouseButtons==2,
+                    "2-finger tap emits RMB symmetrically regardless of whether primary or secondary finger lifts first");
 
                 // Two-finger smooth scroll (vertical + horizontal, suppresses cursor move, no tap on lift)
                 var scrM=new Mapper();
@@ -362,6 +375,244 @@ static class Tests
                     var smallTapOut = smallTapMap.Apply(firstContact with { Finger = -1 }, lowTouch, .008);
                     Check(smallTapOut.MouseButtons == 1,
                           "Selective outlier confirmation does not double-count tapTravel on short 20-unit taps");
+
+                    // 1000Hz USB polling with interleaved 0,0 HID reports between 8ms touchpad updates does not drop flat-fingerpad motion
+                    var usb1kMap = new Mapper();
+                    int usb1kX = 400, usb1kTotalDx = 0;
+                    usb1kMap.Apply(firstContact with { Finger = 34, TouchX = usb1kX, TouchY = 500 }, noInertia, .001);
+                    for (int step = 0; step < 12; step++)
+                    {
+                        for (int dup = 0; dup < 7; dup++)
+                            usb1kTotalDx += usb1kMap.Apply(firstContact with { Finger = 34, TouchX = usb1kX, TouchY = 500 }, noInertia, .001).DX;
+                        usb1kX += 26;
+                        usb1kTotalDx += usb1kMap.Apply(firstContact with { Finger = 34, TouchX = usb1kX, TouchY = 500 }, noInertia, .001).DX;
+                    }
+                    Check(usb1kTotalDx == 12 * 26,
+                          $"1000Hz USB interleaved duplicate HID polls preserve full fingerpad travel ({usb1kTotalDx}/{12 * 26})");
+
+                    // P2 #1/#6: exact Round 1 trace (rest 20ms -> +40 in 4ms -> +8 in 4ms -> +43 in 10ms -> lift = full 91u)
+                    // plus 1000Hz 7-dup confirmation (+40 / 7x 1ms dups / +40 -> 80u).
+                    var origTraceMap = new Mapper();
+                    origTraceMap.Apply(firstContact with { Finger = 39, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    origTraceMap.Apply(firstContact with { Finger = 39, TouchX = 500, TouchY = 500 }, noInertia, .020);
+                    int ot1 = origTraceMap.Apply(firstContact with { Finger = 39, TouchX = 540, TouchY = 500 }, noInertia, .004).DX;
+                    int ot2 = origTraceMap.Apply(firstContact with { Finger = 39, TouchX = 548, TouchY = 500 }, noInertia, .004).DX;
+                    int ot3 = origTraceMap.Apply(firstContact with { Finger = 39, TouchX = 591, TouchY = 500 }, noInertia, .010).DX;
+                    origTraceMap.Apply(firstContact with { Finger = -1 }, noInertia, .004);
+                    Check(ot1 == 0 && ot2 == 48 && ot3 == 43,
+                          $"Confirmed +40/+8 keeps aligned velocity for subsequent +43 in 10ms ({ot1}/{ot2}/{ot3})");
+
+                    var usbConfirmMap = new Mapper();
+                    usbConfirmMap.Apply(firstContact with { Finger = 40, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    usbConfirmMap.Apply(firstContact with { Finger = 40, TouchX = 500, TouchY = 500 }, noInertia, .020);
+                    var first40 = usbConfirmMap.Apply(firstContact with { Finger = 40, TouchX = 540, TouchY = 500 }, noInertia, .004);
+                    int dupDx = 0;
+                    for (int d = 0; d < 7; d++)
+                        dupDx += usbConfirmMap.Apply(firstContact with { Finger = 40, TouchX = 540, TouchY = 500 }, noInertia, .001).DX;
+                    var second40 = usbConfirmMap.Apply(firstContact with { Finger = 40, TouchX = 580, TouchY = 500 }, noInertia, .001);
+                    var follow43 = usbConfirmMap.Apply(firstContact with { Finger = 40, TouchX = 623, TouchY = 500 }, noInertia, .010);
+                    Check(first40.DX == 0 && dupDx == 0 && second40.DX == 80 && follow43.DX == 43,
+                          $"1000Hz pending confirm holds first +40, commits full +80 after 7 dups, and keeps single-counted speed for +43 ({first40.DX}/{dupDx}/{second40.DX}/{follow43.DX})");
+
+                    // P2 #4: Sixteen consecutive 0.001s intervals (FP sum ~0.016000000000000007) match two 0.008s intervals at 16ms deadline
+                    var fp16Map = new Mapper();
+                    fp16Map.Apply(firstContact with { Finger = 48, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    fp16Map.Apply(firstContact with { Finger = 48, TouchX = 500, TouchY = 500 }, noInertia, .032);
+                    int fpDx = fp16Map.Apply(firstContact with { Finger = 48, TouchX = 530, TouchY = 500 }, noInertia, .004).DX;
+                    for (int ms = 1; ms <= 16; ms++)
+                    {
+                        int tx = ms < 8 ? 530 : (ms < 16 ? 533 : 536);
+                        fpDx += fp16Map.Apply(firstContact with { Finger = 48, TouchX = tx, TouchY = 500 }, noInertia, .001).DX;
+                    }
+                    Check(fpDx == 36, $"Sixteen consecutive 1ms polls confirm +30/+3/+3 at 16ms without FP cutoff loss (dx={fpDx})");
+
+                    // P1 #1 (Round 2): Unresolved coherent pending movement (+10, rest 32ms, +27 pending, +3, +5, lift) NEVER emits false LMB click
+                    var cohLiftMap = new Mapper();
+                    cohLiftMap.Apply(firstContact with { Finger = 49, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    cohLiftMap.Apply(firstContact with { Finger = 49, TouchX = 510, TouchY = 500 }, noInertia, .004);
+                    cohLiftMap.Apply(firstContact with { Finger = 49, TouchX = 510, TouchY = 500 }, noInertia, .032);
+                    cohLiftMap.Apply(firstContact with { Finger = 49, TouchX = 537, TouchY = 500 }, noInertia, .004);
+                    cohLiftMap.Apply(firstContact with { Finger = 49, TouchX = 540, TouchY = 500 }, noInertia, .004);
+                    cohLiftMap.Apply(firstContact with { Finger = 49, TouchX = 542, TouchY = 500 }, noInertia, .004);
+                    var cohLiftOut = cohLiftMap.Apply(firstContact with { Finger = -1 }, noInertia, .004);
+                    Check(cohLiftOut.MouseButtons == 0, "Unresolved coherent pending travel folded on lift suppresses false LMB click");
+
+                    // P1 #1 (Round 4): Substantial orthogonal turns ((-6,+40) and (-6,+26)) after pending jump NEVER emit false LMB
+                    foreach (int turnDy in new[] { 40, 26 })
+                    {
+                        var orthoTurnMap = new Mapper();
+                        orthoTurnMap.Apply(firstContact with { Finger = 58, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                        orthoTurnMap.Apply(firstContact with { Finger = 58, TouchX = 510, TouchY = 500 }, noInertia, .004);
+                        orthoTurnMap.Apply(firstContact with { Finger = 58, TouchX = 510, TouchY = 500 }, noInertia, .032);
+                        orthoTurnMap.Apply(firstContact with { Finger = 58, TouchX = 537, TouchY = 500 }, noInertia, .004);
+                        orthoTurnMap.Apply(firstContact with { Finger = 58, TouchX = 542, TouchY = 500 }, noInertia, .004);
+                        orthoTurnMap.Apply(firstContact with { Finger = 58, TouchX = 536, TouchY = 500 + turnDy }, noInertia, .004);
+                        var orthoLift = orthoTurnMap.Apply(firstContact with { Finger = -1 }, noInertia, .004);
+                        Check(orthoLift.MouseButtons == 0, $"Substantial orthogonal turn (-6,+{turnDy}) after pending jump never emits false LMB click");
+                    }
+
+                    // P2 #2: Opt-in inertia post-release glide is invariant across 1ms / 4ms / 8ms HID polling for 8u-every-8ms touch cadence
+                    int InterleavedGlide(int hidStepMs)
+                    {
+                        var gm = new Mapper();
+                        var gp = touch with { TouchInertia = 35, TouchSensitivity = 100 };
+                        int gx = 500;
+                        gm.Apply(firstContact with { Finger = 50, TouchX = gx, TouchY = 500 }, gp, hidStepMs * .001);
+                        for (int ms = hidStepMs; ms <= 80; ms += hidStepMs)
+                        {
+                            if (ms % 8 == 0) gx += 8;
+                            gm.Apply(firstContact with { Finger = 50, TouchX = gx, TouchY = 500 }, gp, hidStepMs * .001);
+                        }
+                        int coast = 0;
+                        for (int ms = 0; ms < 1000; ms += 4)
+                            coast += gm.Apply(firstContact with { Finger = -1 }, gp, .004).DX;
+                        return coast;
+                    }
+                    int g1 = InterleavedGlide(1), g4 = InterleavedGlide(4), g8 = InterleavedGlide(8);
+                    Check(g8 > 0 && Math.Abs(g1 - g8) <= 2 && Math.Abs(g4 - g8) <= 2,
+                          $"Opt-in inertia glide stays polling-rate invariant across duplicate 0,0 polls (1ms={g1}, 4ms={g4}, 8ms={g8})");
+
+                    // P1 #5: 1kHz rest 32ms -> +30 -> small +2,+2,+2,+2 follow steps over 16ms confirms motion and NEVER emits false LMB tap;
+                    // conversely a late sample after 16ms expires the old +60 jump and processes +6 independently (NOT +66).
+                    var smallFollowMap = new Mapper();
+                    smallFollowMap.Apply(firstContact with { Finger = 41, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    smallFollowMap.Apply(firstContact with { Finger = 41, TouchX = 500, TouchY = 500 }, noInertia, .032);
+                    int sfDx = 0;
+                    sfDx += smallFollowMap.Apply(firstContact with { Finger = 41, TouchX = 530, TouchY = 500 }, noInertia, .004).DX;
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        sfDx += smallFollowMap.Apply(firstContact with { Finger = 41, TouchX = 530 + (k - 1) * 2, TouchY = 500 }, noInertia, .001).DX;
+                        sfDx += smallFollowMap.Apply(firstContact with { Finger = 41, TouchX = 530 + k * 2, TouchY = 500 }, noInertia, .003).DX;
+                    }
+                    var sfLift = smallFollowMap.Apply(firstContact with { Finger = -1 }, noInertia, .004);
+                    Check(sfDx == 38 && sfLift.MouseButtons == 0,
+                          $"Small coherent +2 follow steps confirm pending +30 (dx={sfDx}) without false tap (btn={sfLift.MouseButtons})");
+
+                    var lateExpMap = new Mapper();
+                    lateExpMap.Apply(firstContact with { Finger = 42, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    lateExpMap.Apply(firstContact with { Finger = 42, TouchX = 500, TouchY = 500 }, noInertia, .032);
+                    var lateHold = lateExpMap.Apply(firstContact with { Finger = 42, TouchX = 560, TouchY = 500 }, noInertia, .004);
+                    var lateAfter = lateExpMap.Apply(firstContact with { Finger = 42, TouchX = 566, TouchY = 500 }, noInertia, .021);
+                    Check(lateHold.DX == 0 && lateAfter.DX == 6,
+                          $"Expired pending +60 after 21ms does not confirm with late +6 (dx={lateAfter.DX})");
+
+                    // P2 #7: Short-rest +30 peel and +60 peel with tiny +3 noise tail are both dropped without drifting or clicking
+                    var peel30Map = new Mapper();
+                    peel30Map.Apply(firstContact with { Finger = 43, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    peel30Map.Apply(firstContact with { Finger = 43, TouchX = 500, TouchY = 500 }, noInertia, .020);
+                    var p30a = peel30Map.Apply(firstContact with { Finger = 43, TouchX = 530, TouchY = 500 }, noInertia, .004);
+                    var p30b = peel30Map.Apply(firstContact with { Finger = 43, TouchX = 530, TouchY = 500 }, noInertia, .004);
+                    var p30Lift = peel30Map.Apply(firstContact with { Finger = -1 }, noInertia, .004);
+                    Check(p30a.DX == 0 && p30b.DX == 0 && p30Lift.DX == 0 && p30Lift.MouseButtons == 0,
+                          "Short-rest +30 lift-off peel is dropped cleanly without pointer drift or false tap");
+
+                    var noisyTailMap = new Mapper();
+                    noisyTailMap.Apply(firstContact with { Finger = 44, TouchX = 500, TouchY = 500 }, noInertia, .004);
+                    noisyTailMap.Apply(firstContact with { Finger = 44, TouchX = 500, TouchY = 500 }, noInertia, .032);
+                    var nt1 = noisyTailMap.Apply(firstContact with { Finger = 44, TouchX = 560, TouchY = 500 }, noInertia, .003);
+                    var nt2 = noisyTailMap.Apply(firstContact with { Finger = 44, TouchX = 560, TouchY = 500 }, noInertia, .003);
+                    var nt3 = noisyTailMap.Apply(firstContact with { Finger = 44, TouchX = 563, TouchY = 500 }, noInertia, .003);
+                    var ntLift = noisyTailMap.Apply(firstContact with { Finger = -1 }, noInertia, .003);
+                    Check(nt1.DX == 0 && nt2.DX == 0 && nt3.DX == 0 && ntLift.DX == 0 && ntLift.MouseButtons == 0,
+                          "Tiny +3 tail after +60 peel does not falsely confirm 63-unit lift-off drift");
+
+                    // Double-tap pins cursor during Tap #2 landing/roll (<=36u / 160ms) near Tap #1 and still fires LMB #2 on the exact same pixel
+                    var dtMap = new Mapper();
+                    dtMap.Apply(firstContact with { Finger = 35, TouchX = 600, TouchY = 500 }, noInertia, .008);
+                    dtMap.Apply(firstContact with { Finger = 35, TouchX = 600, TouchY = 500 }, noInertia, .040);
+                    var tap1 = dtMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    dtMap.Apply(firstContact with { Finger = -1 }, noInertia, .040); // settles pulse, stays within 400ms double-tap window
+                    dtMap.Apply(firstContact with { Finger = 36, TouchX = 610, TouchY = 505 }, noInertia, .008);
+                    var tap2Roll1 = dtMap.Apply(firstContact with { Finger = 36, TouchX = 622, TouchY = 511 }, noInertia, .020);
+                    var tap2Roll2 = dtMap.Apply(firstContact with { Finger = 36, TouchX = 616, TouchY = 507 }, noInertia, .020);
+                    var tap2 = dtMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    Check(tap1.MouseButtons == 1 && tap2Roll1.DX == 0 && tap2Roll1.DY == 0 && tap2Roll2.DX == 0 && tap2Roll2.DY == 0 && tap2.MouseButtons == 1,
+                          "Double-tap freezes Tap #2 finger roll (zero cursor drift) and fires clean second LMB click");
+
+                    // P1 #1: Intentional swipe right after Tap #1 breaks out cleanly AND NEVER clicks on lift (tapElapsed=32ms >= 25ms!);
+                    // P2 #3: resting 32ms inside Tap #2 anchor then sudden +45 peel + lift is dropped without moving cursor!
+                    // P1 #4: Finger replacement mid-double-tap anchor disqualifies tap cleanly!
+                    var postTapSwipeMap = new Mapper();
+                    postTapSwipeMap.Apply(firstContact with { Finger = 37, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    postTapSwipeMap.Apply(firstContact with { Finger = 37, TouchX = 500, TouchY = 500 }, noInertia, .040);
+                    postTapSwipeMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    postTapSwipeMap.Apply(firstContact with { Finger = -1 }, noInertia, .040);
+                    postTapSwipeMap.Apply(firstContact with { Finger = 38, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    postTapSwipeMap.Apply(firstContact with { Finger = 38, TouchX = 520, TouchY = 500 }, noInertia, .008);
+                    var postTapBreakout = postTapSwipeMap.Apply(firstContact with { Finger = 38, TouchX = 545, TouchY = 500 }, noInertia, .008);
+                    postTapSwipeMap.Apply(firstContact with { Finger = 38, TouchX = 545, TouchY = 500 }, noInertia, .008);
+                    postTapSwipeMap.Apply(firstContact with { Finger = 38, TouchX = 545, TouchY = 500 }, noInertia, .008); // tapElapsed=32ms >= 25ms
+                    var postTapLift = postTapSwipeMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    Check(postTapBreakout.DX > 0 && postTapLift.MouseButtons == 0,
+                          $"Intentional swipe after Tap #1 breaks out (dx={postTapBreakout.DX}) and never emits spurious LMB on lift (32ms)");
+
+                    // P1 #1 (Round 3): Progressive small-step post-tap swipe (500->505->510->515->520->545->Lift) breaks out and NEVER emits spurious LMB
+                    var progSwipeMap = new Mapper();
+                    progSwipeMap.Apply(firstContact with { Finger = 56, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    progSwipeMap.Apply(firstContact with { Finger = 56, TouchX = 500, TouchY = 500 }, noInertia, .040);
+                    progSwipeMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    progSwipeMap.Apply(firstContact with { Finger = -1 }, noInertia, .040);
+                    progSwipeMap.Apply(firstContact with { Finger = 57, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    progSwipeMap.Apply(firstContact with { Finger = 57, TouchX = 505, TouchY = 500 }, noInertia, .008);
+                    progSwipeMap.Apply(firstContact with { Finger = 57, TouchX = 510, TouchY = 500 }, noInertia, .008);
+                    progSwipeMap.Apply(firstContact with { Finger = 57, TouchX = 515, TouchY = 500 }, noInertia, .008);
+                    progSwipeMap.Apply(firstContact with { Finger = 57, TouchX = 520, TouchY = 500 }, noInertia, .008);
+                    var progBreak = progSwipeMap.Apply(firstContact with { Finger = 57, TouchX = 545, TouchY = 500 }, noInertia, .008);
+                    var progLift = progSwipeMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    Check(progBreak.DX == 25 && progLift.MouseButtons == 0,
+                          $"Progressive 500->505->510->515->520->545 swipe after Tap #1 breaks out (dx={progBreak.DX}) with zero false click");
+
+                    var anchorPeelMap = new Mapper();
+                    anchorPeelMap.Apply(firstContact with { Finger = 51, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    anchorPeelMap.Apply(firstContact with { Finger = 51, TouchX = 500, TouchY = 500 }, noInertia, .040);
+                    anchorPeelMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    anchorPeelMap.Apply(firstContact with { Finger = -1 }, noInertia, .040);
+                    anchorPeelMap.Apply(firstContact with { Finger = 52, TouchX = 505, TouchY = 500 }, noInertia, .008);
+                    anchorPeelMap.Apply(firstContact with { Finger = 52, TouchX = 505, TouchY = 500 }, noInertia, .032); // rested 32ms inside Tap #2 anchor
+                    var apPeel = anchorPeelMap.Apply(firstContact with { Finger = 52, TouchX = 550, TouchY = 500 }, noInertia, .008);
+                    var apLift = anchorPeelMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    Check(apPeel.DX == 0 && apLift.DX == 0 && apLift.MouseButtons == 0,
+                          "Post-rest +45 peel inside double-tap stabilization anchor is still caught and dropped on lift");
+
+                    var repFingerMap = new Mapper();
+                    repFingerMap.Apply(firstContact with { Finger = 53, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    repFingerMap.Apply(firstContact with { Finger = 53, TouchX = 500, TouchY = 500 }, noInertia, .040);
+                    repFingerMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    repFingerMap.Apply(firstContact with { Finger = -1 }, noInertia, .040);
+                    repFingerMap.Apply(firstContact with { Finger = 54, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    repFingerMap.Apply(firstContact with { Finger = 54, TouchX = 530, TouchY = 500 }, noInertia, .008);
+                    repFingerMap.Apply(firstContact with { Finger = 55, TouchX = 540, TouchY = 500 }, noInertia, .008); // finger B replaces A
+                    repFingerMap.Apply(firstContact with { Finger = 55, TouchX = 550, TouchY = 500 }, noInertia, .008);
+                    repFingerMap.Apply(firstContact with { Finger = 55, TouchX = 550, TouchY = 500 }, noInertia, .008);
+                    var repLift = repFingerMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    Check(repLift.MouseButtons == 0, "Finger replacement inside double-tap anchor disqualifies spurious LMB click");
+
+                    var farRetouchMap = new Mapper();
+                    farRetouchMap.Apply(firstContact with { Finger = 45, TouchX = 300, TouchY = 500 }, noInertia, .008);
+                    farRetouchMap.Apply(firstContact with { Finger = 45, TouchX = 300, TouchY = 500 }, noInertia, .040);
+                    farRetouchMap.Apply(firstContact with { Finger = -1 }, noInertia, .008);
+                    farRetouchMap.Apply(firstContact with { Finger = -1 }, noInertia, .040);
+                    farRetouchMap.Apply(firstContact with { Finger = 46, TouchX = 1200, TouchY = 500 }, noInertia, .008);
+                    var farAim = farRetouchMap.Apply(firstContact with { Finger = 46, TouchX = 1210, TouchY = 500 }, noInertia, .008);
+                    Check(farAim.DX == 10, $"Far retouch after Tap #1 preserves immediate fine aiming (dx={farAim.DX})");
+
+                    // P2 #8: Release lock ages out during 2-finger scroll; 2-finger hold >400ms clears double-tap window;
+                    // dome press arriving before contact preserves press stabilization when finger lands.
+                    var scrollReleaseMap = new Mapper();
+                    scrollReleaseMap.Apply(twoDown with { Bits = 1 << 17 }, noInertia, .010);
+                    scrollReleaseMap.Apply(twoDown with { Bits = 0 }, noInertia, .010); // dome release with 2 contacts
+                    for (int k = 1; k <= 20; k++)
+                        scrollReleaseMap.Apply(twoDown with { Bits = 0, TouchY = 400 + k * 2, TouchY2 = 400 + k * 2 }, noInertia, .010); // 200ms scroll
+                    scrollReleaseMap.Apply(firstContact with { Finger = 10, TouchX = 400, TouchY = 440 }, noInertia, .010);
+                    var afterScrollMove = scrollReleaseMap.Apply(firstContact with { Finger = 10, TouchX = 410, TouchY = 440 }, noInertia, .010);
+                    Check(afterScrollMove.DX == 10, $"Release stabilization expires during two-finger scroll (dx={afterScrollMove.DX})");
+
+                    var delayedContactMap = new Mapper();
+                    delayedContactMap.Apply(firstContact with { Finger = -1, Bits = 1 << 17 }, noInertia, .008); // dome pressed before contact reported
+                    delayedContactMap.Apply(firstContact with { Finger = 47, TouchX = 600, TouchY = 500, Bits = 1 << 17 }, noInertia, .016);
+                    var delayedWobble = delayedContactMap.Apply(firstContact with { Finger = 47, TouchX = 610, TouchY = 504, Bits = 1 << 17 }, noInertia, .016);
+                    Check(delayedWobble.MouseButtons == 1 && delayedWobble.DX == 0 && delayedWobble.DY == 0,
+                          "Delayed first contact within physical click press window retains press stabilization");
                 }
                 var customTouch=touch with{TouchSensitivity=165,TouchTapClick=false,TouchTwoFingerScroll=false,TouchDial=TouchDialMode.Left};
                 var rtTouch=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(customTouch,Settings.Format))!;
@@ -1707,6 +1958,35 @@ static class Tests
                               out byte bmBoth, out byte ltBoth, out byte rtBoth, out _, out _, out _, out _, out _)
                               && bmBoth == 0x0C && ltBoth == 85 && rtBoth == 85,
                               "XboxOneGip.ParseGipRumble parses simultaneous L/R trigger-only GIP 0x09 (bitmap=0x0C)");
+
+                        // P2 #9: Per-side nonzero, enabled, nonzero-duration receipt classification & sub-threshold strength check
+                        Check(!XboxOneGip.ClassifyTriggerReceipt(0x08, 0, 85, 50, out bool lOff, out bool rOff) && !lOff && !rOff &&
+                              !XboxOneGip.ClassifyTriggerReceipt(0x0C, 85, 85, 0, out bool lZeroDur, out bool rZeroDur) && !lZeroDur && !rZeroDur &&
+                              XboxOneGip.ClassifyTriggerReceipt(0x08, 85, 0, 50, out bool lOnly, out bool rOnly) && lOnly && !rOnly &&
+                              XboxOneGip.BuildImpulseTriggerPair(85, 85, 3) == null &&
+                              XboxOneGip.BuildImpulseTriggerPair(85, 85, 4) != null,
+                              "XboxOneGip.ClassifyTriggerReceipt enforces enabled side + nonzero level + nonzero duration and BuildImpulseTriggerPair rejects <=3%");
+
+                        // P1 #3, P1 #4, P2 #12: Owner-bound request revisions, mode-switch isolation, and quiet-expiry retry on failed restore
+                        var impReq1 = new Engine.ImpulseTestRequest(1, 85, 0, 100, 2000, OwnerGeneration: 7);
+                        var impReq2 = new Engine.ImpulseTestRequest(2, 85, 0, 20, 2500, OwnerGeneration: 7);
+                        var ev1 = Engine.EvaluateImpulseRequest(impReq1, allowXbox: true, loadTestActive: false, currentXboxGen: 7, wallNow: 1500, prevActive: false, prevRev: 0);
+                        var ev2 = Engine.EvaluateImpulseRequest(impReq2, allowXbox: true, loadTestActive: false, currentXboxGen: 7, wallNow: 1600, prevActive: true, prevRev: ev1.nextRev);
+                        var evWrongGen = Engine.EvaluateImpulseRequest(impReq2, allowXbox: true, loadTestActive: false, currentXboxGen: 8, wallNow: 1600, prevActive: false, prevRev: 0);
+                        var evNonXbox = Engine.EvaluateImpulseRequest(impReq2, allowXbox: false, loadTestActive: false, currentXboxGen: 0, wallNow: 1600, prevActive: false, prevRev: 0);
+                        Check(ev1.wantTest && ev1.changed && ev1.nextRev == 1 &&
+                              ev2.wantTest && ev2.changed && ev2.nextRev == 2 &&
+                              !evWrongGen.wantTest && !evNonXbox.wantTest && !evNonXbox.changed,
+                              "ImpulseTestRequest revision triggers dirty write on strength change and isolates owner generation/non-Xbox modes");
+
+                        bool qLoad = false, qTest = true, qHw = true, qPending = false;
+                        long qRev = 2;
+                        int writeTries = 0;
+                        bool firstClear = Engine.TryClearExpiredPhysicalImpulse(false, true, false, false, () => (++writeTries) >= 2, ref qLoad, ref qTest, ref qRev, ref qHw, ref qPending);
+                        bool retainedRetry = !firstClear && qTest && qHw && qPending && qRev == 2;
+                        bool retryClear = Engine.TryClearExpiredPhysicalImpulse(false, true, false, qPending, () => (++writeTries) >= 2, ref qLoad, ref qTest, ref qRev, ref qHw, ref qPending);
+                        Check(retainedRetry && retryClear && !qTest && !qHw && !qPending && qRev == 0,
+                              "Quiet impulse expiry retains retry obligation after failed restore and clears cleanly on retry success");
 
                         // Phase 3: Touchpad 4-way Swipe gestures (including slot 2 sole contact M8) + AudioGuard M7 + BluetoothPacer soft limiter
                         var swProf = new Profile { Mode = OutputMode.XInput, TouchMouse = false, TouchSwipe = true };

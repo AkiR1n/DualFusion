@@ -64,15 +64,15 @@ sealed class Mapper
     readonly byte[] rtPeak=new byte[2];
     readonly byte[] rtTrough=new byte[2];
     bool gyroToggleOn,gyroKeyWasDown;
-    int lastId=-1,lastX,lastY;
+    int lastId=-1,lastOtherId=-1,lastX,lastY;
     double vx,vy,carryX,carryY,still;
     double moveCarryX,moveCarryY;
     // Selective lift-off / landing outlier filter state (zero latency on normal pointer motion)
-    double ptrVelX,ptrVelY,ptrStill,ptrFingerAge;
+    double ptrVelX,ptrVelY,ptrStill,ptrFingerAge,ptrMoveDt;
     int ptrFingerFrames;
     bool ptrHasPending;
-    int ptrPendDx,ptrPendDy;
-    double ptrPendDt;
+    int ptrPendDx,ptrPendDy,ptrPendFollowX,ptrPendFollowY;
+    double ptrPendDt,ptrPendAge;
     // Two-finger smooth scroll state
     bool prevTwoValid;
     int twoId1=-1,twoId2=-1,twoX1,twoY1,twoX2,twoY2;
@@ -86,7 +86,8 @@ sealed class Mapper
     // Physical click-and-drag + tap-to-click state
     bool prevPhysClick;
     byte physPressBtn;
-    double pressStabilize,releaseStabilize,clickLockTravel;
+    double pressStabilize,releaseStabilize,tapStabilize,doubleTapWindow,clickLockTravel;
+    int doubleTapX,doubleTapY,lastTouchX,lastTouchY;
     bool tapActive,tapHadPress,tapDisqualified;
     int tapPeakContacts,tapTravel;
     double tapElapsed;
@@ -94,12 +95,19 @@ sealed class Mapper
     double tapPulseRemaining;
 
     void StopGlide()=>vx=vy=carryX=carryY=still=0;
-    void ClearPendingPointer(){ptrHasPending=false;ptrPendDx=0;ptrPendDy=0;ptrPendDt=0;}
+    void ClearPendingPointer(bool foldCoherentToTap=false){
+        if(foldCoherentToTap && ptrHasPending && (ptrPendFollowX!=0 || ptrPendFollowY!=0)){
+            long dot=(long)ptrPendFollowX*ptrPendDx+(long)ptrPendFollowY*ptrPendDy;
+            if(dot>=0)tapTravel+=Math.Abs(ptrPendDx)+Math.Abs(ptrPendDy)+Math.Abs(ptrPendFollowX)+Math.Abs(ptrPendFollowY);
+        }
+        ptrHasPending=false;ptrPendDx=0;ptrPendDy=0;ptrPendFollowX=0;ptrPendFollowY=0;ptrPendDt=0;ptrPendAge=0;
+    }
     void ResetPointer(){
         lastId=-1;
+        lastOtherId=-1;
         StopGlide();
         moveCarryX=moveCarryY=0;
-        ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+        ptrVelX=ptrVelY=ptrStill=ptrFingerAge=ptrMoveDt=0;
         ptrFingerFrames=0;
         ClearPendingPointer();
         prevTwoValid=false;
@@ -112,6 +120,10 @@ sealed class Mapper
         physPressBtn=0;
         pressStabilize=0;
         releaseStabilize=0;
+        tapStabilize=0;
+        doubleTapWindow=0;
+        doubleTapX=doubleTapY=0;
+        lastTouchX=lastTouchY=0;
         clickLockTravel=0;
         tapActive=false;
         tapHadPress=false;
@@ -141,9 +153,50 @@ sealed class Mapper
         double safeDt=continuous?dt:0.004;
         bool physClick=allowPhysicalClick && f.Held(17);
 
+        // Age all stabilization deadlines once per report (and expire on timing discontinuities),
+        // independent of whether pointer motion is emitted or absorbed by multi-touch/scroll.
+        if(!continuous){
+            if(tapActive)tapDisqualified=true;
+            pressStabilize=0;
+            releaseStabilize=0;
+            tapStabilize=0;
+            doubleTapWindow=0;
+            clickLockTravel=0;
+            ClearPendingPointer(foldCoherentToTap:true);
+        }else{
+            if(pressStabilize>0){
+                pressStabilize=Math.Max(0,pressStabilize-safeDt);
+                if(pressStabilize==0)clickLockTravel=0;
+            }
+            if(releaseStabilize>0){
+                releaseStabilize=Math.Max(0,releaseStabilize-safeDt);
+                if(releaseStabilize==0)clickLockTravel=0;
+            }
+            if(tapStabilize>0){
+                tapStabilize=Math.Max(0,tapStabilize-safeDt);
+                if(tapStabilize==0){
+                    tapTravel+=(int)Math.Round(clickLockTravel);
+                    clickLockTravel=0;
+                }
+            }
+            if(doubleTapWindow>0 && f.Contacts!=1)
+                doubleTapWindow=Math.Max(0,doubleTapWindow-safeDt);
+        }
+
         // Slot continuity: a contact can move between slot 1 and slot 2 while still on the surface.
         bool second=f.Finger2>=0 && (f.Finger<0 || f.Finger2==lastId);
         int id=second?f.Finger2:f.Finger,x=second?f.TouchX2:f.TouchX,y=second?f.TouchY2:f.TouchY;
+        if(id>=0){lastTouchX=x;lastTouchY=y;}
+
+        // Multi-touch cancels single-finger tap anchors & double-tap windows immediately.
+        if(f.Contacts>=2){
+            if(tapStabilize>0){
+                tapTravel+=(int)Math.Round(clickLockTravel);
+                tapStabilize=0;
+                clickLockTravel=0;
+            }
+            doubleTapWindow=0;
+        }
 
         // 1. Physical touchpad press -> mouse left/right hold (supports drag-select across full pad).
         if(physClick && !prevPhysClick){
@@ -152,6 +205,8 @@ sealed class Mapper
             physPressBtn=(byte)(rightZone?2:1);
             pressStabilize=0.130;
             releaseStabilize=0;
+            tapStabilize=0;
+            doubleTapWindow=0;
             clickLockTravel=0;
             ClearPendingPointer();
             StopGlide();
@@ -160,6 +215,8 @@ sealed class Mapper
             physPressBtn=0;
             pressStabilize=0;
             releaseStabilize=0.080;
+            tapStabilize=0;
+            doubleTapWindow=0;
             clickLockTravel=0;
             ClearPendingPointer();
             StopGlide();
@@ -277,8 +334,11 @@ sealed class Mapper
         if(!glide || (id>=0 && id!=lastId))StopGlide();
         if(handledTwoFingerScroll || handledSingleFingerDial){
             ClearPendingPointer();
-            ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+            ptrVelX=ptrVelY=ptrStill=ptrFingerAge=ptrMoveDt=0;
             ptrFingerFrames=0;
+            pressStabilize=releaseStabilize=tapStabilize=0;
+            doubleTapWindow=0;
+            clickLockTravel=0;
         }else{
             double sens=Math.Clamp(p.TouchSensitivity,5,250)*0.01;
             if(id>=0 && id==lastId && continuous){
@@ -288,39 +348,82 @@ sealed class Mapper
                 int sx=0,sy=0;
                 double effDt=dt;
                 bool emitDelta=false;
+                bool checkSuspiciousNow=false;
 
                 if(ptrHasPending){
-                    // Confirm or discard a held suspicious outlier jump using the next frame:
-                    // same direction -> genuine fast flick (commit both); stop or snap-back -> capacitive lift/landing glitch (discard).
-                    long dotPend=(long)rawDx*ptrPendDx+(long)rawDy*ptrPendDy;
-                    bool stationaryNow=Math.Abs(rawDx)<=4 && Math.Abs(rawDy)<=4;
-                    if(!stationaryNow && dotPend>0){
-                        sx=Math.Clamp(ptrPendDx,-100,100)+Math.Clamp(rawDx,-100,100);
-                        sy=Math.Clamp(ptrPendDy,-100,100)+Math.Clamp(rawDy,-100,100);
-                        effDt=Math.Min(0.05,ptrPendDt+dt);
-                        emitDelta=true;
-                    }else if(!stationaryNow && dotPend>=0){
-                        sx=Math.Clamp(rawDx,-100,100);
-                        sy=Math.Clamp(rawDy,-100,100);
-                        emitDelta=true;
+                    // Always check the 16ms confirmation deadline (with FP epsilon tolerance for 16x 0.001s sums)
+                    // BEFORE evaluating confirmation on any sample.
+                    ptrPendAge+=dt;
+                    if(ptrPendAge>0.016001){
+                        // Pending outlier expired: fold coherent follow travel for tap classification, discard suspect jump,
+                        // and evaluate the current sample independently as fresh motion.
+                        ClearPendingPointer(foldCoherentToTap:true);
+                        checkSuspiciousNow=true;
+                    }else if(rawDx!=0 || rawDy!=0){
+                        // Accumulate coherent follow-up movement (including small +1..+2 steps at 1000Hz) from the pending endpoint.
+                        ptrPendFollowX+=rawDx;
+                        ptrPendFollowY+=rawDy;
+                        long dotPend=(long)ptrPendFollowX*ptrPendDx+(long)ptrPendFollowY*ptrPendDy;
+                        double pendMag=Math.Sqrt((double)ptrPendDx*ptrPendDx+(double)ptrPendDy*ptrPendDy);
+                        double followMag=Math.Sqrt((double)ptrPendFollowX*ptrPendFollowX+(double)ptrPendFollowY*ptrPendFollowY);
+                        if(dotPend<0){
+                            // Distinguish a true return-to-origin snap-back (e.g. +85 then -83 -> net ~0) from a
+                            // substantial orthogonal/new-direction swipe (e.g. +27, +5, then (-6,+40)).
+                            int prevFollowX=ptrPendFollowX-rawDx,prevFollowY=ptrPendFollowY-rawDy;
+                            bool returnToOrigin=Math.Abs(ptrPendFollowX+ptrPendDx)<=24 && Math.Abs(ptrPendFollowY+ptrPendDy)<=24;
+                            if(!returnToOrigin){
+                                if((long)prevFollowX*ptrPendDx+(long)prevFollowY*ptrPendDy>=0)
+                                    tapTravel+=Math.Abs(ptrPendDx)+Math.Abs(ptrPendDy)+Math.Abs(prevFollowX)+Math.Abs(prevFollowY);
+                                ClearPendingPointer();
+                                checkSuspiciousNow=true;
+                            }else{
+                                ClearPendingPointer();
+                            }
+                        }else if(dotPend>0 && followMag>=Math.Max(4.0,pendMag*0.20)){
+                            // Meaningful same-direction continuation -> commit held jump + accumulated follow with single-counted elapsed dt.
+                            sx=Math.Clamp(ptrPendDx,-100,100)+Math.Clamp(ptrPendFollowX,-100,100);
+                            sy=Math.Clamp(ptrPendDy,-100,100)+Math.Clamp(ptrPendFollowY,-100,100);
+                            effDt=Math.Min(0.05,ptrPendDt+ptrPendAge);
+                            ptrMoveDt=0;
+                            emitDelta=true;
+                            ClearPendingPointer();
+                        }else if(dotPend==0 && followMag>=Math.Max(4.0,pendMag*0.20)){
+                            sx=Math.Clamp(ptrPendFollowX,-100,100);
+                            sy=Math.Clamp(ptrPendFollowY,-100,100);
+                            effDt=Math.Min(0.05,ptrPendAge);
+                            ptrMoveDt=0;
+                            emitDelta=true;
+                            ClearPendingPointer();
+                        }
                     }
-                    ClearPendingPointer();
                 }else{
+                    checkSuspiciousNow=true;
+                }
+
+                if(checkSuspiciousNow){
                     double rawMag=Math.Sqrt((double)rawDx*rawDx+(double)rawDy*rawDy);
                     double recentSpeed=Math.Sqrt(ptrVelX*ptrVelX+ptrVelY*ptrVelY);
-                    double expectedStep=recentSpeed*dt;
+                    double stepDt=Math.Min(0.05,ptrMoveDt+dt);
+                    double expectedStep=recentSpeed*stepDt;
+                    bool inAnchorLock=pressStabilize>0 || releaseStabilize>0 || tapStabilize>0;
+                    // Allow genuine progressive breakout while already moving inside an anchor lock without resting,
+                    // while keeping full post-rest and sudden-peel lift-off filtering active during stabilization.
+                    bool progressiveLockBreakout=inAnchorLock && clickLockTravel>0 && ptrStill<0.028;
                     bool suspicious=false;
                     if(!physClick && rawMag>0){
                         if(ptrFingerFrames==1 && (Math.Abs(rawDx)>=60 || Math.Abs(rawDy)>=60)){
                             suspicious=true;
-                        }else if(ptrStill>=0.025 && (Math.Abs(rawDx)>=12 || Math.Abs(rawDy)>=12)){
+                        }else if(ptrStill>=0.028 && (Math.Abs(rawDx)>=14 || Math.Abs(rawDy)>=14)){
                             suspicious=true;
+                        }else if(progressiveLockBreakout){
+                            if(Math.Abs(rawDx)>=60 || Math.Abs(rawDy)>=60)suspicious=true;
                         }else if(ptrFingerAge>0.015){
                             if(recentSpeed<450.0 && (Math.Abs(rawDx)>=24 || Math.Abs(rawDy)>=24)){
                                 suspicious=true;
-                            }else if(recentSpeed>=450.0 && rawMag>=28.0){
+                            }else if(recentSpeed>=450.0 && rawMag>=32.0){
                                 double dotVel=rawDx*ptrVelX+rawDy*ptrVelY;
-                                if(dotVel<-0.25*rawMag*recentSpeed || rawMag>Math.Max(32.0,expectedStep*3.2))
+                                double alignedMult=dotVel>0.5*rawMag*recentSpeed?3.8:3.2;
+                                if(dotVel<-0.25*rawMag*recentSpeed || rawMag>Math.Max(36.0,expectedStep*alignedMult))
                                     suspicious=true;
                             }
                         }
@@ -330,21 +433,29 @@ sealed class Mapper
                         ptrHasPending=true;
                         ptrPendDx=rawDx;
                         ptrPendDy=rawDy;
-                        ptrPendDt=dt;
-                        if(rawMag>=40.0)tapDisqualified=true;
+                        ptrPendFollowX=0;
+                        ptrPendFollowY=0;
+                        ptrPendDt=stepDt; // Consume pre-jump ptrMoveDt exactly once
+                        ptrPendAge=0;
+                        ptrMoveDt=0;
+                        if(rawMag>=28.0)tapDisqualified=true;
                     }else{
                         sx=Math.Clamp(rawDx,-100,100);
                         sy=Math.Clamp(rawDy,-100,100);
+                        if(sx!=0 || sy!=0){
+                            effDt=stepDt;
+                            ptrMoveDt=0;
+                        }
                         emitDelta=true;
                     }
                 }
 
                 if(emitDelta){
-                    // Suppress capacitive centroid wobble when physically pressing down (130 ms / <=28 units)
-                    // or releasing the mechanical touchpad dome (80 ms / <=24 units), while breaking out immediately
-                    // on intentional click-and-drag or post-click sweeps in any direction.
+                    int preLockSx=sx,preLockSy=sy;
+                    // Suppress capacitive centroid wobble when physically pressing down (130 ms / <=28 units),
+                    // releasing the mechanical dome (80 ms / <=24 units), or landing Tap #2 near Tap #1
+                    // (160 ms / <=36 units), breaking out immediately on intentional drag/sweeps in any direction.
                     if(pressStabilize>0){
-                        pressStabilize-=safeDt;
                         clickLockTravel+=Math.Sqrt((double)sx*sx+(double)sy*sy);
                         if(clickLockTravel<=28.0){
                             sx=0;sy=0;
@@ -354,7 +465,6 @@ sealed class Mapper
                             clickLockTravel=0;
                         }
                     }else if(releaseStabilize>0){
-                        releaseStabilize-=safeDt;
                         clickLockTravel+=Math.Sqrt((double)sx*sx+(double)sy*sy);
                         if(clickLockTravel<=24.0){
                             sx=0;sy=0;
@@ -363,18 +473,34 @@ sealed class Mapper
                             releaseStabilize=0;
                             clickLockTravel=0;
                         }
+                    }else if(tapStabilize>0){
+                        clickLockTravel+=Math.Sqrt((double)sx*sx+(double)sy*sy);
+                        if(clickLockTravel<=36.0){
+                            sx=0;sy=0;
+                            moveCarryX=moveCarryY=0;
+                        }else{
+                            tapTravel+=(int)Math.Round(clickLockTravel);
+                            tapDisqualified=true;
+                            tapStabilize=0;
+                            clickLockTravel=0;
+                        }
                     }
 
                     tapTravel+=Math.Abs(sx)+Math.Abs(sy);
 
-                    if(Math.Abs(sx)<=1 && Math.Abs(sy)<=1){
-                        ptrStill+=effDt;
-                        if(ptrStill>=0.030){ptrVelX=0;ptrVelY=0;}
+                    if(sx==0 && sy==0)ptrMoveDt=Math.Min(0.05,ptrMoveDt+effDt);
+                    else ptrMoveDt=0;
+
+                    if(Math.Abs(preLockSx)<=1 && Math.Abs(preLockSy)<=1){
+                        ptrStill+=dt;
+                        if(ptrStill>=0.040){ptrVelX=0;ptrVelY=0;}
                     }else{
                         ptrStill=0;
-                        double vGain=1.0-Math.Exp(-effDt/0.020);
-                        ptrVelX+=(sx/effDt-ptrVelX)*vGain;
-                        ptrVelY+=(sy/effDt-ptrVelY)*vGain;
+                        if(Math.Abs(sx)>1 || Math.Abs(sy)>1){
+                            double vGain=1.0-Math.Exp(-effDt/0.020);
+                            ptrVelX+=(sx/effDt-ptrVelX)*vGain;
+                            ptrVelY+=(sy/effDt-ptrVelY)*vGain;
+                        }
                     }
 
                     if(p.TouchSensitivity==100){
@@ -387,19 +513,25 @@ sealed class Mapper
                         moveCarryX-=mdx;moveCarryY-=mdy;
                     }
                     if(glide){
-                        // Filter release velocity in units/second, leaving direct motion untouched.
-                        double gain=1-Math.Exp(-effDt/.024);
-                        vx+=(sx*sens/effDt-vx)*gain;vy+=(sy*sens/effDt-vy)*gain;
-                        still=sx==0 && sy==0?still+effDt:0;
-                        if(still>=.045)StopGlide();
+                        // Polling-rate-invariant release velocity estimator: do NOT decay on duplicate 0,0 HID polls
+                        // (which are already included in effDt of the next real touch update); stop only after true rest.
+                        if(sx==0 && sy==0){
+                            still+=dt;
+                            if(still>=.045)StopGlide();
+                        }else{
+                            double gain=1-Math.Exp(-effDt/.024);
+                            vx+=(sx*sens/effDt-vx)*gain;vy+=(sy*sens/effDt-vy)*gain;
+                            still=0;
+                        }
                     }
                 }
             }else if(id<0 && glide && (vx!=0 || vy!=0)){
-                ClearPendingPointer();
-                ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+                if(tapStabilize>0)tapTravel+=(int)Math.Round(clickLockTravel);
+                ClearPendingPointer(foldCoherentToTap:true);
+                ptrVelX=ptrVelY=ptrStill=ptrFingerAge=ptrMoveDt=0;
                 ptrFingerFrames=0;
                 moveCarryX=moveCarryY=0;
-                pressStabilize=releaseStabilize=0;
+                pressStabilize=releaseStabilize=tapStabilize=0;
                 clickLockTravel=0;
                 double speed=Math.Sqrt(vx*vx+vy*vy);
                 if(speed<(lastId>=0?115:9))StopGlide();
@@ -418,18 +550,33 @@ sealed class Mapper
                     dx+=px;dy+=py;carryX-=px;carryY-=py;
                 }
             }else{
-                ClearPendingPointer();
-                ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+                ClearPendingPointer(foldCoherentToTap:true);
+                ptrVelX=ptrVelY=ptrStill=ptrFingerAge=ptrMoveDt=0;
                 ptrFingerFrames=0;
                 moveCarryX=moveCarryY=0;
-                if(id<0 || id!=lastId){
-                    if(id<0 || lastId>=0)pressStabilize=0;
+                if(id>=0 && lastId<0 && !physClick && f.Contacts==1 && p.TouchTapClick && doubleTapWindow>0){
+                    long nearDx=x-doubleTapX,nearDy=y-doubleTapY;
+                    doubleTapWindow=0;
                     releaseStabilize=0;
+                    clickLockTravel=0;
+                    if(nearDx*nearDx+nearDy*nearDy<=160L*160L)tapStabilize=0.160;
+                    else tapStabilize=0;
+                }else if(id<0 || id!=lastId){
+                    if(tapStabilize>0)tapTravel+=(int)Math.Round(clickLockTravel);
+                    // A genuine new finger ID replacement (not a surviving secondary contact from a 2-finger tap)
+                    // during an active tap disqualifies the tap so finger swap cannot fake a click.
+                    if(id>=0 && lastId>=0 && id!=lastId && id!=lastOtherId && tapActive)
+                        tapDisqualified=true;
+                    // Keep pressStabilize across a delayed first contact (id<0 && lastId<0 while physClick),
+                    // but clear it on lift after contact (lastId>=0) or finger handoff (id!=lastId).
+                    if(lastId>=0 || !physClick)pressStabilize=0;
+                    releaseStabilize=0;
+                    tapStabilize=0;
                     clickLockTravel=0;
                 }
             }
         }
-        lastId=id;lastX=x;lastY=y;
+        lastId=id;lastOtherId=second?f.Finger:f.Finger2;lastX=x;lastY=y;
 
         // 4. Tap-to-click gesture (1-finger tap = Left click, 2-finger tap = Right click).
         bool tapJustFired=false;
@@ -446,12 +593,19 @@ sealed class Mapper
                 if(f.Contacts>tapPeakContacts)tapPeakContacts=f.Contacts;
                 if(physClick)tapHadPress=true;
             }
-        }else if(tapActive){
-            tapActive=false;
-            if(p.TouchTapClick && !tapHadPress && !tapDisqualified && tapElapsed>=0.025 && tapElapsed<=0.20 && tapTravel<=34){
-                tapPulseBtn=(byte)(tapPeakContacts>=2?2:1);
-                tapPulseRemaining=0.030;
-                tapJustFired=true;
+        }else{
+            if(tapActive){
+                tapActive=false;
+                if(p.TouchTapClick && !tapHadPress && !tapDisqualified && tapElapsed>=0.025 && tapElapsed<=0.20 && tapTravel<=34){
+                    tapPulseBtn=(byte)(tapPeakContacts>=2?2:1);
+                    tapPulseRemaining=0.030;
+                    tapJustFired=true;
+                    if(tapPulseBtn==1){
+                        doubleTapWindow=0.400;
+                        doubleTapX=lastTouchX;
+                        doubleTapY=lastTouchY;
+                    }
+                }
             }
         }
 

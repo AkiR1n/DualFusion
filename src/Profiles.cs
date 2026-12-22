@@ -319,6 +319,8 @@ sealed record Profile
     public BtAudioRoute BtAudio { get; set; } = BtAudioRoute.Speaker;
     public bool AllowBtMic { get; set; } = true;
     public const int MaxNameLength=32;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Guid RuntimeKey { get; init; } = Guid.NewGuid();
     public string Name {get;set;}="";
     public string DefaultTitle=>Exe==""?L.T("全局默认","Global Default"):Path.GetFileName(Exe);
     public string Title=>Name.Length==0?DefaultTitle:L.ProfileName(Name);
@@ -438,7 +440,7 @@ sealed record Profile
         KeyboardRightStick = StickKeyboardMode.Off;
     }
 
-    public Profile WithParametersFrom(Profile source) => source.Copy() with { Exe = Exe, Name = Name, WhileRunning = WhileRunning };
+    public Profile WithParametersFrom(Profile source) => source.Copy() with { RuntimeKey = RuntimeKey, Exe = Exe, Name = Name, WhileRunning = WhileRunning };
     public string ToSingleJson() => JsonSerializer.Serialize(this with { Exe = "" }, Settings.Format);
     public static Profile FromSingleJson(string json)
     {
@@ -505,7 +507,7 @@ sealed class Settings
     public int Bind(string path){
         int index=Profiles.FindIndex(p=>p.Exe.Equals(path,StringComparison.OrdinalIgnoreCase));
         if(index<0){
-            Profiles.Add(Profiles[0].Copy() with{Exe=path,Name="",Xbox=true,BluetoothMode=null,WhileRunning=true,Guide=GuideMethod.Auto});
+            Profiles.Add(Profiles[0].Copy() with{RuntimeKey=Guid.NewGuid(),Exe=path,Name="",Xbox=true,BluetoothMode=null,WhileRunning=true,Guide=GuideMethod.Auto});
             index=Profiles.Count-1;
         }
         Auto=true;
