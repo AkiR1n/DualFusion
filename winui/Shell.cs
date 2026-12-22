@@ -170,6 +170,9 @@ internal sealed class Shell : IDisposable
     TaskCompletionSource<Func<Task<TakeoverDecision>>?>? handoffRebindTcs;
     CancellationTokenSource? takeoverCts;
     Task? takeoverTask;
+    long takeoverSeq;
+    long committedTakeoverId;
+    long handledTakeoverId;
     long lastWakeTick;
     Notice data;
     nint hostHwnd;
@@ -280,6 +283,17 @@ internal sealed class Shell : IDisposable
         }
     }
 
+    internal void EnsureTakeoverServerStarted()
+    {
+        lock (takeoverGate)
+        {
+            if (disposed || testingMode || VirtualSense.Elevated || takeoverCts != null) return;
+            takeoverCts = new CancellationTokenSource();
+            var token = takeoverCts.Token;
+            takeoverTask = Task.Run(() => RunAdminTakeoverServerAsync(token));
+        }
+    }
+
     public void BindAdminTakeoverHandler(Func<Task<TakeoverDecision>>? handler)
     {
         TaskCompletionSource<Func<Task<TakeoverDecision>>?>? waiting = null;
@@ -302,7 +316,7 @@ internal sealed class Shell : IDisposable
         waiting?.TrySetResult(handler);
     }
 
-    internal async Task<TakeoverDecision> EvaluateTakeoverDecisionAsync(CancellationToken ct, int handoffWaitMs = 3000)
+    internal async Task<TakeoverDecision> EvaluateTakeoverDecisionAsync(CancellationToken ct, int handoffWaitMs = 2000, int decisionTimeoutMs = 2000)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
@@ -325,8 +339,24 @@ internal sealed class Shell : IDisposable
                 if (handler == null) return new(false, false);
             }
 
+            Task<TakeoverDecision> handlerTask;
+            try { handlerTask = handler(); }
+            catch { return new(false, false); }
+
             TakeoverDecision decision;
-            try { decision = await handler().WaitAsync(ct).ConfigureAwait(false); }
+            using var decisionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            decisionCts.CancelAfter(Math.Max(200, decisionTimeoutMs));
+            try { decision = await handlerTask.WaitAsync(decisionCts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // If the STA/UI thread resolves after our timeout, immediately roll back any reservation so the app cannot stay frozen.
+                _ = handlerTask.ContinueWith(t =>
+                {
+                    if (t.IsCompletedSuccessfully)
+                        try { t.Result.OnAborted?.Invoke(); } catch { }
+                }, TaskScheduler.Default);
+                return new(false, false);
+            }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { return new(false, false); }
 
@@ -334,6 +364,43 @@ internal sealed class Shell : IDisposable
             return decision;
         }
         return new(false, false);
+    }
+
+    internal bool HasPendingCommittedTakeover
+    {
+        get
+        {
+            lock (takeoverGate)
+                return committedTakeoverId != 0 && handledTakeoverId != committedTakeoverId;
+        }
+    }
+
+    internal bool TryConsumeCommittedTakeover()
+    {
+        lock (takeoverGate)
+        {
+            if (committedTakeoverId == 0 || handledTakeoverId == committedTakeoverId)
+                return false;
+            handledTakeoverId = committedTakeoverId;
+            return true;
+        }
+    }
+
+    internal bool CommitAndPostTakeoverQuit()
+    {
+        lock (takeoverGate)
+        {
+            if (disposed) return false;
+            committedTakeoverId = ++takeoverSeq;
+        }
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (PostDispatch(4)) return true;
+            if (disposed || Volatile.Read(ref hostHwnd) == 0) return false;
+            Thread.Sleep(25);
+        }
+        // Even if PostMessageW failed transiently, committedTakeoverId remains armed for the STA/UI timer fallback.
+        return false;
     }
 
     internal static PipeSecurity CreateAdminOnlyPipeSecurity()
@@ -444,16 +511,25 @@ internal sealed class Shell : IDisposable
                 Log.Write($"已验证同程序管理员实例 (pid={clientPid})，正在交接退出");
                 try
                 {
-                    await writer.WriteLineAsync(decision.Paused ? "ACK:1" : "ACK:0").ConfigureAwait(false);
+                    using var ackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    ackCts.CancelAfter(1000);
+                    await writer.WriteLineAsync((decision.Paused ? "ACK:1" : "ACK:0").AsMemory(), ackCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Single client ACK write timed out — abort reservation and keep the pipe server alive for future launches.
+                    try { decision.OnAborted?.Invoke(); } catch { }
+                    continue;
                 }
                 catch
                 {
-                    decision.OnAborted?.Invoke();
+                    try { decision.OnAborted?.Invoke(); } catch { }
                     throw;
                 }
-                // Marshal quit onto the Shell host window STA thread right after ACK is flushed
-                // so HeadlessHost's PostQuitMessage(0) wakes GetMessageW immediately on the STA thread.
-                PostDispatch(4);
+                // Record committed takeover before waking STA so even a dropped PostMessageW/TryEnqueue
+                // is guaranteed to execute quit once via the STA/UI timer fallback.
+                if (!CommitAndPostTakeoverQuit())
+                    Log.Write("管理员交接 PostDispatch(4) 未立即送达，已启用定时兜底退出");
                 break;
             }
             catch (OperationCanceledException)
@@ -646,8 +722,10 @@ internal sealed class Shell : IDisposable
         if (!acked)
             return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
 
-        // Standard instance acknowledged shutdown; atomically acquire DesktopMutex as soon as it releases it.
-        while (Environment.TickCount64 < deadline)
+        // Standard instance acknowledged shutdown; grant a dedicated post-ACK exit window (covering Engine.Dispose)
+        // so slow handoff/decision latency never starves DesktopMutex acquisition after ACK.
+        long postAckDeadline = Math.Max(deadline, Environment.TickCount64 + 3500);
+        while (Environment.TickCount64 < postAckDeadline)
         {
             if (TryCreateOwned(out desk, out elev))
                 return new SingleInstanceLease(true, desk, elev, TookOverFromStandard: true, InheritedPaused: inheritedPaused);
@@ -826,8 +904,13 @@ internal sealed class Shell : IDisposable
         {
             if (disposed) return 0;
             int action = unchecked((int)w);
-            if (action == 4) EndMenu();
-            dispatch(action);
+            // Only honor committed takeover quit messages (or direct testingMode probes);
+            // ignore arbitrary or stale external WmDispatchAction messages.
+            if (action == 4 && (HasPendingCommittedTakeover || testingMode))
+            {
+                EndMenu();
+                dispatch(4);
+            }
             return 0;
         }
         if (WakeMessage != 0 && msg == WakeMessage)

@@ -200,37 +200,65 @@ internal sealed class BluetoothPacer : IDisposable
     {
         stream = outputStream;
         usbAudio = audio;
-        encoder = customEncoder ?? new NativeOpusEncoder(160000, complexity: 5);
         ownsEncoder = customEncoder == null;
-        decoder = customDecoder ?? new NativeOpusDecoder();
         ownsDecoder = customDecoder == null;
-        btWriteLen = Math.Max(WindowsBtOutputPadLen, stream.MaxOutputReportLength);
-        txBuf = new byte[btWriteLen];
-        waitTimer = HighResTimerWaitHandle.TryCreate();
+        IOpusFrameEncoder? createdEnc = null;
+        IOpusFrameDecoder? createdDec = null;
+        HighResTimerWaitHandle? createdTimer = null;
+        bool subOutFrames = false, subOutStream = false, subMicStream = false, subCtrl = false;
+        try
+        {
+            createdEnc = customEncoder ?? new NativeOpusEncoder(160000, complexity: 5);
+            encoder = createdEnc;
+            createdDec = customDecoder ?? new NativeOpusDecoder();
+            decoder = createdDec;
+            btWriteLen = Math.Max(WindowsBtOutputPadLen, stream.MaxOutputReportLength);
+            txBuf = new byte[btWriteLen];
+            createdTimer = HighResTimerWaitHandle.TryCreate();
+            waitTimer = createdTimer;
 
-        if (usbAudio?.Output != null)
-        {
-            audioStreaming = usbAudio.Output.IsStreaming;
-            usbAudio.Output.FramesReceived += OnUsbAudioFrames;
-            usbAudio.Output.StreamingChanged += OnOutputStreamingChanged;
-        }
-        if (usbAudio?.Microphone != null)
-        {
-            micStreaming = usbAudio.Microphone.IsStreaming;
-            usbAudio.Microphone.StreamingChanged += OnMicStreamingChanged;
-        }
-        if (usbAudio != null)
-        {
-            usbAudio.ControlChanged += OnAudioControlChanged;
-        }
+            if (usbAudio?.Output != null)
+            {
+                audioStreaming = usbAudio.Output.IsStreaming;
+                usbAudio.Output.FramesReceived += OnUsbAudioFrames;
+                subOutFrames = true;
+                usbAudio.Output.StreamingChanged += OnOutputStreamingChanged;
+                subOutStream = true;
+            }
+            if (usbAudio?.Microphone != null)
+            {
+                micStreaming = usbAudio.Microphone.IsStreaming;
+                usbAudio.Microphone.StreamingChanged += OnMicStreamingChanged;
+                subMicStream = true;
+            }
+            if (usbAudio != null)
+            {
+                usbAudio.ControlChanged += OnAudioControlChanged;
+                subCtrl = true;
+            }
 
-        pacerThread = new Thread(RunLoop)
+            pacerThread = new Thread(RunLoop)
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+                Name = "DualSense BT Pacer"
+            };
+            pacerThread.Start();
+        }
+        catch
         {
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal,
-            Name = "DualSense BT Pacer"
-        };
-        pacerThread.Start();
+            disposed = true;
+            if (subCtrl && usbAudio != null) try { usbAudio.ControlChanged -= OnAudioControlChanged; } catch { }
+            if (subMicStream && usbAudio?.Microphone != null) try { usbAudio.Microphone.StreamingChanged -= OnMicStreamingChanged; } catch { }
+            if (subOutStream && usbAudio?.Output != null) try { usbAudio.Output.StreamingChanged -= OnOutputStreamingChanged; } catch { }
+            if (subOutFrames && usbAudio?.Output != null) try { usbAudio.Output.FramesReceived -= OnUsbAudioFrames; } catch { }
+            try { createdTimer?.Dispose(); } catch { }
+            if (ownsDecoder) try { createdDec?.Dispose(); } catch { }
+            if (ownsEncoder) try { createdEnc?.Dispose(); } catch { }
+            try { stop.Dispose(); } catch { }
+            try { wakeEvent.Dispose(); } catch { }
+            throw;
+        }
     }
 
     public BtDebugSnapshot GetDebugSnapshot() => new(

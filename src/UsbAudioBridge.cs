@@ -10,9 +10,9 @@ using NAudio.Wave;
 namespace DualFusion;
 
 // Dedicated-worker ultra-low-latency lossless 48 kHz 4-channel PCM bridge for wired USB Composite DualSense / Edge.
-// - HIDMaestro audio callbacks ONLY copy into a bounded ArrayPool-backed lock-free queue (zero blocking COM/WASAPI calls, zero steady-state heap allocations).
+// - HIDMaestro audio callbacks ONLY copy into a bounded ArrayPool-backed queue (zero blocking COM/WASAPI calls, avoids per-chunk byte[] heap allocations).
 // - Worker thread owns WASAPI lifecycle, resamples non-48 kHz streams with persistent per-stream state, prefills before Play() with short-pulse flush/drain,
-//   monitors generation-tagged PlaybackStopped for async WASAPI failures, drops only excess whole frames on drift, and reports IsHapticsActive
+//   monitors per-instance OutputFaultBox for async WASAPI failures, drops only excess whole frames on drift, and reports IsHapticsActive
 //   strictly after successful 4-channel Quad enqueue.
 internal sealed class UsbAudioBridge : IDisposable
 {
@@ -28,7 +28,12 @@ internal sealed class UsbAudioBridge : IDisposable
     internal const int RetryCooldownMs = 600;
     internal const int HapticHoldMs = 350;
 
-    internal readonly record struct AudioChunk(byte[] Buffer, int Length, int Channels, int SampleRate, bool HasContent, bool HasHaptics);
+    internal readonly record struct AudioChunk(byte[] Buffer, int Length, int Channels, int SampleRate, bool HasContent, bool HasHaptics, long Epoch = 0);
+
+    internal sealed class OutputFaultBox
+    {
+        public volatile bool Faulted;
+    }
 
     internal enum IdleAction
     {
@@ -48,9 +53,10 @@ internal sealed class UsbAudioBridge : IDisposable
         bool hasPrefillWait;
         long prefillStartTick;
         bool hasAudioActivity;
-        long lastAudioActivityTick;
         bool isDraining;
         long drainStartTick;
+        bool drainEmptyObserved;
+        long drainEmptySinceTick;
 
         public readonly bool OutputOpen => outputOpen;
         public readonly bool PlaybackStarted => playbackStarted;
@@ -66,6 +72,7 @@ internal sealed class UsbAudioBridge : IDisposable
             hasPrefillWait = false;
             hasAudioActivity = false;
             isDraining = false;
+            drainEmptyObserved = false;
         }
 
         public void OnOpenFailed(long now)
@@ -77,6 +84,7 @@ internal sealed class UsbAudioBridge : IDisposable
             hasPrefillWait = false;
             hasAudioActivity = false;
             isDraining = false;
+            drainEmptyObserved = false;
         }
 
         public void OnClosed(bool byError, long now)
@@ -86,6 +94,7 @@ internal sealed class UsbAudioBridge : IDisposable
             hasPrefillWait = false;
             hasAudioActivity = false;
             isDraining = false;
+            drainEmptyObserved = false;
             if (byError)
             {
                 hasRetryCooldown = true;
@@ -101,8 +110,8 @@ internal sealed class UsbAudioBridge : IDisposable
         public bool OnSamplesAdded(int bufferedBytes, int prefillBytes, long now)
         {
             isDraining = false;
+            drainEmptyObserved = false;
             hasAudioActivity = true;
-            lastAudioActivityTick = now;
 
             if (playbackStarted) return false;
             if (bufferedBytes >= prefillBytes)
@@ -133,9 +142,9 @@ internal sealed class UsbAudioBridge : IDisposable
                         playbackStarted = true;
                         hasPrefillWait = false;
                         hasAudioActivity = true;
-                        lastAudioActivityTick = now;
                         isDraining = true;
                         drainStartTick = now;
+                        drainEmptyObserved = false;
                         return new IdleDecision(IdleAction.StartPlayback, DrainPollMs);
                     }
                     return new IdleDecision(IdleAction.CloseOutput, 0);
@@ -145,6 +154,7 @@ internal sealed class UsbAudioBridge : IDisposable
                 {
                     isDraining = true;
                     drainStartTick = now;
+                    drainEmptyObserved = false;
                 }
 
                 long drainElapsed = Math.Max(0, now - drainStartTick);
@@ -154,21 +164,33 @@ internal sealed class UsbAudioBridge : IDisposable
                 if (bufferedBytes > 0)
                 {
                     hasAudioActivity = true;
-                    lastAudioActivityTick = now;
+                    drainEmptyObserved = false;
                     int wait = (int)Math.Min(DrainPollMs, MaxDrainMs - drainElapsed);
                     return new IdleDecision(IdleAction.Wait, Math.Max(1, wait));
                 }
 
-                long sinceAudio = hasAudioActivity ? Math.Max(0, now - lastAudioActivityTick) : DrainTailMs;
-                if (sinceAudio >= DrainTailMs)
+                if (!hasAudioActivity)
                     return new IdleDecision(IdleAction.CloseOutput, 0);
 
-                long tailRem = DrainTailMs - sinceAudio;
+                // Measure the WASAPI hardware tail from the first observation that the provider drained to 0,
+                // so a delayed worker wakeup cannot prematurely truncate audio that just finished feeding WASAPI.
+                if (!drainEmptyObserved)
+                {
+                    drainEmptyObserved = true;
+                    drainEmptySinceTick = now;
+                }
+
+                long emptyElapsed = Math.Max(0, now - drainEmptySinceTick);
+                if (emptyElapsed >= DrainTailMs)
+                    return new IdleDecision(IdleAction.CloseOutput, 0);
+
+                long tailRem = DrainTailMs - emptyElapsed;
                 long capRem = MaxDrainMs - drainElapsed;
                 return new IdleDecision(IdleAction.Wait, Math.Max(1, (int)Math.Min(tailRem, capRem)));
             }
 
             isDraining = false;
+            drainEmptyObserved = false;
             if (!playbackStarted && bufferedBytes > 0)
             {
                 if (!hasPrefillWait)
@@ -183,7 +205,6 @@ internal sealed class UsbAudioBridge : IDisposable
                     playbackStarted = true;
                     hasPrefillWait = false;
                     hasAudioActivity = true;
-                    lastAudioActivityTick = now;
                     return new IdleDecision(IdleAction.StartPlayback, 500);
                 }
 
@@ -210,7 +231,7 @@ internal sealed class UsbAudioBridge : IDisposable
         public bool IsEmpty => queue.IsEmpty;
         public int Count => queue.Count;
 
-        public bool EnqueueCopy(ReadOnlySpan<byte> pcm, int channels, int sampleRate, bool hasContent, bool hasHaptics)
+        public bool EnqueueCopy(ReadOnlySpan<byte> pcm, int channels, int sampleRate, bool hasContent, bool hasHaptics, long epoch = 0)
         {
             if (pcm.IsEmpty) return false;
             while (queue.Count >= maxChunks && queue.TryDequeue(out var dropped))
@@ -221,7 +242,7 @@ internal sealed class UsbAudioBridge : IDisposable
             try
             {
                 pcm.CopyTo(rented);
-                queue.Enqueue(new AudioChunk(rented, pcm.Length, channels, sampleRate, hasContent, hasHaptics));
+                queue.Enqueue(new AudioChunk(rented, pcm.Length, channels, sampleRate, hasContent, hasHaptics, epoch));
                 enqueued = true;
                 return true;
             }
@@ -347,11 +368,13 @@ internal sealed class UsbAudioBridge : IDisposable
         }
     }
 
-    readonly HMUsbAudio? usbAudio;
+    readonly HMAudioOutput? audioOutput;
     readonly PooledChunkQueue chunks;
     readonly AutoResetEvent wake = new(false);
     readonly ManualResetEvent stop = new(false);
     readonly Thread worker;
+    readonly bool workerStarted;
+    readonly object ctrlGate = new();
 
     MMDevice? physicalDevice;
     WasapiOut? wasapiOut;
@@ -360,11 +383,13 @@ internal sealed class UsbAudioBridge : IDisposable
     volatile bool physicalQuad;
     StreamLifecycle lifecycle;
     LinearResampler resampler;
-    long outputGenSeq;
-    long activeOutputGen;
-    long erroredOutputGen;
+    OutputFaultBox? activeFaultBox;
     bool closeRequested;
-    int reopenRequestedFlag;
+    bool altStreaming = true;
+    int inFlightFrames;
+    long controlSeq;
+    long reopenEpoch;
+    long handledReopenEpoch;
     long lastHapticTick;
     long bridgedChunks;
     byte[]? scratchOut;
@@ -376,7 +401,7 @@ internal sealed class UsbAudioBridge : IDisposable
     bool IsDisposed => Volatile.Read(ref disposedFlag) != 0;
 
     public bool IsPhysicalQuad => physicalQuad;
-    public bool IsStreaming => usbAudio?.Output?.IsStreaming == true;
+    public bool IsStreaming => audioOutput?.IsStreaming == true;
     public bool IsHapticsActive
     {
         get
@@ -387,18 +412,44 @@ internal sealed class UsbAudioBridge : IDisposable
         }
     }
     public long BridgedChunks => Interlocked.Read(ref bridgedChunks);
-    internal bool IsCloseRequested => Volatile.Read(ref closeRequested);
+    internal bool IsCloseRequested { get { lock (ctrlGate) return closeRequested; } }
+    internal long ControlSeq { get { lock (ctrlGate) return controlSeq; } }
+    internal int InFlightFrames { get { lock (ctrlGate) return inFlightFrames; } }
 
     public UsbAudioBridge(HMUsbAudio? virtualUsbAudio, ArrayPool<byte>? bufferPool = null)
+        : this(virtualUsbAudio, bufferPool, startWorker: true) { }
+
+    internal UsbAudioBridge(HMUsbAudio? virtualUsbAudio, ArrayPool<byte>? bufferPool, bool startWorker)
     {
-        usbAudio = virtualUsbAudio;
+        audioOutput = virtualUsbAudio?.Output;
         chunks = new PooledChunkQueue(MaxQueueChunks, bufferPool);
         worker = new Thread(WorkerLoop) { IsBackground = true, Name = "DualSense USB Audio Bridge" };
-        worker.Start();
-        if (usbAudio?.Output != null)
+        bool subFrames = false, subStream = false;
+        try
         {
-            usbAudio.Output.FramesReceived += OnVirtualAudioFrames;
-            usbAudio.Output.StreamingChanged += OnStreamingChanged;
+            if (audioOutput != null)
+            {
+                altStreaming = audioOutput.IsStreaming;
+                audioOutput.FramesReceived += OnVirtualAudioFrames;
+                subFrames = true;
+                audioOutput.StreamingChanged += OnStreamingChanged;
+                subStream = true;
+            }
+            if (startWorker)
+            {
+                worker.Start();
+                workerStarted = true;
+            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref disposedFlag, 1);
+            if (subStream && audioOutput != null) try { audioOutput.StreamingChanged -= OnStreamingChanged; } catch { }
+            if (subFrames && audioOutput != null) try { audioOutput.FramesReceived -= OnVirtualAudioFrames; } catch { }
+            chunks.Clear();
+            try { stop.Dispose(); } catch { }
+            try { wake.Dispose(); } catch { }
+            throw;
         }
     }
 
@@ -411,7 +462,12 @@ internal sealed class UsbAudioBridge : IDisposable
     public void RequestReopen()
     {
         if (IsDisposed) return;
-        Interlocked.Exchange(ref reopenRequestedFlag, 1);
+        lock (ctrlGate)
+        {
+            reopenEpoch++;
+            controlSeq++;
+            closeRequested = false;
+        }
         SignalWake();
     }
 
@@ -420,8 +476,24 @@ internal sealed class UsbAudioBridge : IDisposable
     internal void HandleStreamingChanged(bool streaming)
     {
         if (IsDisposed) return;
-        Volatile.Write(ref closeRequested, !streaming);
+        lock (ctrlGate)
+        {
+            altStreaming = streaming;
+            closeRequested = !streaming;
+            controlSeq++;
+        }
         SignalWake();
+    }
+
+    internal bool TryCommitIdleClose(long observedSeq)
+    {
+        lock (ctrlGate)
+        {
+            if (!closeRequested || controlSeq != observedSeq || inFlightFrames > 0 || !chunks.IsEmpty)
+                return false;
+            closeRequested = false;
+            return true;
+        }
     }
 
     void OnVirtualAudioFrames(HMAudioOutput sender, ReadOnlyMemory<byte> pcmBytes)
@@ -431,7 +503,7 @@ internal sealed class UsbAudioBridge : IDisposable
         HandleFrames(pcmBytes.Span, srcCh, srcRate);
     }
 
-    internal void HandleFrames(ReadOnlySpan<byte> span, int srcCh, int srcRate)
+    internal void HandleFrames(ReadOnlySpan<byte> span, int srcCh, int srcRate, bool? streamActiveOverride = null)
     {
         if (IsDisposed) return;
         srcCh = Math.Clamp(srcCh, 2, 16);
@@ -440,18 +512,54 @@ internal sealed class UsbAudioBridge : IDisposable
         int frames = span.Length / srcFrameBytes;
         if (frames <= 0) return;
 
-        var (hasContent, hasHaptics) = DetectContent(span, srcCh, frames);
-
-        // Clear any stale stop request before enqueueing so a newly resumed stream is never closed on an empty-queue gap.
-        Volatile.Write(ref closeRequested, false);
-        int byteLen = frames * srcFrameBytes;
-        if (!chunks.EnqueueCopy(span[..byteLen], srcCh, srcRate, hasContent, hasHaptics)) return;
-        if (IsDisposed)
+        // Register in-flight producer + capture epoch at entry BEFORE DetectContent/Rent/Copy
+        // so the worker can never commit an idle close while this callback is still mid-enqueue.
+        long entrySeq;
+        long epoch;
+        lock (ctrlGate)
         {
-            chunks.Clear();
-            return;
+            if (IsDisposed) return;
+            inFlightFrames++;
+            entrySeq = controlSeq;
+            epoch = reopenEpoch;
         }
-        SignalWake();
+
+        bool enqueued = false;
+        try
+        {
+            var (hasContent, hasHaptics) = DetectContent(span, srcCh, frames);
+            int byteLen = frames * srcFrameBytes;
+            enqueued = chunks.EnqueueCopy(span[..byteLen], srcCh, srcRate, hasContent, hasHaptics, epoch);
+        }
+        finally
+        {
+            lock (ctrlGate)
+            {
+                inFlightFrames--;
+                if (enqueued)
+                {
+                    // When the live audio stream is stopped (audioOutput.IsStreaming == false, or explicit stopped test override),
+                    // a late trailing frame arriving AFTER worker already consumed closeRequested must re-arm closeRequested
+                    // (without clobbering a newer StreamingChanged(true) -> altStreaming == true) so WASAPI drains & closes cleanly!
+                    bool liveStopped = streamActiveOverride.HasValue
+                        ? !streamActiveOverride.Value
+                        : (audioOutput != null && !audioOutput.IsStreaming);
+                    if (liveStopped)
+                    {
+                        if (!altStreaming) closeRequested = true;
+                    }
+                    else if (!closeRequested || (controlSeq == entrySeq && (audioOutput == null || altStreaming)))
+                    {
+                        closeRequested = false;
+                    }
+                    controlSeq++;
+                }
+            }
+            if (IsDisposed)
+                chunks.Clear();
+            else
+                SignalWake();
+        }
     }
 
     internal static (bool HasContent, bool HasHaptics) DetectContent(ReadOnlySpan<byte> pcm, int channels, int frames)
@@ -485,13 +593,25 @@ internal sealed class UsbAudioBridge : IDisposable
 
     bool CheckPlaybackError()
     {
-        long activeGen = Volatile.Read(ref activeOutputGen);
-        if (activeGen != 0 && Volatile.Read(ref erroredOutputGen) == activeGen)
+        var box = Volatile.Read(ref activeFaultBox);
+        if (box != null && box.Faulted)
         {
             CloseOutput(byError: true, Environment.TickCount64);
             return true;
         }
         return false;
+    }
+
+    bool HandlePendingReopen()
+    {
+        long targetEpoch;
+        lock (ctrlGate) targetEpoch = reopenEpoch;
+        if (targetEpoch == handledReopenEpoch) return false;
+        handledReopenEpoch = targetEpoch;
+        // Do NOT peek-purge concurrently (can race with producer eviction); the dequeue loop skips chunk.Epoch < handledReopenEpoch safely.
+        CloseOutput(byError: false, Environment.TickCount64);
+        lifecycle.OnReopenRequested();
+        return true;
     }
 
     void WorkerLoop()
@@ -501,13 +621,7 @@ internal sealed class UsbAudioBridge : IDisposable
         {
             while (!stop.WaitOne(0))
             {
-                if (Interlocked.Exchange(ref reopenRequestedFlag, 0) != 0)
-                {
-                    chunks.Clear();
-                    CloseOutput(byError: false, Environment.TickCount64);
-                    lifecycle.OnReopenRequested();
-                }
-
+                HandlePendingReopen();
                 CheckPlaybackError();
 
                 bool reopenedDuringDrain = false;
@@ -515,16 +629,15 @@ internal sealed class UsbAudioBridge : IDisposable
                 {
                     try
                     {
-                        if (Interlocked.Exchange(ref reopenRequestedFlag, 0) != 0)
+                        if (HandlePendingReopen())
                         {
-                            chunks.Clear();
-                            CloseOutput(byError: false, Environment.TickCount64);
-                            lifecycle.OnReopenRequested();
                             reopenedDuringDrain = true;
-                            break;
+                            if (chunk.Epoch < handledReopenEpoch) break;
                         }
+                        if (chunk.Epoch < handledReopenEpoch) continue;
                         CheckPlaybackError();
                         ProcessChunk(chunk);
+                        if (reopenedDuringDrain) break;
                     }
                     finally
                     {
@@ -537,14 +650,22 @@ internal sealed class UsbAudioBridge : IDisposable
                 if (CheckPlaybackError()) continue;
 
                 long now = Environment.TickCount64;
-                bool wantClose = Volatile.Read(ref closeRequested);
-                bool queueEmpty = chunks.IsEmpty;
+                bool wantClose;
+                long observedSeq;
+                bool producerInFlight;
+                lock (ctrlGate)
+                {
+                    wantClose = closeRequested;
+                    observedSeq = controlSeq;
+                    producerInFlight = inFlightFrames > 0;
+                }
+                bool queueEmpty = !producerInFlight && chunks.IsEmpty;
 
                 if (!lifecycle.OutputOpen)
                 {
                     if (wantClose && queueEmpty)
-                        Volatile.Write(ref closeRequested, false);
-                    if (!queueEmpty) continue;
+                        TryCommitIdleClose(observedSeq);
+                    if (!chunks.IsEmpty) continue;
                     if (WaitHandle.WaitAny(waits, 2000) == 0) break;
                     continue;
                 }
@@ -571,11 +692,8 @@ internal sealed class UsbAudioBridge : IDisposable
                 }
                 else if (decision.Action == IdleAction.CloseOutput)
                 {
-                    if (Volatile.Read(ref closeRequested) && chunks.IsEmpty)
-                    {
-                        Volatile.Write(ref closeRequested, false);
+                    if (TryCommitIdleClose(observedSeq))
                         CloseOutput(byError: false, now);
-                    }
                     continue;
                 }
 
@@ -764,20 +882,21 @@ internal sealed class UsbAudioBridge : IDisposable
             }
             catch
             {
-                output?.Dispose();
+                try { output?.Dispose(); } catch { }
+                output = null;
                 output = new WasapiOut(dev, AudioClientShareMode.Shared, useEventSync: false, latency: 25);
                 output.Init(prov);
             }
 
-            long myGen = Interlocked.Increment(ref outputGenSeq);
+            var faultBox = new OutputFaultBox();
             var capturedOut = output;
             capturedOut.PlaybackStopped += (_, e) =>
             {
-                if (IsDisposed || Volatile.Read(ref activeOutputGen) != myGen) return;
-                if (e.Exception != null)
+                bool isCurrent = !IsDisposed && ReferenceEquals(Volatile.Read(ref activeFaultBox), faultBox);
+                if (isCurrent && e.Exception != null)
                     Log.Write("有线 DS5 音频直通播放线程异常，准备重连：" + e.Exception.Message);
-                Volatile.Write(ref erroredOutputGen, myGen);
-                SignalWake();
+                faultBox.Faulted = true;
+                if (isCurrent) SignalWake();
             };
 
             physicalDevice = dev;
@@ -785,8 +904,7 @@ internal sealed class UsbAudioBridge : IDisposable
             buffer = prov;
             physicalChannels = outChannels;
             physicalQuad = quad;
-            Volatile.Write(ref erroredOutputGen, 0);
-            Volatile.Write(ref activeOutputGen, myGen);
+            Volatile.Write(ref activeFaultBox, faultBox);
             lifecycle.OnOpenSucceeded();
             dev = null;
             output = null;
@@ -806,8 +924,8 @@ internal sealed class UsbAudioBridge : IDisposable
         catch (Exception ex)
         {
             Log.Write("有线复合 DS5 音频直通初始化失败：" + ex.Message);
-            output?.Dispose();
-            dev?.Dispose();
+            try { output?.Dispose(); } catch { }
+            try { dev?.Dispose(); } catch { }
             lifecycle.OnOpenFailed(Environment.TickCount64);
             return false;
         }
@@ -815,8 +933,7 @@ internal sealed class UsbAudioBridge : IDisposable
 
     void CloseOutput(bool byError, long now)
     {
-        Volatile.Write(ref activeOutputGen, 0);
-        Volatile.Write(ref erroredOutputGen, 0);
+        Volatile.Write(ref activeFaultBox, null);
         Interlocked.Exchange(ref lastHapticTick, 0);
         physicalQuad = false;
         resampler.Reset();
@@ -843,15 +960,33 @@ internal sealed class UsbAudioBridge : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposedFlag, 1) != 0) return;
-        if (usbAudio?.Output != null)
+        try
         {
-            usbAudio.Output.FramesReceived -= OnVirtualAudioFrames;
-            usbAudio.Output.StreamingChanged -= OnStreamingChanged;
+            if (audioOutput != null)
+            {
+                try { audioOutput.FramesReceived -= OnVirtualAudioFrames; } catch { }
+                try { audioOutput.StreamingChanged -= OnStreamingChanged; } catch { }
+            }
+            try { stop.Set(); } catch { }
+            try { wake.Set(); } catch { }
+            if (workerStarted)
+            {
+                try
+                {
+                    if (!worker.Join(1500))
+                        Log.Write("有线 DS5 音频直通工作线程关闭超时（将在后台收尾）");
+                }
+                catch { }
+            }
+            else
+            {
+                CompleteHandleParticipant();
+            }
         }
-        try { stop.Set(); } catch { }
-        try { wake.Set(); } catch { }
-        worker.Join(1500);
-        chunks.Clear();
-        CompleteHandleParticipant();
+        finally
+        {
+            chunks.Clear();
+            CompleteHandleParticipant();
+        }
     }
 }

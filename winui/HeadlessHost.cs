@@ -41,6 +41,7 @@ internal sealed class HandoffState
     internal bool LowBatteryNotified;
     internal bool? LastTransportBt;
     internal long StartupElapsedMs;
+    internal bool EngineStarted;
 
     internal bool ShouldQuit;
     internal HandoffActionKind Action;
@@ -105,7 +106,7 @@ internal sealed class HeadlessTakeoverGate
         return tcs.Task;
     }
 
-    internal void ProcessPendingTakeoverOnSta(bool paused)
+    internal void ProcessPendingTakeoverOnSta(bool paused, Action? onReservationCanceled = null)
     {
         TaskCompletionSource<TakeoverDecision>? tcs;
         TakeoverDecision result;
@@ -127,18 +128,26 @@ internal sealed class HeadlessTakeoverGate
                 long id = ++reservationId;
                 takeoverReserved = true;
                 finalPaused = paused;
-                result = new TakeoverDecision(Accepted: true, Paused: paused, OnAborted: () => CancelTakeoverReservation(id));
+                result = new TakeoverDecision(Accepted: true, Paused: paused, OnAborted: () =>
+                {
+                    if (CancelTakeoverReservation(id))
+                        onReservationCanceled?.Invoke();
+                });
             }
         }
         tcs.TrySetResult(result);
     }
 
-    internal void CancelTakeoverReservation(long id)
+    internal bool CancelTakeoverReservation(long id)
     {
         lock (gate)
         {
             if (takeoverReserved && reservationId == id && !quitCommitted && !handoffCommitted)
+            {
                 takeoverReserved = false;
+                return true;
+            }
+            return false;
         }
     }
 
@@ -228,6 +237,7 @@ internal static class HeadlessHost
     const int WakeMicTap = 2;
     const int WakeMicHud = 3;
     internal const int WakeAdminTakeover = 4;
+    const int WakeResyncAfterRollback = 5;
 
     internal static void RunMessagePump(Func<bool> exited)
     {
@@ -362,6 +372,7 @@ internal static class HeadlessHost
             bool? lastTransportBt = null;
             long pendingRadialEpoch = 0;
             int micBusy = 0;
+            int pendingResync = 0;
             Tuple<string, string, int>? pendingMicHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
             bool wantQuit = false;
@@ -403,6 +414,7 @@ internal static class HeadlessHost
 
             void RequestQuit()
             {
+                shell?.TryConsumeCommittedTakeover();
                 if (!takeoverGate.TryBeginQuitOnSta(paused)) return;
                 wantQuit = true;
                 state.ShouldQuit = true;
@@ -492,8 +504,12 @@ internal static class HeadlessHost
             state.Shell = shell;
             if (!shell.HasTray)
             {
-                // Explorer taskbar unavailable: hand off to WinUI immediately so user has a visible taskbar window.
+                // Explorer taskbar unavailable: enter handoff state AND start the pipe server immediately so an elevated
+                // takeover connecting during WinUI cold startup waits for App to bind instead of failing to connect.
+                shell.BeginAdminTakeoverHandoff();
+                shell.EnsureTakeoverServerStarted();
                 shell.RebindDispatch(_ => { });
+                state.EngineStarted = false;
                 state.Active = active;
                 state.Focused = focused;
                 state.Recent = recent;
@@ -587,14 +603,34 @@ internal static class HeadlessHost
             };
             engine.PhysicalMicTapRequested = () => shell.PostAppWake(WakeMicTap);
 
+            void ResyncAfterTakeoverRollback()
+            {
+                Interlocked.Exchange(ref pendingRadialEpoch, 0);
+                string curPath = fgMon.CurrentPath;
+                engine.GameBarFocused = Settings.IsOverlay(curPath);
+                ObservePath(curPath);
+                ApplyProfile();
+                SyncTray();
+            }
+
             Action<int> onAppWake = code =>
             {
                 if (code == WakeAdminTakeover)
                 {
-                    takeoverGate.ProcessPendingTakeoverOnSta(paused);
+                    takeoverGate.ProcessPendingTakeoverOnSta(paused, () =>
+                    {
+                        Interlocked.Exchange(ref pendingResync, 1);
+                        shell.PostAppWake(WakeResyncAfterRollback);
+                    });
                     return;
                 }
                 if (!takeoverGate.CanRunHeadlessAction) return;
+                if (code == WakeResyncAfterRollback)
+                {
+                    if (Interlocked.Exchange(ref pendingResync, 0) != 0)
+                        ResyncAfterTakeoverRollback();
+                    return;
+                }
                 if (code == WakeRadialOpen)
                 {
                     long ep = Interlocked.Exchange(ref pendingRadialEpoch, 0);
@@ -658,6 +694,11 @@ internal static class HeadlessHost
 
             Action onTimerTick = () =>
             {
+                if (shell.TryConsumeCommittedTakeover())
+                {
+                    RequestQuit();
+                    return;
+                }
                 if (updateRequest.WaitOne(0))
                 {
                     updateRequest.Reset();
@@ -667,6 +708,8 @@ internal static class HeadlessHost
                     return;
                 }
                 if (!takeoverGate.CanRunHeadlessAction) return;
+                if (Interlocked.Exchange(ref pendingResync, 0) != 0)
+                    ResyncAfterTakeoverRollback();
                 long now = Environment.TickCount64;
                 if (modeCandidate.Active && modeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
                 {
@@ -688,6 +731,7 @@ internal static class HeadlessHost
             fgMon.SweepMissingWatchPaths(config, Environment.TickCount64, force: true);
             ApplyProfile(true);
             engine.Start();
+            state.EngineStarted = true;
             _ = Task.Run(() =>
             {
                 try

@@ -173,6 +173,7 @@ public partial class App : Application
 
     internal void SetManage(bool value)
     {
+        if (takeoverReserved || quitting) return;
         if (!Testing)
         {
             Takeover.SavePreference(value);
@@ -546,7 +547,7 @@ public partial class App : Application
                 engine.RadialCloseRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.Close(epoch), "RadialClose");
                 engine.RadialWakeUi = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.WakeFromReducer(), "RadialWake");
                 engine.PhysicalMicTapRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalMicButtonTappedAsync(), "MicTap");
-                if (initialHandoff == null)
+                if (initialHandoff == null || !initialHandoff.EngineStarted)
                 {
                     engine.Start();
                     if (!Testing)
@@ -579,9 +580,15 @@ public partial class App : Application
             {
                 shell.RebindDispatch(id => TryEnqueueUi(quickWindow.DispatcherQueue, () => TrayAction(id), "TrayAction"));
                 shell.BindAdminTakeoverHandler(EvaluateAdminTakeoverAsync);
-                shell.DeviceChanged += () => TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
+                bool coldNoTrayHandoff = initialHandoff is { EngineStarted: false };
+                shell.DeviceChanged += () =>
+                {
+                    if (coldNoTrayHandoff) engine?.NotifyDeviceChange();
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
+                };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
+                if (coldNoTrayHandoff) RegisterShortcuts();
             }
             else
             {
@@ -613,7 +620,7 @@ public partial class App : Application
             timer.Tick += (_, _) => SafeUi(Tick, "UiTimerTick");
             timer.Start();
 
-            if (initialHandoff == null)
+            if (initialHandoff == null || !initialHandoff.EngineStarted)
             {
                 Observe(foregroundMonitor.CurrentPath);
                 foregroundMonitor.SweepMissingWatchPaths(Config, Environment.TickCount64, force: true);
@@ -914,13 +921,25 @@ public partial class App : Application
                 NotifyHud(L.T("HidHide 防双输入已关闭", "HidHide Cloaking Disabled"), L.T("已撤销实体手柄隐藏规则", "Physical controller is visible again"));
                 return;
             }
-            if (Takeover.Available())
+            var probe = Takeover.Inspect();
+            if (probe.Usable)
             {
                 SetManage(true);
                 NotifyHud(L.T("HidHide 防双输入已开启", "HidHide Cloaking Enabled"), L.T("虚拟模式下自动隐藏实体手柄", "Physical controller hidden in virtual modes"));
                 return;
             }
             r.Close();
+            if (probe.Installed)
+            {
+                NotifyHud(L.T("HidHide 暂不可用", "HidHide Temporarily Unavailable"),
+                    probe.State == HidHideState.InverseMode
+                        ? L.T("请在 HidHide Client 中关闭反向名单模式", "Disable Inverse mode in HidHide Client")
+                        : probe.State == HidHideState.Busy
+                            ? L.T("请先关闭 HidHide Client 配置器后重试", "Close HidHide Client and retry")
+                            : L.T("请在「设置 → 驱动」检查 HidHide 状态", "Check HidHide status in Settings → Drivers"),
+                    2600);
+                return;
+            }
             OpenOnboarding(manual: true);
         };
         r.SaveGameProfileRequested += (epoch, previewMode) =>
@@ -1052,6 +1071,7 @@ public partial class App : Application
 
     void TrayAction(int id)
     {
+        if (takeoverReserved && id != 4) return;
         if (Busy && id is not (3 or 4)) return;
         switch (id)
         {
@@ -1385,6 +1405,35 @@ public partial class App : Application
         return new SetupPlanOutcome(usbipOk, ocOk, errMsg);
     }
 
+    volatile bool takeoverReserved;
+    bool takeoverOwnsBusy;
+    long takeoverReservationId;
+    long pendingTakeoverCancelId;
+
+    void CancelAdminTakeoverReservation(long resId)
+    {
+        if (quitting) return;
+        if (takeoverReserved && Interlocked.Read(ref takeoverReservationId) == resId)
+        {
+            takeoverReserved = false;
+            if (takeoverOwnsBusy)
+            {
+                takeoverOwnsBusy = false;
+                Busy = false;
+            }
+            if (quickView != null) quickView.IsEnabled = true;
+            if (companion != null) companion.IsEnabled = true;
+        }
+    }
+
+    void ReleaseModalBusyWithTakeoverHandoff()
+    {
+        // If an admin takeover reservation is active while this modal finishes, transfer Busy ownership
+        // to the reservation so CancelAdminTakeoverReservation will cleanly release Busy if takeover aborts.
+        if (takeoverReserved) takeoverOwnsBusy = true;
+        else Busy = false;
+    }
+
     // One-click implicit Bluetooth Full Mode entry:
     // - Ready (USB/IP + Admin) -> instant switch to BT DS5 (0 popups)
     // - GitHub edition missing prereqs -> single implicit UAC handoff (0 custom confirm dialogs)
@@ -1400,6 +1449,11 @@ public partial class App : Application
                 if (quitting)
                 {
                     tcs.TrySetResult(new TakeoverDecision(true, Paused));
+                    return;
+                }
+                if (takeoverReserved)
+                {
+                    tcs.TrySetResult(new TakeoverDecision(false, Paused));
                     return;
                 }
                 // Never interrupt unrelated modal work (overclocking, updater, driver setup, dialogs other than our Store admin guide).
@@ -1425,7 +1479,24 @@ public partial class App : Application
                     try { activeStoreGuideDialog.Hide(); } catch { }
                     activeStoreGuideDialog = null;
                 }
-                tcs.TrySetResult(new TakeoverDecision(true, Paused));
+                // Freeze UI controls & candidate commits across the ACK -> Quit window;
+                // if the client disconnects or times out before ACK, OnAborted (plus Tick fallback) unfreezes cleanly.
+                CancelModeCandidate();
+                long resId = Interlocked.Increment(ref takeoverReservationId);
+                takeoverReserved = true;
+                takeoverOwnsBusy = !Busy;
+                if (takeoverOwnsBusy) Busy = true;
+                if (quickView != null) quickView.IsEnabled = false;
+                if (companion != null) companion.IsEnabled = false;
+                tcs.TrySetResult(new TakeoverDecision(true, Paused, OnAborted: () =>
+                {
+                    Interlocked.Exchange(ref pendingTakeoverCancelId, resId);
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () =>
+                    {
+                        long cid = Interlocked.Exchange(ref pendingTakeoverCancelId, 0);
+                        if (cid != 0) CancelAdminTakeoverReservation(cid);
+                    }, "CancelTakeover");
+                }));
             }
             catch
             {
@@ -1456,7 +1527,7 @@ public partial class App : Application
         }
         finally
         {
-            Busy = false;
+            ReleaseModalBusyWithTakeoverHandoff();
         }
     }
 
@@ -1514,7 +1585,7 @@ public partial class App : Application
         }
         finally
         {
-            Busy = false;
+            ReleaseModalBusyWithTakeoverHandoff();
         }
     }
 
@@ -1528,9 +1599,17 @@ public partial class App : Application
             bool elevated = VirtualSense.Elevated;
             if (usbip && elevated)
             {
-                if (engine != null) engine.Restart = true;
-                NotifyHud(L.T("Xbox One 扳机震动已就绪", "Xbox One Impulse Triggers Ready"),
-                    L.T("已启用原生 Xbox One GIP 协议", "Native Xbox One GIP protocol active"), 2000, OutputMode.XInput);
+                if (Edited.XboxImpulseTriggers)
+                {
+                    if (engine != null) engine.Restart = true;
+                    NotifyHud(L.T("Xbox One 扳机震动已就绪", "Xbox One Impulse Triggers Ready"),
+                        L.T("已启用原生 Xbox One GIP 协议", "Native Xbox One GIP protocol active"), 2000, OutputMode.XInput);
+                }
+                else
+                {
+                    NotifyHud(L.T("Xbox One GIP 环境已就绪", "Xbox One GIP Environment Ready"),
+                        L.T("请打开开关并点击「保存」以启用扳机震动", "Turn on the toggle and click Save to enable impulse triggers"), 2400, OutputMode.XInput);
+                }
                 return;
             }
 
@@ -1539,11 +1618,11 @@ public partial class App : Application
                 var root = xamlRoot ?? quickView?.XamlRoot;
                 if (root == null)
                 {
-                    Busy = false;
+                    ReleaseModalBusyWithTakeoverHandoff();
                     OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
                     return;
                 }
-                await ShowStoreUsbipDialogAsync(root, theme, L.T("Xbox One 扳机震动 (GIP)", "Xbox One Impulse Triggers (GIP)"), switchMode: null, bluetoothOverride: null);
+                await ShowStoreUsbipDialogAsync(root, theme, L.T("Xbox One 扳机震动（实验性 GIP）", "Xbox One Impulse Triggers (Experimental GIP)"), switchMode: null, bluetoothOverride: null);
                 return;
             }
 
@@ -1562,7 +1641,7 @@ public partial class App : Application
         }
         finally
         {
-            Busy = false;
+            ReleaseModalBusyWithTakeoverHandoff();
         }
     }
 
@@ -1712,6 +1791,8 @@ public partial class App : Application
     {
         if (quitting) return;
         quitting = true;
+        takeoverReserved = false;
+        shell?.TryConsumeCommittedTakeover();
         CancelModeCandidate();
         updateJob?.Cancel();
         updateRequest?.Dispose(); updateRequest = null;
@@ -1781,6 +1862,7 @@ public partial class App : Application
 
     internal void TogglePause(bool silent = false)
     {
+        if (takeoverReserved || quitting) return;
         CancelModeCandidate();
         Paused = !Paused;
         if (engine != null) engine.IsPaused = Paused;
@@ -1890,6 +1972,7 @@ public partial class App : Application
 
     void CommitModeCandidate(OutputMode chosen, string profileKey)
     {
+        if (takeoverReserved || quitting) return;
         var target = Config.Profiles.FirstOrDefault(p => ModeCandidateController.KeyFor(p).Equals(profileKey, StringComparison.OrdinalIgnoreCase));
         if (target == null)
         {
@@ -1916,6 +1999,7 @@ public partial class App : Application
 
     internal void Mode(OutputMode mode, bool? bluetoothOverride = null)
     {
+        if (takeoverReserved || quitting) return;
         bool bt = bluetoothOverride ?? CurrentTransportIsBt;
         Edited.SetModeFor(bt, mode);
         Draft.SyncLiveFieldsFrom(Edited);
@@ -1939,6 +2023,7 @@ public partial class App : Application
 
     internal bool SaveDraft()
     {
+        if (takeoverReserved || quitting) return false;
         if (!Draft.Matches(Edited))
         {
             Draft.Bind(Edited);
@@ -2132,6 +2217,14 @@ public partial class App : Application
 
     internal void Tick()
     {
+        if (!quitting && shell?.TryConsumeCommittedTakeover() == true)
+        {
+            Quit();
+            return;
+        }
+        long pendingCancel = Interlocked.Exchange(ref pendingTakeoverCancelId, 0);
+        if (pendingCancel != 0)
+            CancelAdminTakeoverReservation(pendingCancel);
         if (!Busy && updateRequest?.WaitOne(0) == true)
         {
             updateRequest.Reset();
