@@ -607,6 +607,7 @@ interface ITarget:IDisposable
 interface IImpulseTarget:ITarget
 {
     (int Left, int Right) GetImpulseTriggers(long nowMs);
+    long TriggerRxPackets { get; }
 }
 sealed class Xbox : ITarget
 {

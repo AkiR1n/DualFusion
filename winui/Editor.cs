@@ -1855,6 +1855,7 @@ public sealed partial class Dashboard
                 {
                     if (syncing) return;
                     draft.XboxImpulseTriggers = impulseToggle.IsOn;
+                    if (!draft.XboxImpulseTriggers) app.CancelXboxImpulseDebugTest();
                     impulseDetails.Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed;
                     RefreshImpulseStatusText();
                     MarkDraftDirty();
@@ -1875,6 +1876,51 @@ public sealed partial class Dashboard
                     });
                 }
                 SliderRow(impulseDetails, L.T("扳机震动强度", "Impulse Strength"), 0, 100, draft.ImpulseStrength, v => draft.ImpulseStrength = v);
+                var impulseTestStatus = new TextBlock
+                {
+                    Text = L.T("点右侧按钮可测真实 Windows GIP 0x09 扳机脉冲（保存启用前走本地手感预览）", "Test real Windows GIP 0x09 trigger pulses (local feel preview before Save)"),
+                    FontSize = 11,
+                    Opacity = 0.68,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                Button MakeImpulseTestBtn(string label, bool left, bool right)
+                {
+                    var b = new Button
+                    {
+                        Content = label,
+                        Height = 26,
+                        Padding = new Thickness(8, 0, 8, 0),
+                        CornerRadius = new CornerRadius(4),
+                        FontSize = 11.5
+                    };
+                    b.Click += async (_, _) =>
+                    {
+                        try
+                        {
+                            RefreshImpulseStatusText();
+                            bool draftMasking = draft.Resistance != 0
+                                || (draft.TriggerEffects is { Enabled: true } dp && (dp.Left.Style != TriggerStyle.Off || dp.Right.Style != TriggerStyle.Off));
+                            await app.RunXboxImpulseDebugTestAsync(left, right, draft.ImpulseStrength, draftMasking, msg => impulseTestStatus.Text = msg);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Write("Xbox One 扳机调试异常：" + ex.Message);
+                        }
+                    };
+                    return b;
+                }
+                var impulseTestBtns = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 4,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                impulseTestBtns.Children.Add(MakeImpulseTestBtn(L.T("左 L2", "L2"), true, false));
+                impulseTestBtns.Children.Add(MakeImpulseTestBtn(L.T("右 R2", "R2"), false, true));
+                impulseTestBtns.Children.Add(MakeImpulseTestBtn(L.T("双侧", "Both"), true, true));
+                var impulseTestRow = MakeInlineRow(null, L.T("软件内调试", "In-App Test"), null, impulseTestBtns, compact: true);
+                impulseDetails.Children.Add(impulseTestRow);
+                impulseDetails.Children.Add(impulseTestStatus);
                 triggerStack.Children.Add(impulseRow);
                 triggerStack.Children.Add(impulseDetails);
                 triggerStack.Children.Add(new Border { Height = 1, Background = GlassBackdrop.SubtleDividerBrush(ActualTheme == ElementTheme.Dark) });

@@ -323,7 +323,10 @@ sealed class XboxOneGip : IImpulseTarget
     readonly byte[] state15 = new byte[15];
     readonly object motorGate = new();
     MotorChannel leftMain, rightMain, leftTrig, rightTrig;
+    long triggerRxPackets;
     int disposedFlag;
+
+    public long TriggerRxPackets => Interlocked.Read(ref triggerRxPackets);
 
     internal static int EvaluateMotor(ref MotorChannel ch, long nowMs)
     {
@@ -529,6 +532,8 @@ sealed class XboxOneGip : IImpulseTarget
             if ((bitmap & 0x02) != 0) leftMain = MakeMotorChannel(lm, duration, delay, repeat, now);
             if ((bitmap & 0x01) != 0) rightMain = MakeMotorChannel(rm, duration, delay, repeat, now);
         }
+        if ((bitmap & 0x0C) != 0 && (lt > 0 || rt > 0))
+            Interlocked.Increment(ref triggerRxPackets);
     }
 
     public (int Left, int Right) GetImpulseTriggers(long nowMs)

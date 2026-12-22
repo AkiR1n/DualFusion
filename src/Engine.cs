@@ -269,6 +269,32 @@ sealed class Engine : IDisposable
         Wake();
     }
 
+    long impulseTestUntil;
+    int impulseTestL, impulseTestR, impulseTestStrength = -1;
+    volatile IImpulseTarget? activeImpulseTarget;
+
+    public long XboxOneGipTriggerRxPackets => activeImpulseTarget?.TriggerRxPackets ?? 0;
+
+    public void TestImpulseTriggers(int leftPct, int rightPct, int durationMs = 700, int strengthPct = -1)
+    {
+        int l = Math.Clamp(leftPct, 0, 100);
+        int r = Math.Clamp(rightPct, 0, 100);
+        if ((l == 0 && r == 0) || durationMs <= 0)
+        {
+            Interlocked.Exchange(ref impulseTestUntil, 0);
+            Interlocked.Exchange(ref impulseTestL, 0);
+            Interlocked.Exchange(ref impulseTestR, 0);
+            Interlocked.Exchange(ref impulseTestStrength, -1);
+            Wake();
+            return;
+        }
+        Interlocked.Exchange(ref impulseTestL, l);
+        Interlocked.Exchange(ref impulseTestR, r);
+        Interlocked.Exchange(ref impulseTestStrength, strengthPct < 0 ? -1 : Math.Clamp(strengthPct, 0, 100));
+        Interlocked.Exchange(ref impulseTestUntil, Environment.TickCount64 + Math.Clamp(durationMs, 150, 3000));
+        Wake();
+    }
+
     long radialEpochCounter;
     long activeRadialEpoch;
     long radialOpeningAtMs;
@@ -1419,11 +1445,12 @@ sealed class Engine : IDisposable
         string warning="";
         btAudioWarning="";
         string EffectiveWarning()=>warning!=""?warning:filterWarning!=""?filterWarning:btAudioWarning;
-        bool lit=false,resist=false,feedbackError=false,loadTestActive=false;
+        bool lit=false,resist=false,feedbackError=false,loadTestActive=false,impulseTestActive=false;
         bool pendingImpulse=false,hwImpulseActive=false;
         int lastImpL=0,lastImpR=0;
         long lastHybridKeyFailLog=0;
         static bool IsXboxTarget(ITarget? t) => t is Xbox or XboxOneGip;
+        void SyncActiveImpulseTarget() => activeImpulseTarget = target as IImpulseTarget;
         ITarget CreateXboxTarget(Profile prof)
         {
             if (!gipFailedPersistent && XboxOneGip.CanUse(prof))
@@ -1460,6 +1487,7 @@ sealed class Engine : IDisposable
                 Log.Write("Xbox One GIP 运行时异常，自动回退 Xbox 360：" + ex.Message);
                 try { target.Dispose(); } catch { }
                 target = null;
+                SyncActiveImpulseTarget();
                 if (hwImpulseActive || lastImpL > 0 || lastImpR > 0)
                 {
                     lastImpL = 0; lastImpR = 0; pendingImpulse = true;
@@ -1475,6 +1503,7 @@ sealed class Engine : IDisposable
                 try
                 {
                     target = new Xbox();
+                    SyncActiveImpulseTarget();
                     target.Submit(o, submitRaw, touch);
                     return true;
                 }
@@ -1482,6 +1511,7 @@ sealed class Engine : IDisposable
                 {
                     try { target?.Dispose(); } catch { }
                     target = null;
+                    SyncActiveImpulseTarget();
                     warning = L.T("Xbox One GIP 回退 Xbox 360 失败：", "Xbox One GIP fallback to Xbox 360 failed: ") + fbEx.Message;
                     ReleaseOutputsOnTargetLoss();
                     return false;
@@ -1591,6 +1621,7 @@ sealed class Engine : IDisposable
             if(target!=null){
                 try{target.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 target=null;
+                SyncActiveImpulseTarget();
             }
         }
         try{
@@ -1842,6 +1873,7 @@ sealed class Engine : IDisposable
                                         }
                                         // Commit transaction atomically only after controller + audio bridge/pacer are ready.
                                         target = createdVs;
+                                        SyncActiveImpulseTarget();
                                         btPacer = createdPacer;
                                         activeBtPacer = createdPacer;
                                         usbBridge = createdBridge;
@@ -2061,6 +2093,7 @@ sealed class Engine : IDisposable
                                         OutputMode.DS4=>new DualShock(),
                                         _=>throw new InvalidOperationException()
                                     };
+                                    SyncActiveImpulseTarget();
                                 }
                             }catch(Exception e){
                                 bool canSafeFallback = desired.Managed && !desired.Xbox && filter.Active && VirtualSense.IsVigemAvailable();
@@ -2069,6 +2102,7 @@ sealed class Engine : IDisposable
                                     try
                                     {
                                         target = new Xbox();
+                                        SyncActiveImpulseTarget();
                                     }
                                     catch (Exception fbEx)
                                     {
@@ -2259,32 +2293,47 @@ sealed class Engine : IDisposable
                     bool wantLoadTest=wallNow<Interlocked.Read(ref TriggerLoadTestUntil);
                     bool loadChanged=wantLoadTest!=loadTestActive;
                     if(loadChanged)loadTestActive=wantLoadTest;
+                    bool wantImpulseTest=!wantLoadTest && wallNow<Interlocked.Read(ref impulseTestUntil);
+                    bool impulseTestChanged=wantImpulseTest!=impulseTestActive;
+                    if(impulseTestChanged)impulseTestActive=wantImpulseTest;
                     var fbProfile=wantLoadTest?p with{Adaptive=Reports.LoadTestTriggers}:p;
-                    bool useImpulse = target is IImpulseTarget && !p.HasResistance && !wantLoadTest && p.XboxImpulseTriggers && p.ImpulseStrength > 0;
-                    if (useImpulse && target is IImpulseTarget impTarget)
+                    bool useImpulse = !wantLoadTest && p.Xbox && (wantImpulseTest || (target is IImpulseTarget && !p.HasResistance && p.XboxImpulseTriggers && p.ImpulseStrength > 0));
+                    if (useImpulse)
                     {
-                        var (rawImpL, rawImpR) = impTarget.GetImpulseTriggers(wallNow);
+                        int rawImpL, rawImpR, impStrength;
+                        if (wantImpulseTest)
+                        {
+                            rawImpL = Volatile.Read(ref impulseTestL);
+                            rawImpR = Volatile.Read(ref impulseTestR);
+                            int strOverride = Volatile.Read(ref impulseTestStrength);
+                            impStrength = strOverride >= 0 ? strOverride : p.ImpulseStrength;
+                        }
+                        else
+                        {
+                            (rawImpL, rawImpR) = ((IImpulseTarget)target!).GetImpulseTriggers(wallNow);
+                            impStrength = p.ImpulseStrength;
+                        }
                         int qL = rawImpL <= 2 ? 0 : Math.Min(100, ((rawImpL + 2) / 4) * 4);
                         int qR = rawImpR <= 2 ? 0 : Math.Min(100, ((rawImpR + 2) / 4) * 4);
-                        if (qL != lastImpL || qR != lastImpR)
+                        if (qL != lastImpL || qR != lastImpR || impulseTestChanged)
                         {
                             lastImpL = qL;
                             lastImpR = qR;
                             pendingImpulse = true;
                         }
-                        if (lastImpL > 0 || lastImpR > 0)
+                        if ((lastImpL > 0 || lastImpR > 0) && impStrength > 0)
                         {
-                            var impPair = XboxOneGip.BuildImpulseTriggerPair(lastImpL, lastImpR, p.ImpulseStrength);
-                            if (impPair != null) fbProfile = fbProfile with { Adaptive = impPair };
+                            var impPair = XboxOneGip.BuildImpulseTriggerPair(lastImpL, lastImpR, impStrength);
+                            if (impPair != null) fbProfile = fbProfile with { Resistance = 0, Adaptive = impPair };
                         }
                     }
-                    else if (lastImpL > 0 || lastImpR > 0 || hwImpulseActive)
+                    else if (lastImpL > 0 || lastImpR > 0 || hwImpulseActive || impulseTestChanged)
                     {
                         lastImpL = 0;
                         lastImpR = 0;
                         pendingImpulse = true;
                     }
-                    bool fbChange=change || pendingFeedback || loadChanged;
+                    bool fbChange=change || pendingFeedback || loadChanged || impulseTestChanged;
                     if(direct02Active && (!feedbackError || now-lastDirect02Write>1000) && now-lastDirect02Write>=(bt?14:4)){
                         bool got02=false;
                         lock(direct02Gate){
@@ -2354,8 +2403,8 @@ sealed class Engine : IDisposable
                         // flow directly via 0x02 passthrough; only write DualFusion triggers when manual override/load test
                         // is active or just disabled (resist==true).
                         bool triggers=nativePassthrough
-                            ? fbChange && (fbProfile.HasResistance || fbProfile.Adaptive!=null || resist || loadChanged)
-                            : (fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged)) || pendingImpulse;
+                            ? fbChange && (fbProfile.HasResistance || fbProfile.Adaptive!=null || resist || loadChanged || impulseTestChanged)
+                            : (fbChange && (fbProfile.HasResistance || resist || fbProfile.Adaptive!=null || loadChanged || impulseTestChanged)) || pendingImpulse;
                         bool zeroRumbleNow=fbChange && fbProfile.Rumble==0 && direct02TouchedMotors;
                         // In native passthrough mode, game rumble flows via 0x02 passthrough; only write DualFusion rumble
                         // for UI rumble tests or when user slides Rumble to 0% to immediately silence active motors.
@@ -2416,6 +2465,6 @@ sealed class Engine : IDisposable
                     ui = now;
                 }
             }
-        }finally{Interlocked.Exchange(ref PulseUntil,0);hybridKeys.Reset();mouse.Reset();Reset();}
+        }finally{Interlocked.Exchange(ref PulseUntil,0);Interlocked.Exchange(ref impulseTestUntil,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();Reset();}
     }
 }

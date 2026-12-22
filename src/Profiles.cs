@@ -273,7 +273,7 @@ sealed record Profile
     public bool TouchSwipe { get; set; }
     public int[] TouchSwipeTargets { get; set; } = new int[4]; // 0=Up, 1=Down, 2=Left, 3=Right
     public int[] TouchSwipeKeys { get; set; } = new int[4];    // Keyboard/combo shortcut for Up/Down/Left/Right
-    public int TouchInertia { get; set; } = 35;
+    public int TouchInertia { get; set; } = 0;
     public int TouchSensitivity { get; set; } = 100;
     public bool TouchTapClick { get; set; } = true;
     public bool TouchTwoFingerScroll { get; set; } = true;

@@ -226,21 +226,23 @@ static class Tests
             int shortRoll=Distance(35,1),longRoll=Distance(100,1);
             Check(Distance(0,1)==0 && shortRoll>0 && longRoll>shortRoll,"inertia off and strength");
             Check(Math.Abs(shortRoll-Distance(35,4))<=1 && Math.Abs(longRoll-Distance(100,8))<=1,"inertia 1/4/8ms "+shortRoll+" / "+longRoll);
-            var moving=Flick(touch,4);
-            Check(moving.Apply(released,touch,.008).DX>0 && moving.Apply(firstContact,touch,.008).DX==0 &&
-                moving.Apply(released,touch,.008).DX==0,"touch cancels glide");
-            moving=Flick(touch,4);
-            for(int i=0;i<15;i++)moving.Apply(firstContact with{TouchX=580,TouchY=420},touch,.004);
-            Check(moving.Apply(released,touch,.008).DX==0,"no glide after resting");
+            var touchGlide=touch with{TouchInertia=35};
+            var moving=Flick(touchGlide,4);
+            Check(moving.Apply(released,touchGlide,.008).DX>0 && moving.Apply(firstContact,touchGlide,.008).DX==0 &&
+                moving.Apply(released,touchGlide,.008).DX==0,"touch cancels glide");
+            moving=Flick(touchGlide,4);
+            for(int i=0;i<15;i++)moving.Apply(firstContact with{TouchX=580,TouchY=420},touchGlide,.004);
+            Check(moving.Apply(released,touchGlide,.008).DX==0,"no glide after resting");
             foreach(var halt in new[]{released with{Bits=1<<17},pair,firstContact with{Finger=55}}){
-                moving=Flick(touch,4);
-                moving.Apply(halt,touch,.004);
-                Check(moving.Apply(released,touch,.008).DX==0,"glide cancel on click, multi-touch or handoff "+halt.Bits);
+                moving=Flick(touchGlide,4);
+                moving.Apply(halt,touchGlide,.004);
+                Check(moving.Apply(released,touchGlide,.008).DX==0,"glide cancel on click, multi-touch or handoff "+halt.Bits);
             }
-            moving=Flick(touch,4);
-            Check(moving.Apply(released,touch,.1).DX==0 && moving.Apply(released,touch,.008).DX==0,"no stale report glide");
-            moving=Flick(touch,4);
-            Check(moving.Apply(released,touch with{TouchMouse=false},.008).DX==0 && moving.Apply(released,touch,.008).DX==0,"disabled stops glide");
+            moving=Flick(touchGlide,4);
+            Check(moving.Apply(released,touchGlide,.1).DX==0 && moving.Apply(released,touchGlide,.008).DX==0,"no stale report glide");
+            moving=Flick(touchGlide,4);
+            Check(moving.Apply(released,touchGlide with{TouchMouse=false},.008).DX==0 && moving.Apply(released,touchGlide,.008).DX==0,"disabled stops glide");
+            Check(Flick(touch,4).Apply(released,touch,.008).DX==0,"default TouchInertia=0 disables post-release glide");
             // Upgraded touchpad mouse: sensitivity scaling, click-drag left/right zones, click stabilization, tap-to-click, and two-finger scroll
             {
                 var sens200=touch with{TouchSensitivity=200};
@@ -254,7 +256,8 @@ static class Tests
                 int half2=sm.Apply(firstContact with{TouchX=502},sens50,.008).DX;
                 Check(half1==0 && half2==1,"touch sensitivity 50% sub-pixel accumulation");
 
-                // Physical left-zone click & drag (stabilizes <=3 micro-wobble, allows drag >3, suppresses default Xbox Back leak)
+                // Physical left-zone click & drag: absorbs mechanical press-down wobble (<=28u / 130ms) and release spring-back (<=24u / 80ms),
+                // breaks out immediately on intentional drag (>28u), and suppresses default Xbox Back leak.
                 var cm=new Mapper();
                 var leftTouch=firstContact with{TouchX=600,TouchY=500,Finger=2};
                 cm.Apply(leftTouch,touch,.008);
@@ -266,6 +269,21 @@ static class Tests
                 Check(dragOut.MouseButtons==1 && dragOut.DX==28 && dragOut.DY==9,"physical click-and-drag retains LMB");
                 var relOut=cm.Apply(leftTouch with{TouchX=630,TouchY=510,Bits=0},touch,.008);
                 Check(relOut.MouseButtons==0,"physical click release clears LMB");
+
+                // Multi-frame press-down dome flattening wobble (cumulative 18u <= 28u over 60ms) + release bounce (14u <= 24u over 30ms) are both suppressed
+                var stabM=new Mapper();
+                var stabBase=firstContact with{TouchX=700,TouchY=500,Finger=9};
+                stabM.Apply(stabBase,touch,.008);
+                var p1=stabM.Apply(stabBase with{Bits=1<<17,TouchX=709,TouchY=504},touch,.016);
+                var p2=stabM.Apply(stabBase with{Bits=1<<17,TouchX=716,TouchY=507},touch,.020);
+                var r1=stabM.Apply(stabBase with{Bits=0,TouchX=706,TouchY=502},touch,.016); // dome spring-back on release
+                var r2=stabM.Apply(stabBase with{Bits=0,TouchX=702,TouchY=500},touch,.016);
+                Check(p1.MouseButtons==1 && p1.DX==0 && p1.DY==0 && p2.DX==0 && p2.DY==0 && r1.MouseButtons==0 && r1.DX==0 && r1.DY==0 && r2.DX==0 && r2.DY==0,
+                    "physical touchpad press-down flattening and release spring-back wobble stay rock-solid");
+                // Intentional multi-frame sweep right after release (>24u net from release anchor) breaks out cleanly
+                stabM.Apply(stabBase with{Bits=0,TouchX=720,TouchY=500},touch,.016);
+                var sweepAfterRel=stabM.Apply(stabBase with{Bits=0,TouchX=736,TouchY=500},touch,.016);
+                Check(sweepAfterRel.DX>0 && sweepAfterRel.DY==0,$"intentional sweep after click release breaks out cleanly (dx={sweepAfterRel.DX})");
 
                 // Physical right-zone click (x >= 1280) -> RMB
                 var rightClickOut=cm.Apply(firstContact with{TouchX=1500,TouchY=500,Finger=3,Bits=1<<17},touch,.008);
@@ -548,9 +566,9 @@ static class Tests
                 choice.Validate();
                 Check(choice.Guide==method,"saved Guide mode "+method);
             }
-            Check(legacy.TouchInertia==35 && !legacy.TouchMouse && legacy.KeyboardKeys.All(k=>k==0),"legacy defaults without keyboard output");
+            Check(legacy.TouchInertia==0 && !legacy.TouchMouse && legacy.KeyboardKeys.All(k=>k==0),"legacy defaults without keyboard output");
             first.TouchInertia=71;
-            Check(second.TouchInertia==35,"independent inertia");
+            Check(second.TouchInertia==0,"independent inertia");
             foreach(int bad in new[]{-1,101}){
                 try{(first with{TouchInertia=bad}).Validate();throw new Exception("invalid inertia accepted");}
                 catch(InvalidDataException){Check(true,"invalid inertia rejected "+bad);}
@@ -1685,6 +1703,10 @@ static class Tests
                         var impOff = XboxOneGip.BuildImpulseTriggerPair(0, 0, 80);
                         Check(impPair is { Enabled: true } && impPair.Left.Style == TriggerStyle.Pulse && impPair.Right.Style == TriggerStyle.Off && impOff == null,
                               "XboxOneGip.BuildImpulseTriggerPair maps active impulse triggers to Pulse and zero to Off");
+                        Check(XboxOneGip.ParseGipRumble(0x0C, new byte[] { 85, 85, 0, 0, 100, 0, 0 },
+                              out byte bmBoth, out byte ltBoth, out byte rtBoth, out _, out _, out _, out _, out _)
+                              && bmBoth == 0x0C && ltBoth == 85 && rtBoth == 85,
+                              "XboxOneGip.ParseGipRumble parses simultaneous L/R trigger-only GIP 0x09 (bitmap=0x0C)");
 
                         // Phase 3: Touchpad 4-way Swipe gestures (including slot 2 sole contact M8) + AudioGuard M7 + BluetoothPacer soft limiter
                         var swProf = new Profile { Mode = OutputMode.XInput, TouchMouse = false, TouchSwipe = true };

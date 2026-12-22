@@ -86,7 +86,7 @@ sealed class Mapper
     // Physical click-and-drag + tap-to-click state
     bool prevPhysClick;
     byte physPressBtn;
-    double pressStabilize;
+    double pressStabilize,releaseStabilize,clickLockTravel;
     bool tapActive,tapHadPress,tapDisqualified;
     int tapPeakContacts,tapTravel;
     double tapElapsed;
@@ -111,6 +111,8 @@ sealed class Mapper
         prevPhysClick=false;
         physPressBtn=0;
         pressStabilize=0;
+        releaseStabilize=0;
+        clickLockTravel=0;
         tapActive=false;
         tapHadPress=false;
         tapDisqualified=false;
@@ -148,9 +150,20 @@ sealed class Mapper
             // Right click when pressing with 2 fingers or in the rightmost 1/3 zone (x >= 1280 of 1920).
             bool rightZone=f.Contacts>=2 || (id>=0 && x>=1280);
             physPressBtn=(byte)(rightZone?2:1);
-            pressStabilize=0.045;
+            pressStabilize=0.130;
+            releaseStabilize=0;
+            clickLockTravel=0;
             ClearPendingPointer();
             StopGlide();
+            moveCarryX=moveCarryY=0;
+        }else if(!physClick && prevPhysClick){
+            physPressBtn=0;
+            pressStabilize=0;
+            releaseStabilize=0.080;
+            clickLockTravel=0;
+            ClearPendingPointer();
+            StopGlide();
+            moveCarryX=moveCarryY=0;
         }else if(!physClick){
             physPressBtn=0;
             pressStabilize=0;
@@ -327,14 +340,32 @@ sealed class Mapper
                 }
 
                 if(emitDelta){
-                    tapTravel+=Math.Abs(sx)+Math.Abs(sy);
-
-                    // Suppress micro capacitive wobble for 45 ms right as the pad is physically pressed.
+                    // Suppress capacitive centroid wobble when physically pressing down (130 ms / <=28 units)
+                    // or releasing the mechanical touchpad dome (80 ms / <=24 units), while breaking out immediately
+                    // on intentional click-and-drag or post-click sweeps in any direction.
                     if(pressStabilize>0){
                         pressStabilize-=safeDt;
-                        if(Math.Abs(sx)<=3 && Math.Abs(sy)<=3){sx=0;sy=0;}
-                        else pressStabilize=0;
+                        clickLockTravel+=Math.Sqrt((double)sx*sx+(double)sy*sy);
+                        if(clickLockTravel<=28.0){
+                            sx=0;sy=0;
+                            moveCarryX=moveCarryY=0;
+                        }else{
+                            pressStabilize=0;
+                            clickLockTravel=0;
+                        }
+                    }else if(releaseStabilize>0){
+                        releaseStabilize-=safeDt;
+                        clickLockTravel+=Math.Sqrt((double)sx*sx+(double)sy*sy);
+                        if(clickLockTravel<=24.0){
+                            sx=0;sy=0;
+                            moveCarryX=moveCarryY=0;
+                        }else{
+                            releaseStabilize=0;
+                            clickLockTravel=0;
+                        }
                     }
+
+                    tapTravel+=Math.Abs(sx)+Math.Abs(sy);
 
                     if(Math.Abs(sx)<=1 && Math.Abs(sy)<=1){
                         ptrStill+=effDt;
@@ -368,6 +399,8 @@ sealed class Mapper
                 ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
                 ptrFingerFrames=0;
                 moveCarryX=moveCarryY=0;
+                pressStabilize=releaseStabilize=0;
+                clickLockTravel=0;
                 double speed=Math.Sqrt(vx*vx+vy*vy);
                 if(speed<(lastId>=0?115:9))StopGlide();
                 else{
@@ -389,6 +422,11 @@ sealed class Mapper
                 ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
                 ptrFingerFrames=0;
                 moveCarryX=moveCarryY=0;
+                if(id<0 || id!=lastId){
+                    if(id<0 || lastId>=0)pressStabilize=0;
+                    releaseStabilize=0;
+                    clickLockTravel=0;
+                }
             }
         }
         lastId=id;lastX=x;lastY=y;
