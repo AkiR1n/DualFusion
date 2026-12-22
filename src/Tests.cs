@@ -1799,6 +1799,301 @@ static class Tests
                               "AudioGuard.TryReadContainerGuidFromRegistry handles empty devnode safely");
                     }
                     {
+                        // Win64 KEYBDINPUT binary layout & scan-code verification (guards against Flags at wrong offset sticking F12 / combos down!)
+                        Check(System.Runtime.InteropServices.Marshal.SizeOf<KeyboardOutput.Input>() == 40 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<KeyboardOutput.Input>(nameof(KeyboardOutput.Input.Type)) == 0 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<KeyboardOutput.Input>(nameof(KeyboardOutput.Input.Key)) == 8 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<KeyboardOutput.Input>(nameof(KeyboardOutput.Input.Scan)) == 10 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<KeyboardOutput.Input>(nameof(KeyboardOutput.Input.Flags)) == 12 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<KeyboardOutput.Input>(nameof(KeyboardOutput.Input.Time)) == 16 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<KeyboardOutput.Input>(nameof(KeyboardOutput.Input.ExtraInfo)) == 24,
+                              "KeyboardOutput.Input matches exact Win64 INPUT/KEYBDINPUT byte offsets (dwFlags=12, wScan=10)");
+
+                        var f12DnIn = KeyboardOutput.MakeInput(123, true);
+                        var f12UpIn = KeyboardOutput.MakeInput(123, false);
+                        var leftUpIn = KeyboardOutput.MakeInput(37, false);
+                        var prtUpIn = KeyboardOutput.MakeInput(44, false);
+                        var muteUpIn = KeyboardOutput.MakeInput(173, false);
+                        Check(f12DnIn.Type == 1 && f12DnIn.Key == 123 && f12DnIn.Scan == 0x58 && f12DnIn.Flags == 0u && f12DnIn.Time == 0u &&
+                              f12UpIn.Type == 1 && f12UpIn.Key == 123 && f12UpIn.Scan == 0x58 && f12UpIn.Flags == 2u && f12UpIn.Time == 0u &&
+                              leftUpIn.Key == 37 && leftUpIn.Scan != 0 && leftUpIn.Flags == 3u &&
+                              prtUpIn.Key == 44 && prtUpIn.Scan != 0 && prtUpIn.Flags == 3u &&
+                              muteUpIn.Key == 173 && muteUpIn.Flags == 3u,
+                              $"KeyboardOutput.MakeInput sets real scan codes & KEYEVENTF_KEYUP/EXTENDEDKEY (F12=0x{f12UpIn.Scan:X2}, flags={f12DnIn.Flags}/{f12UpIn.Flags})");
+
+                        // Win64 MOUSEINPUT layout & rejected-release retention (UIPI must never clear held button ownership!)
+                        Check(System.Runtime.InteropServices.Marshal.SizeOf<MouseOutput.MouseInput>() == 40 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<MouseOutput.MouseInput>(nameof(MouseOutput.MouseInput.Type)) == 0 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<MouseOutput.MouseInput>(nameof(MouseOutput.MouseInput.DX)) == 8 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<MouseOutput.MouseInput>(nameof(MouseOutput.MouseInput.DY)) == 12 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<MouseOutput.MouseInput>(nameof(MouseOutput.MouseInput.Data)) == 16 &&
+                              (int)System.Runtime.InteropServices.Marshal.OffsetOf<MouseOutput.MouseInput>(nameof(MouseOutput.MouseInput.Flags)) == 20,
+                              "MouseOutput.MouseInput matches exact Win64 INPUT/MOUSEINPUT byte offsets");
+
+                        bool allowMouseSend = true;
+                        uint lastMouseFlags = 0;
+                        using (var mo = new MouseOutput((arr, cnt) =>
+                        {
+                            if (!allowMouseSend) return 0u;
+                            lastMouseFlags = arr[0].Flags;
+                            return (uint)cnt;
+                        }))
+                        {
+                            allowMouseSend = false;
+                            bool rmbRejected = mo.Submit(0, 0, 0, 0, 2);
+                            bool noGhostHeld = !rmbRejected && !mo.HasButtons;
+                            allowMouseSend = true;
+                            bool lmbPressed = mo.Submit(0, 0, 0, 0, 1);
+                            allowMouseSend = false;
+                            bool resetBlocked = mo.Reset();
+                            bool retainedOnBlock = !resetBlocked && mo.HasButtons && mo.HeldMask == 1;
+                            allowMouseSend = true;
+                            bool resetRecovered = mo.Reset();
+                            Check(noGhostHeld && lmbPressed && retainedOnBlock && resetRecovered && !mo.HasButtons && lastMouseFlags == 0x0004u,
+                                  "MouseOutput retains held buttons on UIPI-rejected release and retries cleanly until accepted");
+                        }
+
+                        // Independent production retry helpers (TryResetPendingKey / TryResetPendingMouse):
+                        // asymmetric deadlines, independent recovery, AND immediate logical disarming during physical retry backoff!
+                        bool allowRetryKey = false, allowRetryMouse = false;
+                        int keyUpAttempts = 0, replayAfterSuppression = 0;
+                        using (var rKo = new KeyboardOutput((vk, dn) =>
+                        {
+                            if (!dn) { keyUpAttempts++; return allowRetryKey; }
+                            if (vk == 65) replayAfterSuppression++;
+                            return true;
+                        }))
+                        using (var rMo = new MouseOutput((arr, cnt) => (arr[0].Flags & 0x0002u) != 0 || allowRetryMouse ? (uint)cnt : 0u))
+                        {
+                            rKo.SubmitCodes(Array.Empty<int>(), true, out _);
+                            rKo.SubmitCodes(new[] { 123 }, true, out _);
+                            rMo.Submit(0, 0, 0, 0, 1);
+                            long nextKeyRetry = 0, nextMouseRetry = 0;
+                            bool keyFail = Engine.TryResetPendingKey(rKo, 1000, ref nextKeyRetry);
+                            bool mouseFail = Engine.TryResetPendingMouse(rMo, 1020, ref nextMouseRetry);
+                            // Asymmetric recovery: mouse recovers at 1120 ms while key stays backed off until 1100 ms.
+                            allowRetryMouse = true;
+                            bool keySkippedEarly = Engine.TryResetPendingKey(rKo, 1050, ref nextKeyRetry);
+                            int attemptsAfterEarlySkip = keyUpAttempts;
+                            // Verify logical disarming happened at 1050 ms even though physical SendInput was skipped:
+                            // if suppression ends early and 'A' (65) is already held on resume, it must be blocked until released!
+                            allowRetryKey = true;
+                            bool keyClearedAtDue = Engine.TryResetPendingKey(rKo, 1100, ref nextKeyRetry);
+                            bool mouseSkippedEarly = Engine.TryResetPendingMouse(rMo, 1100, ref nextMouseRetry);
+                            bool mouseClearedAtDue = Engine.TryResetPendingMouse(rMo, 1120, ref nextMouseRetry);
+                            // Also prove disarming during backoff blocks a held code on premature resume before retry deadline:
+                            allowRetryKey = false;
+                            rKo.SubmitCodes(Array.Empty<int>(), true, out _); // arm on neutral
+                            rKo.SubmitCodes(new[] { 123 }, true, out _);      // press F12
+                            long disarmDeadline = 2100;
+                            Engine.TryResetPendingKey(rKo, 2050, ref disarmDeadline); // skipped SendInput, MUST still Disarm!
+                            allowRetryKey = true;
+                            rKo.SubmitCodes(new[] { 65 }, true, out _);       // 'A' already held on resume -> must block 'A' while releasing F12!
+                            Check(!keyFail && !mouseFail && !keySkippedEarly && attemptsAfterEarlySkip == 1 &&
+                                  keyClearedAtDue && nextKeyRetry == 0 && !rKo.HasHeldKeys &&
+                                  !mouseSkippedEarly && mouseClearedAtDue && nextMouseRetry == 0 && !rMo.HasButtons &&
+                                  replayAfterSuppression == 0,
+                                  "Engine.TryResetPendingKey/Mouse enforce independent backoff, asymmetric recovery, and logical disarming during backoff");
+                        }
+
+                        // P1 recovery regression: dual-function tap/hold source pressed DURING dangling-release barrier or suppression
+                        // must NOT fire short-tap OR long-hold on recovery until physically released, then fresh press works cleanly (Direct & Virtual)!
+                        {
+                            var barProf = new Profile { Mode = OutputMode.Direct, HoldMs = 400 };
+                            barProf.HybridKeys[8] = KeyboardOutput.PresetWinScreenshot;   // Create short tap -> screenshot
+                            barProf.HoldHybridKeys[8] = KeyboardOutput.PresetNvidiaReplay; // Create long hold -> replay
+                            var fBase = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                            var fCreate = fBase with { Bits = 1 << 8 };
+
+                            // Direct mode: Create pressed while barrier suppresses EvaluateShortcutsOnly -> recovers while still held
+                            var dBarMap = new Mapper();
+                            dBarMap.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
+                            var dOnResume = dBarMap.EvaluateShortcutsOnly(fCreate, barProf, 0.016).ToArray();
+                            var dOnRelease = dBarMap.EvaluateShortcutsOnly(fBase, barProf, 0.016).ToArray();
+                            // Also test holding past 400 ms after recovery -> still zero hold fire!
+                            dBarMap.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
+                            int dLongHoldFires = 0;
+                            for (int step = 0; step < 12; step++)
+                                dLongHoldFires += dBarMap.EvaluateShortcutsOnly(fCreate, barProf, 0.050).Count;
+                            dBarMap.EvaluateShortcutsOnly(fBase, barProf, 0.016);
+                            // Fresh press + short release fires PresetWinScreenshot cleanly!
+                            dBarMap.EvaluateShortcutsOnly(fCreate, barProf, 0.016);
+                            var dFreshTap = dBarMap.EvaluateShortcutsOnly(fBase, barProf, 0.016).ToArray();
+                            Check(dOnResume.Length == 0 && dOnRelease.Length == 0 && dLongHoldFires == 0 &&
+                                  dFreshTap.Length == 1 && dFreshTap[0] == KeyboardOutput.PresetWinScreenshot,
+                                  "Direct mode suppresses dual-function tap/hold pressed during dangling-release barrier until physical release");
+
+                            // Virtual mode: Create pressed during suppressShortcuts=true (t=100ms), recovers at t=150ms while held, releases at t=180ms
+                            var vBarProf = new Profile { Mode = OutputMode.XInput, HoldMs = 400 };
+                            vBarProf.HybridKeys[8] = KeyboardOutput.PresetWinScreenshot;
+                            vBarProf.HoldHybridKeys[8] = KeyboardOutput.PresetNvidiaReplay;
+                            var vBarMap = new Mapper();
+                            vBarMap.Apply(fCreate, vBarProf, 0.016, suppressShortcuts: true);
+                            int vDuringBarrier = vBarMap.ActiveKeyCodes.Count;
+                            vBarMap.Apply(fCreate, vBarProf, 0.016, suppressShortcuts: false);
+                            int vOnRecover = vBarMap.ActiveKeyCodes.Count;
+                            vBarMap.Apply(fBase, vBarProf, 0.016, suppressShortcuts: false);
+                            int vOnRelease = vBarMap.ActiveKeyCodes.Count;
+                            // Also test holding past 400 ms after ArmShortcutSuppressionOnResume() (when barrier cleared before first Apply)
+                            vBarMap.ArmShortcutSuppressionOnResume();
+                            int vLongHoldFires = 0;
+                            for (int step = 0; step < 12; step++)
+                            {
+                                vBarMap.Apply(fCreate, vBarProf, 0.050, suppressShortcuts: false);
+                                vLongHoldFires += vBarMap.ActiveKeyCodes.Count;
+                            }
+                            vBarMap.Apply(fBase, vBarProf, 0.016, suppressShortcuts: false);
+                            // Fresh press + short release fires PresetWinScreenshot cleanly!
+                            vBarMap.Apply(fCreate, vBarProf, 0.016, suppressShortcuts: false);
+                            vBarMap.Apply(fBase, vBarProf, 0.016, suppressShortcuts: false);
+                            var vFreshTap = vBarMap.ActiveKeyCodes.ToArray();
+                            Check(vDuringBarrier == 0 && vOnRecover == 0 && vOnRelease == 0 && vLongHoldFires == 0 &&
+                                  vFreshTap.Length == 1 && vFreshTap[0] == KeyboardOutput.PresetWinScreenshot,
+                                  "Virtual mode suppresses dual-function tap/hold held across dangling-release barrier until physical release");
+
+                            // Round 4 P1 #2 + Round 5 P2 #1: L2/R2 analog triggers (both normal 3% deadzone 200->130->0 AND Rapid Trigger 200->185->200->0)
+                            // must remain suppressed until physical return to analog neutral!
+                            var l2Prof = new Profile { Mode = OutputMode.XInput, Trigger = 3, HoldMs = 400 };
+                            l2Prof.HybridKeys[14] = KeyboardOutput.PresetSteamScreenshot; // L2 tap -> F12
+                            l2Prof.HoldHybridKeys[14] = KeyboardOutput.PresetNvidiaReplay; // L2 hold -> Alt+F10
+                            var l2Map = new Mapper();
+                            l2Map.Apply(fBase with { Bits = 1 << 14, LT = 200 }, l2Prof, 0.016, suppressShortcuts: true);
+                            l2Map.Apply(fBase with { Bits = 1 << 14, LT = 130 }, l2Prof, 0.016, suppressShortcuts: false); // adjusted=126 < 128, raw=130 >= 128!
+                            int l2Mid = l2Map.ActiveKeyCodes.Count;
+                            l2Map.Apply(fBase with { Bits = 0, LT = 0 }, l2Prof, 0.016, suppressShortcuts: false);
+                            int l2Rel = l2Map.ActiveKeyCodes.Count;
+                            bool l2ClearedNeutral = !l2Map.HasSuppressedShortcuts;
+                            // Fresh L2 pull (200) + release (0) fires F12 tap cleanly
+                            l2Map.Apply(fBase with { Bits = 1 << 14, LT = 200 }, l2Prof, 0.016, suppressShortcuts: false);
+                            l2Map.Apply(fBase with { Bits = 0, LT = 0 }, l2Prof, 0.016, suppressShortcuts: false);
+                            var l2Fresh = l2Map.ActiveKeyCodes.ToArray();
+                            Check(l2Mid == 0 && l2Rel == 0 && l2ClearedNeutral && l2Fresh.Length == 1 && l2Fresh[0] == KeyboardOutput.PresetSteamScreenshot,
+                                  "Virtual L2/R2 analog partial release (200->130->0) cannot escape suppression and clears HasSuppressedShortcuts on neutral");
+
+                            var l2RtProf = new Profile { Mode = OutputMode.XInput, Trigger = 3, RapidTrigger = true, HoldMs = 400 };
+                            l2RtProf.HybridKeys[14] = KeyboardOutput.PresetSteamScreenshot;
+                            l2RtProf.HoldHybridKeys[14] = KeyboardOutput.PresetNvidiaReplay;
+                            var l2RtMap = new Mapper();
+                            l2RtMap.Apply(fBase with { Bits = 1 << 14, LT = 200 }, l2RtProf, 0.016, suppressShortcuts: true);
+                            l2RtMap.Apply(fBase with { Bits = 1 << 14, LT = 185 }, l2RtProf, 0.016, suppressShortcuts: false); // Rapid Trigger drops digital state while still analog-held
+                            l2RtMap.Apply(fBase with { Bits = 1 << 14, LT = 200 }, l2RtProf, 0.016, suppressShortcuts: false); // Rapid Trigger re-activates before neutral -> MUST stay suppressed!
+                            l2RtMap.Apply(fBase with { Bits = 0, LT = 0 }, l2RtProf, 0.016, suppressShortcuts: false);
+                            int l2RtSupFires = l2RtMap.ActiveKeyCodes.Count;
+                            bool l2RtCleared = !l2RtMap.HasSuppressedShortcuts;
+                            l2RtMap.Apply(fBase with { Bits = 1 << 14, LT = 200 }, l2RtProf, 0.016, suppressShortcuts: false);
+                            l2RtMap.Apply(fBase with { Bits = 0, LT = 0 }, l2RtProf, 0.016, suppressShortcuts: false);
+                            var l2RtFresh = l2RtMap.ActiveKeyCodes.ToArray();
+                            Check(l2RtSupFires == 0 && l2RtCleared && l2RtFresh.Length == 1 && l2RtFresh[0] == KeyboardOutput.PresetSteamScreenshot,
+                                  "Rapid Trigger retains suppression across 200->185->200 oscillation until physical analog neutral");
+
+                            // Round 4 P2 #1: Virtual TouchMouse tap pulse and held physical click cannot survive suppression into recovery
+                            var tmSupProf = new Profile { Mode = OutputMode.DS5, TouchMouse = true, TouchTapClick = true };
+                            var tmSupMap = new Mapper();
+                            // Tap completes during suppression -> zero click on recovery
+                            tmSupMap.Apply(fBase with { Finger = 1, TouchX = 500, TouchY = 500 }, tmSupProf, 0.016, suppressShortcuts: true);
+                            tmSupMap.Apply(fBase with { Finger = 1, TouchX = 500, TouchY = 500 }, tmSupProf, 0.030, suppressShortcuts: true);
+                            tmSupMap.Apply(fBase, tmSupProf, 0.016, suppressShortcuts: true);
+                            var tmAfterTapRecover = tmSupMap.Apply(fBase, tmSupProf, 0.010, suppressShortcuts: false);
+                            // Touch begins during suppression and lifts after recovery -> disqualified, zero click
+                            tmSupMap.Apply(fBase with { Finger = 2, TouchX = 500, TouchY = 500 }, tmSupProf, 0.016, suppressShortcuts: true);
+                            tmSupMap.Apply(fBase with { Finger = 2, TouchX = 500, TouchY = 500 }, tmSupProf, 0.030, suppressShortcuts: false);
+                            var tmAfterSpanLift = tmSupMap.Apply(fBase, tmSupProf, 0.016, suppressShortcuts: false);
+                            // Physical touchpad click held across suppression -> zero button-down until released and freshly pressed
+                            tmSupMap.Apply(fBase with { Bits = 1 << 17, Finger = 3, TouchX = 500, TouchY = 500 }, tmSupProf, 0.016, suppressShortcuts: true);
+                            var tmHeldClickRecover = tmSupMap.Apply(fBase with { Bits = 1 << 17, Finger = 3, TouchX = 500, TouchY = 500 }, tmSupProf, 0.016, suppressShortcuts: false);
+                            tmSupMap.Apply(fBase, tmSupProf, 0.016, suppressShortcuts: false);
+                            var tmFreshClick = tmSupMap.Apply(fBase with { Bits = 1 << 17, Finger = 4, TouchX = 500, TouchY = 500 }, tmSupProf, 0.016, suppressShortcuts: false);
+                            Check(tmAfterTapRecover.MouseButtons == 0 && tmAfterSpanLift.MouseButtons == 0 &&
+                                  tmHeldClickRecover.MouseButtons == 0 && tmFreshClick.MouseButtons == 1,
+                                  "Virtual TouchMouse suppresses taps and held physical clicks across suppression until fresh press");
+
+                            // Round 4 P2 #2: Mixed-layer binding (Square = gamepad, Shift+Square = F12) keeps gamepad Square live during suppression while suppressing Shift+Square F12
+                            var mixProf = new Profile { Mode = OutputMode.XInput, Shift = 10 + 1 }; // L1 Shift
+                            mixProf.AltHybridKeys[0] = KeyboardOutput.PresetSteamScreenshot; // L1 + Square -> F12
+                            var mixMap = new Mapper();
+                            var mixDuringSq = mixMap.Apply(fBase with { Bits = 1 << 0 }, mixProf, 0.016, suppressShortcuts: true);
+                            var mixDuringShiftSq = mixMap.Apply(fBase with { Bits = (1 << 0) | (1 << 10) }, mixProf, 0.016, suppressShortcuts: true);
+                            int mixSupF12During = mixMap.ActiveKeyCodes.Count;
+                            // Recover while Square is STILL held: gamepad Square works, Shift+Square F12 remains suppressed until Square releases!
+                            var mixRecoverSq = mixMap.Apply(fBase with { Bits = 1 << 0 }, mixProf, 0.016, suppressShortcuts: false);
+                            mixMap.Apply(fBase with { Bits = (1 << 0) | (1 << 10) }, mixProf, 0.016, suppressShortcuts: false);
+                            int mixSupF12Held = mixMap.ActiveKeyCodes.Count;
+                            mixMap.Apply(fBase, mixProf, 0.016, suppressShortcuts: false);
+                            mixMap.Apply(fBase with { Bits = (1 << 0) | (1 << 10) }, mixProf, 0.016, suppressShortcuts: false);
+                            var mixFreshF12 = mixMap.ActiveKeyCodes.ToArray();
+                            Check(mixDuringSq.Buttons != 0 && mixSupF12During == 0 && mixRecoverSq.Buttons != 0 &&
+                                  mixSupF12Held == 0 && mixFreshF12.Length == 1 && mixFreshF12[0] == KeyboardOutput.PresetSteamScreenshot &&
+                                  !dBarMap.HasSuppressedShortcuts && !vBarMap.HasSuppressedShortcuts && !mixMap.HasSuppressedShortcuts,
+                                  "Mixed-layer Virtual binding preserves gamepad normal layer during suppression while gating Shift shortcut until release");
+
+                            // Round 5 P1 #1: Mixed-layer gamepad tap+hold (Square=Gamepad 3, Hold=1, Shift+Square=F12) must freeze its tap target
+                            // from the press itself so neither a simultaneous Shift press on release nor a Shift press on the next frame can emit F12!
+                            var mixHoldProf = new Profile { Mode = OutputMode.XInput, Shift = 10 + 1, HoldMs = 400 };
+                            mixHoldProf.Keys[0] = 3;
+                            mixHoldProf.Hold[0] = 1;
+                            mixHoldProf.AltHybridKeys[0] = KeyboardOutput.PresetSteamScreenshot;
+                            var mixHoldMap = new Mapper();
+                            mixHoldMap.Apply(fBase with { Bits = 1 << 0 }, mixHoldProf, 0.016, suppressShortcuts: true);
+                            mixHoldMap.Apply(fBase with { Bits = 1 << 0 }, mixHoldProf, 0.016, suppressShortcuts: false);
+                            var mixHoldRelOut = mixHoldMap.Apply(fBase, mixHoldProf, 0.016, suppressShortcuts: false); // tap pulse starts (gamepad 3)
+                            var mixHoldShiftNext = mixHoldMap.Apply(fBase with { Bits = 1 << 10 }, mixHoldProf, 0.016, suppressShortcuts: false); // L1 pressed while tap pulse active!
+                            int mixHoldF12Leak = mixHoldMap.ActiveKeyCodes.Count;
+                            // Also test releasing Square on the EXACT same frame L1 is pressed: still gamepad 3, ZERO F12!
+                            mixHoldMap.Apply(fBase, mixHoldProf, 0.060, suppressShortcuts: false);
+                            mixHoldMap.Apply(fBase with { Bits = 1 << 0 }, mixHoldProf, 0.016, suppressShortcuts: true);
+                            mixHoldMap.Apply(fBase with { Bits = 1 << 0 }, mixHoldProf, 0.016, suppressShortcuts: false);
+                            var mixHoldSimul = mixHoldMap.Apply(fBase with { Bits = 1 << 10 }, mixHoldProf, 0.016, suppressShortcuts: false);
+                            int mixHoldSimulLeak = mixHoldMap.ActiveKeyCodes.Count;
+                            Check((mixHoldRelOut.Buttons & 0x4000) != 0 && (mixHoldShiftNext.Buttons & 0x4000) != 0 && mixHoldF12Leak == 0 &&
+                                  (mixHoldSimul.Buttons & 0x4000) != 0 && mixHoldSimulLeak == 0,
+                                  "Mixed-layer gamepad tap pulse freezes its destination and never transmutes into Shift shortcut F12 on simultaneous or subsequent Shift press");
+                        }
+
+                        // Session teardown dangling key/mouse capture & background retry (plus cross-session barrier & short-lived ownership reconciliation)
+                        using (var dEng = new Engine(autoStart: false))
+                        {
+                            using (var dKo = new KeyboardOutput((_, dn) => dn)) // rejects all key-up
+                            using (var dMo = new MouseOutput((arr, cnt) => (arr[0].Flags & 0x0002u) != 0 ? (uint)cnt : 0u)) // rejects LMB up
+                            {
+                                dKo.SubmitCodes(Array.Empty<int>(), true, out _);
+                                dKo.SubmitCodes(new[] { 123, 18 }, true, out _); // F12 + Alt held
+                                dMo.Submit(0, 0, 0, 0, 1); // LMB held
+                                dEng.CaptureDanglingInputs(dKo, dMo);
+                                Check(!dKo.HasHeldKeys && !dMo.HasButtons && dEng.HasDanglingInputs,
+                                      "Engine.CaptureDanglingInputs drains stuck keys/mouse on teardown so Dispose does not lose ownership");
+                            }
+                            var bgKeys = new List<int>();
+                            uint bgMouseFlags = 0;
+                            bool failAttempt = dEng.RetryDanglingInputs(1000, keyWriter: (_, _) => false, mouseWriter: (_, _) => 0u);
+                            // Simulate a short-lived press + release of F12 INSIDE the 150 ms backoff window:
+                            // active-session ownership must reconcile BEFORE backoff so F12 is never sent a stale key-up at 1150 ms!
+                            using (var shortKo = new KeyboardOutput((_, _) => true))
+                            {
+                                shortKo.SubmitCodes(Array.Empty<int>(), true, out _);
+                                shortKo.SubmitCodes(new[] { 123 }, true, out _); // holds F12 at 1050 ms
+                                bool backoffWithActive = dEng.RetryDanglingInputs(1050, activeKeys: shortKo,
+                                    keyWriter: (vk, _) => { bgKeys.Add(vk); return true; }, mouseWriter: (_, c) => (uint)c);
+                                shortKo.SubmitCodes(Array.Empty<int>(), true, out _); // releases F12 at 1095 ms BEFORE retry deadline!
+                                Check(!backoffWithActive && bgKeys.Count == 0 && dEng.HasDanglingInputs,
+                                      "RetryDanglingInputs enforces 150 ms backoff while reconciling short-lived active ownership before deadline");
+                            }
+                            bool recovered = dEng.RetryDanglingInputs(1150,
+                                keyWriter: (vk, dn) => { if (!dn) bgKeys.Add(vk); return true; },
+                                mouseWriter: (arr, c) => { bgMouseFlags = arr[0].Flags; return (uint)c; });
+                            Check(!failAttempt && recovered && !dEng.HasDanglingInputs && dEng.HasPendingRecoverySuppress &&
+                                  bgKeys.Count == 1 && bgKeys[0] == 18 && bgMouseFlags == 0x0004u &&
+                                  dEng.ConsumePendingRecoverySuppress() && !dEng.HasPendingRecoverySuppress,
+                                  "Engine.RetryDanglingInputs releases remaining Alt + LMB cleanly, retains recovery-rearm across session gap, and never emits stale F12 up");
+                        }
+
+                        // Keyboard-mode idle watchdog eligibility matches live ProcessFrame (global profile allows pointer even when ForegroundPid == 0,
+                        // and dangling-release barrier blocks both keyboard and mouse until cleared).
+                        var (kbUnmGlobal, msUnmGlobal) = Engine.KeyboardWatchdogEligibility("", matched: false, suppressed: false, hasDangling: false);
+                        var (kbUnmScoped, msUnmScoped) = Engine.KeyboardWatchdogEligibility("game.exe", matched: false, suppressed: false, hasDangling: false);
+                        var (kbDang, msDang) = Engine.KeyboardWatchdogEligibility("", matched: true, suppressed: false, hasDangling: true);
+                        Check(!kbUnmGlobal && msUnmGlobal && !kbUnmScoped && !msUnmScoped && !kbDang && !msDang,
+                              "Engine.KeyboardWatchdogEligibility preserves global TouchMouse drags and enforces dangling-release barrier");
+
                         // v0.4.3 / v0.5.0 Phase 1: Bit-packed keyboard combo shortcuts, rising-edge atomic firing, Chords, all-layer shortcuts & Direct mode evaluator
                         int nvidia = KeyboardOutput.Pack(121, alt: true); // Alt+F10
                         int winShot = KeyboardOutput.Pack(44, alt: true, win: true); // Win+Alt+PrtScn

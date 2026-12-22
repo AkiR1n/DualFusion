@@ -633,11 +633,20 @@ sealed class Mapper
     readonly System.Collections.Generic.List<int> activeKeyCodes=new(8);
     readonly System.Collections.Generic.List<int> persistentShortcutCodes=new(8);
     readonly int[] tapKeyCode=new int[Profile.Sources.Length];
+    readonly int[] tapPadTarget=new int[Profile.Sources.Length];
+    readonly int[] tapHybridCode=new int[Profile.Sources.Length];
+    readonly int[] heldPadTarget=new int[Profile.Sources.Length];
+    readonly int[] heldHybridCode=new int[Profile.Sources.Length];
     public System.Collections.Generic.IReadOnlyList<int> ActiveKeyCodes=>activeKeyCodes;
     int chordLatchedSources;
     int staleGapHeldMask;
     int pendingHoldMask;
+    int heldWasSuppressedMask;
     bool pendingGapLatch;
+    int shortcutSuppressMask;
+    bool suppressResumePending;
+    bool suppressPointerOnResume;
+    internal bool HasSuppressedShortcuts => suppressResumePending || shortcutSuppressMask != 0 || staleGapHeldMask != 0;
     // Touchpad 4-way swipe gesture state (active when TouchSwipe == true && !TouchMouse)
     int swipeFingerId=-1,swipeStartX,swipeStartY;
     double swipeElapsed;
@@ -656,14 +665,42 @@ sealed class Mapper
         }
     }
 
-    public void ResetTransientState(bool preserveFingerLock = false)
+    public void ArmShortcutSuppressionOnResume()
+    {
+        suppressResumePending = true;
+        suppressPointerOnResume = true;
+        swipeFingerId = -1;
+        swipeElapsed = 0;
+        swipeLockUntilRelease = true;
+        swipeKeyCode = 0;
+        swipeKeyRemaining = 0;
+        transientReleasePending = false;
+    }
+
+    public void ResetTransientState(bool preserveFingerLock = false, bool suppressHeldOnResume = false)
     {
         Array.Clear(heldFor);
         Array.Clear(tapFor);
         Array.Clear(tapKeyCode);
+        Array.Clear(tapPadTarget);
+        Array.Clear(tapHybridCode);
+        Array.Clear(heldPadTarget);
+        Array.Clear(heldHybridCode);
         Array.Clear(turboClock);
+        heldWasSuppressedMask = 0;
         chordLatchedSources = 0;
-        if (!preserveFingerLock) staleGapHeldMask = 0;
+        if (!preserveFingerLock)
+        {
+            staleGapHeldMask = 0;
+            shortcutSuppressMask = 0;
+            suppressResumePending = false;
+            suppressPointerOnResume = false;
+        }
+        if (suppressHeldOnResume)
+        {
+            suppressResumePending = true;
+            suppressPointerOnResume = true;
+        }
         if (preserveFingerLock && pendingHoldMask != 0)
             pendingGapLatch = true;
         else
@@ -885,7 +922,43 @@ sealed class Mapper
         int physMask = f.Bits;
         if (f.LT < 128) physMask &= ~(1 << 14);
         if (f.RT < 128) physMask &= ~(1 << 15);
+        int retainMask = physMask | (f.LT >= 16 ? (1 << 14) : 0) | (f.RT >= 16 ? (1 << 15) : 0);
         chordLatchedSources &= physMask;
+
+        if (suppressResumePending)
+        {
+            // Suppression / dangling-release recovery: require a fresh physical press for any source already held on resume.
+            staleGapHeldMask |= retainMask;
+            Array.Clear(heldFor);
+            Array.Clear(tapFor);
+            Array.Clear(tapKeyCode);
+            Array.Clear(tapPadTarget);
+            Array.Clear(tapHybridCode);
+            Array.Clear(heldPadTarget);
+            Array.Clear(heldHybridCode);
+            pendingHoldMask = 0;
+            heldWasSuppressedMask = 0;
+            pendingGapLatch = false;
+            suppressResumePending = false;
+            suppressPointerOnResume = false;
+        }
+        else if (dt > 0.1 || pendingGapLatch)
+        {
+            // Stale gap (>100 ms) or post-silence/radial reset: discard pending tap/hold accumulation and mask
+            // ONLY dual-function keys that were already pending before the gap (never swallowing newly pressed normal keys).
+            staleGapHeldMask |= retainMask & pendingHoldMask;
+            Array.Clear(heldFor);
+            Array.Clear(tapFor);
+            Array.Clear(tapKeyCode);
+            Array.Clear(tapPadTarget);
+            Array.Clear(tapHybridCode);
+            Array.Clear(heldPadTarget);
+            Array.Clear(heldHybridCode);
+            pendingHoldMask = 0;
+            heldWasSuppressedMask = 0;
+            pendingGapLatch = false;
+        }
+        staleGapHeldMask &= retainMask;
 
         int chordConsumed = 0;
         if (p.Chords is { Count: > 0 })
@@ -900,24 +973,15 @@ sealed class Mapper
                 {
                     chordConsumed |= pairMask;
                     chordLatchedSources |= pairMask;
-                    persistentShortcutCodes.Add(ch.TargetKey);
-                    activeKeyCodes.Add(ch.TargetKey);
+                    if ((staleGapHeldMask & pairMask) == 0)
+                    {
+                        persistentShortcutCodes.Add(ch.TargetKey);
+                        activeKeyCodes.Add(ch.TargetKey);
+                    }
                 }
             }
         }
         int suppressed = chordConsumed | chordLatchedSources;
-        if (dt > 0.1 || pendingGapLatch)
-        {
-            // Stale gap (>100 ms) or post-silence/radial reset: discard pending tap/hold accumulation and mask
-            // ONLY dual-function keys that were already pending before the gap (never swallowing newly pressed normal keys).
-            staleGapHeldMask |= physMask & pendingHoldMask;
-            Array.Clear(heldFor);
-            Array.Clear(tapFor);
-            Array.Clear(tapKeyCode);
-            pendingHoldMask = 0;
-            pendingGapLatch = false;
-        }
-        staleGapHeldMask &= physMask;
         for (int i = 0; i < p.Keys.Length; i++)
         {
             if ((suppressed & (1 << i)) != 0 || (staleGapHeldMask & (1 << i)) != 0) { heldFor[i] = 0; tapFor[i] = 0; tapKeyCode[i] = 0; pendingHoldMask &= ~(1 << i); continue; }
@@ -1028,7 +1092,7 @@ sealed class Mapper
         return (a*scale,b*scale);
     }
     static short Axis(double v)=>(short)Math.Round(Math.Clamp(v,-1,1)*32767);
-    public Output Apply(Frame f,Profile p,double dt,bool touchClickSuppressed=false)
+    public Output Apply(Frame f,Profile p,double dt,bool touchClickSuppressed=false,bool suppressShortcuts=false)
     {
         HoldStarted=0;
         ActiveHybridBits=0;
@@ -1044,10 +1108,38 @@ sealed class Mapper
         if(!p.RapidTrigger){rtActive[0]=rtActive[1]=false;rtPeak[0]=rtPeak[1]=0;rtTrough[0]=rtTrough[1]=0;}
         double turboPeriod=1.0/Math.Clamp(p.TurboHz,4,25);
         int btn=0,lt=0,rt=0,dx=0,dy=0;
+        bool ltActive = rapidLT >= 0 ? rapidLT > 0 : TriggerValue(f.LT, p.Trigger) >= 128;
+        bool rtActiveNow = rapidRT >= 0 ? rapidRT > 0 : TriggerValue(f.RT, p.Trigger) >= 128;
+        // Derive recovery-mask retention strictly from physical deadzone-adjusted analog position (independent of Rapid Trigger oscillation)
+        // so triggers must physically return to analog neutral before clearing suppression.
+        bool ltNonNeutral = TriggerValue(f.LT, p.Trigger) > 0;
+        bool rtNonNeutral = TriggerValue(f.RT, p.Trigger) > 0;
         int physMask = f.Bits;
-        if (rapidLT >= 0 ? rapidLT == 0 : TriggerValue(f.LT, p.Trigger) < 128) physMask &= ~(1 << 14);
-        if (rapidRT >= 0 ? rapidRT == 0 : TriggerValue(f.RT, p.Trigger) < 128) physMask &= ~(1 << 15);
+        if (!ltActive) physMask &= ~(1 << 14);
+        if (!rtActiveNow) physMask &= ~(1 << 15);
+        int retainMask = physMask | (ltNonNeutral ? (1 << 14) : 0) | (rtNonNeutral ? (1 << 15) : 0);
         chordLatchedSources &= physMask;
+
+        if (suppressShortcuts)
+        {
+            shortcutSuppressMask |= retainMask;
+            suppressResumePending = false;
+            suppressPointerOnResume = false;
+            Array.Clear(tapHybridCode);
+            swipeFingerId = -1;
+            swipeElapsed = 0;
+            swipeLockUntilRelease = true;
+            swipeKeyCode = 0;
+            swipeKeyRemaining = 0;
+            transientReleasePending = false;
+        }
+        else if (suppressResumePending)
+        {
+            shortcutSuppressMask |= retainMask;
+            suppressResumePending = false;
+            Array.Clear(tapHybridCode);
+        }
+        shortcutSuppressMask &= retainMask;
 
         int chordConsumed=0;
         if(p.Chords is {Count:>0}){
@@ -1059,7 +1151,11 @@ sealed class Mapper
                 if((physMask & pairMask)==pairMask){
                     chordConsumed|=pairMask;
                     chordLatchedSources|=pairMask;
-                    if(ch.TargetKey>0)activeKeyCodes.Add(ch.TargetKey);
+                    if(ch.TargetKey>0)
+                    {
+                        if (!suppressShortcuts && (shortcutSuppressMask & pairMask) == 0)
+                            activeKeyCodes.Add(ch.TargetKey);
+                    }
                     else if(ch.TargetGamepad==15)lt=255;
                     else if(ch.TargetGamepad==16)rt=255;
                     else if(ch.TargetGamepad>0 && ch.TargetGamepad<Masks.Length)btn|=Masks[ch.TargetGamepad];
@@ -1078,18 +1174,23 @@ sealed class Mapper
         if (pointerDt > 0.5 || pendingGapLatch)
         {
             // Genuine >500 ms stale gap or post-silence/radial reset in virtual mode (preserves legacy 100+310 ms synthetic hold step tests).
-            staleGapHeldMask |= physMask & pendingHoldMask;
+            staleGapHeldMask |= retainMask & pendingHoldMask;
             Array.Clear(heldFor);
             Array.Clear(tapFor);
             Array.Clear(tapKeyCode);
+            Array.Clear(tapPadTarget);
+            Array.Clear(tapHybridCode);
+            Array.Clear(heldPadTarget);
+            Array.Clear(heldHybridCode);
             pendingHoldMask = 0;
+            heldWasSuppressedMask = 0;
             pendingGapLatch = false;
         }
-        staleGapHeldMask &= physMask;
+        staleGapHeldMask &= retainMask;
 
         for(int i=0;i<p.Keys.Length;i++)
         {
-            if((suppressed & (1<<i))!=0 || (staleGapHeldMask & (1<<i))!=0){heldFor[i]=0;tapFor[i]=0;tapKeyCode[i]=0;pendingHoldMask&=~(1<<i);turboClock[i]=0;continue;}
+            if((suppressed & (1<<i))!=0 || (staleGapHeldMask & (1<<i))!=0){heldFor[i]=0;tapFor[i]=0;tapKeyCode[i]=0;tapPadTarget[i]=0;tapHybridCode[i]=0;heldPadTarget[i]=0;heldHybridCode[i]=0;pendingHoldMask&=~(1<<i);heldWasSuppressedMask&=~(1<<i);turboClock[i]=0;continue;}
             if(mouseClickOwnsPad && i is 17 or 23 or 24)continue;
             bool down=i==14 && rapidLT>=0 ? rapidLT>0 : i==15 && rapidRT>=0 ? rapidRT>0 : f.Held(i);
             int normHybrid=p.HybridKeys is {Length:>0} && i<p.HybridKeys.Length ? p.HybridKeys[i] : 0;
@@ -1099,25 +1200,56 @@ sealed class Mapper
             int target=useAlt?(p.Alternate[i]>=0?p.Alternate[i]:0):p.Keys[i];
             int activeHybrid=useAlt?altHybrid:normHybrid;
             bool hasHold=p.Hold[i]>=0 || holdHybrid>0;
+            bool sourceShortcutSuppressed = suppressShortcuts || (shortcutSuppressMask & (1 << i)) != 0;
+            // Filter ONLY active shortcut/hybrid layers so pure gamepad normal layers (e.g. Square=Gamepad, Shift+Square=F12) stay live!
+            if (sourceShortcutSuppressed && (activeHybrid > 0 || (hasHold && holdHybrid > 0)))
+            {
+                heldFor[i] = 0;
+                tapFor[i] = 0;
+                tapKeyCode[i] = 0;
+                tapPadTarget[i] = 0;
+                tapHybridCode[i] = 0;
+                heldPadTarget[i] = 0;
+                heldHybridCode[i] = 0;
+                pendingHoldMask &= ~(1 << i);
+                heldWasSuppressedMask &= ~(1 << i);
+                turboClock[i] = 0;
+                continue;
+            }
             // In Sony modes the default touch click is its own button, not Share.
             if(i==17 && !p.Xbox && activeHybrid==0 && target==9 && p.Keys[17]==9 && !hasHold && !useAlt)continue;
             int v=i==14?(rapidLT>=0?rapidLT:f.LT):i==15?(rapidRT>=0?rapidRT:f.RT):255;
             if(hasHold){
-                if(down && v>=128){
+                bool holdDown = i == 14 ? ltActive : i == 15 ? rtActiveNow : (down && v >= 128);
+                if(holdDown){
                     pendingHoldMask |= 1 << i;
+                    if (sourceShortcutSuppressed) heldWasSuppressedMask |= 1 << i;
+                    heldPadTarget[i] = activeHybrid == 0 ? target : 0;
+                    heldHybridCode[i] = (sourceShortcutSuppressed || (heldWasSuppressedMask & (1 << i)) != 0) ? 0 : activeHybrid;
                     bool pending=heldFor[i]<p.HoldMs;
-                    heldFor[i]+=dt*1000;tapFor[i]=0;
+                    heldFor[i]+=dt*1000;tapFor[i]=0;tapPadTarget[i]=0;tapHybridCode[i]=0;
                     if(heldFor[i]<p.HoldMs){turboClock[i]=0;continue;}
                     if(pending && (p.Hold[i]>0 || holdHybrid>0))HoldStarted|=1<<i;
                     target=p.Hold[i]>=0?p.Hold[i]:0;
                     activeHybrid=holdHybrid;
                 }else{
                     pendingHoldMask &= ~(1 << i);
-                    if(heldFor[i]>0 && heldFor[i]<p.HoldMs)tapFor[i]=.045;
-                    heldFor[i]=0;
-                    if(tapFor[i]<=0){turboClock[i]=0;continue;}
-                    if(pointerDt>0.1){tapFor[i]=0;turboClock[i]=0;continue;}
+                    bool wasSup = (heldWasSuppressedMask & (1 << i)) != 0;
+                    heldWasSuppressedMask &= ~(1 << i);
+                    if(heldFor[i]>0 && heldFor[i]<p.HoldMs){
+                        tapFor[i]=.045;
+                        // Freeze resolved tap target and shortcut eligibility from the press itself so neither a simultaneous
+                        // Shift press on the release frame nor a Shift press on a later frame can transmute a gamepad tap into a shortcut!
+                        tapPadTarget[i]=heldPadTarget[i];
+                        tapHybridCode[i]=(wasSup || sourceShortcutSuppressed)?0:heldHybridCode[i];
+                    }
+                    heldFor[i]=0;heldPadTarget[i]=0;heldHybridCode[i]=0;
+                    if(tapFor[i]<=0){tapPadTarget[i]=0;tapHybridCode[i]=0;turboClock[i]=0;continue;}
+                    if(pointerDt>0.1){tapFor[i]=0;tapPadTarget[i]=0;tapHybridCode[i]=0;turboClock[i]=0;continue;}
                     tapFor[i]-=dt;v=255;
+                    target=tapPadTarget[i];
+                    activeHybrid=sourceShortcutSuppressed?0:tapHybridCode[i];
+                    if(target==0 && activeHybrid==0){tapFor[i]=0;turboClock[i]=0;continue;}
                 }
             }else if(!down){turboClock[i]=0;continue;}
             if(i is not (14 or 15) || !p.RapidTrigger)
@@ -1139,7 +1271,14 @@ sealed class Mapper
             else if(target==16)rt=Math.Max(rt,v);
             else if(v>=128)btn|=Masks[target];
         }
-        UpdateTouchSwipe(f,p,pointerDt,ref btn,ref lt,ref rt,touchClickSuppressed);
+        if (!suppressShortcuts)
+            UpdateTouchSwipe(f,p,pointerDt,ref btn,ref lt,ref rt,touchClickSuppressed);
+        else if (p.TouchSwipe && !p.TouchMouse)
+        {
+            // Still allow gamepad-only swipe targets if any? No: swipeLockUntilRelease is armed while shortcut barrier is active.
+            swipePadTarget = 0;
+            swipePadRemaining = 0;
+        }
         bool gyroActive=false;
         if(f.Full && p.Gyro>0){
             var gMode=p.EffectiveGyroMode;
@@ -1168,7 +1307,26 @@ sealed class Mapper
             else {mx+=gx*dt*12; my-=gy*dt*12; dx=(int)mx;dy=(int)my;mx-=dx;my-=dy;}
         }
         else gx=gy=mx=my=0;
-        Pointer(f,p,pointerDt,ref dx,ref dy,out int wheelY,out int wheelX,out byte mouseButtons,allowPhysicalClick:mouseClickOwnsPad);
+        int wheelY = 0, wheelX = 0;
+        byte mouseButtons = 0;
+        if (suppressShortcuts)
+        {
+            ResetPointer();
+            prevPhysClick = mouseClickOwnsPad && f.Held(17);
+            if (f.Contacts > 0) { tapActive = true; tapDisqualified = true; }
+            if (p.Gyro > 2) { dx = 0; dy = 0; }
+        }
+        else
+        {
+            if (suppressPointerOnResume)
+            {
+                ResetPointer();
+                prevPhysClick = mouseClickOwnsPad && f.Held(17);
+                if (f.Contacts > 0) { tapActive = true; tapDisqualified = true; }
+                suppressPointerOnResume = false;
+            }
+            Pointer(f,p,pointerDt,ref dx,ref dy,out wheelY,out wheelX,out mouseButtons,allowPhysicalClick:mouseClickOwnsPad);
+        }
         return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy,wheelY,wheelX,mouseButtons);
     }
 }

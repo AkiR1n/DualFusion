@@ -445,6 +445,187 @@ sealed class Engine : IDisposable
     Profile? failedExclusive;
     volatile bool gipFailedPersistent;
     readonly Takeover filter=new();
+    readonly object danglingInputGate=new();
+    readonly HashSet<int> danglingKeys=new();
+    byte danglingMouseButtons;
+    int hasDanglingInputs;
+    int pendingRecoverySuppress;
+    long nextDanglingRetryMs;
+
+    internal bool HasDanglingInputs => Volatile.Read(ref hasDanglingInputs) != 0;
+    internal bool HasPendingRecoverySuppress => Volatile.Read(ref pendingRecoverySuppress) != 0;
+    internal bool ConsumePendingRecoverySuppress() => Interlocked.Exchange(ref pendingRecoverySuppress, 0) != 0;
+
+    internal static bool TryResetPendingKey(
+        KeyboardOutput keys,
+        long nowMs,
+        ref long nextRetryMs)
+    {
+        // Always disarm logical state & combo latches immediately even while physical SendInput release is backed off.
+        keys.Disarm();
+        if (!keys.HasHeldKeys)
+        {
+            nextRetryMs = 0;
+            return true;
+        }
+        if (nowMs < nextRetryMs) return false;
+        bool clear = keys.Reset() && !keys.HasHeldKeys;
+        nextRetryMs = clear ? 0 : nowMs + 100;
+        return clear;
+    }
+
+    internal static bool TryResetPendingMouse(
+        MouseOutput mouse,
+        long nowMs,
+        ref long nextRetryMs)
+    {
+        if (!mouse.HasButtons)
+        {
+            nextRetryMs = 0;
+            return true;
+        }
+        if (nowMs < nextRetryMs) return false;
+        bool clear = mouse.Reset() && !mouse.HasButtons;
+        nextRetryMs = clear ? 0 : nowMs + 100;
+        return clear;
+    }
+
+    internal static (bool allowKb, bool allowMouse) KeyboardWatchdogEligibility(
+        string exeFilter,
+        bool matched,
+        bool suppressed,
+        bool hasDangling)
+    {
+        bool allowKb = matched && !suppressed && !hasDangling;
+        bool allowMouse = !suppressed && !hasDangling && (exeFilter.Length == 0 || matched);
+        return (allowKb, allowMouse);
+    }
+
+    internal void CaptureDanglingInputs(KeyboardOutput? ko, MouseOutput? mo)
+    {
+        if (ko != null && ko.HasHeldKeys)
+        {
+            for (int i = 0; i < 3 && ko.HasHeldKeys; i++)
+                if (ko.Reset()) break;
+            if (ko.HasHeldKeys)
+            {
+                bool added;
+                lock (danglingInputGate)
+                {
+                    int before = danglingKeys.Count;
+                    ko.DrainHeldKeys(danglingKeys);
+                    added = danglingKeys.Count > before;
+                    Volatile.Write(ref hasDanglingInputs, (danglingKeys.Count > 0 || danglingMouseButtons != 0) ? 1 : 0);
+                    Volatile.Write(ref pendingRecoverySuppress, 1);
+                    Interlocked.Exchange(ref nextDanglingRetryMs, 0);
+                }
+                if (added)
+                    Log.Write(L.T("Windows 暂未接受键盘松开事件，已转入后台持续重试", "Windows temporarily rejected key-up; queued for background retry"));
+            }
+        }
+        if (mo != null && mo.HasButtons)
+        {
+            for (int i = 0; i < 3 && mo.HasButtons; i++)
+                if (mo.Reset()) break;
+            if (mo.HasButtons)
+            {
+                byte rem = mo.DrainHeldButtons();
+                if (rem != 0)
+                {
+                    bool added;
+                    lock (danglingInputGate)
+                    {
+                        byte before = danglingMouseButtons;
+                        danglingMouseButtons |= rem;
+                        added = danglingMouseButtons != before;
+                        Volatile.Write(ref hasDanglingInputs, 1);
+                        Volatile.Write(ref pendingRecoverySuppress, 1);
+                        Interlocked.Exchange(ref nextDanglingRetryMs, 0);
+                    }
+                    if (added)
+                        Log.Write(L.T("Windows 暂未接受鼠标松开事件，已转入后台持续重试", "Windows temporarily rejected mouse button-up; queued for background retry"));
+                }
+            }
+        }
+    }
+
+    internal bool RetryDanglingInputs(
+        long nowMs,
+        KeyboardOutput? activeKeys = null,
+        MouseOutput? activeMouse = null,
+        Func<int, bool, bool>? keyWriter = null,
+        Func<MouseOutput.MouseInput[], int, uint>? mouseWriter = null)
+    {
+        if (Volatile.Read(ref hasDanglingInputs) == 0) return true;
+
+        // Reconcile active-session ownership BEFORE backoff check so a short-lived press+release
+        // inside the 150 ms backoff window can never leave a stale release queued.
+        if (activeKeys != null || activeMouse != null)
+        {
+            lock (danglingInputGate)
+            {
+                if (activeKeys != null && danglingKeys.Count > 0)
+                    danglingKeys.RemoveWhere(activeKeys.IsKeyHeld);
+                if (activeMouse != null && danglingMouseButtons != 0)
+                    danglingMouseButtons &= (byte)~activeMouse.HeldMask;
+                if (danglingKeys.Count == 0 && danglingMouseButtons == 0)
+                {
+                    Volatile.Write(ref hasDanglingInputs, 0);
+                    Interlocked.Exchange(ref nextDanglingRetryMs, 0);
+                    return true;
+                }
+            }
+        }
+
+        if (nowMs < Interlocked.Read(ref nextDanglingRetryMs)) return false;
+
+        int[]? pendingKeys = null;
+        byte pendingMouse;
+        lock (danglingInputGate)
+        {
+            if (danglingKeys.Count > 0)
+            {
+                pendingKeys = new int[danglingKeys.Count];
+                danglingKeys.CopyTo(pendingKeys);
+            }
+            pendingMouse = danglingMouseButtons;
+            if (pendingKeys == null && pendingMouse == 0)
+            {
+                Volatile.Write(ref hasDanglingInputs, 0);
+                Interlocked.Exchange(ref nextDanglingRetryMs, 0);
+                return true;
+            }
+        }
+
+        List<int>? releasedKeys = null;
+        if (pendingKeys != null)
+        {
+            for (int i = 0; i < pendingKeys.Length; i++)
+            {
+                if (KeyboardOutput.TryReleaseKey(pendingKeys[i], keyWriter))
+                {
+                    releasedKeys ??= new List<int>(pendingKeys.Length);
+                    releasedKeys.Add(pendingKeys[i]);
+                }
+            }
+        }
+        bool mouseReleased = pendingMouse != 0 && MouseOutput.TryReleaseButtons(pendingMouse, mouseWriter);
+
+        lock (danglingInputGate)
+        {
+            if (releasedKeys != null)
+            {
+                for (int i = 0; i < releasedKeys.Count; i++)
+                    danglingKeys.Remove(releasedKeys[i]);
+            }
+            if (mouseReleased)
+                danglingMouseButtons &= (byte)~pendingMouse;
+            bool stillPending = danglingKeys.Count > 0 || danglingMouseButtons != 0;
+            Volatile.Write(ref hasDanglingInputs, stillPending ? 1 : 0);
+            Interlocked.Exchange(ref nextDanglingRetryMs, stillPending && nowMs != long.MaxValue ? nowMs + 150 : 0);
+            return !stillPending;
+        }
+    }
 
     public Engine(bool autoStart = true){
         worker=new Thread(Run){IsBackground=true,Name="DualSense input"};
@@ -461,6 +642,7 @@ sealed class Engine : IDisposable
         Wake();
         if(!started || worker.Join(2500))
         {
+            RetryDanglingInputs(long.MaxValue);
             stop.Dispose();
             engineWake.Dispose();
         }
@@ -575,12 +757,13 @@ sealed class Engine : IDisposable
 
         while(!stop.WaitOne(0)){
             try{
+                RetryDanglingInputs(Environment.TickCount64);
                 long waitMs = Interlocked.Read(ref suspendUntil) - Environment.TickCount64;
                 if (waitMs > 0)
                 {
                     rawReceiver.Stop();
                     passiveHid.Stop();
-                    if (stop.WaitOne((int)Math.Min(waitMs, 200))) break;
+                    if (stop.WaitOne((int)Math.Min(waitMs, HasDanglingInputs ? 100 : 200))) break;
                     continue;
                 }
                 if(Restart){failedExclusive=null;gipFailedPersistent=false;}
@@ -600,6 +783,47 @@ sealed class Engine : IDisposable
                     long lastDirectRealFrameTick=0;
                     long lastDirectIdleTick=0;
                     long lastDirectKeyFailLog=0;
+                    bool directKeyReleasePending=false;
+                    bool directMouseReleasePending=false;
+                    long nextDirectKeyRetry=0;
+                    long nextDirectMouseRetry=0;
+                    bool pendingDirectShortcutSuppress = HasDanglingInputs || ConsumePendingRecoverySuppress();
+                    void ResetDirectInputs(bool preserveFingerLock, bool resetMapper = false, long nowTick = 0, bool forceImmediate = false, bool suppressHeldOnResume = false)
+                    {
+                        long now = nowTick > 0 ? nowTick : Environment.TickCount64;
+                        if (suppressHeldOnResume || directMapper.HasSuppressedShortcuts)
+                            pendingDirectShortcutSuppress = true;
+                        if (resetMapper)
+                        {
+                            directMapper = new Mapper();
+                            if (pendingDirectShortcutSuppress)
+                                directMapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
+                        }
+                        else directMapper.ResetTransientState(preserveFingerLock: preserveFingerLock, suppressHeldOnResume: suppressHeldOnResume || pendingDirectShortcutSuppress);
+                        directPrevTicks = 0;
+                        lastDirectRealFrameTick = 0;
+                        lastDirectIdleTick = 0;
+                        if (forceImmediate)
+                        {
+                            nextDirectKeyRetry = 0;
+                            nextDirectMouseRetry = 0;
+                        }
+                        if (directKeys.HasHeldKeys)
+                            directKeyReleasePending = !TryResetPendingKey(directKeys, now, ref nextDirectKeyRetry);
+                        else
+                        {
+                            directKeys.Reset();
+                            directKeyReleasePending = false;
+                            nextDirectKeyRetry = 0;
+                        }
+                        if (directMouse.HasButtons)
+                            directMouseReleasePending = !TryResetPendingMouse(directMouse, now, ref nextDirectMouseRetry);
+                        else
+                        {
+                            directMouseReleasePending = false;
+                            nextDirectMouseRetry = 0;
+                        }
+                    }
                     long seenMicGen = Interlocked.Read(ref manualMicGen);
                     long seenDirectLedGen = Interlocked.Read(ref directMicLedGen);
                     int lastSpeaker = initial.Speaker;
@@ -694,8 +918,7 @@ sealed class Engine : IDisposable
                         {
                             rawReceiver.Stop();
                             passiveHid.Stop();
-                            directKeys.Reset();
-                            directMouse.Reset();
+                            ResetDirectInputs(preserveFingerLock: false, nowTick: nowTick);
                             rateMeter.Reset();
                             passiveBat = -1;
                             passiveChg = false;
@@ -750,21 +973,28 @@ sealed class Engine : IDisposable
                                 PhysicalMicTapRequested?.Invoke();
                             if (wantShortcuts)
                             {
-                                lastDirectRealFrameTick = frameWall;
-                                lastDirectIdleTick = frameWall;
+                                bool batchDanglingClear = RetryDanglingInputs(frameWall, directKeys, directMouse);
                                 double frameDt = firstShortcutInBatch && realGapSec > 0.1 ? realGapSec : perFrameDt;
                                 firstShortcutInBatch = false;
-                                if (radialSup || radialOpen || radialOpening)
+                                if (radialSup || radialOpen || radialOpening || GameBarFocused || !batchDanglingClear)
                                 {
-                                    directKeys.Reset();
-                                    directMouse.Reset();
-                                    directMapper.ResetTransientState(preserveFingerLock: true);
-                                    directPrevTicks = 0;
+                                    ResetDirectInputs(preserveFingerLock: true, nowTick: frameWall, suppressHeldOnResume: true);
                                 }
                                 else
                                 {
+                                    if (pendingDirectShortcutSuppress)
+                                    {
+                                        directMapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
+                                        pendingDirectShortcutSuppress = false;
+                                    }
+                                    lastDirectRealFrameTick = frameWall;
+                                    lastDirectIdleTick = frameWall;
+                                    directKeyReleasePending = false;
+                                    directMouseReleasePending = false;
+                                    nextDirectKeyRetry = 0;
+                                    nextDirectMouseRetry = 0;
                                     var codes = directMapper.EvaluateShortcutsOnly(guardedFrame, currentProfile, frameDt, touchSup);
-                                    bool keyOk = directKeys.SubmitCodes(codes, !GameBarFocused, out byte mb);
+                                    bool keyOk = directKeys.SubmitCodes(codes, true, out byte mb);
                                     if (!keyOk && frameWall - lastDirectKeyFailLog >= 5000)
                                     {
                                         lastDirectKeyFailLog = frameWall;
@@ -841,6 +1071,7 @@ sealed class Engine : IDisposable
                     int seenDevEpoch = Volatile.Read(ref deviceChangeEpoch);
                     WaitHandle[] directWaits = [stop, engineWake];
 
+                    try{
                     while(!Restart && !stop.WaitOne(0)){
                         var rawDesired = Desired;
                         Profile desired = ReferenceEquals(rawDesired, lastRawProfile)
@@ -875,9 +1106,7 @@ sealed class Engine : IDisposable
                             if (desired.MuteMic != lastMuteMic) directAudio.ClearManualMicOverride();
                             if (mappingChanged)
                             {
-                                directKeys.Reset();
-                                directMouse.Reset();
-                                directMapper = new Mapper();
+                                ResetDirectInputs(preserveFingerLock: false, resetMapper: true, forceImmediate: true);
                             }
                             lastRawProfile = rawDesired;
                             currentProfile = desired;
@@ -895,6 +1124,7 @@ sealed class Engine : IDisposable
                         }
 
                         long tick = Environment.TickCount64;
+                        bool danglingClear = RetryDanglingInputs(tick, directKeys, directMouse);
                         SyncReceiver(tick);
 
                         bool deviceChanged = false;
@@ -903,27 +1133,42 @@ sealed class Engine : IDisposable
                         bool wantMute = WantMuteButton();
                         bool wantShortcuts = WantShortcuts();
                         bool needPassive = wantRadial || wantTelem || wantMute || wantShortcuts;
-                        if (!wantShortcuts || radialOpen || radialOpening || GameBarFocused ||
-                            ((directKeys.HasHeldKeys || directMouse.HasButtons || directMapper.HasActiveTransientPulse) && lastDirectRealFrameTick > 0 && tick - lastDirectRealFrameTick >= 250))
+                        bool suppressDirect = !wantShortcuts || radialOpen || radialOpening || GameBarFocused || !danglingClear;
+                        bool directSilent = (directKeys.HasHeldKeys || directMouse.HasButtons || directMapper.HasActiveTransientPulse) &&
+                                            lastDirectRealFrameTick > 0 && tick - lastDirectRealFrameTick >= 250;
+                        if (suppressDirect || directSilent)
                         {
-                            directKeys.Reset();
-                            directMouse.Reset();
-                            directMapper.ResetTransientState(preserveFingerLock: wantShortcuts);
-                            directPrevTicks = 0;
-                            lastDirectRealFrameTick = 0;
-                            lastDirectIdleTick = 0;
+                            ResetDirectInputs(preserveFingerLock: wantShortcuts, nowTick: tick, forceImmediate: directSilent, suppressHeldOnResume: suppressDirect);
+                        }
+                        else if (lastDirectRealFrameTick == 0 && (directKeyReleasePending || directMouseReleasePending))
+                        {
+                            if (directKeyReleasePending && TryResetPendingKey(directKeys, tick, ref nextDirectKeyRetry))
+                                directKeyReleasePending = false;
+                            if (directMouseReleasePending && TryResetPendingMouse(directMouse, tick, ref nextDirectMouseRetry))
+                                directMouseReleasePending = false;
                         }
                         else if (directMapper.HasActiveTransientPulse && lastDirectIdleTick > 0 && tick - lastDirectIdleTick >= 55)
                         {
                             // Expire ONLY timed swipe/tap pulses on wall-clock while preserving held continuous shortcuts/combos.
                             var idleCodes = directMapper.AdvanceIdleShortcuts((tick - lastDirectIdleTick) * 0.001);
-                            bool idleKeyOk = directKeys.SubmitCodes(idleCodes, !GameBarFocused, out byte idleMb);
+                            bool idleKeyOk = directKeys.SubmitCodes(idleCodes, true, out byte idleMb);
                             if (!idleKeyOk && tick - lastDirectKeyFailLog >= 5000)
                             {
                                 lastDirectKeyFailLog = tick;
                                 Log.Write("直连快捷键发送被系统拦截（目标窗口可能高于当前权限）");
                             }
-                            directMouse.Submit(0, 0, 0, 0, idleMb);
+                            bool idleMouseOk = directMouse.Submit(0, 0, 0, 0, idleMb);
+                            if (idleCodes.Count == 0)
+                            {
+                                bool kPending = !idleKeyOk || directKeys.HasHeldKeys;
+                                bool mPending = !idleMouseOk || directMouse.HasButtons;
+                                if (kPending || mPending)
+                                {
+                                    lastDirectRealFrameTick = 0;
+                                    if (kPending) { directKeyReleasePending = true; nextDirectKeyRetry = tick + 100; }
+                                    if (mPending) { directMouseReleasePending = true; nextDirectMouseRetry = tick + 100; }
+                                }
+                            }
                             lastDirectIdleTick = tick;
                         }
                         if (!wantTelem && (rateMeter.Fresh || rateMeter.Measuring))
@@ -1000,10 +1245,7 @@ sealed class Engine : IDisposable
                             {
                                 passiveHid.Stop();
                                 rateMeter.Reset();
-                                directKeys.Reset();
-                                directMouse.Reset();
-                                directMapper.ResetTransientState();
-                                directPrevTicks = 0;
+                                ResetDirectInputs(preserveFingerLock: false, nowTick: tick);
                                 passiveBat = -1;
                                 passiveChg = false;
                                 passiveFull = false;
@@ -1023,10 +1265,7 @@ sealed class Engine : IDisposable
                             {
                                 probe = updated;
                                 passiveHid.Stop();
-                                directKeys.Reset();
-                                directMouse.Reset();
-                                directMapper = new Mapper();
-                                directPrevTicks = 0;
+                                ResetDirectInputs(preserveFingerLock: false, resetMapper: true, nowTick: tick);
                                 directAudio.Dispose();
                                 directWarning = "";
                                 rawReceiver.InvalidateDevices();
@@ -1060,12 +1299,18 @@ sealed class Engine : IDisposable
                         if (!wantFastAfter && !Restart)
                         {
                             int sleepMs = directMapper.HasActiveTransientPulse ? 12 : !needPassive ? 100 : !probe.Connected ? 60 : wantShortcuts ? 12 : wantTelem ? 16 : 24;
+                            if (directKeyReleasePending || directMouseReleasePending || HasDanglingInputs) sleepMs = Math.Min(sleepMs, 50);
                             if (WaitHandle.WaitAny(directWaits, sleepMs) == 0) break;
                         }
                     }
-                    directKeys.Reset();
-                    directMouse.Reset();
-                    passiveHid.Stop();
+                    }finally{
+                        if (pendingDirectShortcutSuppress || directMapper.HasSuppressedShortcuts)
+                            Volatile.Write(ref pendingRecoverySuppress, 1);
+                        directKeys.Reset();
+                        directMouse.Reset();
+                        CaptureDanglingInputs(directKeys, directMouse);
+                        passiveHid.Stop();
+                    }
                     continue;
                 }
                 rawReceiver.Stop();
@@ -1097,7 +1342,8 @@ sealed class Engine : IDisposable
                     WaitHandle[] waitHandles = [stop, engineWake];
                     while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
                     {
-                        if (WaitHandle.WaitAny(waitHandles, 500) == 0) break;
+                        RetryDanglingInputs(Environment.TickCount64);
+                        if (WaitHandle.WaitAny(waitHandles, HasDanglingInputs ? 100 : 500) == 0) break;
                         if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
                         if (isDevBt && Reports.HasPhysicalUsb()) break;
                         if (!Reports.IsDevicePresent(dev.DevicePath)) break;
@@ -1168,9 +1414,13 @@ sealed class Engine : IDisposable
                 Current=new(Note:e.Message);
                 var failed=Desired;
                 for(int retry=0;retry<26 && !Restart && ReferenceEquals(Desired,failed);retry++)
+                {
+                    RetryDanglingInputs(Environment.TickCount64);
                     if(stop.WaitOne(50))break;
+                }
             }
         }
+        RetryDanglingInputs(long.MaxValue);
         try{filter.Dispose();}catch(Exception e){Log.Write(e.Message);}
     }
 
@@ -1219,9 +1469,54 @@ sealed class Engine : IDisposable
         int pid=-1,count=0,rate=0;
         bool matched=false;
         bool wasRadialSuppressed=false;
+        long lastKbValidFrameTick=Environment.TickCount64;
+        bool kbKeySilentZeroed=false;
+        bool kbMouseSilentZeroed=false;
+        long nextKbKeyRetry=0;
+        long nextKbMouseRetry=0;
+        void CheckKeyboardIdleOrFocusLoss(long tickNow){
+            int foreground=Native.ForegroundPid();
+            bool focusChanged=pid!=foreground;
+            if(focusChanged){
+                pid=foreground;
+                matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
+            }
+            bool suppressAll=GameBarFocused || radialOpen || radialOpening;
+            var (kbAllowedNow,mouseAllowedNow)=KeyboardWatchdogEligibility(p.Exe,matched,suppressAll,HasDanglingInputs);
+            bool silent=tickNow-lastKbValidFrameTick>=(bt?220:120);
+            if(focusChanged || !kbAllowedNow || silent){
+                if(!kbKeySilentZeroed || focusChanged){
+                    kbKeySilentZeroed=true;
+                    nextKbKeyRetry=0;
+                    if(keys.HasHeldKeys)TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry);
+                    else keys.Reset();
+                    Report(null);
+                }else if(keys.HasHeldKeys){
+                    TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry);
+                }
+            }else if(kbKeySilentZeroed && keys.HasHeldKeys){
+                TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry);
+            }
+            if(focusChanged || !mouseAllowedNow || silent){
+                if(!kbMouseSilentZeroed || focusChanged){
+                    kbMouseSilentZeroed=true;
+                    nextKbMouseRetry=0;
+                    if(mouse.HasButtons)TryResetPendingMouse(mouse,tickNow,ref nextKbMouseRetry);
+                    stickMouse.Reset();
+                    touchMapper.ResetTransientState();
+                }else if(mouse.HasButtons){
+                    TryResetPendingMouse(mouse,tickNow,ref nextKbMouseRetry);
+                }
+            }else if(kbMouseSilentZeroed && mouse.HasButtons){
+                TryResetPendingMouse(mouse,tickNow,ref nextKbMouseRetry);
+            }
+        }
         void ProcessFrame(Frame frame,double kbElapsed,DateTimeOffset received){
             long rxQpc=DiagnosticsRequested?Stopwatch.GetTimestamp():0;
             long now=Environment.TickCount64;
+            lastKbValidFrameTick=now;
+            kbKeySilentZeroed=false;
+            kbMouseSilentZeroed=false;
             HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
             if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
                 PhysicalMicTapRequested?.Invoke();
@@ -1229,9 +1524,12 @@ sealed class Engine : IDisposable
                 if(!wasRadialSuppressed){
                     wasRadialSuppressed=true;
                     if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
-                    mouse.Reset();
+                    nextKbMouseRetry=0;
+                    if(mouse.HasButtons)TryResetPendingMouse(mouse,now,ref nextKbMouseRetry);
                     stickMouse.Reset();
                     Report(null);
+                }else if(mouse.HasButtons){
+                    TryResetPendingMouse(mouse,now,ref nextKbMouseRetry);
                 }
                 count++;
                 if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
@@ -1257,15 +1555,17 @@ sealed class Engine : IDisposable
                 pid=foreground;
                 matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
             }
-            bool allowed=matched && !GameBarFocused;
+            bool danglingClear=RetryDanglingInputs(now,keys,mouse);
+            bool allowed=matched && !GameBarFocused && danglingClear;
             bool ok=keys.Submit(guarded,p,allowed,out byte kbMouseButtons);
-            bool mouseAllowed=!GameBarFocused && (p.Exe=="" || matched);
+            bool mouseAllowed=!GameBarFocused && (p.Exe=="" || matched) && danglingClear;
             if(mouseAllowed){
+                nextKbMouseRetry=0;
                 var ptr=p.TouchMouse?touchMapper.ApplyPointerOnly(guarded,p,kbElapsed):default;
                 stickMouse.Apply(guarded,p,kbElapsed,out int sdx,out int sdy,out int swy,out int swx);
                 mouse.Submit(ptr.DX+sdx,ptr.DY+sdy,ptr.WheelY+swy,ptr.WheelX+swx,(byte)(ptr.MouseButtons|kbMouseButtons));
             }else{
-                mouse.Reset();
+                if(mouse.HasButtons)TryResetPendingMouse(mouse,now,ref nextKbMouseRetry);
                 stickMouse.Reset();
                 touchMapper.ResetTransientState();
             }
@@ -1293,6 +1593,7 @@ sealed class Engine : IDisposable
         }
         try{
         while(!Restart && !stop.WaitOne(0)){
+            RetryDanglingInputs(Environment.TickCount64, keys, mouse);
             var rawDesired = Desired;
             Profile desired = ReferenceEquals(rawDesired, lastRawDesired) ? p : rawDesired.ForTransport(bt);
             if (desired.Mode != OutputMode.Keyboard) break;
@@ -1331,10 +1632,21 @@ sealed class Engine : IDisposable
                 bool keysChanged = !desired.SameMappingAs(p) || desired.Exe != p.Exe;
                 if (keysChanged)
                 {
-                    keys.Reset();
-                    mouse.Reset();
+                    long chTick = Environment.TickCount64;
+                    bool kOk = keys.Reset();
+                    bool mOk = mouse.Reset();
                     touchMapper = new Mapper();
                     stickMouse.Reset();
+                    if (!kOk || keys.HasHeldKeys)
+                    {
+                        kbKeySilentZeroed = true;
+                        nextKbKeyRetry = chTick + 100;
+                    }
+                    if (!mOk || mouse.HasButtons)
+                    {
+                        kbMouseSilentZeroed = true;
+                        nextKbMouseRetry = chTick + 100;
+                    }
                 }
                 if (desired.MuteMic != p.MuteMic)
                 {
@@ -1366,6 +1678,8 @@ sealed class Engine : IDisposable
                         ProcessFrame(rawBatch[i].Frame,perFrame,received);
                     }
                 }else{
+                    RetryDanglingInputs(tick, keys, mouse);
+                    CheckKeyboardIdleOrFocusLoss(tick);
                     if(devChanged || tick-lastPresentCheck>=400){
                         lastPresentCheck=tick;
                         if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
@@ -1383,6 +1697,8 @@ sealed class Engine : IDisposable
             try{len=stream.Read(raw,bt?120:80);}
             catch(TimeoutException){
                 long tick=Environment.TickCount64;
+                RetryDanglingInputs(tick, keys, mouse);
+                CheckKeyboardIdleOrFocusLoss(tick);
                 if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
                 // Windows 11 GameInput / foreground HID arbitration suspends background HidStream reads when
                 // DualFusion's window hides; seamlessly fail over to RIDEV_INPUTSINK Raw Input without disconnecting!
@@ -1416,6 +1732,7 @@ sealed class Engine : IDisposable
         }finally{
             keys.Reset();
             mouse.Reset();
+            CaptureDanglingInputs(keys, mouse);
             Report(null);
         }
     }
@@ -1505,6 +1822,9 @@ sealed class Engine : IDisposable
         long currentXboxGen=0;
         long lastFailedRestoreMs=0;
         long lastHybridKeyFailLog=0;
+        long nextVirtualKeyRetry=0;
+        long nextVirtualMouseRetry=0;
+        bool pendingVirtualShortcutSuppress = HasDanglingInputs || ConsumePendingRecoverySuppress();
         static bool IsXboxTarget(ITarget? t) => t is Xbox or XboxOneGip;
         void SyncActiveImpulseTarget(bool forceNewXboxGen = false)
         {
@@ -1599,9 +1919,14 @@ sealed class Engine : IDisposable
         void ReleaseOutputsOnTargetLoss()
         {
             filter.Release(cycleOnRelease: false);
-            mouse.Reset();
-            hybridKeys.Reset();
-            mapper.ResetTransientState(preserveFingerLock: true);
+            long lossTick = Environment.TickCount64;
+            nextVirtualKeyRetry = 0;
+            nextVirtualMouseRetry = 0;
+            pendingVirtualShortcutSuppress = true;
+            if (mouse.HasButtons) TryResetPendingMouse(mouse, lossTick, ref nextVirtualMouseRetry);
+            if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, lossTick, ref nextVirtualKeyRetry);
+            else hybridKeys.Reset();
+            mapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
             lastImpL = 0;
             lastImpR = 0;
             pendingImpulseTest = null;
@@ -1634,10 +1959,19 @@ sealed class Engine : IDisposable
             if (!zeroedOnQuiet && tickNow - lastValidFrameTick >= (bt ? 220 : 120))
             {
                 SubmitTargetSafe(default);
-                hybridKeys.Reset();
-                mouse.Reset();
-                mapper.ResetTransientState(preserveFingerLock: true);
+                nextVirtualKeyRetry = 0;
+                nextVirtualMouseRetry = 0;
+                pendingVirtualShortcutSuppress = true;
+                if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, tickNow, ref nextVirtualKeyRetry);
+                else hybridKeys.Reset();
+                if (mouse.HasButtons) TryResetPendingMouse(mouse, tickNow, ref nextVirtualMouseRetry);
+                mapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
                 zeroedOnQuiet = true;
+            }
+            else if (zeroedOnQuiet)
+            {
+                if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, tickNow, ref nextVirtualKeyRetry);
+                if (mouse.HasButtons) TryResetPendingMouse(mouse, tickNow, ref nextVirtualMouseRetry);
             }
         }
         void ServiceExpiredPhysicalEffects(long wallNow)
@@ -1783,6 +2117,8 @@ sealed class Engine : IDisposable
         try{
             while(!Restart && !stop.WaitOne(0)){
                 if (exclusiveTargetLost) return;
+                if (HasDanglingInputs && !RetryDanglingInputs(Environment.TickCount64, hybridKeys, mouse))
+                    pendingVirtualShortcutSuppress = true;
                 // A foreground change can interrupt a pending HID read before the UI
                 // receives IsInputRedirectedChanged. Keep the virtual slot across it.
                 var loopDesired=ResolveDesired();
@@ -1846,10 +2182,19 @@ sealed class Engine : IDisposable
                             if(!zeroedOnQuiet){
                                 SubmitTargetSafe(default);
                                 if (exclusiveTargetLost) return;
-                                hybridKeys.Reset();
-                                mouse.Reset();
-                                mapper.ResetTransientState(preserveFingerLock: true);
+                                nextVirtualKeyRetry = 0;
+                                nextVirtualMouseRetry = 0;
+                                pendingVirtualShortcutSuppress = true;
+                                if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, tick, ref nextVirtualKeyRetry);
+                                else hybridKeys.Reset();
+                                if (mouse.HasButtons) TryResetPendingMouse(mouse, tick, ref nextVirtualMouseRetry);
+                                mapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
                                 zeroedOnQuiet=true;
+                            }
+                            else
+                            {
+                                if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, tick, ref nextVirtualKeyRetry);
+                                if (mouse.HasButtons) TryResetPendingMouse(mouse, tick, ref nextVirtualMouseRetry);
                             }
                             ServiceExpiredPhysicalEffects(tick);
                             if(!rawInput && rawReceiver.Start()){
@@ -2295,6 +2640,7 @@ sealed class Engine : IDisposable
                             if (last != null && effective.MuteMic != last.MuteMic) audio.ClearManualMicOverride();
                             try{audio.Apply(effective);}catch(Exception e){warning+=L.T(" 音频："," Audio: ")+e.Message;Log.Write(e.Message);}
                         }
+                        if (mapper.HasSuppressedShortcuts) pendingVirtualShortcutSuppress = true;
                         mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
                         mouse.Reset();
                         hybridKeys.Reset();
@@ -2324,9 +2670,13 @@ sealed class Engine : IDisposable
                         wasRadialSuppressed=true;
                         SubmitTargetSafe(default);
                         if (exclusiveTargetLost) return;
-                        mouse.Reset();
-                        hybridKeys.Reset();
-                        mapper.ResetTransientState(preserveFingerLock: true);
+                        nextVirtualKeyRetry = 0;
+                        nextVirtualMouseRetry = 0;
+                        pendingVirtualShortcutSuppress = true;
+                        if (mouse.HasButtons) TryResetPendingMouse(mouse, wallNow, ref nextVirtualMouseRetry);
+                        if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
+                        else hybridKeys.Reset();
+                        mapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
                         Interlocked.Exchange(ref PulseUntil,0);
                         Interlocked.Exchange(ref TriggerLoadTestUntil,0);
                         pendingImpulseTest = null;
@@ -2342,6 +2692,11 @@ sealed class Engine : IDisposable
                                 pendingImpulse=true;
                             }
                         }
+                    }
+                    else
+                    {
+                        if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
+                        if (mouse.HasButtons) TryResetPendingMouse(mouse, wallNow, ref nextVirtualMouseRetry);
                     }
                     // Retry any pending physical trigger restore (including load test) while the radial wheel remains open.
                     if (hwImpulseActive || impulseTestActive || loadTestActive || pendingImpulse)
@@ -2368,21 +2723,37 @@ sealed class Engine : IDisposable
                     wasRadialSuppressed=false;
                     Interlocked.Exchange(ref PulseUntil,0);
                     if(motors!=0)Write(p,0,false,false,true);
-                    mapper.ResetTransientState(preserveFingerLock: true);
+                    pendingVirtualShortcutSuppress = true;
+                    mapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
                     barMapper.ResetTransientState(preserveFingerLock: true);
                     prev=clock.ElapsedTicks;
                 }
                 var ticks=clock.ElapsedTicks;
                 bool bar=p.Xbox && (GameBarFocused || (fromOverlay && !rawForHidStall));
                 if(previousBar!=bar){
-                    mapper.ResetTransientState(preserveFingerLock: true);
+                    pendingVirtualShortcutSuppress = true;
+                    mapper.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
                     barMapper.ResetTransientState(preserveFingerLock: true);
-                    mouse.Reset();
-                    hybridKeys.Reset();
+                    nextVirtualKeyRetry = 0;
+                    nextVirtualMouseRetry = 0;
+                    if (mouse.HasButtons) TryResetPendingMouse(mouse, wallNow, ref nextVirtualMouseRetry);
+                    if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
+                    else hybridKeys.Reset();
                     previousBar=bar;
                 }
+                bool virtualDanglingClear = RetryDanglingInputs(wallNow, hybridKeys, mouse);
+                bool suppressVirtualShortcuts = bar || GameBarFocused || !virtualDanglingClear;
+                if (suppressVirtualShortcuts)
+                {
+                    pendingVirtualShortcutSuppress = true;
+                }
+                else if (pendingVirtualShortcutSuppress)
+                {
+                    mapper.ArmShortcutSuppressionOnResume();
+                    pendingVirtualShortcutSuppress = false;
+                }
                 double elapsed=(ticks-prev)/(double)Stopwatch.Frequency;
-                var mapped=bar?barMapper.Apply(guarded,navigation,elapsed,touchSuppressed):mapper.Apply(guarded,p,elapsed,touchSuppressed);
+                var mapped=bar?barMapper.Apply(guarded,navigation,elapsed,touchSuppressed):mapper.Apply(guarded,p,elapsed,touchSuppressed,suppressShortcuts:suppressVirtualShortcuts);
                 prev=ticks;
                 bool touch=false;
                 if(target!=null){
@@ -2437,23 +2808,37 @@ sealed class Engine : IDisposable
                             filterWarning=L.T("未接管 · ","Not cloaked · ")+e.Message;
                         }
                     }
-                    if(open)GuideSwitch.Open();
+                    if(open && virtualDanglingClear)GuideSwitch.Open();
                     byte hybridMouse=0;
-                    if(!bar && p.HasHybridKeys)
+                    if(!suppressVirtualShortcuts && p.HasHybridKeys)
                     {
-                        bool hkOk = hybridKeys.SubmitCodes(mapper.ActiveKeyCodes,!GameBarFocused,out hybridMouse);
+                        nextVirtualKeyRetry = 0;
+                        bool hkOk = hybridKeys.SubmitCodes(mapper.ActiveKeyCodes, true, out hybridMouse);
                         if (!hkOk && wallNow - lastHybridKeyFailLog >= 5000)
                         {
                             lastHybridKeyFailLog = wallNow;
                             Log.Write("快捷键发送被系统拦截（目标窗口可能高于当前权限）");
                         }
                     }
+                    else if (hybridKeys.HasHeldKeys)
+                    {
+                        TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
+                    }
                     else
+                    {
                         hybridKeys.Reset();
+                    }
                     byte combinedMouse=(byte)(mapped.MouseButtons | hybridMouse);
                     bool hasMouseEvent=mapped.DX!=0 || mapped.DY!=0 || mapped.WheelY!=0 || mapped.WheelX!=0 || combinedMouse!=0;
-                    if(!bar)mouse.Submit(mapped.DX,mapped.DY,mapped.WheelY,mapped.WheelX,combinedMouse);
-                    else mouse.Reset();
+                    if(!suppressVirtualShortcuts)
+                    {
+                        nextVirtualMouseRetry = 0;
+                        mouse.Submit(mapped.DX,mapped.DY,mapped.WheelY,mapped.WheelX,combinedMouse);
+                    }
+                    else if (mouse.HasButtons)
+                    {
+                        TryResetPendingMouse(mouse, wallNow, ref nextVirtualMouseRetry);
+                    }
                     ObserveInput?.Invoke(new(guarded,p.Mode,sent,touch,open,Received:received,
                         Submitted:open || hasMouseEvent?DateTimeOffset.UtcNow:submitted,
                         HoldStarted:bar?0:mapper.HoldStarted));
@@ -2611,6 +2996,8 @@ sealed class Engine : IDisposable
                         }
                     }
                 }else{
+                    if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
+                    if (mouse.HasButtons) TryResetPendingMouse(mouse, wallNow, ref nextVirtualMouseRetry);
                     ServiceExpiredPhysicalEffects(wallNow);
                     if(rxQpc!=0)Telemetry.Record(f,rxQpc,0);
                     ObserveInput?.Invoke(new(guarded,Received:received));
@@ -2645,6 +3032,6 @@ sealed class Engine : IDisposable
                     ui = now;
                 }
             }
-        }finally{Interlocked.Exchange(ref PulseUntil,0);pendingImpulseTest=null;Interlocked.Exchange(ref activeXboxSessionGen,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();Reset();}
+        }finally{if(pendingVirtualShortcutSuppress || mapper.HasSuppressedShortcuts)Volatile.Write(ref pendingRecoverySuppress,1);Interlocked.Exchange(ref PulseUntil,0);pendingImpulseTest=null;Interlocked.Exchange(ref activeXboxSessionGen,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();CaptureDanglingInputs(hybridKeys,mouse);Reset();}
     }
 }

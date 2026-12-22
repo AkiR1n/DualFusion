@@ -724,7 +724,7 @@ static class Native
 sealed class MouseOutput : IDisposable
 {
     [StructLayout(LayoutKind.Explicit,Size=40)]
-    struct MouseInput
+    internal struct MouseInput
     {
         [FieldOffset(0)] public uint Type;
         [FieldOffset(8)] public int DX;
@@ -746,25 +746,30 @@ sealed class MouseOutput : IDisposable
     const uint FlagWheel=0x0800u;
     const uint FlagHWheel=0x1000u;
 
+    readonly Func<MouseInput[],int,uint>? customSend;
     readonly MouseInput[] batch=new MouseInput[4];
     byte held;
     public bool HasButtons => held != 0;
+    internal byte HeldMask => held;
 
-    public void Submit(int dx,int dy,int wheelY,int wheelX,byte buttons)
+    public MouseOutput(Func<MouseInput[],int,uint>? writer=null)=>customSend=writer;
+
+    public bool Submit(int dx,int dy,int wheelY,int wheelX,byte buttons)
     {
+        byte desired=(byte)(buttons&7);
         int count=0;
         uint moveAndBtnFlags=0;
         if(dx!=0 || dy!=0)moveAndBtnFlags|=FlagMove;
 
-        bool wantLeft=(buttons&1)!=0,hadLeft=(held&1)!=0;
+        bool wantLeft=(desired&1)!=0,hadLeft=(held&1)!=0;
         if(wantLeft && !hadLeft)moveAndBtnFlags|=FlagLeftDown;
         else if(!wantLeft && hadLeft)moveAndBtnFlags|=FlagLeftUp;
 
-        bool wantRight=(buttons&2)!=0,hadRight=(held&2)!=0;
+        bool wantRight=(desired&2)!=0,hadRight=(held&2)!=0;
         if(wantRight && !hadRight)moveAndBtnFlags|=FlagRightDown;
         else if(!wantRight && hadRight)moveAndBtnFlags|=FlagRightUp;
 
-        bool wantMiddle=(buttons&4)!=0,hadMiddle=(held&4)!=0;
+        bool wantMiddle=(desired&4)!=0,hadMiddle=(held&4)!=0;
         if(wantMiddle && !hadMiddle)moveAndBtnFlags|=FlagMiddleDown;
         else if(!wantMiddle && hadMiddle)moveAndBtnFlags|=FlagMiddleUp;
 
@@ -775,16 +780,43 @@ sealed class MouseOutput : IDisposable
         if(wheelX!=0)
             batch[count++]=new MouseInput{Type=0,Data=wheelX,Flags=FlagHWheel};
 
-        if(count>0)SendInput((uint)count,batch,Marshal.SizeOf<MouseInput>());
-        held=(byte)(buttons&7);
+        if(count==0)return true;
+        uint sent=customSend!=null?customSend(batch,count):SendInput((uint)count,batch,Marshal.SizeOf<MouseInput>());
+        if(moveAndBtnFlags==0 || sent>=1)held=desired;
+        return sent==(uint)count;
     }
 
-    public void Reset()
+    public bool Reset()
     {
-        if(held!=0)Submit(0,0,0,0,0);
+        if(held==0)return true;
+        return Submit(0,0,0,0,0) && held==0;
     }
 
-    public void Dispose()=>Reset();
+    internal byte DrainHeldButtons()
+    {
+        byte remaining=held;
+        held=0;
+        return remaining;
+    }
+
+    internal static bool TryReleaseButtons(byte mask, Func<MouseInput[],int,uint>? writer=null)
+    {
+        byte m=(byte)(mask&7);
+        if(m==0)return true;
+        uint flags=0;
+        if((m&1)!=0)flags|=FlagLeftUp;
+        if((m&2)!=0)flags|=FlagRightUp;
+        if((m&4)!=0)flags|=FlagMiddleUp;
+        var input=new[]{new MouseInput{Type=0,Flags=flags}};
+        uint sent=writer!=null?writer(input,1):SendInput(1,input,Marshal.SizeOf<MouseInput>());
+        return sent>=1;
+    }
+
+    public void Dispose()
+    {
+        for(int i=0;i<3;i++)if(Reset())return;
+        if(held!=0)Log.Write(L.T("Windows 未接受鼠标松开事件","Windows rejected mouse button-up event"));
+    }
 }
 static class Log
 {

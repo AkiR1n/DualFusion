@@ -118,6 +118,21 @@ sealed class KeyboardOutput : IDisposable
     int blocked;
     bool armed;
     public bool HasHeldKeys => held.Count > 0;
+    internal bool IsKeyHeld(int vk) => held.Contains(vk);
+    internal void DrainHeldKeys(ICollection<int> dest)
+    {
+        if (held.Count == 0) return;
+        foreach (int vk in held) dest.Add(vk);
+        held.Clear();
+        armed = false;
+        blocked = 0;
+        blockedCodes.Clear();
+        wanted.Clear();
+        wantedCombos.Clear();
+        latchedCombos.Clear();
+    }
+    internal static bool TryReleaseKey(int vk, Func<int, bool, bool>? writer = null)
+        => writer != null ? writer(vk, false) : Write(vk, false);
     public KeyboardOutput(Func<int,bool,bool>? writer=null)=>customSend=writer;
     bool SendSingle(int key,bool down)=>customSend!=null?customSend(key,down):Write(key,down);
     internal static bool PastThreshold(byte value,int dead)=>value>dead*255/100;
@@ -325,13 +340,17 @@ sealed class KeyboardOutput : IDisposable
         foreach(int key in release)if(SendSingle(key,false)){held.Remove(key);Accepted?.Invoke(key,false);}
         return held.Count==0 || held.IsSubsetOf(wanted);
     }
-    public bool Reset(){
-        armed=false;
-        blocked=0;
+    internal void Disarm()
+    {
+        armed = false;
+        blocked = 0;
         blockedCodes.Clear();
         wanted.Clear();
         wantedCombos.Clear();
         latchedCombos.Clear();
+    }
+    public bool Reset(){
+        Disarm();
         return held.Count==0 || ReleaseUnused();
     }
     public void Dispose(){
@@ -339,18 +358,37 @@ sealed class KeyboardOutput : IDisposable
         Log.Write(L.T("Windows 未接受键盘松开事件","Windows rejected keyboard key-up event"));
     }
 
-    // Win64 INPUT contains an aligned union whose largest member is MOUSEINPUT.
+    // Win64 INPUT (40 bytes): type(0), padding(4..7), KEYBDINPUT { wVk(8), wScan(10), dwFlags(12), time(16), dwExtraInfo(24) }.
     [StructLayout(LayoutKind.Explicit,Size=40)]
-    struct Input {
+    internal struct Input {
         [FieldOffset(0)] public uint Type;
         [FieldOffset(8)] public ushort Key;
-        [FieldOffset(16)] public uint Flags;
+        [FieldOffset(10)] public ushort Scan;
+        [FieldOffset(12)] public uint Flags;
+        [FieldOffset(16)] public uint Time;
+        [FieldOffset(24)] public nuint ExtraInfo;
     }
+    const uint MapVkToVsc = 0;
+    const uint MapVkToVscEx = 4;
+    const uint FlagExtendedKey = 0x0001u;
+    const uint FlagKeyUp = 0x0002u;
+
     [DllImport("user32.dll")] static extern uint SendInput(uint count,ref Input input,int size);
     [DllImport("user32.dll")] static extern uint SendInput(uint count,[In] Input[] inputs,int size);
-    static Input MakeInput(int key,bool down){
-        bool extended = key is (>=33 and <=40) or 44 or 45 or 46 or 91 or 92 or (>=173 and <=179);
-        return new Input{Type=1,Key=(ushort)key,Flags=(down?0u:2u) | (extended?1u:0u)};
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint uCode,uint uMapType);
+
+    internal static Input MakeInput(int key,bool down){
+        uint vscEx = MapVirtualKeyW((uint)key, MapVkToVscEx);
+        if (vscEx == 0) vscEx = MapVirtualKeyW((uint)key, MapVkToVsc);
+        ushort scan = (ushort)(vscEx & 0xFFu);
+        bool vscExtended = (vscEx & 0xFF00u) == 0xE000u;
+        bool extended = vscExtended || key is (>=33 and <=40) or 44 or 45 or 46 or 91 or 92 or (>=173 and <=179);
+        return new Input{
+            Type = 1,
+            Key = (ushort)key,
+            Scan = scan,
+            Flags = (down ? 0u : FlagKeyUp) | (extended ? FlagExtendedKey : 0u)
+        };
     }
     static bool Write(int key,bool down){
         var input=MakeInput(key,down);
