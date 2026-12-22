@@ -1918,7 +1918,7 @@ public sealed partial class Dashboard
                 impulseTestBtns.Children.Add(MakeImpulseTestBtn(L.T("左 L2", "L2"), true, false));
                 impulseTestBtns.Children.Add(MakeImpulseTestBtn(L.T("右 R2", "R2"), false, true));
                 impulseTestBtns.Children.Add(MakeImpulseTestBtn(L.T("双侧", "Both"), true, true));
-                var impulseTestRow = MakeInlineRow(null, L.T("软件内调试", "In-App Test"), null, impulseTestBtns, compact: true);
+                var impulseTestRow = MakeInlineRow(null, L.T("震动测试", "Trigger Test"), null, impulseTestBtns, compact: true);
                 impulseDetails.Children.Add(impulseTestRow);
                 impulseDetails.Children.Add(impulseTestStatus);
                 triggerStack.Children.Add(impulseRow);
