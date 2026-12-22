@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
@@ -1895,6 +1896,229 @@ static class Tests
                               0 < GeneralOptions.CurrentOnboardingVersion &&
                               1 < GeneralOptions.CurrentOnboardingVersion,
                               "CurrentOnboardingVersion=2 triggers the new 3-step OOBE once for new, v0.4.1, and v0.4.2 users");
+
+                        // UsbAudioBridge: stop/resume flag race & 600ms error cooldown isolation, <15ms short-pulse prefill flush & drain,
+                        // ArrayPool zero-alloc chunk lifecycle balance, and PackToQuad/PackToStereo/LinearResampler/DetectContent regressions.
+                        {
+                            // 1. Stop -> fast resume must not trip 600ms error cooldown or cancel an active stream
+                            var lc = new UsbAudioBridge.StreamLifecycle();
+                            const int quadPrefillBytes = (UsbAudioBridge.TargetRate * UsbAudioBridge.PrefillMinMs / 1000) * 8; // 5760 B
+                            Check(lc.CanAttemptOpen(1000), "UsbAudioBridge lifecycle allows initial open");
+                            lc.OnOpenSucceeded();
+                            Check(lc.OnSamplesAdded(quadPrefillBytes, quadPrefillBytes, 1000) && lc.PlaybackStarted,
+                                  "UsbAudioBridge starts playback immediately once >=15ms prefill is reached");
+                            var dIdleClose = lc.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 1000 + UsbAudioBridge.DrainTailMs);
+                            Check(dIdleClose.Action == UsbAudioBridge.IdleAction.CloseOutput,
+                                  "UsbAudioBridge closes immediately after DrainTailMs elapsed with empty buffer");
+                            lc.OnClosed(byError: false, now: 1035);
+                            Check(lc.CanAttemptOpen(1036) && lc.CanAttemptOpen(1050),
+                                  "UsbAudioBridge normal stop close does NOT trigger 600ms error retry cooldown");
+
+                            // Resume while draining cancels pending close seamlessly
+                            lc.OnOpenSucceeded();
+                            lc.OnSamplesAdded(quadPrefillBytes, quadPrefillBytes, 2000);
+                            var dStartDrain = lc.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 1920, now: 2005);
+                            var dCancelDrain = lc.EvaluateIdle(closeRequested: false, queueEmpty: true, bufferedBytes: 1920, now: 2010);
+                            Check(dStartDrain.Action == UsbAudioBridge.IdleAction.Wait &&
+                                  dCancelDrain.Action == UsbAudioBridge.IdleAction.Wait && !lc.IsDraining,
+                                  "UsbAudioBridge cancels close-drain seamlessly when streaming resumes");
+
+                            // Error open/close DOES enforce 600ms backoff, and RequestReopen clears it immediately
+                            lc.OnOpenFailed(3000);
+                            Check(!lc.CanAttemptOpen(3000) && !lc.CanAttemptOpen(3599) && lc.CanAttemptOpen(3600),
+                                  "UsbAudioBridge enforces 600ms backoff after open failure");
+                            lc.OnOpenSucceeded();
+                            lc.OnClosed(byError: true, now: 4000);
+                            Check(!lc.CanAttemptOpen(4599) && lc.CanAttemptOpen(4600),
+                                  "UsbAudioBridge enforces 600ms backoff after error close");
+                            lc.OnClosed(byError: true, now: 5000);
+                            Check(!lc.CanAttemptOpen(5010), "UsbAudioBridge backoff active immediately after error");
+                            lc.OnReopenRequested();
+                            Check(lc.CanAttemptOpen(5010), "UsbAudioBridge RequestReopen clears error backoff immediately");
+
+                            // 2. Short <15ms haptic pulse: timeout flush (stream stays open) & immediate Play + WASAPI tail drain (stream stops)
+                            var pulseOpen = new UsbAudioBridge.StreamLifecycle();
+                            pulseOpen.OnOpenSucceeded();
+                            bool startedEarly = pulseOpen.OnSamplesAdded(3072, quadPrefillBytes, 1000); // 8ms < 15ms
+                            var w0 = pulseOpen.EvaluateIdle(closeRequested: false, queueEmpty: true, bufferedBytes: 3072, now: 1000);
+                            var wMid = pulseOpen.EvaluateIdle(closeRequested: false, queueEmpty: true, bufferedBytes: 3072, now: 1010);
+                            var wFlush = pulseOpen.EvaluateIdle(closeRequested: false, queueEmpty: true, bufferedBytes: 3072, now: 1000 + UsbAudioBridge.PrefillFlushTimeoutMs);
+                            Check(!startedEarly &&
+                                  w0.Action == UsbAudioBridge.IdleAction.Wait && w0.WaitMs == UsbAudioBridge.PrefillFlushTimeoutMs &&
+                                  wMid.Action == UsbAudioBridge.IdleAction.Wait && wMid.WaitMs == UsbAudioBridge.PrefillFlushTimeoutMs - 10 &&
+                                  wFlush.Action == UsbAudioBridge.IdleAction.StartPlayback && pulseOpen.PlaybackStarted,
+                                  "UsbAudioBridge flushes <15ms short pulse via PrefillFlushTimeoutMs instead of stalling forever");
+
+                            var pulseStop = new UsbAudioBridge.StreamLifecycle();
+                            pulseStop.OnOpenSucceeded();
+                            bool stopStartedEarly = pulseStop.OnSamplesAdded(1920, quadPrefillBytes, 3000); // 5ms < 15ms
+                            var dKick = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 1920, now: 3002);
+                            var dStillBuf = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 512, now: 3012);
+                            var dTailWait = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 3022);
+                            var dDone = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 3012 + UsbAudioBridge.DrainTailMs);
+                            Check(!stopStartedEarly &&
+                                  dKick.Action == UsbAudioBridge.IdleAction.StartPlayback && dKick.WaitMs == UsbAudioBridge.DrainPollMs && pulseStop.PlaybackStarted && pulseStop.IsDraining &&
+                                  dStillBuf.Action == UsbAudioBridge.IdleAction.Wait &&
+                                  dTailWait.Action == UsbAudioBridge.IdleAction.Wait && dTailWait.WaitMs == UsbAudioBridge.DrainTailMs - 10 &&
+                                  dDone.Action == UsbAudioBridge.IdleAction.CloseOutput,
+                                  "UsbAudioBridge plays <15ms pulse on stop and drains buffered samples + WASAPI tail before CloseOutput");
+
+                            var emptyStop = new UsbAudioBridge.StreamLifecycle();
+                            emptyStop.OnOpenSucceeded();
+                            Check(emptyStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 4000).Action == UsbAudioBridge.IdleAction.CloseOutput,
+                                  "UsbAudioBridge closes unstarted empty output immediately on stop");
+
+                            var stallStop = new UsbAudioBridge.StreamLifecycle();
+                            stallStop.OnOpenSucceeded();
+                            stallStop.OnSamplesAdded(1920, quadPrefillBytes, 5000);
+                            stallStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 1920, now: 5000);
+                            var dBeforeCap = stallStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 1920, now: 5000 + UsbAudioBridge.MaxDrainMs - 1);
+                            var dAtCap = stallStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 1920, now: 5000 + UsbAudioBridge.MaxDrainMs);
+                            Check(dBeforeCap.Action == UsbAudioBridge.IdleAction.Wait && dAtCap.Action == UsbAudioBridge.IdleAction.CloseOutput,
+                                  "UsbAudioBridge bounds drain duration with MaxDrainMs if output stalls");
+
+                            // 3. PooledChunkQueue zero-alloc rent/return/eviction/clear balance & oversized-tail canary isolation
+                            var qPool = new TrackingByteArrayPool();
+                            var chunkQ = new UsbAudioBridge.PooledChunkQueue(maxChunks: 4, pool: qPool);
+                            const int chunkBytes = 3840; // 480 frames * 4ch * 2B
+                            var payload = new byte[chunkBytes];
+                            for (int chunkIdx = 0; chunkIdx < 10; chunkIdx++)
+                            {
+                                Array.Fill(payload, (byte)(chunkIdx + 1));
+                                Check(chunkQ.EnqueueCopy(payload, 4, 48000, hasContent: true, hasHaptics: false), $"PooledChunkQueue enqueue #{chunkIdx}");
+                            }
+                            Check(chunkQ.Count == 4 && qPool.TotalRents == 10 && qPool.TotalReturns == 6 && qPool.ActiveCount == 4 &&
+                                  qPool.DoubleReturns == 0 && qPool.UnknownReturns == 0,
+                                  "PooledChunkQueue returns evicted buffers immediately on full-queue overflow without leaks");
+
+                            bool okDeq1 = chunkQ.TryDequeue(out var c1);
+                            bool okDeq2 = chunkQ.TryDequeue(out var c2);
+                            var packedCheck = new byte[chunkBytes];
+                            if (okDeq1) UsbAudioBridge.PackToQuad(c1.Buffer.AsSpan(0, c1.Length), 4, chunkBytes / 8, packedCheck);
+                            bool canaryOk = okDeq1 && okDeq2 &&
+                                            c1.Length == chunkBytes && c1.Buffer.Length > chunkBytes &&
+                                            c1.Buffer[0] == 7 && c1.Buffer[chunkBytes - 1] == 7 && c1.Buffer[chunkBytes] == TrackingByteArrayPool.Canary &&
+                                            packedCheck[0] == 7 && packedCheck[^1] == 7 &&
+                                            c2.Length == chunkBytes && c2.Buffer[0] == 8;
+                            if (okDeq1) chunkQ.Return(c1);
+                            if (okDeq2) chunkQ.Return(c2);
+                            int cleared = chunkQ.Clear();
+                            Check(canaryOk && cleared == 2 && chunkQ.IsEmpty &&
+                                  qPool.TotalRents == 10 && qPool.TotalReturns == 10 && qPool.ActiveCount == 0 &&
+                                  qPool.DoubleReturns == 0 && qPool.UnknownReturns == 0,
+                                  "PooledChunkQueue respects exact chunk.Length (never reads pooled tail) and balances all rent/return/clear counts to 0");
+
+                            // Live UsbAudioBridge worker stress: stop/resume flag clearing, reopen drain, overflow, and concurrent double Dispose
+                            var livePool = new TrackingByteArrayPool();
+                            var liveBridge = new UsbAudioBridge(null, livePool);
+                            var silent10ms = new byte[chunkBytes];
+                            liveBridge.HandleStreamingChanged(false);
+                            liveBridge.HandleStreamingChanged(true);
+                            Check(!liveBridge.IsCloseRequested, "UsbAudioBridge clears closeRequested on StreamingChanged(true)");
+                            liveBridge.HandleStreamingChanged(false);
+                            liveBridge.HandleFrames(silent10ms, 4, 48000);
+                            Check(!liveBridge.IsCloseRequested, "UsbAudioBridge clears stale closeRequested when new frames arrive");
+                            for (int burst = 0; burst < 48; burst++)
+                            {
+                                liveBridge.HandleFrames(silent10ms, 4, 48000);
+                                if (burst == 20) liveBridge.RequestReopen();
+                                if (burst == 32) liveBridge.HandleStreamingChanged(false);
+                                if (burst == 33) liveBridge.HandleStreamingChanged(true);
+                            }
+                            int stopProducer = 0;
+                            var tProd = new Thread(() =>
+                            {
+                                while (Volatile.Read(ref stopProducer) == 0)
+                                    liveBridge.HandleFrames(silent10ms, 4, 48000);
+                            });
+                            tProd.Start();
+                            Thread.Sleep(5);
+                            using (var ready = new ManualResetEventSlim(false))
+                            {
+                                var tDispose = new Thread(() => { ready.Wait(); liveBridge.Dispose(); });
+                                tDispose.Start();
+                                ready.Set();
+                                liveBridge.Dispose();
+                                tDispose.Join(2000);
+                            }
+                            Volatile.Write(ref stopProducer, 1);
+                            tProd.Join(2000);
+                            Check(livePool.TotalRents > 0 && livePool.ActiveCount == 0 &&
+                                  livePool.TotalRents == livePool.TotalReturns &&
+                                  livePool.DoubleReturns == 0 && livePool.UnknownReturns == 0,
+                                  $"UsbAudioBridge live worker + concurrent producer/Dispose returns all pooled buffers with zero leaks/double-returns (rents={livePool.TotalRents})");
+
+                            // 4. PackToQuad / PackToStereo / LinearResampler / DetectContent regression
+                            byte[] quadIn = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+                            var quadOut = new byte[16];
+                            UsbAudioBridge.PackToQuad(quadIn, 4, 2, quadOut);
+                            byte[] sixChIn = [1, 2, 3, 4, 5, 6, 7, 8, 99, 98, 97, 96];
+                            var sixToQuad = new byte[8];
+                            UsbAudioBridge.PackToQuad(sixChIn, 6, 1, sixToQuad);
+                            byte[] stIn = [21, 22, 23, 24, 25, 26, 27, 28];
+                            var stOut = new byte[8];
+                            UsbAudioBridge.PackToStereo(stIn, 2, 2, stOut);
+                            UsbAudioBridge.PackToQuad(ReadOnlySpan<byte>.Empty, 4, 0, Span<byte>.Empty);
+                            UsbAudioBridge.PackToStereo(ReadOnlySpan<byte>.Empty, 2, 0, Span<byte>.Empty);
+                            Check(quadOut.SequenceEqual(quadIn) &&
+                                  sixToQuad.SequenceEqual(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }) &&
+                                  stOut.SequenceEqual(stIn),
+                                  "UsbAudioBridge PackToQuad (4ch/6ch/0-frame) and PackToStereo (2ch/0-frame) preserve exact channel layout");
+
+                            // LinearResampler 44.1 kHz -> 48 kHz multi-chunk phase continuity & DC preservation
+                            var resampler = new UsbAudioBridge.LinearResampler();
+                            const int srcChunkFrames = 441; // 10ms @ 44.1 kHz
+                            var dc44k = new byte[srcChunkFrames * 8];
+                            short[] dcVals = [12345, -12345, 5000, -5000];
+                            for (int fi = 0; fi < srcChunkFrames; fi++)
+                                for (int ch = 0; ch < 4; ch++)
+                                    BinaryPrimitives.WriteInt16LittleEndian(dc44k.AsSpan(fi * 8 + ch * 2, 2), dcVals[ch]);
+                            var resDst = new byte[600 * 8];
+                            int totalResFrames = 0;
+                            bool dcExact = true;
+                            for (int pass = 0; pass < 4; pass++)
+                            {
+                                int nOut = resampler.Resample(dc44k, 4, 44100, srcChunkFrames, 4, resDst);
+                                totalResFrames += nOut;
+                                for (int fi = 0; fi < nOut; fi++)
+                                    for (int ch = 0; ch < 4; ch++)
+                                        if (BinaryPrimitives.ReadInt16LittleEndian(resDst.AsSpan(fi * 8 + ch * 2, 2)) != dcVals[ch])
+                                            dcExact = false;
+                            }
+                            // 2ch 44.1 kHz -> 4ch 48 kHz zero-pads ch2/ch3; 1-frame chunks + rate switch + Reset stay bounded
+                            var st44k = new byte[2 * 4];
+                            BinaryPrimitives.WriteInt16LittleEndian(st44k.AsSpan(0, 2), 1000);
+                            BinaryPrimitives.WriteInt16LittleEndian(st44k.AsSpan(2, 2), -1000);
+                            BinaryPrimitives.WriteInt16LittleEndian(st44k.AsSpan(4, 2), 1000);
+                            BinaryPrimitives.WriteInt16LittleEndian(st44k.AsSpan(6, 2), -1000);
+                            var upQuad = new byte[16 * 8];
+                            int nUp = resampler.Resample(st44k, 2, 44100, 2, 4, upQuad);
+                            bool upZeroPad = nUp > 0 &&
+                                             BinaryPrimitives.ReadInt16LittleEndian(upQuad.AsSpan(0, 2)) == 1000 &&
+                                             BinaryPrimitives.ReadInt16LittleEndian(upQuad.AsSpan(2, 2)) == -1000 &&
+                                             BinaryPrimitives.ReadInt16LittleEndian(upQuad.AsSpan(4, 2)) == 0 &&
+                                             BinaryPrimitives.ReadInt16LittleEndian(upQuad.AsSpan(6, 2)) == 0;
+                            resampler.Reset();
+                            int oneA = resampler.Resample(st44k.AsSpan(0, 4), 2, 32000, 1, 2, upQuad);
+                            int oneB = resampler.Resample(st44k.AsSpan(4, 4), 2, 32000, 1, 2, upQuad);
+                            Check(Math.Abs(totalResFrames - 1920) <= 2 && dcExact && upZeroPad && oneA == 0 && oneB >= 1,
+                                  $"UsbAudioBridge.LinearResampler preserves 44.1->48 kHz continuity (frames={totalResFrames}), 2ch->4ch zero-pad, and 1-frame boundaries");
+
+                            // DetectContent threshold & short.MinValue (-32768) overflow safety
+                            var detBuf = new byte[8];
+                            BinaryPrimitives.WriteInt16LittleEndian(detBuf.AsSpan(0, 2), 8);
+                            BinaryPrimitives.WriteInt16LittleEndian(detBuf.AsSpan(4, 2), 16);
+                            var detSilent = UsbAudioBridge.DetectContent(detBuf, 4, 1);
+                            BinaryPrimitives.WriteInt16LittleEndian(detBuf.AsSpan(0, 2), short.MinValue);
+                            var detMin = UsbAudioBridge.DetectContent(detBuf.AsSpan(0, 4), 2, 1);
+                            BinaryPrimitives.WriteInt16LittleEndian(detBuf.AsSpan(0, 2), 0);
+                            BinaryPrimitives.WriteInt16LittleEndian(detBuf.AsSpan(6, 2), -17);
+                            var detHap = UsbAudioBridge.DetectContent(detBuf, 4, 1);
+                            Check(!detSilent.HasContent && !detSilent.HasHaptics &&
+                                  detMin.HasContent && !detMin.HasHaptics &&
+                                  detHap.HasContent && detHap.HasHaptics,
+                                  "UsbAudioBridge.DetectContent handles thresholds, short.MinValue safely, and 4ch haptics detection");
+                        }
                     }
                 }
             }
@@ -2126,5 +2350,44 @@ static class Tests
             return 0;
         }catch(Exception e){output.Add(e.ToString());return 1;}
         finally{File.WriteAllLines(Path.Combine(AppContext.BaseDirectory,"test-results.txt"),output);}
+    }
+
+    sealed class TrackingByteArrayPool : ArrayPool<byte>
+    {
+        public const byte Canary = 0xA5;
+        readonly object gate = new();
+        readonly HashSet<byte[]> active = new(ReferenceEqualityComparer.Instance);
+        readonly HashSet<byte[]> everRented = new(ReferenceEqualityComparer.Instance);
+        public int TotalRents { get; private set; }
+        public int TotalReturns { get; private set; }
+        public int DoubleReturns { get; private set; }
+        public int UnknownReturns { get; private set; }
+        public int ActiveCount { get { lock (gate) return active.Count; } }
+
+        public override byte[] Rent(int minimumLength)
+        {
+            var arr = new byte[minimumLength + 257];
+            arr.AsSpan(minimumLength).Fill(Canary);
+            lock (gate)
+            {
+                active.Add(arr);
+                everRented.Add(arr);
+                TotalRents++;
+            }
+            return arr;
+        }
+
+        public override void Return(byte[] array, bool clearArray = false)
+        {
+            lock (gate)
+            {
+                TotalReturns++;
+                if (!active.Remove(array))
+                {
+                    if (everRented.Contains(array)) DoubleReturns++;
+                    else UnknownReturns++;
+                }
+            }
+        }
     }
 }
