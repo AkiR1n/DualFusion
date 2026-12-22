@@ -298,9 +298,52 @@ static class Tests
                     $"two-finger scroll wheelY={scrDown.WheelY}/{scrUp.WheelY} without cursor drift or false tap");
 
                 // Profile validation & round-trip for new TouchSensitivity/TapClick/TwoFingerScroll
-                foreach(int badSens in new[]{0,19,251,999}){
+                foreach(int badSens in new[]{0,4,251,999}){
                     try{(touch with{TouchSensitivity=badSens}).Validate();throw new Exception("invalid touch sensitivity accepted");}
                     catch(InvalidDataException){Check(true,"reject invalid touch sensitivity "+badSens);}
+                }
+                (touch with{TouchSensitivity=5}).Validate();
+                Check(true,"accept fine low-end TouchSensitivity=5");
+
+                // Selective lift-off & landing outlier suppression (zero latency on normal motion, zero drift on lift-off)
+                {
+                    var lowTouch = touch with { TouchSensitivity = 20, TouchInertia = 0 };
+                    var driftMap = new Mapper();
+                    driftMap.Apply(firstContact with { Finger = 30, TouchX = 500, TouchY = 500 }, lowTouch, .008);
+                    driftMap.Apply(firstContact with { Finger = 30, TouchX = 500, TouchY = 500 }, lowTouch, .016);
+                    driftMap.Apply(firstContact with { Finger = 30, TouchX = 500, TouchY = 500 }, lowTouch, .016); // rested >=25ms
+                    var peelOut = driftMap.Apply(firstContact with { Finger = 30, TouchX = 560, TouchY = 440 }, lowTouch, .008); // lift-off centroid jump
+                    var liftOut = driftMap.Apply(firstContact with { Finger = -1 }, lowTouch, .008);
+                    Check(peelOut.DX == 0 && peelOut.DY == 0 && liftOut.DX == 0 && liftOut.DY == 0,
+                          "Touchpad mouse drops sudden post-rest capacitive lift-off jump without drifting cursor");
+
+                    // Landing spike followed by snap-back is absorbed cleanly
+                    var landMap = new Mapper();
+                    landMap.Apply(firstContact with { Finger = 31, TouchX = 500, TouchY = 500 }, lowTouch, .008);
+                    var spikeOut = landMap.Apply(firstContact with { Finger = 31, TouchX = 585, TouchY = 500 }, lowTouch, .008);
+                    var snapOut = landMap.Apply(firstContact with { Finger = 31, TouchX = 502, TouchY = 500 }, lowTouch, .008);
+                    Check(spikeOut.DX == 0 && snapOut.DX == 0,
+                          "Touchpad mouse absorbs landing centroid spike that snaps back");
+
+                    // Genuine fast flick from rest confirms on next same-direction frame with zero lost distance
+                    var flickConfirmMap = new Mapper();
+                    var noInertia = touch with { TouchSensitivity = 100, TouchInertia = 0 };
+                    flickConfirmMap.Apply(firstContact with { Finger = 32, TouchX = 500, TouchY = 500 }, noInertia, .008);
+                    flickConfirmMap.Apply(firstContact with { Finger = 32, TouchX = 500, TouchY = 500 }, noInertia, .030);
+                    var holdFrame = flickConfirmMap.Apply(firstContact with { Finger = 32, TouchX = 535, TouchY = 500 }, noInertia, .008);
+                    var confirmFrame = flickConfirmMap.Apply(firstContact with { Finger = 32, TouchX = 570, TouchY = 500 }, noInertia, .008);
+                    Check(holdFrame.DX == 0 && confirmFrame.DX == 70,
+                          $"Touchpad mouse commits full distance ({confirmFrame.DX}) when fast flick from rest continues");
+
+                    // Small 15-unit post-rest move + 5-unit continuation does NOT double-count tapTravel (net 20 <= 34 still taps!)
+                    var smallTapMap = new Mapper();
+                    smallTapMap.Apply(firstContact with { Finger = 33, TouchX = 500, TouchY = 500 }, lowTouch, .008);
+                    smallTapMap.Apply(firstContact with { Finger = 33, TouchX = 500, TouchY = 500 }, lowTouch, .030);
+                    smallTapMap.Apply(firstContact with { Finger = 33, TouchX = 515, TouchY = 500 }, lowTouch, .008);
+                    smallTapMap.Apply(firstContact with { Finger = 33, TouchX = 520, TouchY = 500 }, lowTouch, .008);
+                    var smallTapOut = smallTapMap.Apply(firstContact with { Finger = -1 }, lowTouch, .008);
+                    Check(smallTapOut.MouseButtons == 1,
+                          "Selective outlier confirmation does not double-count tapTravel on short 20-unit taps");
                 }
                 var customTouch=touch with{TouchSensitivity=165,TouchTapClick=false,TouchTwoFingerScroll=false,TouchDial=TouchDialMode.Left};
                 var rtTouch=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(customTouch,Settings.Format))!;
@@ -1656,6 +1699,147 @@ static class Tests
                         var swRight = swMap.Apply(fNeutral with { Finger = -1, Finger2 = 6, TouchX2 = 860, TouchY2 = 550 }, swProf, 0.01); // slot 2 sole finger swipe right (M8)
                         Check((swRight.Buttons & 16) != 0, "Touchpad 4-way Swipe Right works on sole contact in Touch slot 2 (M8)");
 
+                        // Touchpad swipe anti-retrigger regressions:
+                        // 1) Pressing arbitrary buttons after swipe never re-triggers screenshot; 2) Stale >100ms gap expires pulse & origin;
+                        // 3) Click / touchClickSuppressed / multi-touch / long rest (>450ms) locks swipe until physical lift-off;
+                        // 4) Full lift-off allows fresh swipe; 5) Idle pulse expiration preserves concurrent held shortcuts/combos;
+                        // 6) Single 50ms swipe frame still arms HasActiveTransientPulse until cleanly released.
+                        {
+                            var shotProf = new Profile { Mode = OutputMode.Direct, TouchMouse = false, TouchSwipe = true };
+                            shotProf.TouchSwipeKeys[0] = winShot;
+                            var shotMap = new Mapper();
+                            int shotFires = 0;
+                            var kbOut = new KeyboardOutput((vk, down) => { if (vk == 44 && down) shotFires++; return true; });
+                            // Prime KeyboardOutput with initial neutral touch-down frame so neutral-rearm protection is armed
+                            kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 8, TouchX = 960, TouchY = 720 }, shotProf, 0.01), true, out _);
+                            var cFire = shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 8, TouchX = 960, TouchY = 380 }, shotProf, 0.01);
+                            kbOut.SubmitCodes(cFire, true, out _);
+                            // Let initial 45ms pulse expire while finger remains on pad
+                            for (int k = 0; k < 5; k++)
+                                kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 1, Finger = 8, TouchX = 960, TouchY = 380 }, shotProf, 0.012), true, out _);
+                            // Physical click -> release click while finger stays down -> return to Y=720 -> slide up to Y=360: still 0 extra fires!
+                            kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 17, Finger = 8, TouchX = 960, TouchY = 720 }, shotProf, 0.01), true, out _);
+                            kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 8, TouchX = 960, TouchY = 720 }, shotProf, 0.01), true, out _);
+                            kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 8, TouchX = 960, TouchY = 360 }, shotProf, 0.01), true, out _);
+                            // Stale 200ms gap + unrelated button press after lift must expire pulse and produce zero codes
+                            var cAfterGap = shotMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 0 }, shotProf, 0.20);
+                            kbOut.SubmitCodes(cAfterGap, true, out _);
+                            Check(shotFires == 1 && cAfterGap.Count == 0,
+                                  $"TouchSwipe fires exactly once and ignores unrelated buttons/click-reslide/stale gaps (fires={shotFires})");
+
+                            // Unarmed KeyboardOutput MUST block a code already active on its very first SubmitCodes call
+                            int blockedFires = 0;
+                            var unarmedKb = new KeyboardOutput((vk, down) => { if (vk == 44 && down) blockedFires++; return true; });
+                            unarmedKb.SubmitCodes(new[] { winShot }, true, out _);
+                            Check(blockedFires == 0, "Unarmed KeyboardOutput blocks codes already present on its first SubmitCodes call");
+
+                            // touchClickSuppressed=true (even when guarded Bits cleared bit 17) locks swipe until physical lift-off
+                            shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 12, TouchX = 960, TouchY = 720 }, shotProf, 0.01, touchClickSuppressed: true);
+                            var cSupClick = shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 12, TouchX = 960, TouchY = 360 }, shotProf, 0.01);
+                            Check(cSupClick.Count == 0, "touchClickSuppressed locks swipe until full physical lift-off");
+                            shotMap.EvaluateShortcutsOnly(fNeutral, shotProf, 0.01);
+
+                            // Resting >450ms then slowly dragging >240 units does NOT trigger swipe
+                            shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 9, TouchX = 960, TouchY = 720 }, shotProf, 0.01);
+                            for (int k = 0; k < 10; k++)
+                                shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 9, TouchX = 960, TouchY = 710 }, shotProf, 0.05);
+                            var cSlowDrift = shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 9, TouchX = 960, TouchY = 360 }, shotProf, 0.01);
+                            Check(cSlowDrift.Count == 0, "TouchSwipe rejects slow drift after >450ms rest until finger lifts");
+
+                            // Full physical lift-off + fresh swipe DOES trigger a second screenshot
+                            kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral, shotProf, 0.01), true, out _);
+                            kbOut.SubmitCodes(shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 10, TouchX = 960, TouchY = 720 }, shotProf, 0.01), true, out _);
+                            var cSecond = shotMap.EvaluateShortcutsOnly(fNeutral with { Finger = 10, TouchX = 960, TouchY = 380 }, shotProf, 0.01);
+                            kbOut.SubmitCodes(cSecond, true, out _);
+                            Check(shotFires == 2, "TouchSwipe triggers cleanly on second swipe after full lift-off");
+
+                            // Stale >100ms gap clears pending short-tap accumulation on a shared tap/hold key both when released AND when still held across the gap,
+                            // while NEVER swallowing a newly pressed normal key on the resumed frame! (Capture counts immediately because Mapper reuses activeKeyCodes.)
+                            var holdTapProf = new Profile { Mode = OutputMode.Direct, HoldMs = 400 };
+                            holdTapProf.HybridKeys[8] = winShot;     // Create short tap -> screenshot
+                            holdTapProf.HoldHybridKeys[8] = nvidia;  // Create long hold -> replay
+                            holdTapProf.HybridKeys[0] = 65;          // Square normal key -> 'A'
+                            var htMap = new Mapper();
+                            htMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 8 }, holdTapProf, 0.016); // pressed 16ms, then silence
+                            var htAfterGapSnap = htMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 0 }, holdTapProf, 1.0).ToArray(); // 1s later, Square pressed
+                            // Still-held Create across 1s gap + newly pressed Square -> Square fires, Create suppressed until physically released!
+                            htMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 8 }, holdTapProf, 0.016);
+                            var htStillHeldSnap = htMap.EvaluateShortcutsOnly(fNeutral with { Bits = (1 << 8) | (1 << 0) }, holdTapProf, 1.0).ToArray();
+                            int htReleasedAfterGapCount = htMap.EvaluateShortcutsOnly(fNeutral, holdTapProf, 0.010).Count;
+                            // Next fresh press & short release works normally again
+                            htMap.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 8 }, holdTapProf, 0.016);
+                            var htFreshTapSnap = htMap.EvaluateShortcutsOnly(fNeutral, holdTapProf, 0.010).ToArray();
+                            // Virtual-mode single AND double silence resets (ResetTransientState(preserveFingerLock:true)) keep still-held dual key suppressed until release, then re-arm!
+                            var vHtProf = new Profile { Mode = OutputMode.XInput, HoldMs = 400 };
+                            vHtProf.HybridKeys[8] = winShot;
+                            vHtProf.HoldHybridKeys[8] = nvidia;
+                            var vHtMap = new Mapper();
+                            vHtMap.Apply(fNeutral with { Bits = 1 << 8 }, vHtProf, 0.016);
+                            vHtMap.ResetTransientState(preserveFingerLock: true);
+                            vHtMap.Apply(fNeutral with { Bits = 1 << 8 }, vHtProf, 0.016);
+                            int vStillHeldCount = vHtMap.ActiveKeyCodes.Count;
+                            vHtMap.ResetTransientState(preserveFingerLock: true);
+                            vHtMap.Apply(fNeutral with { Bits = 1 << 8 }, vHtProf, 0.016);
+                            int vStillHeldAfter2ndResetCount = vHtMap.ActiveKeyCodes.Count;
+                            vHtMap.Apply(fNeutral, vHtProf, 0.010);
+                            int vReleasedAfterResetCount = vHtMap.ActiveKeyCodes.Count;
+                            vHtMap.Apply(fNeutral with { Bits = 1 << 8 }, vHtProf, 0.016);
+                            vHtMap.Apply(fNeutral, vHtProf, 0.010);
+                            var vFreshAfterResetSnap = vHtMap.ActiveKeyCodes.ToArray();
+                            Check(htAfterGapSnap.Length == 1 && htAfterGapSnap[0] == 65 &&
+                                  htStillHeldSnap.Length == 1 && htStillHeldSnap[0] == 65 &&
+                                  htReleasedAfterGapCount == 0 &&
+                                  htFreshTapSnap.Length == 1 && htFreshTapSnap[0] == winShot &&
+                                  vStillHeldCount == 0 && vStillHeldAfter2ndResetCount == 0 && vReleasedAfterResetCount == 0 &&
+                                  vFreshAfterResetSnap.Length == 1 && vFreshAfterResetSnap[0] == winShot,
+                                  "Stale gap & repeated silence resets suppress phantom tap/hold without swallowing newly pressed normal keys, then re-arm cleanly");
+
+                            // Direct-mode bare-key F12 swipe on a 50ms frame + concurrent held Alt+F10 combo:
+                            // AdvanceIdleShortcuts releases ONLY F12 while keeping Alt+F10 latched (zero duplicate combo fire on resume!).
+                            var f12Prof = new Profile { Mode = OutputMode.Direct, TouchMouse = false, TouchSwipe = true };
+                            f12Prof.TouchSwipeKeys[0] = KeyboardOutput.PresetSteamScreenshot;
+                            f12Prof.HybridKeys[0] = nvidia; // Square held -> Alt+F10 combo
+                            var f12Map = new Mapper();
+                            int f12Down = 0, f12Up = 0, f10Down = 0;
+                            var f12Out = new KeyboardOutput((vk, down) =>
+                            {
+                                if (vk == 123) { if (down) f12Down++; else f12Up++; }
+                                if (vk == 121 && down) f10Down++;
+                                return true;
+                            });
+                            f12Out.SubmitCodes(f12Map.EvaluateShortcutsOnly(fNeutral, f12Prof, 0.01), true, out _);
+                            f12Out.SubmitCodes(f12Map.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 0, Finger = 11, TouchX = 960, TouchY = 720 }, f12Prof, 0.01), true, out _);
+                            var f12Active = f12Map.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 0, Finger = 11, TouchX = 960, TouchY = 380 }, f12Prof, 0.05); // 50ms trigger frame!
+                            f12Out.SubmitCodes(f12Active, true, out _);
+                            Check(f12Map.HasActiveTransientPulse && f12Down == 1 && f10Down == 1,
+                                  "50ms trigger frame keeps HasActiveTransientPulse armed for clean release");
+                            var f12Idle = f12Map.AdvanceIdleShortcuts(0.06);
+                            f12Out.SubmitCodes(f12Idle, true, out _);
+                            // Next packet still holding Square must NOT re-fire Alt+F10!
+                            f12Out.SubmitCodes(f12Map.EvaluateShortcutsOnly(fNeutral with { Bits = 1 << 0 }, f12Prof, 0.01), true, out _);
+                            Check(f12Down == 1 && f12Up == 1 && f10Down == 1 && !f12Out.HasHeldKeys && !f12Map.HasActiveTransientPulse,
+                                  "Direct-mode AdvanceIdleShortcuts releases bare-key F12 cleanly while preserving held Alt+F10 latch");
+                        }
+
+                        // HidHide structured probe classification (distinguishes installed-but-inverse/busy/stopped from not installed)
+                        {
+                            var pNotInst = Takeover.ClassifyProbe(scmInstalled: false, scmRunning: null, scmError: 1060, handleOpened: false, inverse: false, handleError: 2);
+                            var pStopped = Takeover.ClassifyProbe(scmInstalled: true, scmRunning: false, scmError: 0, handleOpened: false, inverse: false, handleError: 0);
+                            var pInverse = Takeover.ClassifyProbe(scmInstalled: true, scmRunning: true, scmError: 0, handleOpened: true, inverse: true, handleError: 0);
+                            var pBusy = Takeover.ClassifyProbe(scmInstalled: true, scmRunning: true, scmError: 0, handleOpened: false, inverse: false, handleError: 32);
+                            var pDenied = Takeover.ClassifyProbe(scmInstalled: true, scmRunning: true, scmError: 0, handleOpened: false, inverse: false, handleError: 5);
+                            var pReady = Takeover.ClassifyProbe(scmInstalled: true, scmRunning: true, scmError: 0, handleOpened: true, inverse: false, handleError: 0);
+                            Check(pNotInst.State == HidHideState.NotInstalled && !pNotInst.Installed && !pNotInst.Usable &&
+                                  pStopped.State == HidHideState.Stopped && pStopped.Installed && !pStopped.Usable &&
+                                  pInverse.State == HidHideState.InverseMode && pInverse.Installed && !pInverse.Usable &&
+                                  pBusy.State == HidHideState.Busy && pBusy.Installed && !pBusy.Usable &&
+                                  pDenied.State == HidHideState.AccessDenied && pDenied.Installed && !pDenied.Usable &&
+                                  pReady.State == HidHideState.Ready && pReady.Installed && pReady.Usable &&
+                                  Takeover.DescribeUnavailable(pInverse) != Takeover.DescribeUnavailable(pNotInst) &&
+                                  Takeover.DescribeUnavailable(pBusy) != Takeover.DescribeUnavailable(pNotInst),
+                                  "Takeover.ClassifyProbe separates NotInstalled/Stopped/InverseMode/Busy/AccessDenied/Ready accurately");
+                        }
+
                         Check(!AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: null) &&
                               !AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: @"SWD\MMDEVAPI\{0.0.0.00000000}.{1234}") &&
                               AudioGuard.ShouldCacheMeta(isDualSense: true, devNodeId: null) &&
@@ -1681,16 +1865,20 @@ static class Tests
                         }
                         finally { try { portTmp.Delete(true); } catch { } }
 
-                        var rtProf = chProf with { TouchSwipe = true, XboxImpulseTriggers = false, ImpulseStrength = 65 };
+                        Check(!new Profile().XboxImpulseTriggers, "XboxImpulseTriggers defaults to opt-in false (prevents unexpected experimental GIP Code 10)");
+                        var legacyNoGip = Profile.FromSingleJson("""{"Mode":1}""");
+                        Check(!legacyNoGip.XboxImpulseTriggers, "Legacy JSON omitting XboxImpulseTriggers defaults to false");
+
+                        var rtProf = chProf with { TouchSwipe = true, XboxImpulseTriggers = true, ImpulseStrength = 65 };
                         rtProf.TouchSwipeKeys[2] = KeyboardOutput.PresetGameBarRecord;
                         var rtLoaded = Profile.FromSingleJson(rtProf.ToSingleJson());
                         Check(rtLoaded.ContentEquals(rtProf) && rtLoaded.Chords.Count == 2 &&
                               rtLoaded.AltHybridKeys[8] == 123 && rtLoaded.HoldHybridKeys[8] == winShot &&
-                              !rtLoaded.XboxImpulseTriggers && rtLoaded.ImpulseStrength == 65 &&
+                              rtLoaded.XboxImpulseTriggers && rtLoaded.ImpulseStrength == 65 &&
                               rtLoaded.TouchSwipe && rtLoaded.TouchSwipeKeys[2] == KeyboardOutput.PresetGameBarRecord,
-                              "Profile JSON round-trips Chords, all-layer shortcuts, XboxOne Impulse, and TouchSwipe cleanly");
+                              "Profile JSON round-trips Chords, all-layer shortcuts, XboxOne Impulse (true), and TouchSwipe cleanly");
 
-                        var dBase = new Profile { Mode = OutputMode.XInput };
+                        var dBase = new Profile { Mode = OutputMode.XInput, XboxImpulseTriggers = true };
                         var dSess = new ProfileDraftSession();
                         dSess.Bind(dBase);
                         dSess.Working.Chords.Add(new ChordBinding(12, 13, 0, nvidia));
@@ -1702,6 +1890,10 @@ static class Tests
                         dSess.MergeInto(dBase);
                         Check(!dSess.IsDirty && dBase.Chords.Count == 1 && !dBase.XboxImpulseTriggers && dBase.ImpulseStrength == 55 && dBase.TouchSwipe && dBase.TouchSwipeKeys[0] == winShot,
                               "ProfileDraftSession merges all v0.4.3 fields cleanly");
+                        dSess.Working.XboxImpulseTriggers = true;
+                        Check(dSess.IsDirty && dSess.DirtyCount == 1, "ProfileDraftSession tracks opt-in XboxImpulseTriggers false->true cleanly");
+                        dSess.MergeInto(dBase);
+                        Check(!dSess.IsDirty && dBase.XboxImpulseTriggers, "ProfileDraftSession merges XboxImpulseTriggers false->true cleanly");
 
                         // Hotfix batch: USB 0x02 audio-haptics restore, wired composite voice-coil guard, BT overrideTriggers/overrideLight,
                         // valid_flag2 (0x04) enhanced rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
@@ -1984,6 +2176,27 @@ static class Tests
                             handoffShell.Dispose();
                             Check(disposeWaitTask.Wait(1000) && !disposeWaitTask.Result.Accepted,
                                   "Shell.Dispose immediately unblocks in-flight handoff takeover evaluation");
+
+                            // 4) Committed takeover quit fallback (consume-once) + bounded decision timeout auto-rollback on late completion.
+                            {
+                                using var fallbackShell = new Shell(_ => { }, testing: true);
+                                var lateGate = new HeadlessTakeoverGate();
+                                using var lateResync = new ManualResetEventSlim(false);
+                                fallbackShell.BindAdminTakeoverHandler(() => lateGate.RequestTakeoverAsync(() => true));
+                                var timedOutEval = System.Threading.Tasks.Task.Run(() => fallbackShell.EvaluateTakeoverDecisionAsync(CancellationToken.None, handoffWaitMs: 500, decisionTimeoutMs: 200));
+                                Check(timedOutEval.Wait(1500) && !timedOutEval.Result.Accepted,
+                                      "Shell.EvaluateTakeoverDecisionAsync enforces bounded per-request decision timeout");
+                                // Late STA resolution after caller timeout must automatically trigger OnAborted and unfreeze gate!
+                                lateGate.ProcessPendingTakeoverOnSta(paused: false, onReservationCanceled: () => lateResync.Set());
+                                Check(lateResync.Wait(1500) && !lateGate.IsTakeoverReserved && lateGate.CanRunHeadlessAction,
+                                      "Late takeover approval after timeout auto-rolls back reservation cleanly");
+                                Check(fallbackShell.CommitAndPostTakeoverQuit() &&
+                                      fallbackShell.HasPendingCommittedTakeover &&
+                                      fallbackShell.TryConsumeCommittedTakeover() &&
+                                      !fallbackShell.HasPendingCommittedTakeover &&
+                                      !fallbackShell.TryConsumeCommittedTakeover(),
+                                      "Shell committed takeover quit tracks consume-once state for STA/UI timer fallback");
+                            }
                         }
 
                         // ProfileDraftSession.MergeInto must keep Working reference-stable & arrays disjoint so follow-up TouchSwipe/KeyPicker edits work immediately after Save
@@ -2026,9 +2239,11 @@ static class Tests
                             lc.OnOpenSucceeded();
                             Check(lc.OnSamplesAdded(quadPrefillBytes, quadPrefillBytes, 1000) && lc.PlaybackStarted,
                                   "UsbAudioBridge starts playback immediately once >=15ms prefill is reached");
+                            var dIdleObs = lc.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 1000);
                             var dIdleClose = lc.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 1000 + UsbAudioBridge.DrainTailMs);
-                            Check(dIdleClose.Action == UsbAudioBridge.IdleAction.CloseOutput,
-                                  "UsbAudioBridge closes immediately after DrainTailMs elapsed with empty buffer");
+                            Check(dIdleObs.Action == UsbAudioBridge.IdleAction.Wait && dIdleObs.WaitMs == UsbAudioBridge.DrainTailMs &&
+                                  dIdleClose.Action == UsbAudioBridge.IdleAction.CloseOutput,
+                                  "UsbAudioBridge measures WASAPI DrainTailMs from first empty-buffer observation before CloseOutput");
                             lc.OnClosed(byError: false, now: 1035);
                             Check(lc.CanAttemptOpen(1036) && lc.CanAttemptOpen(1050),
                                   "UsbAudioBridge normal stop close does NOT trigger 600ms error retry cooldown");
@@ -2074,13 +2289,15 @@ static class Tests
                             var dKick = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 1920, now: 3002);
                             var dStillBuf = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 512, now: 3012);
                             var dTailWait = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 3022);
-                            var dDone = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 3012 + UsbAudioBridge.DrainTailMs);
+                            var dTailMid = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 3022 + 10);
+                            var dDone = pulseStop.EvaluateIdle(closeRequested: true, queueEmpty: true, bufferedBytes: 0, now: 3022 + UsbAudioBridge.DrainTailMs);
                             Check(!stopStartedEarly &&
                                   dKick.Action == UsbAudioBridge.IdleAction.StartPlayback && dKick.WaitMs == UsbAudioBridge.DrainPollMs && pulseStop.PlaybackStarted && pulseStop.IsDraining &&
                                   dStillBuf.Action == UsbAudioBridge.IdleAction.Wait &&
-                                  dTailWait.Action == UsbAudioBridge.IdleAction.Wait && dTailWait.WaitMs == UsbAudioBridge.DrainTailMs - 10 &&
+                                  dTailWait.Action == UsbAudioBridge.IdleAction.Wait && dTailWait.WaitMs == UsbAudioBridge.DrainTailMs &&
+                                  dTailMid.Action == UsbAudioBridge.IdleAction.Wait && dTailMid.WaitMs == UsbAudioBridge.DrainTailMs - 10 &&
                                   dDone.Action == UsbAudioBridge.IdleAction.CloseOutput,
-                                  "UsbAudioBridge plays <15ms pulse on stop and drains buffered samples + WASAPI tail before CloseOutput");
+                                  "UsbAudioBridge plays <15ms pulse on stop and drains buffered samples + full WASAPI tail from empty observation");
 
                             var emptyStop = new UsbAudioBridge.StreamLifecycle();
                             emptyStop.OnOpenSucceeded();
@@ -2127,16 +2344,60 @@ static class Tests
                                   qPool.DoubleReturns == 0 && qPool.UnknownReturns == 0,
                                   "PooledChunkQueue respects exact chunk.Length (never reads pooled tail) and balances all rent/return/clear counts to 0");
 
-                            // Live UsbAudioBridge worker stress: stop/resume flag clearing, reopen drain, overflow, and concurrent double Dispose
+                            // Epoch-stamped chunks preserve order cleanly and OutputFaultBox isolates per-instance faults
+                            var epPool = new TrackingByteArrayPool();
+                            var epQ = new UsbAudioBridge.PooledChunkQueue(maxChunks: 8, pool: epPool);
+                            epQ.EnqueueCopy(payload, 4, 48000, hasContent: true, hasHaptics: false, epoch: 1);
+                            epQ.EnqueueCopy(payload, 4, 48000, hasContent: true, hasHaptics: false, epoch: 1);
+                            epQ.EnqueueCopy(payload, 4, 48000, hasContent: true, hasHaptics: false, epoch: 2);
+                            int skippedOld = 0, keptNew = 0;
+                            while (epQ.TryDequeue(out var epChunk))
+                            {
+                                try
+                                {
+                                    if (epChunk.Epoch < 2) skippedOld++;
+                                    else keptNew++;
+                                }
+                                finally { epQ.Return(epChunk); }
+                            }
+                            Check(skippedOld == 2 && keptNew == 1 && epQ.IsEmpty && epPool.ActiveCount == 0 && epPool.DoubleReturns == 0,
+                                  "PooledChunkQueue epoch tags separate stale pre-reopen chunks from post-reopen chunks cleanly");
+
+                            var oldFault = new UsbAudioBridge.OutputFaultBox();
+                            var newFault = new UsbAudioBridge.OutputFaultBox();
+                            oldFault.Faulted = true;
+                            Check(oldFault.Faulted && !newFault.Faulted, "OutputFaultBox isolates late async PlaybackStopped faults per output instance");
+
+                            // Deterministic UsbAudioBridge control-protocol assertions (no racing worker thread):
+                            // stale observedSeq refusal, late trailing frame re-arming closeRequested after stop was consumed, and resume clearing.
+                            var silent10ms = new byte[chunkBytes];
+                            var ctrlPool = new TrackingByteArrayPool();
+                            using (var ctrlBridge = new UsbAudioBridge(null, ctrlPool, startWorker: false))
+                            {
+                                long staleSeq = ctrlBridge.ControlSeq;
+                                ctrlBridge.HandleStreamingChanged(false);
+                                ctrlBridge.HandleStreamingChanged(true);
+                                Check(!ctrlBridge.TryCommitIdleClose(staleSeq) && !ctrlBridge.IsCloseRequested,
+                                      "UsbAudioBridge refuses stale observedSeq and clears closeRequested on StreamingChanged(true)");
+                                ctrlBridge.HandleStreamingChanged(false);
+                                long consumedSeq = ctrlBridge.ControlSeq;
+                                Check(ctrlBridge.TryCommitIdleClose(consumedSeq) && !ctrlBridge.IsCloseRequested,
+                                      "UsbAudioBridge commits idle close cleanly on matching observedSeq");
+                                ctrlBridge.HandleFrames(silent10ms, 4, 48000, streamActiveOverride: false);
+                                Check(ctrlBridge.IsCloseRequested,
+                                      "UsbAudioBridge re-arms closeRequested when a late trailing frame arrives after stop was already consumed");
+                                ctrlBridge.HandleStreamingChanged(true);
+                                Check(!ctrlBridge.IsCloseRequested, "UsbAudioBridge clears closeRequested on StreamingChanged(true)");
+                                ctrlBridge.HandleStreamingChanged(false);
+                                ctrlBridge.HandleFrames(silent10ms, 4, 48000);
+                                Check(!ctrlBridge.IsCloseRequested, "UsbAudioBridge clears stale closeRequested when new active frames arrive");
+                            }
+                            Check(ctrlPool.ActiveCount == 0 && ctrlPool.TotalRents == ctrlPool.TotalReturns && ctrlPool.DoubleReturns == 0,
+                                  "UsbAudioBridge deterministic control test returns all pooled buffers on Dispose");
+
+                            // Live UsbAudioBridge worker stress: stop/resume, reopen drain, overflow, and concurrent double Dispose
                             var livePool = new TrackingByteArrayPool();
                             var liveBridge = new UsbAudioBridge(null, livePool);
-                            var silent10ms = new byte[chunkBytes];
-                            liveBridge.HandleStreamingChanged(false);
-                            liveBridge.HandleStreamingChanged(true);
-                            Check(!liveBridge.IsCloseRequested, "UsbAudioBridge clears closeRequested on StreamingChanged(true)");
-                            liveBridge.HandleStreamingChanged(false);
-                            liveBridge.HandleFrames(silent10ms, 4, 48000);
-                            Check(!liveBridge.IsCloseRequested, "UsbAudioBridge clears stale closeRequested when new frames arrive");
                             for (int burst = 0; burst < 48; burst++)
                             {
                                 liveBridge.HandleFrames(silent10ms, 4, 48000);
@@ -2147,22 +2408,28 @@ static class Tests
                             int stopProducer = 0;
                             var tProd = new Thread(() =>
                             {
-                                while (Volatile.Read(ref stopProducer) == 0)
+                                for (int iter = 0; iter < 50000 && Volatile.Read(ref stopProducer) == 0; iter++)
                                     liveBridge.HandleFrames(silent10ms, 4, 48000);
                             });
+                            bool disposeJoined = false;
+                            bool prodJoined = false;
                             tProd.Start();
-                            Thread.Sleep(5);
-                            using (var ready = new ManualResetEventSlim(false))
+                            try
                             {
+                                Thread.Sleep(5);
+                                using var ready = new ManualResetEventSlim(false);
                                 var tDispose = new Thread(() => { ready.Wait(); liveBridge.Dispose(); });
                                 tDispose.Start();
                                 ready.Set();
                                 liveBridge.Dispose();
-                                tDispose.Join(2000);
+                                disposeJoined = tDispose.Join(2000);
                             }
-                            Volatile.Write(ref stopProducer, 1);
-                            tProd.Join(2000);
-                            Check(livePool.TotalRents > 0 && livePool.ActiveCount == 0 &&
+                            finally
+                            {
+                                Volatile.Write(ref stopProducer, 1);
+                                prodJoined = tProd.Join(2000);
+                            }
+                            Check(disposeJoined && prodJoined && livePool.TotalRents > 0 && livePool.ActiveCount == 0 &&
                                   livePool.TotalRents == livePool.TotalReturns &&
                                   livePool.DoubleReturns == 0 && livePool.UnknownReturns == 0,
                                   $"UsbAudioBridge live worker + concurrent producer/Dispose returns all pooled buffers with zero leaks/double-returns (rents={livePool.TotalRents})");
@@ -2256,8 +2523,7 @@ static class Tests
                     Thread.Sleep(500);
                     int slot = -1;
                     for (int i = 0; i < 4; i++) if ((beforeMask & (1 << i)) == 0 && Native.XInputGetState(i, out _) == 0) { slot = i; break; }
-                    if (slot < 0) for (int i = 0; i < 4; i++) if (Native.XInputGetState(i, out _) == 0) { slot = i; break; }
-                    Check(slot >= 0, $"XboxOneGip assigned XInput slot {slot}");
+                    Check(slot >= 0, $"XboxOneGip assigned fresh XInput slot {slot}");
 
                     var testOut = new Output(0x1000, 180, 90, 12345, -13456, 0, 0);
                     bool inputOk = false;

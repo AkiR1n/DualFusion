@@ -108,12 +108,27 @@ internal static class Components
         return false;
     }
 
+    static string HidHideStatus()
+    {
+        var probe = Takeover.Inspect();
+        return probe.State switch
+        {
+            HidHideState.Ready => L.T("运行中", "Running"),
+            HidHideState.InverseMode => L.T("已安装 · 反向名单", "Installed · Inverse Mode"),
+            HidHideState.Busy => L.T("运行中 · 配置器占用", "Running · Client Open"),
+            HidHideState.Stopped => L.T("已安装 · 未运行", "Installed · Stopped"),
+            HidHideState.AccessDenied => L.T("已安装 · 访问被拒", "Installed · Access Denied"),
+            HidHideState.NotInstalled => L.T("未安装", "Not installed"),
+            _ => Driver("HidHide")
+        };
+    }
+
     internal static string[] Read(bool forceSony=false){
         long now=Environment.TickCount64;
         if(!forceSony && cachedSnapshot is {} snap && cachedSnapshotEn==L.IsEnglish && now-cachedSnapshotTick<12000)
             return snap;
         var versions=StaticVersions();
-        string[] result=[Driver("ViGEmBus"),Driver("HidHide"),HidUsbfStatus(),Sony(forceSony),
+        string[] result=[Driver("ViGEmBus"),HidHideStatus(),HidUsbfStatus(),Sony(force:true),
             versions[0],versions[1],versions[2],versions[3],versions[4],versions[5]];
         cachedSnapshot=result;
         cachedSnapshotEn=L.IsEnglish;
@@ -139,7 +154,9 @@ public sealed partial class Dashboard
                 bool ok=text is "运行中" or "Running" || text.StartsWith("已启用 · 1000Hz") || text.StartsWith("Active · 1000Hz") || text.StartsWith("运行中 · NoPatch") || text.StartsWith("Running · NoPatch") || text.Contains("无线触觉就绪") || text.Contains("BT Haptics Ready");
                 bool optional=i==2 && (text.StartsWith("可选") || text.StartsWith("Optional"));
                 bool warn=!optional && (text.Contains("未") || text.Contains("无法") || text=="缺失" || text.Contains("非 NoPatch")
-                    || text.Contains("Not ") || text.Contains("Unavailable") || text=="Missing" || text.Contains("Non-NoPatch") || text.Contains("Stopped"));
+                    || text.Contains("反向") || text.Contains("被拒") || text.Contains("占用")
+                    || text.Contains("Not ") || text.Contains("Unavailable") || text=="Missing" || text.Contains("Non-NoPatch")
+                    || text.Contains("Stopped") || text.Contains("Inverse") || text.Contains("Denied") || text.Contains("Client Open"));
                 if(ok)
                     row.Foreground=new SolidColorBrush(isDark?ProtocolTheme.XInput:ProtocolTheme.XInputDarkText);
                 else if(warn)

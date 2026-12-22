@@ -209,26 +209,45 @@ sealed class VirtualSense : ITarget
         }
         catch { return false; }
     }
-    public static bool CheckPrerequisites(bool composite, out string? error)
+    public static bool CheckPrerequisites(bool composite, out string? error, bool isBluetooth = false, bool isStoreBuild = false)
     {
+        bool usbip = IsUsbipAvailable();
         if (!Elevated)
         {
-            error = L.T("DS5 / DSE 需要管理员权限，首次使用请在驱动页安装驱动。", "DS5 / DSE requires Administrator privileges. Install driver in Settings → Drivers first.");
+            error = usbip
+                ? L.T("DS5 / DSE 需要管理员权限运行（已检测到 USB/IP 驱动，请以管理员身份启动）。",
+                      "DS5 / DSE requires Administrator privileges (USB/IP driver detected; run DualFusion as administrator).")
+                : isStoreBuild
+                    ? L.T("DS5 / DSE 需要安装 USB/IP 驱动并以管理员权限运行，请在「设置 → 驱动」查看安装入口。",
+                          "DS5 / DSE requires the USB/IP driver and Administrator privileges. See Settings → Drivers.")
+                    : L.T("DS5 / DSE 需要管理员权限，首次使用请在「设置 → 驱动」安装驱动。",
+                          "DS5 / DSE requires Administrator privileges. Install the driver in Settings → Drivers first.");
             return false;
         }
         if (composite)
         {
-            if (!IsUsbipAvailable())
+            if (!usbip)
             {
-                error = L.T("蓝牙完整触觉/音频需要安装 USB/IP 驱动，请在「设置 → 驱动」一键安装。", "Bluetooth full haptics/audio requires the USB/IP driver. Install it in Settings → Drivers.");
+                error = isBluetooth
+                    ? L.T("蓝牙完整触觉/音频需要安装 USB/IP 驱动，请在「设置 → 驱动」一键安装。",
+                          "Bluetooth full haptics/audio requires the USB/IP driver. Install it in Settings → Drivers.")
+                    : L.T("虚拟复合 DS5 需要安装 USB/IP 驱动，请在「设置 → 驱动」安装后重试。",
+                          "Virtual composite DS5 requires the USB/IP driver. Install it in Settings → Drivers.");
                 return false;
             }
             error = null;
             return true;
         }
+        if (isStoreBuild)
+        {
+            error = L.T("Microsoft Store 版虚拟 DS5 需要安装 USB/IP 驱动，请在「设置 → 驱动」打开 USB/IP ↗ 安装。",
+                        "Microsoft Store edition requires the USB/IP driver for virtual DS5. Open USB/IP ↗ in Settings → Drivers.");
+            return false;
+        }
         if (!IsBaseDriverInstalled())
         {
-            error = L.T("请在驱动页安装 HIDMaestro 驱动。", "Please install the HIDMaestro driver in Settings → Drivers.");
+            error = L.T("未检测到 HIDMaestro 基础驱动或 USB/IP 驱动，请在「设置 → 驱动」安装后重试。",
+                        "Neither HIDMaestro base driver nor USB/IP driver was detected. Install one in Settings → Drivers.");
             return false;
         }
         error = null;
@@ -249,16 +268,20 @@ sealed class VirtualSense : ITarget
         return profile;
     }
     public VirtualSense(bool edge,bool composite=false){
-        if(!Elevated)throw new IOException(L.T("DS5 / DSE 需要管理员权限，首次使用请在驱动页安装驱动。","DS5 / DSE requires Administrator privileges. Install HIDMaestro in Settings → Drivers first."));
+        if(!Elevated)throw new IOException(IsUsbipAvailable()
+            ? L.T("DS5 / DSE 需要管理员权限运行（已检测到 USB/IP 驱动，请以管理员身份启动）。","DS5 / DSE requires Administrator privileges (USB/IP driver detected; run as administrator).")
+            : L.T("DS5 / DSE 需要管理员权限，首次使用请在「设置 → 驱动」安装驱动。","DS5 / DSE requires Administrator privileges. Install driver in Settings → Drivers first."));
         this.edge=edge;
         this.composite=composite;
         context=new();
         try{
             if(composite){
                 if(!HMContext.IsUsbipBackendAvailable)
-                    throw new IOException(L.T("蓝牙完整触觉/音频需要安装 USB/IP 驱动，请在「设置 → 驱动」一键安装。","Bluetooth full haptics/audio requires the USB/IP driver. Install it in Settings → Drivers."));
+                    throw new IOException(L.T("虚拟复合 DS5 需要安装 USB/IP 驱动，请在「设置 → 驱动」安装后重试。","Virtual composite DS5 requires the USB/IP driver. Install it in Settings → Drivers."));
+            }else if(StoreEnv.IsStoreBuild){
+                throw new IOException(L.T("Microsoft Store 版虚拟 DS5 需要安装 USB/IP 驱动，请在「设置 → 驱动」打开 USB/IP ↗ 安装。","Microsoft Store edition requires the USB/IP driver for virtual DS5. Open USB/IP ↗ in Settings → Drivers."));
             }else if(!context.IsDriverInstalled){
-                throw new IOException(L.T("请在驱动页安装 HIDMaestro 驱动。","Please install the HIDMaestro driver in Settings → Drivers."));
+                throw new IOException(L.T("未检测到 HIDMaestro 基础驱动或 USB/IP 驱动，请在「设置 → 驱动」安装后重试。","Neither HIDMaestro base driver nor USB/IP driver was detected. Install one in Settings → Drivers."));
             }
             context.LoadDefaultProfiles();
             pad=context.CreateController(Persona(context,edge,composite));
@@ -272,7 +295,7 @@ sealed class VirtualSense : ITarget
                 }
             };
             Submit(default);
-        }catch{context.Dispose();throw;}
+        }catch{try{context.Dispose();}catch{}throw;}
     }
     public void Submit(Output o,ReadOnlySpan<byte> raw=default,bool touch=false){
         Span<byte> data=stackalloc byte[63];
@@ -300,6 +323,7 @@ sealed class XboxOneGip : IImpulseTarget
     readonly byte[] state15 = new byte[15];
     readonly object motorGate = new();
     MotorChannel leftMain, rightMain, leftTrig, rightTrig;
+    int disposedFlag;
 
     internal static int EvaluateMotor(ref MotorChannel ch, long nowMs)
     {
@@ -481,13 +505,14 @@ sealed class XboxOneGip : IImpulseTarget
         }
         catch
         {
-            context.Dispose();
+            try { context.Dispose(); } catch { }
             throw;
         }
     }
 
     void OnOutputReceived(object? sender, HMOutputPacket packet)
     {
+        if (Volatile.Read(ref disposedFlag) != 0) return;
         RawOutputObserver?.Invoke(packet);
         if (packet.Source != HMOutputSource.HidOutput) return;
         if (!ParseGipRumble(packet.ReportId, packet.Data.Span,
@@ -498,6 +523,7 @@ sealed class XboxOneGip : IImpulseTarget
         long now = Environment.TickCount64;
         lock (motorGate)
         {
+            if (Volatile.Read(ref disposedFlag) != 0) return;
             if ((bitmap & 0x08) != 0) leftTrig = MakeMotorChannel(lt, duration, delay, repeat, now);
             if ((bitmap & 0x04) != 0) rightTrig = MakeMotorChannel(rt, duration, delay, repeat, now);
             if ((bitmap & 0x02) != 0) leftMain = MakeMotorChannel(lm, duration, delay, repeat, now);
@@ -515,14 +541,37 @@ sealed class XboxOneGip : IImpulseTarget
 
     public void Submit(Output o, ReadOnlySpan<byte> raw = default, bool touch = false)
     {
+        if (Volatile.Read(ref disposedFlag) != 0) return;
         PackState15(state15, o);
         pad.SubmitRawReport(state15);
     }
 
     public void Dispose()
     {
-        try { Submit(default); } catch { }
-        finally { context.Dispose(); }
+        if (Interlocked.Exchange(ref disposedFlag, 1) != 0) return;
+        RawOutputObserver = null;
+        try { pad.OutputReceived -= OnOutputReceived; } catch { }
+        lock (motorGate)
+        {
+            leftMain = default;
+            rightMain = default;
+            leftTrig = default;
+            rightTrig = default;
+        }
+        try
+        {
+            PackState15(state15, default);
+            pad.SubmitRawReport(state15);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("Xbox One GIP 释放中性帧异常：" + ex.Message);
+        }
+        finally
+        {
+            try { context.Dispose(); }
+            catch (Exception ex) { Log.Write("Xbox One GIP 释放上下文异常：" + ex.Message); }
+        }
     }
 }
 

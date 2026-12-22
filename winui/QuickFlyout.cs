@@ -2038,10 +2038,19 @@ internal sealed class QuickFlyout : UserControl
             app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
             return;
         }
-        bool avail = await Task.Run(Takeover.Available);
-        if (!avail)
+        var probe = await Task.Run(Takeover.Inspect);
+        if (!probe.Usable)
         {
-            app.OpenOnboarding(manual: true);
+            if (probe.Installed)
+            {
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme,
+                    L.T("HidHide 暂不可用", "HidHide Temporarily Unavailable"),
+                    Takeover.DescribeUnavailable(probe));
+            }
+            else
+            {
+                app.OpenOnboarding(manual: true);
+            }
             return;
         }
         app.SetManage(true);
@@ -2690,7 +2699,6 @@ internal sealed class QuickFlyout : UserControl
                      || warning.Contains("Admin", StringComparison.OrdinalIgnoreCase)
                      || warning.Contains("USB/IP", StringComparison.OrdinalIgnoreCase)
                      || warning.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
-                     || warning.Contains("DualSense", StringComparison.OrdinalIgnoreCase)
                      || warning.Contains("DS5", StringComparison.OrdinalIgnoreCase)
                      || warning.Contains("DSE", StringComparison.OrdinalIgnoreCase));
                 bool isDriverMsg = warning.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
@@ -2700,9 +2708,9 @@ internal sealed class QuickFlyout : UserControl
                     || warning.Contains("驱动")
                     || warning.Contains("driver", StringComparison.OrdinalIgnoreCase);
                 noticeKind = isSaveMsg ? FooterNoticeKind.SaveError
-                    : isAudioMsg ? FooterNoticeKind.Audio
                     : isDs5AdminMsg ? FooterNoticeKind.StoreDs5Admin
                     : isDriverMsg ? FooterNoticeKind.DriverSetup
+                    : isAudioMsg ? FooterNoticeKind.Audio
                     : FooterNoticeKind.Generic;
             }
             else if (needDs5Admin)

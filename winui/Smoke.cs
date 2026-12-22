@@ -689,6 +689,8 @@ public partial class App
 
         // ---- v0.4.3 / v0.5.0: Chords, Combo Shortcuts in Keyboard mode, Xbox One Impulse Triggers & Touchpad 4-Way Swipes ----
         {
+            bool prevGip = Edited.XboxImpulseTriggers;
+            int prevImp = Edited.ImpulseStrength;
             Mode(OutputMode.XInput);
             Draft.Bind(Edited);
             Draft.Working.Chords.Clear();
@@ -728,6 +730,8 @@ public partial class App
             Draft.Working.AltHybridKeys[8] = 0;
             Draft.Working.TouchSwipe = false;
             Array.Clear(Draft.Working.TouchSwipeKeys);
+            Draft.Working.XboxImpulseTriggers = prevGip;
+            Draft.Working.ImpulseStrength = prevImp;
             SaveDraft();
             Mode(OutputMode.XInput);
             Save();
@@ -777,6 +781,28 @@ public partial class App
             double s2ReadyOv = onboarding.GetRightBodyOverflowDip();
             Check(s2ReadyOv <= 0.5 && onboarding.PipsPagerPageIndex == 1, $"OOBE Step 2 zh-CN Ready zero-scroll (overflow={s2ReadyOv:F1})");
             await Capture(onboarding.CaptureRoot, "oobe-step2-ready-dark");
+
+            // Step 2 (zh-CN, Dark, HidHide installed in InverseMode & Busy -> never falsely shows "下载 ↗" or writes SetHidHide)
+            onboarding.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, true, true),
+                hidOk: false, usbipOk: true, elevated: true, vigemOk: true, ocOn: false, isStoreBuild: false,
+                hidStateOverride: HidHideState.InverseMode);
+            await Task.Delay(60);
+            double s2InvOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2InvOv <= 0.5 && onboarding.CurrentHidHideStateForSmoke == HidHideState.InverseMode &&
+                  onboarding.HidActionButtonTextForSmoke == "打开配置 ↗" &&
+                  onboarding.BuildSetupPlanForSmoke().SetHidHide == null,
+                  $"OOBE Step 2 HidHide InverseMode shows Configure action without Download or SetHidHide (overflow={s2InvOv:F1})");
+            onboarding.SetTestEnvForSmoke(
+                new BluetoothProbeResult(BluetoothRadioState.On, true, true),
+                hidOk: false, usbipOk: true, elevated: true, vigemOk: true, ocOn: false, isStoreBuild: false,
+                hidStateOverride: HidHideState.Busy);
+            await Task.Delay(60);
+            double s2BusyOv = onboarding.GetRightBodyOverflowDip();
+            Check(s2BusyOv <= 0.5 && onboarding.CurrentHidHideStateForSmoke == HidHideState.Busy &&
+                  onboarding.HidActionButtonTextForSmoke == "重试" &&
+                  onboarding.BuildSetupPlanForSmoke().SetHidHide == null,
+                  $"OOBE Step 2 HidHide Busy shows Retry action without Download or SetHidHide (overflow={s2BusyOv:F1})");
 
             // Step 2 (zh-CN, Dark, Microsoft Store edition missing all drivers -> live download links)
             onboarding.SetTestEnvForSmoke(

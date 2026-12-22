@@ -745,6 +745,7 @@ sealed class MouseOutput : IDisposable
 
     readonly MouseInput[] batch=new MouseInput[4];
     byte held;
+    public bool HasButtons => held != 0;
 
     public void Submit(int dx,int dy,int wheelY,int wheelX,byte buttons)
     {

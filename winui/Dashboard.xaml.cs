@@ -743,11 +743,17 @@ public sealed partial class Dashboard : UserControl
 
     async Task ToggleHidHideAsync()
     {
-        if (!app.Manage && !App.Testing && !Takeover.Available())
+        if (!app.Manage && !App.Testing)
         {
-            await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("需要 HidHide 驱动", "HidHide Driver Required"),
-                L.T("请先在「软件设置 → 驱动」安装官方 HidHide，关闭其配置器并确认没有开启反向名单。", "Please install official HidHide in Settings → Drivers, close HidHide Client, and ensure inverse mode is off."));
-            return;
+            var probe = await Task.Run(Takeover.Inspect);
+            if (!probe.Usable)
+            {
+                string title = probe.Installed
+                    ? L.T("HidHide 暂不可用", "HidHide Temporarily Unavailable")
+                    : L.T("需要 HidHide 驱动", "HidHide Driver Required");
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, title, Takeover.DescribeUnavailable(probe));
+                return;
+            }
         }
         app.SetManage(!app.Manage);
     }

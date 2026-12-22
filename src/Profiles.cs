@@ -278,7 +278,7 @@ sealed record Profile
     public bool TouchTapClick { get; set; } = true;
     public bool TouchTwoFingerScroll { get; set; } = true;
     public TouchDialMode TouchDial { get; set; } = TouchDialMode.Off;
-    public bool XboxImpulseTriggers { get; set; } = true;
+    public bool XboxImpulseTriggers { get; set; } = false;
     public int ImpulseStrength { get; set; } = 80;
     public StickKeyboardMode KeyboardLeftStick { get; set; } = StickKeyboardMode.Off;
     public StickKeyboardMode KeyboardRightStick { get; set; } = StickKeyboardMode.Off;
@@ -484,7 +484,7 @@ sealed record Profile
             || Left is <0 or >50 || Right is <0 or >50 || LeftOuter is <60 or >100 || RightOuter is <60 or >100
             || LeftOuter <= Left || RightOuter <= Right
             || Trigger is <0 or >90 || Curve is <50 or >250
-            || TouchInertia is <0 or >100 || TouchSensitivity is <20 or >250 || KeyboardMouseSpeed is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
+            || TouchInertia is <0 or >100 || TouchSensitivity is <5 or >250 || KeyboardMouseSpeed is <20 or >250 || Gyro is <0 or >4 || Gain is <1 or >400 || Smooth is <0 or >95 || Rumble is <0 or >100
             || TriggerEffects is {Valid:false} || Light is <0 or >5 || Resistance is <0 or >3 || Speaker is <-1 or >100)
             throw new InvalidDataException(L.T("配置内容无效或版本不匹配","Invalid configuration or version mismatch"));
     }

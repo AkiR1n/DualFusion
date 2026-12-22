@@ -178,8 +178,9 @@ internal sealed class OnboardingWindow : IDisposable
 
     // Live hardware & environment state
     BluetoothProbeResult btEnv = BluetoothProbeResult.Unknown;
-    bool hidInstalled;
+    HidHideProbe hidProbe = new(HidHideState.Unknown, false, false, 0);
     bool hidInitialized;
+    bool hidUserEdited;
     bool hidDesiredOn = true;
     bool vigemInstalled = true;
     bool usbipReady;
@@ -191,6 +192,7 @@ internal sealed class OnboardingWindow : IDisposable
     bool pendingOcRetry;
     bool alwaysAdminDesired = true;
     bool probing;
+    bool refreshPending;
     bool holdsAppBusy;
     bool introPlayedOnOpen;
     bool pendingOpenIntro;
@@ -553,11 +555,12 @@ internal sealed class OnboardingWindow : IDisposable
         {
             if (syncing) return;
             lastError = null;
+            hidUserEdited = true;
             hidDesiredOn = hidToggle.IsOn;
             UpdateVisuals();
             if (hidDesiredOn) orb.FireSignalPulse();
         };
-        hidDownloadBtn = MakeActionButton(L.T("下载 ↗", "Get ↗"), () => StoreEnv.OpenUrl(StoreEnv.HidHideUrl));
+        hidDownloadBtn = MakeActionButton(L.T("下载 ↗", "Get ↗"), OnHidHideActionClicked);
         hidRow = MakeRow(out hidDot, out hidTitle, out hidSub, new Grid { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Children = { hidToggle, hidDownloadBtn } });
 
         btFullToggle = MakeToggle(L.T("蓝牙全功能模式", "Wireless Full Mode"));
@@ -1513,20 +1516,54 @@ internal sealed class OnboardingWindow : IDisposable
         UpdateVisuals();
     }
 
+    void OnHidHideActionClicked()
+    {
+        if (App.Testing) return;
+        switch (hidProbe.State)
+        {
+            case HidHideState.InverseMode:
+            case HidHideState.AccessDenied:
+                try
+                {
+                    string path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Nefarius Software Solutions\HidHide\x64\HidHideClient.exe");
+                    if (System.IO.File.Exists(path))
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                    else
+                        StoreEnv.OpenUrl(StoreEnv.HidHideUrl);
+                }
+                catch { StoreEnv.OpenUrl(StoreEnv.HidHideUrl); }
+                break;
+            case HidHideState.Busy:
+            case HidHideState.Stopped:
+            case HidHideState.Unknown:
+                RefreshEnvironmentAsync();
+                break;
+            default:
+                StoreEnv.OpenUrl(StoreEnv.HidHideUrl);
+                break;
+        }
+    }
+
     async void RefreshEnvironmentAsync()
     {
-        if (probing || disposed || closing) return;
+        if (disposed || closing) return;
+        if (probing) { refreshPending = true; return; }
         probing = true;
+        refreshPending = false;
         try
         {
             var (bt, hid, vigem, usbip, oc, ocUsb) = await Task.Run(() =>
             {
-                var btRes = BluetoothProbe.Probe();
-                bool hidOk = Takeover.Available();
-                bool vigemOk = Components.IsDriverInstalled("ViGEmBus");
-                bool usbipOk = VirtualSense.IsUsbipAvailable();
+                BluetoothProbeResult btRes = BluetoothProbeResult.Unknown;
+                HidHideProbe hidRes = new(HidHideState.Unknown, false, false, 0);
+                bool vigemOk = true;
+                bool usbipOk = false;
                 bool ocOn = false;
                 bool ocUsbPresent = false;
+                try { btRes = BluetoothProbe.Probe(); } catch { }
+                try { hidRes = Takeover.Inspect(); } catch { }
+                try { vigemOk = Components.IsDriverInstalled("ViGEmBus"); } catch { }
+                try { usbipOk = VirtualSense.IsUsbipAvailable(); } catch { }
                 try
                 {
                     var ocHealth = Overclock.Inspect();
@@ -1534,18 +1571,21 @@ internal sealed class OnboardingWindow : IDisposable
                     ocUsbPresent = ocHealth.DualSenseUsbFound;
                 }
                 catch { }
-                return (btRes, hidOk, vigemOk, usbipOk, ocOn, ocUsbPresent);
+                return (btRes, hidRes, vigemOk, usbipOk, ocOn, ocUsbPresent);
             });
             if (disposed || closing) return;
             btEnv = bt;
-            bool hidJustInstalled = !hidInstalled && hid;
-            hidInstalled = hid;
+            bool wasReady = hidProbe.Usable;
+            hidProbe = hid;
             if (!hidInitialized)
             {
                 hidInitialized = true;
-                hidDesiredOn = hid && (app.Manage || !System.IO.File.Exists(Takeover.DisabledPreference));
+                hidDesiredOn = hid.Usable && Takeover.ResolvePreference(
+                    System.IO.File.Exists(Takeover.Preference),
+                    System.IO.File.Exists(Takeover.DisabledPreference),
+                    driverAvailable: true);
             }
-            else if (hidJustInstalled && !System.IO.File.Exists(Takeover.DisabledPreference))
+            else if (!wasReady && hid.Usable && !hidUserEdited && !System.IO.File.Exists(Takeover.DisabledPreference))
             {
                 hidDesiredOn = true;
             }
@@ -1556,7 +1596,12 @@ internal sealed class OnboardingWindow : IDisposable
             UpdateVisuals();
         }
         catch { }
-        finally { probing = false; }
+        finally
+        {
+            probing = false;
+            if (refreshPending && !disposed && !closing)
+                RefreshEnvironmentAsync();
+        }
     }
 
     void UpdateVisuals(bool immediateWheelPop = false)
@@ -1712,11 +1757,59 @@ internal sealed class OnboardingWindow : IDisposable
         syncing = true;
         try
         {
-            // 1. HidHide
-            hidDot.Fill = new SolidColorBrush(hidInstalled ? (hidDesiredOn ? green : muted) : amber);
-            hidToggle.IsOn = hidDesiredOn;
-            hidToggle.Visibility = hidInstalled ? Visibility.Visible : Visibility.Collapsed;
-            hidDownloadBtn.Visibility = hidInstalled ? Visibility.Collapsed : Visibility.Visible;
+            // 1. HidHide (distinguishes installed-but-inverse/busy/stopped from genuinely not installed)
+            switch (hidProbe.State)
+            {
+                case HidHideState.Ready:
+                    hidDot.Fill = new SolidColorBrush(hidDesiredOn ? green : muted);
+                    hidSub.Text = L.T("虚拟模式防双输入（建议安装）", "Prevent double input (recommended)");
+                    hidToggle.IsOn = hidDesiredOn;
+                    hidToggle.Visibility = Visibility.Visible;
+                    hidDownloadBtn.Visibility = Visibility.Collapsed;
+                    break;
+                case HidHideState.InverseMode:
+                    hidDot.Fill = new SolidColorBrush(amber);
+                    hidSub.Text = L.T("已安装 · 请关闭 HidHide 反向名单", "Installed · disable Inverse mode");
+                    hidToggle.Visibility = Visibility.Collapsed;
+                    hidDownloadBtn.Content = L.T("打开配置 ↗", "Configure ↗");
+                    hidDownloadBtn.Visibility = Visibility.Visible;
+                    break;
+                case HidHideState.Busy:
+                    hidDot.Fill = new SolidColorBrush(amber);
+                    hidSub.Text = L.T("已安装 · 请关闭 HidHide 配置器", "Installed · close HidHide Client");
+                    hidToggle.Visibility = Visibility.Collapsed;
+                    hidDownloadBtn.Content = L.T("重试", "Retry");
+                    hidDownloadBtn.Visibility = Visibility.Visible;
+                    break;
+                case HidHideState.Stopped:
+                    hidDot.Fill = new SolidColorBrush(amber);
+                    hidSub.Text = L.T("已安装 · 服务未运行（重插手柄）", "Installed · service stopped");
+                    hidToggle.Visibility = Visibility.Collapsed;
+                    hidDownloadBtn.Content = L.T("重试", "Retry");
+                    hidDownloadBtn.Visibility = Visibility.Visible;
+                    break;
+                case HidHideState.AccessDenied:
+                    hidDot.Fill = new SolidColorBrush(amber);
+                    hidSub.Text = L.T("已安装 · 控制接口访问被拒", "Installed · control access denied");
+                    hidToggle.Visibility = Visibility.Collapsed;
+                    hidDownloadBtn.Content = L.T("打开配置 ↗", "Configure ↗");
+                    hidDownloadBtn.Visibility = Visibility.Visible;
+                    break;
+                case HidHideState.Unknown:
+                    hidDot.Fill = new SolidColorBrush(muted);
+                    hidSub.Text = L.T("正在检测 HidHide 状态…", "Checking HidHide status…");
+                    hidToggle.Visibility = Visibility.Collapsed;
+                    hidDownloadBtn.Content = L.T("刷新", "Refresh");
+                    hidDownloadBtn.Visibility = Visibility.Visible;
+                    break;
+                default: // NotInstalled
+                    hidDot.Fill = new SolidColorBrush(amber);
+                    hidSub.Text = L.T("虚拟模式防双输入（建议安装）", "Prevent double input (recommended)");
+                    hidToggle.Visibility = Visibility.Collapsed;
+                    hidDownloadBtn.Content = L.T("下载 ↗", "Get ↗");
+                    hidDownloadBtn.Visibility = Visibility.Visible;
+                    break;
+            }
 
             // 2. BT Full Features
             btFullDot.Fill = new SolidColorBrush(btFullReady ? green : blue);
@@ -1829,7 +1922,7 @@ internal sealed class OnboardingWindow : IDisposable
             InstallUsbip: wantUsbip,
             EnableBtDs5: wantBtDs5,
             EnableOverclock: wantOc,
-            SetHidHide: hidInstalled ? hidDesiredOn : null,
+            SetHidHide: hidProbe.Usable ? hidDesiredOn : null,
             SetAlwaysAdmin: needAdmin && alwaysAdminDesired,
             MarkOobeDone: true,
             ShowBtReadyHud: !isStore && wantBtDs5 && !(initialModeBt && initialMode != OutputMode.DS5),
@@ -1952,6 +2045,9 @@ internal sealed class OnboardingWindow : IDisposable
     }
 
     // ---- Deterministic testing helpers for --smoke ----
+    internal HidHideState CurrentHidHideStateForSmoke => hidProbe.State;
+    internal string HidActionButtonTextForSmoke => hidDownloadBtn.Content?.ToString() ?? "";
+
     internal void SetTestEnvForSmoke(
         BluetoothProbeResult bt,
         bool hidOk,
@@ -1960,12 +2056,15 @@ internal sealed class OnboardingWindow : IDisposable
         bool vigemOk,
         bool ocOn,
         bool isStoreBuild,
-        bool ocUsbFound = true)
+        bool ocUsbFound = true,
+        HidHideState? hidStateOverride = null)
     {
         btEnv = bt;
-        hidInstalled = hidOk;
+        var st = hidStateOverride ?? (hidOk ? HidHideState.Ready : HidHideState.NotInstalled);
+        hidProbe = new HidHideProbe(st, Installed: st is not (HidHideState.NotInstalled or HidHideState.Unknown), Usable: st == HidHideState.Ready);
         hidInitialized = true;
-        hidDesiredOn = hidOk;
+        hidUserEdited = false;
+        hidDesiredOn = hidProbe.Usable;
         usbipReady = usbipOk;
         testElevatedOverride = elevated;
         vigemInstalled = vigemOk;

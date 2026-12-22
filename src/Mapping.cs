@@ -67,6 +67,12 @@ sealed class Mapper
     int lastId=-1,lastX,lastY;
     double vx,vy,carryX,carryY,still;
     double moveCarryX,moveCarryY;
+    // Selective lift-off / landing outlier filter state (zero latency on normal pointer motion)
+    double ptrVelX,ptrVelY,ptrStill,ptrFingerAge;
+    int ptrFingerFrames;
+    bool ptrHasPending;
+    int ptrPendDx,ptrPendDy;
+    double ptrPendDt;
     // Two-finger smooth scroll state
     bool prevTwoValid;
     int twoId1=-1,twoId2=-1,twoX1,twoY1,twoX2,twoY2;
@@ -81,17 +87,21 @@ sealed class Mapper
     bool prevPhysClick;
     byte physPressBtn;
     double pressStabilize;
-    bool tapActive,tapHadPress;
+    bool tapActive,tapHadPress,tapDisqualified;
     int tapPeakContacts,tapTravel;
     double tapElapsed;
     byte tapPulseBtn;
     double tapPulseRemaining;
 
     void StopGlide()=>vx=vy=carryX=carryY=still=0;
+    void ClearPendingPointer(){ptrHasPending=false;ptrPendDx=0;ptrPendDy=0;ptrPendDt=0;}
     void ResetPointer(){
         lastId=-1;
         StopGlide();
         moveCarryX=moveCarryY=0;
+        ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+        ptrFingerFrames=0;
+        ClearPendingPointer();
         prevTwoValid=false;
         scrollCarryX=scrollCarryY=0;
         touchDialLatched=false;
@@ -103,6 +113,7 @@ sealed class Mapper
         pressStabilize=0;
         tapActive=false;
         tapHadPress=false;
+        tapDisqualified=false;
         tapPeakContacts=0;
         tapTravel=0;
         tapElapsed=0;
@@ -138,6 +149,7 @@ sealed class Mapper
             bool rightZone=f.Contacts>=2 || (id>=0 && x>=1280);
             physPressBtn=(byte)(rightZone?2:1);
             pressStabilize=0.045;
+            ClearPendingPointer();
             StopGlide();
         }else if(!physClick){
             physPressBtn=0;
@@ -224,7 +236,7 @@ sealed class Mapper
                             tapTravel+=(int)Math.Round(Math.Abs(dTheta)*Math.Max(dist,80.0));
                             double angVel=Math.Abs(dTheta)/safeDt;
                             double accel=angVel>5.0?Math.Min(2.2,1.0+(angVel-5.0)*0.14):1.0;
-                            double sens=Math.Clamp(p.TouchSensitivity,20,250)*0.01;
+                            double sens=Math.Clamp(p.TouchSensitivity,5,250)*0.01;
                             // Clockwise (dTheta > 0) -> scroll DOWN (WheelY < 0); CCW -> scroll UP (WheelY > 0)
                             touchDialScrollCarry-=dTheta*172.0*accel*sens;
                             if(Math.Abs(touchDialScrollCarry)>=15.0){
@@ -247,39 +259,114 @@ sealed class Mapper
             touchDialScrollCarry=0;
         }
 
-        // 4. Single-finger pointer motion, sensitivity scaling, click stabilization, and inertia glide.
+        // 4. Single-finger pointer motion, sensitivity scaling, click stabilization, selective lift-off spike suppression, and inertia glide.
         bool glide=continuous && p.TouchInertia>0 && !physClick && f.Contacts<2 && !handledSingleFingerDial;
         if(!glide || (id>=0 && id!=lastId))StopGlide();
-        if(!handledTwoFingerScroll && !handledSingleFingerDial){
-            double sens=Math.Clamp(p.TouchSensitivity,20,250)*0.01;
+        if(handledTwoFingerScroll || handledSingleFingerDial){
+            ClearPendingPointer();
+            ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+            ptrFingerFrames=0;
+        }else{
+            double sens=Math.Clamp(p.TouchSensitivity,5,250)*0.01;
             if(id>=0 && id==lastId && continuous){
-                int sx=Math.Clamp(x-lastX,-100,100),sy=Math.Clamp(y-lastY,-100,100);
-                tapTravel+=Math.Abs(sx)+Math.Abs(sy);
+                int rawDx=x-lastX,rawDy=y-lastY;
+                ptrFingerAge+=dt;
+                ptrFingerFrames++;
+                int sx=0,sy=0;
+                double effDt=dt;
+                bool emitDelta=false;
 
-                // Suppress micro capacitive wobble for 45 ms right as the pad is physically pressed.
-                if(pressStabilize>0){
-                    pressStabilize-=safeDt;
-                    if(Math.Abs(sx)<=3 && Math.Abs(sy)<=3){sx=0;sy=0;}
-                    else pressStabilize=0;
-                }
-
-                if(p.TouchSensitivity==100){
-                    dx+=sx;dy+=sy;
+                if(ptrHasPending){
+                    // Confirm or discard a held suspicious outlier jump using the next frame:
+                    // same direction -> genuine fast flick (commit both); stop or snap-back -> capacitive lift/landing glitch (discard).
+                    long dotPend=(long)rawDx*ptrPendDx+(long)rawDy*ptrPendDy;
+                    bool stationaryNow=Math.Abs(rawDx)<=4 && Math.Abs(rawDy)<=4;
+                    if(!stationaryNow && dotPend>0){
+                        sx=Math.Clamp(ptrPendDx,-100,100)+Math.Clamp(rawDx,-100,100);
+                        sy=Math.Clamp(ptrPendDy,-100,100)+Math.Clamp(rawDy,-100,100);
+                        effDt=Math.Min(0.05,ptrPendDt+dt);
+                        emitDelta=true;
+                    }else if(!stationaryNow && dotPend>=0){
+                        sx=Math.Clamp(rawDx,-100,100);
+                        sy=Math.Clamp(rawDy,-100,100);
+                        emitDelta=true;
+                    }
+                    ClearPendingPointer();
                 }else{
-                    moveCarryX+=sx*sens;
-                    moveCarryY+=sy*sens;
-                    int mdx=(int)moveCarryX,mdy=(int)moveCarryY;
-                    dx+=mdx;dy+=mdy;
-                    moveCarryX-=mdx;moveCarryY-=mdy;
+                    double rawMag=Math.Sqrt((double)rawDx*rawDx+(double)rawDy*rawDy);
+                    double recentSpeed=Math.Sqrt(ptrVelX*ptrVelX+ptrVelY*ptrVelY);
+                    double expectedStep=recentSpeed*dt;
+                    bool suspicious=false;
+                    if(!physClick && rawMag>0){
+                        if(ptrFingerFrames==1 && (Math.Abs(rawDx)>=60 || Math.Abs(rawDy)>=60)){
+                            suspicious=true;
+                        }else if(ptrStill>=0.025 && (Math.Abs(rawDx)>=12 || Math.Abs(rawDy)>=12)){
+                            suspicious=true;
+                        }else if(ptrFingerAge>0.015){
+                            if(recentSpeed<450.0 && (Math.Abs(rawDx)>=24 || Math.Abs(rawDy)>=24)){
+                                suspicious=true;
+                            }else if(recentSpeed>=450.0 && rawMag>=28.0){
+                                double dotVel=rawDx*ptrVelX+rawDy*ptrVelY;
+                                if(dotVel<-0.25*rawMag*recentSpeed || rawMag>Math.Max(32.0,expectedStep*3.2))
+                                    suspicious=true;
+                            }
+                        }
+                    }
+
+                    if(suspicious){
+                        ptrHasPending=true;
+                        ptrPendDx=rawDx;
+                        ptrPendDy=rawDy;
+                        ptrPendDt=dt;
+                        if(rawMag>=40.0)tapDisqualified=true;
+                    }else{
+                        sx=Math.Clamp(rawDx,-100,100);
+                        sy=Math.Clamp(rawDy,-100,100);
+                        emitDelta=true;
+                    }
                 }
-                if(glide){
-                    // Filter release velocity in units/second, leaving direct motion untouched.
-                    double gain=1-Math.Exp(-dt/.024);
-                    vx+=(sx*sens/dt-vx)*gain;vy+=(sy*sens/dt-vy)*gain;
-                    still=sx==0 && sy==0?still+dt:0;
-                    if(still>=.045)StopGlide();
+
+                if(emitDelta){
+                    tapTravel+=Math.Abs(sx)+Math.Abs(sy);
+
+                    // Suppress micro capacitive wobble for 45 ms right as the pad is physically pressed.
+                    if(pressStabilize>0){
+                        pressStabilize-=safeDt;
+                        if(Math.Abs(sx)<=3 && Math.Abs(sy)<=3){sx=0;sy=0;}
+                        else pressStabilize=0;
+                    }
+
+                    if(Math.Abs(sx)<=1 && Math.Abs(sy)<=1){
+                        ptrStill+=effDt;
+                        if(ptrStill>=0.030){ptrVelX=0;ptrVelY=0;}
+                    }else{
+                        ptrStill=0;
+                        double vGain=1.0-Math.Exp(-effDt/0.020);
+                        ptrVelX+=(sx/effDt-ptrVelX)*vGain;
+                        ptrVelY+=(sy/effDt-ptrVelY)*vGain;
+                    }
+
+                    if(p.TouchSensitivity==100){
+                        dx+=sx;dy+=sy;
+                    }else{
+                        moveCarryX+=sx*sens;
+                        moveCarryY+=sy*sens;
+                        int mdx=(int)moveCarryX,mdy=(int)moveCarryY;
+                        dx+=mdx;dy+=mdy;
+                        moveCarryX-=mdx;moveCarryY-=mdy;
+                    }
+                    if(glide){
+                        // Filter release velocity in units/second, leaving direct motion untouched.
+                        double gain=1-Math.Exp(-effDt/.024);
+                        vx+=(sx*sens/effDt-vx)*gain;vy+=(sy*sens/effDt-vy)*gain;
+                        still=sx==0 && sy==0?still+effDt:0;
+                        if(still>=.045)StopGlide();
+                    }
                 }
             }else if(id<0 && glide && (vx!=0 || vy!=0)){
+                ClearPendingPointer();
+                ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+                ptrFingerFrames=0;
                 moveCarryX=moveCarryY=0;
                 double speed=Math.Sqrt(vx*vx+vy*vy);
                 if(speed<(lastId>=0?115:9))StopGlide();
@@ -297,7 +384,10 @@ sealed class Mapper
                     int px=(int)carryX,py=(int)carryY;
                     dx+=px;dy+=py;carryX-=px;carryY-=py;
                 }
-            }else if(id>=0 && id!=lastId){
+            }else{
+                ClearPendingPointer();
+                ptrVelX=ptrVelY=ptrStill=ptrFingerAge=0;
+                ptrFingerFrames=0;
                 moveCarryX=moveCarryY=0;
             }
         }
@@ -312,6 +402,7 @@ sealed class Mapper
                 tapPeakContacts=f.Contacts;
                 tapTravel=0;
                 tapHadPress=physClick;
+                tapDisqualified=false;
             }else{
                 tapElapsed+=safeDt;
                 if(f.Contacts>tapPeakContacts)tapPeakContacts=f.Contacts;
@@ -319,7 +410,7 @@ sealed class Mapper
             }
         }else if(tapActive){
             tapActive=false;
-            if(p.TouchTapClick && !tapHadPress && tapElapsed>=0.025 && tapElapsed<=0.20 && tapTravel<=34){
+            if(p.TouchTapClick && !tapHadPress && !tapDisqualified && tapElapsed>=0.025 && tapElapsed<=0.20 && tapTravel<=34){
                 tapPulseBtn=(byte)(tapPeakContacts>=2?2:1);
                 tapPulseRemaining=0.030;
                 tapJustFired=true;
@@ -348,98 +439,257 @@ sealed class Mapper
     public int ActiveHybridBits {get;private set;}
     public bool SuppressNativeTouchClick {get;private set;}
     readonly System.Collections.Generic.List<int> activeKeyCodes=new(8);
+    readonly System.Collections.Generic.List<int> persistentShortcutCodes=new(8);
+    readonly int[] tapKeyCode=new int[Profile.Sources.Length];
     public System.Collections.Generic.IReadOnlyList<int> ActiveKeyCodes=>activeKeyCodes;
     int chordLatchedSources;
+    int staleGapHeldMask;
+    int pendingHoldMask;
+    bool pendingGapLatch;
     // Touchpad 4-way swipe gesture state (active when TouchSwipe == true && !TouchMouse)
     int swipeFingerId=-1,swipeStartX,swipeStartY;
-    bool swipeFired;
+    double swipeElapsed;
+    bool swipeLockUntilRelease;
     int swipePadTarget,swipeKeyCode;
     double swipePadRemaining,swipeKeyRemaining;
+    bool transientReleasePending;
 
-    void UpdateTouchSwipe(Frame f, Profile p, double dt, ref int btn, ref int lt, ref int rt)
+    public bool HasActiveTransientPulse
     {
-        double safeDt = dt > 0 && dt <= 0.1 ? dt : 0.004;
+        get
+        {
+            if (swipeKeyRemaining > 0 || swipePadRemaining > 0 || transientReleasePending) return true;
+            for (int i = 0; i < tapFor.Length; i++) if (tapFor[i] > 0) return true;
+            return false;
+        }
+    }
+
+    public void ResetTransientState(bool preserveFingerLock = false)
+    {
+        Array.Clear(heldFor);
+        Array.Clear(tapFor);
+        Array.Clear(tapKeyCode);
+        Array.Clear(turboClock);
+        chordLatchedSources = 0;
+        if (!preserveFingerLock) staleGapHeldMask = 0;
+        if (preserveFingerLock && pendingHoldMask != 0)
+            pendingGapLatch = true;
+        else
+        {
+            pendingHoldMask = 0;
+            pendingGapLatch = false;
+        }
+        activeKeyCodes.Clear();
+        persistentShortcutCodes.Clear();
+        ActiveHybridBits = 0;
+        HoldStarted = 0;
+        swipeFingerId = -1;
+        swipeElapsed = 0;
+        if (!preserveFingerLock) swipeLockUntilRelease = false;
+        else swipeLockUntilRelease = true;
+        swipePadTarget = 0;
+        swipeKeyCode = 0;
+        swipePadRemaining = 0;
+        swipeKeyRemaining = 0;
+        transientReleasePending = false;
+        ResetPointer();
+    }
+
+    public System.Collections.Generic.IReadOnlyList<int> AdvanceIdleShortcuts(double dt)
+    {
+        // Preserve continuous held shortcuts (chords / normal / shift / hold keys) while expiring ONLY timed pulses!
+        activeKeyCodes.Clear();
+        for (int i = 0; i < persistentShortcutCodes.Count; i++)
+            activeKeyCodes.Add(persistentShortcutCodes[i]);
+        if (dt <= 0) return activeKeyCodes;
+        if (dt > 0.1)
+        {
+            swipeFingerId = -1;
+            swipeElapsed = 0;
+        }
+        bool anyTransientActive = false;
+        if (swipeKeyRemaining > 0)
+        {
+            swipeKeyRemaining -= dt;
+            if (swipeKeyRemaining > 0 && swipeKeyCode > 0)
+            {
+                activeKeyCodes.Add(swipeKeyCode);
+                anyTransientActive = true;
+            }
+            else
+            {
+                swipeKeyRemaining = 0;
+                swipeKeyCode = 0;
+            }
+        }
+        if (swipePadRemaining > 0)
+        {
+            swipePadRemaining -= dt;
+            if (swipePadRemaining <= 0) { swipePadRemaining = 0; swipePadTarget = 0; }
+        }
+        for (int i = 0; i < tapFor.Length; i++)
+        {
+            if (tapFor[i] > 0)
+            {
+                tapFor[i] -= dt;
+                if (tapFor[i] > 0 && tapKeyCode[i] > 0)
+                {
+                    activeKeyCodes.Add(tapKeyCode[i]);
+                    anyTransientActive = true;
+                }
+                else
+                {
+                    tapFor[i] = 0;
+                    tapKeyCode[i] = 0;
+                }
+            }
+        }
+        transientReleasePending = anyTransientActive;
+        return activeKeyCodes;
+    }
+
+    void UpdateTouchSwipe(Frame f, Profile p, double dt, ref int btn, ref int lt, ref int rt, bool touchClickSuppressed = false)
+    {
+        double pulseDt = dt > 0 ? dt : 0.004;
+        bool gapStale = dt > 0.1;
         if (p.TouchMouse || !p.TouchSwipe)
         {
             swipeFingerId = -1;
-            swipeFired = false;
+            swipeElapsed = 0;
+            swipeLockUntilRelease = false;
+            swipePadTarget = 0;
+            swipeKeyCode = 0;
             swipePadRemaining = 0;
             swipeKeyRemaining = 0;
             return;
         }
+        if (gapStale)
+        {
+            // Stale report gap (>100 ms): expire leftover swipe origin & pulses; if a finger is still down, require full lift-off.
+            swipeFingerId = -1;
+            swipeElapsed = 0;
+            swipePadTarget = 0;
+            swipeKeyCode = 0;
+            swipePadRemaining = 0;
+            swipeKeyRemaining = 0;
+            if (f.Contacts > 0) swipeLockUntilRelease = true;
+        }
+
         // Support a sole finger occupying either Touch slot 1 or Touch slot 2 seamlessly.
         bool hasSlot1 = f.Finger >= 0;
         bool hasSlot2 = f.Finger2 >= 0;
         int fid = hasSlot1 ? f.Finger : hasSlot2 ? f.Finger2 : -1;
         int fx = hasSlot1 ? f.TouchX : f.TouchX2;
         int fy = hasSlot1 ? f.TouchY : f.TouchY2;
-        bool single = f.Contacts == 1 && fid >= 0 && !f.Held(17);
-        if (single)
+        bool padClicked = f.Held(17) || touchClickSuppressed;
+        bool swipeJustFired = false;
+
+        if (f.Contacts == 0 || fid < 0)
+        {
+            swipeFingerId = -1;
+            swipeElapsed = 0;
+            swipeLockUntilRelease = false;
+        }
+        else if (f.Contacts > 1 || padClicked)
+        {
+            // Multi-touch or physical touchpad click locks out swipe until all fingers physically lift off.
+            swipeFingerId = -1;
+            swipeElapsed = 0;
+            swipeLockUntilRelease = true;
+        }
+        else if (!swipeLockUntilRelease)
         {
             if (fid != swipeFingerId)
             {
                 swipeFingerId = fid;
                 swipeStartX = fx;
                 swipeStartY = fy;
-                swipeFired = false;
+                swipeElapsed = 0;
             }
-            else if (!swipeFired)
+            else
             {
-                int ddx = fx - swipeStartX;
-                int ddy = fy - swipeStartY;
-                int absX = Math.Abs(ddx);
-                int absY = Math.Abs(ddy);
-                int dir = -1;
-                if (absX >= 280 && absX >= absY * 1.8) dir = ddx < 0 ? 2 : 3;
-                else if (absY >= 240 && absY >= absX * 1.8) dir = ddy < 0 ? 0 : 1;
-                if (dir >= 0)
+                swipeElapsed += pulseDt;
+                if (swipeElapsed > 0.45)
                 {
-                    swipeFired = true;
-                    int k = p.TouchSwipeKeys != null && dir < p.TouchSwipeKeys.Length ? p.TouchSwipeKeys[dir] : 0;
-                    int t = p.TouchSwipeTargets != null && dir < p.TouchSwipeTargets.Length ? p.TouchSwipeTargets[dir] : 0;
-                    if (k > 0)
+                    swipeFingerId = -1;
+                    swipeLockUntilRelease = true;
+                }
+                else
+                {
+                    int ddx = fx - swipeStartX;
+                    int ddy = fy - swipeStartY;
+                    int absX = Math.Abs(ddx);
+                    int absY = Math.Abs(ddy);
+                    int dir = -1;
+                    if (absX >= 280 && absX >= absY * 1.8) dir = ddx < 0 ? 2 : 3;
+                    else if (absY >= 240 && absY >= absX * 1.8) dir = ddy < 0 ? 0 : 1;
+                    if (dir >= 0)
                     {
-                        swipeKeyCode = k;
-                        swipeKeyRemaining = 0.045;
-                    }
-                    else if (t > 0)
-                    {
-                        swipePadTarget = t;
-                        swipePadRemaining = 0.120;
+                        swipeLockUntilRelease = true;
+                        swipeFingerId = -1;
+                        int k = p.TouchSwipeKeys != null && dir < p.TouchSwipeKeys.Length ? p.TouchSwipeKeys[dir] : 0;
+                        int t = p.TouchSwipeTargets != null && dir < p.TouchSwipeTargets.Length ? p.TouchSwipeTargets[dir] : 0;
+                        if (k > 0)
+                        {
+                            swipeKeyCode = k;
+                            swipeKeyRemaining = 0.045;
+                            swipeJustFired = true;
+                        }
+                        else if (t > 0)
+                        {
+                            swipePadTarget = t;
+                            swipePadRemaining = 0.120;
+                            swipeJustFired = true;
+                        }
                     }
                 }
             }
         }
-        else
-        {
-            swipeFingerId = -1;
-            swipeFired = false;
-        }
 
         if (swipeKeyRemaining > 0)
         {
-            activeKeyCodes.Add(swipeKeyCode);
-            swipeKeyRemaining -= safeDt;
-            if (swipeKeyRemaining <= 0) { swipeKeyRemaining = 0; swipeKeyCode = 0; }
+            // Never deduct pre-swipe frame dt on the trigger frame itself; mark transientReleasePending
+            // so even if the final frame drains remaining to 0, Direct mode still schedules the clean key-up.
+            if (!swipeJustFired) swipeKeyRemaining -= pulseDt;
+            if (swipeKeyRemaining > 0 || swipeJustFired)
+            {
+                activeKeyCodes.Add(swipeKeyCode);
+                transientReleasePending = true;
+            }
+            else
+            {
+                swipeKeyRemaining = 0;
+                swipeKeyCode = 0;
+            }
         }
         if (swipePadRemaining > 0)
         {
-            if (swipePadTarget == 15) lt = 255;
-            else if (swipePadTarget == 16) rt = 255;
-            else if (swipePadTarget > 0 && swipePadTarget < Masks.Length) btn |= Masks[swipePadTarget];
-            swipePadRemaining -= safeDt;
-            if (swipePadRemaining <= 0) { swipePadRemaining = 0; swipePadTarget = 0; }
+            if (!swipeJustFired) swipePadRemaining -= pulseDt;
+            if (swipePadRemaining > 0 || swipeJustFired)
+            {
+                if (swipePadTarget == 15) lt = 255;
+                else if (swipePadTarget == 16) rt = 255;
+                else if (swipePadTarget > 0 && swipePadTarget < Masks.Length) btn |= Masks[swipePadTarget];
+            }
+            else
+            {
+                swipePadRemaining = 0;
+                swipePadTarget = 0;
+            }
         }
     }
 
     // Lightweight Direct-mode shortcut evaluator (fires keyboard/combo shortcuts from Normal/Shift/Hold/Chords/Swipes
     // on passive RawInput frames without touching or blocking the physical DualSense HID).
-    public System.Collections.Generic.IReadOnlyList<int> EvaluateShortcutsOnly(Frame f, Profile p, double dt)
+    public System.Collections.Generic.IReadOnlyList<int> EvaluateShortcutsOnly(Frame f, Profile p, double dt, bool touchClickSuppressed = false)
     {
         activeKeyCodes.Clear();
+        persistentShortcutCodes.Clear();
+        transientReleasePending = false;
         ActiveHybridBits = 0;
-        if (!p.HasHybridKeys) { chordLatchedSources = 0; return activeKeyCodes; }
+        if (!p.HasHybridKeys) { chordLatchedSources = 0; swipeFingerId = -1; swipeKeyRemaining = 0; swipePadRemaining = 0; return activeKeyCodes; }
         double safeDt = dt > 0 ? Math.Min(dt, 0.1) : 0.016;
+        double decayDt = dt > 0 ? dt : 0.016;
         int physMask = f.Bits;
         if (f.LT < 128) physMask &= ~(1 << 14);
         if (f.RT < 128) physMask &= ~(1 << 15);
@@ -458,14 +708,27 @@ sealed class Mapper
                 {
                     chordConsumed |= pairMask;
                     chordLatchedSources |= pairMask;
+                    persistentShortcutCodes.Add(ch.TargetKey);
                     activeKeyCodes.Add(ch.TargetKey);
                 }
             }
         }
         int suppressed = chordConsumed | chordLatchedSources;
+        if (dt > 0.1 || pendingGapLatch)
+        {
+            // Stale gap (>100 ms) or post-silence/radial reset: discard pending tap/hold accumulation and mask
+            // ONLY dual-function keys that were already pending before the gap (never swallowing newly pressed normal keys).
+            staleGapHeldMask |= physMask & pendingHoldMask;
+            Array.Clear(heldFor);
+            Array.Clear(tapFor);
+            Array.Clear(tapKeyCode);
+            pendingHoldMask = 0;
+            pendingGapLatch = false;
+        }
+        staleGapHeldMask &= physMask;
         for (int i = 0; i < p.Keys.Length; i++)
         {
-            if ((suppressed & (1 << i)) != 0) { heldFor[i] = 0; tapFor[i] = 0; continue; }
+            if ((suppressed & (1 << i)) != 0 || (staleGapHeldMask & (1 << i)) != 0) { heldFor[i] = 0; tapFor[i] = 0; tapKeyCode[i] = 0; pendingHoldMask &= ~(1 << i); continue; }
             int normKey = p.HybridKeys != null && i < p.HybridKeys.Length ? p.HybridKeys[i] : 0;
             int altKey = p.AltHybridKeys != null && i < p.AltHybridKeys.Length ? p.AltHybridKeys[i] : 0;
             int holdKey = p.HoldHybridKeys != null && i < p.HoldHybridKeys.Length ? p.HoldHybridKeys[i] : 0;
@@ -476,31 +739,68 @@ sealed class Mapper
             {
                 if (down)
                 {
+                    pendingHoldMask |= 1 << i;
                     heldFor[i] += safeDt * 1000.0;
                     tapFor[i] = 0;
-                    if (heldFor[i] >= p.HoldMs) activeKeyCodes.Add(holdKey);
+                    tapKeyCode[i] = 0;
+                    if (heldFor[i] >= p.HoldMs)
+                    {
+                        persistentShortcutCodes.Add(holdKey);
+                        activeKeyCodes.Add(holdKey);
+                    }
                 }
                 else
                 {
-                    if (heldFor[i] > 0 && heldFor[i] < p.HoldMs && (useAlt ? altKey : normKey) > 0)
+                    pendingHoldMask &= ~(1 << i);
+                    bool tapJustFired = false;
+                    int resolvedTap = useAlt ? altKey : normKey;
+                    if (heldFor[i] > 0 && heldFor[i] < p.HoldMs && resolvedTap > 0)
+                    {
                         tapFor[i] = 0.045;
+                        tapKeyCode[i] = resolvedTap;
+                        tapJustFired = true;
+                    }
                     heldFor[i] = 0;
                     if (tapFor[i] > 0)
                     {
-                        int tapCode = useAlt ? altKey : normKey;
-                        if (tapCode > 0) activeKeyCodes.Add(tapCode);
-                        tapFor[i] -= safeDt;
+                        if (!tapJustFired && dt > 0.1)
+                        {
+                            tapFor[i] = 0;
+                            tapKeyCode[i] = 0;
+                        }
+                        else
+                        {
+                            if (!tapJustFired) tapFor[i] -= decayDt;
+                            if (tapFor[i] > 0 || tapJustFired)
+                            {
+                                int tapCode = tapKeyCode[i] > 0 ? tapKeyCode[i] : resolvedTap;
+                                if (tapCode > 0)
+                                {
+                                    activeKeyCodes.Add(tapCode);
+                                    transientReleasePending = true;
+                                }
+                            }
+                            else
+                            {
+                                tapFor[i] = 0;
+                                tapKeyCode[i] = 0;
+                            }
+                        }
                     }
                 }
             }
             else if (down)
             {
                 int k = useAlt ? altKey : normKey;
-                if (k > 0) activeKeyCodes.Add(k);
+                if (k > 0)
+                {
+                    persistentShortcutCodes.Add(k);
+                    activeKeyCodes.Add(k);
+                }
             }
         }
         int dummyBtn = 0, dummyLt = 0, dummyRt = 0;
-        UpdateTouchSwipe(f, p, safeDt, ref dummyBtn, ref dummyLt, ref dummyRt);
+        UpdateTouchSwipe(f, p, dt, ref dummyBtn, ref dummyLt, ref dummyRt, touchClickSuppressed);
         return activeKeyCodes;
     }
     internal static double Response(double radius,int dead,int curve,int outer=100){
@@ -536,7 +836,7 @@ sealed class Mapper
         return (a*scale,b*scale);
     }
     static short Axis(double v)=>(short)Math.Round(Math.Clamp(v,-1,1)*32767);
-    public Output Apply(Frame f,Profile p,double dt)
+    public Output Apply(Frame f,Profile p,double dt,bool touchClickSuppressed=false)
     {
         HoldStarted=0;
         ActiveHybridBits=0;
@@ -583,10 +883,21 @@ sealed class Mapper
             && p.Hold[17] < 0 && p.HoldHybridKeys[17] == 0
             && !touchShiftActive;
         SuppressNativeTouchClick = !touchClickNative;
+        if (pointerDt > 0.5 || pendingGapLatch)
+        {
+            // Genuine >500 ms stale gap or post-silence/radial reset in virtual mode (preserves legacy 100+310 ms synthetic hold step tests).
+            staleGapHeldMask |= physMask & pendingHoldMask;
+            Array.Clear(heldFor);
+            Array.Clear(tapFor);
+            Array.Clear(tapKeyCode);
+            pendingHoldMask = 0;
+            pendingGapLatch = false;
+        }
+        staleGapHeldMask &= physMask;
 
         for(int i=0;i<p.Keys.Length;i++)
         {
-            if((suppressed & (1<<i))!=0){heldFor[i]=0;tapFor[i]=0;turboClock[i]=0;continue;}
+            if((suppressed & (1<<i))!=0 || (staleGapHeldMask & (1<<i))!=0){heldFor[i]=0;tapFor[i]=0;tapKeyCode[i]=0;pendingHoldMask&=~(1<<i);turboClock[i]=0;continue;}
             if(mouseClickOwnsPad && i is 17 or 23 or 24)continue;
             bool down=i==14 && rapidLT>=0 ? rapidLT>0 : i==15 && rapidRT>=0 ? rapidRT>0 : f.Held(i);
             int normHybrid=p.HybridKeys is {Length:>0} && i<p.HybridKeys.Length ? p.HybridKeys[i] : 0;
@@ -601,6 +912,7 @@ sealed class Mapper
             int v=i==14?(rapidLT>=0?rapidLT:f.LT):i==15?(rapidRT>=0?rapidRT:f.RT):255;
             if(hasHold){
                 if(down && v>=128){
+                    pendingHoldMask |= 1 << i;
                     bool pending=heldFor[i]<p.HoldMs;
                     heldFor[i]+=dt*1000;tapFor[i]=0;
                     if(heldFor[i]<p.HoldMs){turboClock[i]=0;continue;}
@@ -608,9 +920,11 @@ sealed class Mapper
                     target=p.Hold[i]>=0?p.Hold[i]:0;
                     activeHybrid=holdHybrid;
                 }else{
+                    pendingHoldMask &= ~(1 << i);
                     if(heldFor[i]>0 && heldFor[i]<p.HoldMs)tapFor[i]=.045;
                     heldFor[i]=0;
                     if(tapFor[i]<=0){turboClock[i]=0;continue;}
+                    if(pointerDt>0.1){tapFor[i]=0;turboClock[i]=0;continue;}
                     tapFor[i]-=dt;v=255;
                 }
             }else if(!down){turboClock[i]=0;continue;}
@@ -633,7 +947,7 @@ sealed class Mapper
             else if(target==16)rt=Math.Max(rt,v);
             else if(v>=128)btn|=Masks[target];
         }
-        UpdateTouchSwipe(f,p,pointerDt,ref btn,ref lt,ref rt);
+        UpdateTouchSwipe(f,p,pointerDt,ref btn,ref lt,ref rt,touchClickSuppressed);
         bool gyroActive=false;
         if(f.Full && p.Gyro>0){
             var gMode=p.EffectiveGyroMode;

@@ -83,8 +83,138 @@ sealed record HideChange(string Device,string Image,bool AddApp,bool Activate,in
     }
 }
 
+enum HidHideState
+{
+    Unknown = 0,
+    NotInstalled = 1,
+    Stopped = 2,
+    InverseMode = 3,
+    Busy = 4,
+    AccessDenied = 5,
+    Ready = 6
+}
+
+readonly record struct HidHideProbe(HidHideState State, bool Installed, bool Usable, int ErrorCode = 0);
+
 sealed class Takeover : IDisposable
 {
+    [StructLayout(LayoutKind.Sequential)]
+    struct ScmServiceStatus { public uint Type, State, Controls, Exit, Specific, Check, Wait; }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern nint OpenSCManager(string? machine, string? database, uint access);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern nint OpenService(nint manager, string name, uint access);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool QueryServiceStatus(nint service, out ScmServiceStatus status);
+    [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(nint handle);
+
+    internal static HidHideProbe ClassifyProbe(bool? scmInstalled, bool? scmRunning, int scmError, bool handleOpened, bool inverse, int handleError)
+    {
+        if (handleOpened)
+            return inverse
+                ? new HidHideProbe(HidHideState.InverseMode, Installed: true, Usable: false)
+                : new HidHideProbe(HidHideState.Ready, Installed: true, Usable: true);
+
+        if (scmInstalled == false && scmError == 1060)
+            return new HidHideProbe(HidHideState.NotInstalled, Installed: false, Usable: false, ErrorCode: 1060);
+
+        if (scmInstalled == true && scmRunning == false)
+            return new HidHideProbe(HidHideState.Stopped, Installed: true, Usable: false, ErrorCode: handleError);
+
+        if (handleError == 32)
+            return new HidHideProbe(HidHideState.Busy, Installed: true, Usable: false, ErrorCode: 32);
+
+        if (handleError == 5)
+            return new HidHideProbe(HidHideState.AccessDenied, Installed: scmInstalled != false, Usable: false, ErrorCode: 5);
+
+        if (handleError == 2)
+        {
+            if (scmInstalled == true)
+                return new HidHideProbe(HidHideState.Stopped, Installed: true, Usable: false, ErrorCode: 2);
+            if (scmInstalled == false)
+                return new HidHideProbe(HidHideState.NotInstalled, Installed: false, Usable: false, ErrorCode: 2);
+        }
+
+        return new HidHideProbe(HidHideState.Unknown, Installed: scmInstalled == true, Usable: false, ErrorCode: handleError != 0 ? handleError : scmError);
+    }
+
+    public static HidHideProbe Inspect()
+    {
+        bool? scmInstalled = null;
+        bool? scmRunning = null;
+        int scmError = 0;
+        try
+        {
+            nint mgr = OpenSCManager(null, null, 1);
+            if (mgr != 0)
+            {
+                try
+                {
+                    nint svc = OpenService(mgr, "HidHide", 4);
+                    if (svc != 0)
+                    {
+                        scmInstalled = true;
+                        try
+                        {
+                            if (QueryServiceStatus(svc, out var st))
+                                scmRunning = st.State == 4;
+                        }
+                        finally { CloseServiceHandle(svc); }
+                    }
+                    else
+                    {
+                        scmError = Marshal.GetLastWin32Error();
+                        if (scmError == 1060) scmInstalled = false;
+                    }
+                }
+                finally { CloseServiceHandle(mgr); }
+            }
+            else
+            {
+                scmError = Marshal.GetLastWin32Error();
+            }
+        }
+        catch { }
+
+        if (scmInstalled == false && scmError == 1060)
+            return new HidHideProbe(HidHideState.NotInstalled, Installed: false, Usable: false, ErrorCode: 1060);
+
+        if (scmInstalled == true && scmRunning == false)
+            return new HidHideProbe(HidHideState.Stopped, Installed: true, Usable: false);
+
+        try
+        {
+            using var h = new HideDriver();
+            return ClassifyProbe(scmInstalled, scmRunning, scmError, handleOpened: true, inverse: h.Inverse, handleError: 0);
+        }
+        catch (Win32Exception ex)
+        {
+            return ClassifyProbe(scmInstalled, scmRunning, scmError, handleOpened: false, inverse: false, handleError: ex.NativeErrorCode);
+        }
+        catch
+        {
+            return ClassifyProbe(scmInstalled, scmRunning, scmError, handleOpened: false, inverse: false, handleError: 0);
+        }
+    }
+
+    public static string DescribeUnavailable(HidHideProbe probe) => probe.State switch
+    {
+        HidHideState.InverseMode => L.T(
+            "检测到 HidHide 已安装，但当前处于「反向名单（Inverse）」模式。请打开 HidHide Client 取消勾选 Inverse application cloak 后再开启。",
+            "HidHide is installed, but Inverse application cloak is enabled. Uncheck Inverse mode in HidHide Client and try again."),
+        HidHideState.Busy => L.T(
+            "检测到 HidHide 控制接口正被占用（通常是因为 HidHide 配置器窗口处于打开状态）。请关闭 HidHide Client 后重试。",
+            "HidHide is currently busy (HidHide Client is likely open). Close HidHide Client and try again."),
+        HidHideState.Stopped => L.T(
+            "检测到 HidHide 已安装，但驱动服务当前未运行。请重新插拔手柄或重启电脑后重试。",
+            "HidHide is installed, but its driver service is not running. Replug the controller or restart Windows and try again."),
+        HidHideState.AccessDenied => L.T(
+            "检测到 HidHide 已安装，但当前进程无权访问其控制接口。请检查权限或以管理员运行后重试。",
+            "HidHide is installed, but access to its control interface was denied. Check permissions or run as administrator."),
+        HidHideState.NotInstalled => L.T(
+            "尚未安装 HidHide 驱动。请先在「软件设置 → 驱动」安装官方 HidHide，安装后重新插拔手柄。",
+            "HidHide driver is not installed. Install official HidHide in Settings → Drivers and replug your controller."),
+        _ => L.T(
+            "暂时无法确认 HidHide 状态。请检查是否已安装官方 HidHide、关闭其配置器并确认未开启反向名单。",
+            "Unable to verify HidHide status. Ensure official HidHide is installed, HidHide Client is closed, and Inverse mode is off.")
+    };
     public static string Preference=>Path.Combine(Settings.Folder,"takeover.enabled");
     public static string DisabledPreference=>Path.Combine(Settings.Folder,"takeover.disabled");
     static string Journal=>Path.Combine(Settings.Folder,"hidhide-session.json");
@@ -119,9 +249,7 @@ sealed class Takeover : IDisposable
         if(parts.Length<4 || !parts[0].EndsWith(@"\hid",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException(L.T("无效的手柄路径","Invalid controller path"));
         return (@"HID\"+parts[1]+@"\"+parts[2]).ToUpperInvariant();
     }
-    public static bool Available(){
-        try{using var h=new HideDriver();return !h.Inverse;}catch{return false;}
-    }
+    public static bool Available() => Inspect().Usable;
     // A separate instance opens a process handle before we change persistent rules.
     public static void Watch(int pid){
         using var parent=Process.GetProcessById(pid);

@@ -1658,7 +1658,7 @@ public sealed partial class Dashboard
                 L.T("鼠标光标 · 或单指上/下/左/右轻扫触发快捷键", "Mouse cursor · or 1-finger up/down/left/right swipes"),
                 touchModeBox, compact: true);
 
-            SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 20, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
+            SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 5, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
             SliderRow(touchDetails, L.T("滑动惯性", "Glide Inertia"), 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
             Toggle(touchDetails, L.T("轻触点击（单指左键 / 双指右键）", "Tap to click (1F LMB / 2F RMB)"), draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
             Toggle(touchDetails, L.T("双指滑动滚轮", "Two-finger scroll"), draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
@@ -1792,7 +1792,7 @@ public sealed partial class Dashboard
                 var impulseDetails = new StackPanel { Spacing = 6, Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed };
                 var impulseSetupBtn = new Button
                 {
-                    Content = L.T("去启用", "Setup"),
+                    Content = L.T("配置环境", "Setup Env"),
                     Height = 26,
                     Padding = new Thickness(9, 0, 9, 0),
                     CornerRadius = new CornerRadius(4),
@@ -1801,13 +1801,6 @@ public sealed partial class Dashboard
                 };
                 impulseSetupBtn.Click += async (_, _) => await app.EnableXboxImpulseModeAsync(XamlRoot, RequestedTheme);
                 var impulseToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.XboxImpulseTriggers, HorizontalAlignment = HorizontalAlignment.Right };
-                impulseToggle.Toggled += (_, _) =>
-                {
-                    if (syncing) return;
-                    draft.XboxImpulseTriggers = impulseToggle.IsOn;
-                    impulseDetails.Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed;
-                    MarkDraftDirty();
-                };
                 var impulseTrailing = new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
@@ -1816,39 +1809,68 @@ public sealed partial class Dashboard
                     Children = { impulseSetupBtn, impulseToggle }
                 };
                 var impulseRow = MakeInlineRow("\uE7FC",
-                    L.T("Xbox One 扳机震动 (GIP)", "Xbox One Impulse Triggers (GIP)"),
-                    App.Testing ? L.T("✓ 原生 Xbox One GIP 已就绪", "✓ Native Xbox One GIP ready") : L.T("正在检测 USB/IP 驱动与权限…", "Checking USB/IP driver & privileges…"),
+                    L.T("Xbox One 扳机震动（实验性 GIP）", "Xbox One Impulse Triggers (Experimental GIP)"),
+                    "",
                     impulseTrailing, compact: true);
                 var impulseSub = (TextBlock)((StackPanel)impulseRow.Children[1]).Children[1];
+                bool? probedUsbip = App.Testing ? true : null;
+                bool? probedElev = App.Testing ? true : null;
+                void RefreshImpulseStatusText()
+                {
+                    if (!draft.XboxImpulseTriggers)
+                    {
+                        impulseSub.Text = L.T("当前使用通用 Xbox 360 协议（需 ViGEmBus）；开启并保存后启用实验性扳机震动", "Using standard Xbox 360 (ViGEmBus); enable & save for experimental GIP impulse triggers");
+                        impulseSetupBtn.Visibility = Visibility.Collapsed;
+                        return;
+                    }
+                    if (probedUsbip == null || probedElev == null)
+                    {
+                        impulseSub.Text = L.T("正在检测 USB/IP 驱动与权限…", "Checking USB/IP driver & privileges…");
+                        impulseSetupBtn.Visibility = Visibility.Collapsed;
+                        return;
+                    }
+                    var snap = app.CurrentStatusSnapshot;
+                    if (snap.XboxOneGipFallback)
+                    {
+                        impulseSub.Text = L.T("⚠ Xbox One GIP 运行时回退 Xbox 360（请检查驱动或关闭实验开关）", "⚠ Xbox One GIP fell back to Xbox 360 (check driver or disable toggle)");
+                        impulseSetupBtn.Visibility = Visibility.Collapsed;
+                    }
+                    else if (snap.XboxOneGipActive)
+                    {
+                        impulseSub.Text = L.T("✓ 实验性 Xbox One GIP 运行中（地平线 / 赛博朋克等生效）", "✓ Experimental Xbox One GIP active (Forza, Cyberpunk, etc.)");
+                        impulseSetupBtn.Visibility = Visibility.Collapsed;
+                    }
+                    else if (probedUsbip == true && probedElev == true)
+                    {
+                        impulseSub.Text = L.T("✓ USB/IP 与管理员权限已就绪（点击下方「保存」生效）", "✓ USB/IP & Admin ready (click Save below to apply)");
+                        impulseSetupBtn.Visibility = Visibility.Collapsed;
+                    }
+                    else
+                    {
+                        impulseSub.Text = L.T("需 USB/IP 驱动与管理员权限（未就绪时回退 Xbox 360）", "Needs USB/IP driver & Admin (falls back to Xbox 360 otherwise)");
+                        impulseSetupBtn.Visibility = Visibility.Visible;
+                    }
+                }
+                impulseToggle.Toggled += (_, _) =>
+                {
+                    if (syncing) return;
+                    draft.XboxImpulseTriggers = impulseToggle.IsOn;
+                    impulseDetails.Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed;
+                    RefreshImpulseStatusText();
+                    MarkDraftDirty();
+                };
+                RefreshImpulseStatusText();
                 if (!App.Testing)
                 {
                     _ = Task.Run(() => (VirtualSense.IsUsbipAvailable(), VirtualSense.Elevated)).ContinueWith(t =>
                     {
                         if (t.Status != TaskStatus.RanToCompletion) return;
                         var (usbipOk, elev) = t.Result;
-                        var snap = app.CurrentStatusSnapshot;
                         DispatcherQueue.TryEnqueue(() =>
                         {
-                            if (snap.XboxOneGipFallback)
-                            {
-                                impulseSub.Text = L.T("⚠ Xbox One GIP 运行时回退 Xbox 360（请检查驱动或重插手柄）", "⚠ Xbox One GIP fell back to Xbox 360 (check driver or reconnect)");
-                                impulseSetupBtn.Visibility = Visibility.Collapsed;
-                            }
-                            else if (snap.XboxOneGipActive)
-                            {
-                                impulseSub.Text = L.T("✓ 原生 Xbox One GIP 运行中（地平线 / 赛博朋克等生效）", "✓ Native Xbox One GIP active (Forza, Cyberpunk, etc.)");
-                                impulseSetupBtn.Visibility = Visibility.Collapsed;
-                            }
-                            else if (usbipOk && elev)
-                            {
-                                impulseSub.Text = L.T("✓ 原生 Xbox One GIP 已就绪（地平线 / 赛博朋克等自动生效）", "✓ Native Xbox One GIP ready (Forza, Cyberpunk, etc.)");
-                                impulseSetupBtn.Visibility = Visibility.Collapsed;
-                            }
-                            else
-                            {
-                                impulseSub.Text = L.T("需 USB/IP 驱动与管理员权限（当前回退 Xbox 360）", "Needs USB/IP driver & Admin (using Xbox 360 fallback)");
-                                impulseSetupBtn.Visibility = Visibility.Visible;
-                            }
+                            probedUsbip = usbipOk;
+                            probedElev = elev;
+                            RefreshImpulseStatusText();
                         });
                     });
                 }

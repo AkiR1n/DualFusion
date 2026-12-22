@@ -369,7 +369,6 @@ sealed class GameBarInput : IDisposable
 
             // 2. Batch-dequeue all queued WM_INPUT messages via GetRawInputBuffer (single syscall per chunk).
             int batchGuard = 0;
-            bool fallbackNeeded = false;
             while (batchGuard++ < 8)
             {
                 uint cbSize = (uint)batchBuf.Length;
@@ -390,7 +389,6 @@ sealed class GameBarInput : IDisposable
                             continue;
                         }
                     }
-                    fallbackNeeded = true;
                     break;
                 }
                 if (ExtractBufferedRawInput(batchBuf.AsSpan(0, (int)cbSize), (int)count, ResolveVerifiedPath, dest) > 0)
@@ -400,7 +398,9 @@ sealed class GameBarInput : IDisposable
                     break;
             }
 
-            // 3. Drain any non-input messages (and fallback if GetRawInputBuffer was rejected).
+            // 3. Drain any non-input messages — and ALWAYS parse any WM_INPUT message that PeekMessageW
+            // dequeues (e.g. arrived after GetRawInputBuffer or past the 128-frame batch cap) so we never
+            // silently drop finger lift-off or button release reports into DefWindowProcW.
             int msgGuard = 0;
             while (msgGuard++ < 64 && PeekMessageW(out var m, window, 0, 0, 1))
             {
@@ -409,7 +409,7 @@ sealed class GameBarInput : IDisposable
                     verifiedPaths.Clear();
                     changed = true;
                 }
-                else if (fallbackNeeded && m.Id == WmInput && TryReadRawInput(m.LParam, out int total, out string path))
+                else if (m.Id == WmInput && TryReadRawInput(m.LParam, out int total, out string path))
                 {
                     if (ExtractFrames(buffer.AsSpan(HeaderSize, total - HeaderSize), path, dest) > 0)
                         gotAny = true;
