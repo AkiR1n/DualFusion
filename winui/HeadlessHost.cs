@@ -53,6 +53,158 @@ internal sealed class HandoffState
     internal OutputMode? HudModeOverride;
 }
 
+// Serializes HeadlessHost lifecycle transitions (UI handoff, quit, pause) against background
+// admin takeover pipe requests so takeover decisions and PostQuitMessage(0) always run on the STA thread.
+internal sealed class HeadlessTakeoverGate
+{
+    readonly object gate = new();
+    TaskCompletionSource<TakeoverDecision>? pending;
+    long reservationId;
+    bool takeoverReserved;
+    bool handoffCommitted;
+    bool quitCommitted;
+    bool loopCompleted;
+    bool finalPaused;
+
+    internal bool IsExited { get { lock (gate) return handoffCommitted || quitCommitted; } }
+    internal bool IsTakeoverReserved { get { lock (gate) return takeoverReserved; } }
+    internal bool CanRunHeadlessAction { get { lock (gate) return !handoffCommitted && !quitCommitted && !takeoverReserved; } }
+
+    internal Task<TakeoverDecision> RequestTakeoverAsync(Func<bool> postWakeToSta)
+    {
+        TaskCompletionSource<TakeoverDecision> tcs;
+        lock (gate)
+        {
+            if (quitCommitted)
+                return Task.FromResult(new TakeoverDecision(Accepted: true, Paused: finalPaused));
+            if (handoffCommitted || loopCompleted)
+                return Task.FromResult(new TakeoverDecision(Accepted: false, Paused: false, HandedOff: true));
+            if (takeoverReserved || pending != null)
+                return Task.FromResult(new TakeoverDecision(Accepted: false, Paused: false));
+            tcs = new TaskCompletionSource<TakeoverDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pending = tcs;
+        }
+
+        if (!postWakeToSta())
+        {
+            TaskCompletionSource<TakeoverDecision>? toCancel = null;
+            TakeoverDecision fallback = default;
+            lock (gate)
+            {
+                if (ReferenceEquals(pending, tcs))
+                {
+                    pending = null;
+                    toCancel = tcs;
+                    fallback = quitCommitted
+                        ? new TakeoverDecision(Accepted: true, Paused: finalPaused)
+                        : new TakeoverDecision(Accepted: false, Paused: false, HandedOff: handoffCommitted || loopCompleted);
+                }
+            }
+            toCancel?.TrySetResult(fallback);
+        }
+        return tcs.Task;
+    }
+
+    internal void ProcessPendingTakeoverOnSta(bool paused)
+    {
+        TaskCompletionSource<TakeoverDecision>? tcs;
+        TakeoverDecision result;
+        lock (gate)
+        {
+            tcs = pending;
+            pending = null;
+            if (tcs == null) return;
+            if (quitCommitted)
+            {
+                result = new TakeoverDecision(Accepted: true, Paused: finalPaused);
+            }
+            else if (handoffCommitted || loopCompleted)
+            {
+                result = new TakeoverDecision(Accepted: false, Paused: false, HandedOff: true);
+            }
+            else
+            {
+                long id = ++reservationId;
+                takeoverReserved = true;
+                finalPaused = paused;
+                result = new TakeoverDecision(Accepted: true, Paused: paused, OnAborted: () => CancelTakeoverReservation(id));
+            }
+        }
+        tcs.TrySetResult(result);
+    }
+
+    internal void CancelTakeoverReservation(long id)
+    {
+        lock (gate)
+        {
+            if (takeoverReserved && reservationId == id && !quitCommitted && !handoffCommitted)
+                takeoverReserved = false;
+        }
+    }
+
+    internal bool TryBeginUiHandoffOnSta(Action beginShellHandoff)
+    {
+        TaskCompletionSource<TakeoverDecision>? displaced;
+        lock (gate)
+        {
+            if (handoffCommitted || quitCommitted || takeoverReserved)
+                return false;
+            handoffCommitted = true;
+            beginShellHandoff();
+            displaced = pending;
+            pending = null;
+        }
+        displaced?.TrySetResult(new TakeoverDecision(Accepted: false, Paused: false, HandedOff: true));
+        return true;
+    }
+
+    internal bool TryBeginQuitOnSta(bool paused)
+    {
+        TaskCompletionSource<TakeoverDecision>? displaced;
+        lock (gate)
+        {
+            if (handoffCommitted || quitCommitted)
+                return false;
+            quitCommitted = true;
+            takeoverReserved = false;
+            finalPaused = paused;
+            displaced = pending;
+            pending = null;
+        }
+        displaced?.TrySetResult(new TakeoverDecision(Accepted: true, Paused: paused));
+        return true;
+    }
+
+    internal void CompleteLoopExitOnSta(bool wantQuit, bool paused, Action beginShellHandoff)
+    {
+        TaskCompletionSource<TakeoverDecision>? displaced;
+        TakeoverDecision result;
+        lock (gate)
+        {
+            loopCompleted = true;
+            takeoverReserved = false;
+            if (wantQuit || quitCommitted)
+            {
+                quitCommitted = true;
+                finalPaused = paused;
+                result = new TakeoverDecision(Accepted: true, Paused: finalPaused);
+            }
+            else
+            {
+                if (!handoffCommitted)
+                {
+                    handoffCommitted = true;
+                    beginShellHandoff();
+                }
+                result = new TakeoverDecision(Accepted: false, Paused: false, HandedOff: true);
+            }
+            displaced = pending;
+            pending = null;
+        }
+        displaced?.TrySetResult(result);
+    }
+}
+
 // Phase 3: Pure-Win32 Zero-WinUI silent tray host.
 // On silent startup (--tray / --login / Store StartupTask), runs Engine + Win32 Shell tray +
 // SetWinEventHook foreground auto-switching + global hotkeys + mute-tap mic control WITHOUT
@@ -65,12 +217,31 @@ internal static class HeadlessHost
     struct Msg { public nint Hwnd; public uint Id; public nuint WParam; public nint LParam; public uint Time; public int X, Y; public uint Private; }
 
     [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, nint hwnd, uint min, uint max);
+    [DllImport("user32.dll")] static extern bool PeekMessageW(out Msg msg, nint hwnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] static extern bool TranslateMessage(in Msg msg);
     [DllImport("user32.dll")] static extern nint DispatchMessageW(in Msg msg);
     [DllImport("user32.dll")] static extern void PostQuitMessage(int exitCode);
 
+    const uint WmQuit = 0x0012;
+    const uint PmRemove = 0x0001;
     const int WakeRadialOpen = 1;
     const int WakeMicTap = 2;
+    const int WakeMicHud = 3;
+    internal const int WakeAdminTakeover = 4;
+
+    internal static void RunMessagePump(Func<bool> exited)
+    {
+        while (!exited() && GetMessageW(out var msg, 0, 0, 0) > 0)
+        {
+            TranslateMessage(in msg);
+            DispatchMessageW(in msg);
+        }
+        // Drain any unconsumed WM_QUIT posted on exit so WinUI's Application.Start gets a clean STA queue.
+        PeekMessageW(out _, 0, WmQuit, WmQuit, PmRemove);
+    }
+
+    internal static void PostStaQuit() => PostQuitMessage(0);
+    internal static bool TryConsumePendingQuit() => PeekMessageW(out _, 0, WmQuit, WmQuit, PmRemove);
 
     static SingleInstanceLease? preAcquiredLease;
 
@@ -190,8 +361,9 @@ internal static class HeadlessHost
             bool lowBatteryNotified = false;
             bool? lastTransportBt = null;
             long pendingRadialEpoch = 0;
-            bool micBusy = false;
-            bool loopExited = false;
+            int micBusy = 0;
+            Tuple<string, string, int>? pendingMicHud = null;
+            var takeoverGate = new HeadlessTakeoverGate();
             bool wantQuit = false;
             (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTipKey = null;
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
@@ -217,8 +389,7 @@ internal static class HeadlessHost
             void RequestUiHandoff(HandoffActionKind action, CompanionRoute route = CompanionRoute.None, long radialEpoch = 0,
                 string hudTitle = "", string hudSub = "", int hudMs = 1800, OutputMode? hudMode = null, int scrollSteps = 0)
             {
-                if (loopExited) return;
-                loopExited = true;
+                if (!takeoverGate.TryBeginUiHandoffOnSta(() => shell?.BeginAdminTakeoverHandoff())) return;
                 state.Action = action;
                 state.ActionRoute = route;
                 state.RadialEpoch = radialEpoch;
@@ -232,8 +403,7 @@ internal static class HeadlessHost
 
             void RequestQuit()
             {
-                if (loopExited) return;
-                loopExited = true;
+                if (!takeoverGate.TryBeginQuitOnSta(paused)) return;
                 wantQuit = true;
                 state.ShouldQuit = true;
                 PostQuitMessage(0);
@@ -277,6 +447,12 @@ internal static class HeadlessHost
 
             void HandleTrayAction(int id)
             {
+                if (id == 4)
+                {
+                    RequestQuit();
+                    return;
+                }
+                if (!takeoverGate.CanRunHeadlessAction) return;
                 switch (id)
                 {
                     case 0:
@@ -303,9 +479,6 @@ internal static class HeadlessHost
                                 hudMode: curMode);
                         }
                         break;
-                    case 4:
-                        RequestQuit();
-                        break;
                     case 5:
                         RequestUiHandoff(HandoffActionKind.OpenCompanion, CompanionRoute.Log);
                         break;
@@ -316,11 +489,11 @@ internal static class HeadlessHost
             }
 
             shell = new Shell(HandleTrayAction, testing: false);
-            shell.BindAdminTakeoverHandler(() => Task.FromResult(new TakeoverDecision(Accepted: !loopExited, Paused: paused)));
             state.Shell = shell;
             if (!shell.HasTray)
             {
                 // Explorer taskbar unavailable: hand off to WinUI immediately so user has a visible taskbar window.
+                shell.RebindDispatch(_ => { });
                 state.Active = active;
                 state.Focused = focused;
                 state.Recent = recent;
@@ -339,7 +512,7 @@ internal static class HeadlessHost
 
             Action<int> onTrayScroll = steps =>
             {
-                if (steps == 0 || paused || !general.TrayScroll) return;
+                if (steps == 0 || paused || !general.TrayScroll || !takeoverGate.CanRunHeadlessAction) return;
                 if (general.HudEnabled)
                 {
                     RequestUiHandoff(HandoffActionKind.StepTrayScroll, scrollSteps: steps);
@@ -416,6 +589,12 @@ internal static class HeadlessHost
 
             Action<int> onAppWake = code =>
             {
+                if (code == WakeAdminTakeover)
+                {
+                    takeoverGate.ProcessPendingTakeoverOnSta(paused);
+                    return;
+                }
+                if (!takeoverGate.CanRunHeadlessAction) return;
                 if (code == WakeRadialOpen)
                 {
                     long ep = Interlocked.Exchange(ref pendingRadialEpoch, 0);
@@ -423,11 +602,11 @@ internal static class HeadlessHost
                 }
                 else if (code == WakeMicTap)
                 {
-                    if (micBusy || paused) return;
-                    micBusy = true;
+                    if (paused || Interlocked.CompareExchange(ref micBusy, 1, 0) != 0) return;
                     var snap = engine.Current;
                     bool directUsb = snap.Released && !snap.ProbedBluetooth && snap.DevicePath.Length > 0;
                     string devPath = snap.DevicePath;
+                    string activeTitle = (active ?? config.Profiles[0]).Title;
                     _ = Task.Run(() =>
                     {
                         try
@@ -439,36 +618,38 @@ internal static class HeadlessHost
                                 engine.NotifyManualMicToggle();
                                 engine.SetMicLed(r.Muted, alreadyWritten: wrote, force: !wrote, directWrite: !wrote);
                             }
-                            if (general.HudEnabled && !loopExited)
+                            if (general.HudEnabled && takeoverGate.CanRunHeadlessAction)
                             {
                                 string title = r.Ok
                                     ? (r.Muted ? L.T("手柄麦克风已静音", "Controller Mic Muted") : L.T("手柄麦克风已开启", "Controller Mic Unmuted"))
                                     : r.State == EndpointState.Ambiguous ? L.T("检测到多个手柄麦克风", "Multiple Controller Mics")
                                     : r.State == EndpointState.Missing ? L.T("未找到 USB 手柄麦克风", "USB Controller Mic Not Found")
                                     : L.T("麦克风状态修改失败", "Mic Toggle Failed");
-                                string sub = r.Ok ? (active ?? config.Profiles[0]).Title
+                                string sub = r.Ok ? activeTitle
                                     : r.State == EndpointState.Ambiguous ? L.T("请只连接一只 DualSense 手柄", "Connect only one DualSense controller")
                                     : r.State == EndpointState.Missing ? L.T("通过 USB 连接即可使用静音键开关麦克风", "Connect via USB to toggle mic with Mute button")
                                     : r.Message;
                                 // Post back to Win32 STA thread to hand off safely for HUD toast
-                                state.HudTitle = title;
-                                state.HudSubtitle = sub;
-                                state.HudDurationMs = r.Ok ? 1400 : 1800;
-                                shell.PostAppWake(3);
+                                Interlocked.Exchange(ref pendingMicHud, Tuple.Create(title, sub, r.Ok ? 1400 : 1800));
+                                shell.PostAppWake(WakeMicHud);
                             }
                         }
-                        finally { micBusy = false; }
+                        finally { Volatile.Write(ref micBusy, 0); }
                     });
                 }
-                else if (code == 3)
+                else if (code == WakeMicHud)
                 {
-                    RequestUiHandoff(HandoffActionKind.NotifyHud, hudTitle: state.HudTitle, hudSub: state.HudSubtitle, hudMs: state.HudDurationMs);
+                    var hud = Interlocked.Exchange(ref pendingMicHud, null);
+                    if (hud != null)
+                        RequestUiHandoff(HandoffActionKind.NotifyHud, hudTitle: hud.Item1, hudSub: hud.Item2, hudMs: hud.Item3);
                 }
             };
             shell.AppWake += onAppWake;
+            shell.BindAdminTakeoverHandler(() => takeoverGate.RequestTakeoverAsync(() => shell.TryPostAppWake(WakeAdminTakeover)));
 
             Action<string> onFgChanged = path =>
             {
+                if (!takeoverGate.CanRunHeadlessAction) return;
                 engine.GameBarFocused = Settings.IsOverlay(path);
                 ObservePath(path);
                 ApplyProfile();
@@ -485,6 +666,7 @@ internal static class HeadlessHost
                     RequestQuit();
                     return;
                 }
+                if (!takeoverGate.CanRunHeadlessAction) return;
                 long now = Environment.TickCount64;
                 if (modeCandidate.Active && modeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
                 {
@@ -521,11 +703,8 @@ internal static class HeadlessHost
             Log.Write($"DualFusion {DebugReport.Version} 零 WinUI 静默启动完成，管理员={elevated}，OSBuild={Environment.OSVersion.Version.Build}，耗时={startupSw.ElapsedMilliseconds}ms");
 
             // Pure Win32 STA message pump — 0% CPU until event/timer/UI wake.
-            while (!loopExited && GetMessageW(out var msg, 0, 0, 0) > 0)
-            {
-                TranslateMessage(in msg);
-                DispatchMessageW(in msg);
-            }
+            RunMessagePump(() => takeoverGate.IsExited);
+            takeoverGate.CompleteLoopExitOnSta(wantQuit, paused, () => shell.BeginAdminTakeoverHandoff());
 
             shell.StopTimer();
             if (wantQuit)

@@ -1866,6 +1866,125 @@ static class Tests
                               !Shell.IsSameBinaryPeer(Environment.ProcessId + 1, "", @"C:\Apps\DualFusion.exe"),
                               "Shell.IsSameBinaryPeer strictly verifies peer PID and matching executable path");
 
+                        // HeadlessHost admin takeover: STA-serialized decision, immediate cross-thread wake/quit, rollback & UI handoff rebind
+                        {
+                            // 1) Cross-thread takeover decision & PostDispatch(4) must marshal onto the STA pump, wake GetMessageW immediately (no timer), and never pollute the ThreadPool queue.
+                            var gate = new HeadlessTakeoverGate();
+                            using var staReady = new ManualResetEventSlim(false);
+                            Shell? testShell = null;
+                            int staThreadId = 0, decisionThreadId = 0, quitThreadId = 0;
+                            bool paused = true, wantQuit = false, handoffBlockedWhileReserved = false;
+                            Exception? staErr = null;
+                            var staThread = new Thread(() =>
+                            {
+                                staThreadId = Environment.CurrentManagedThreadId;
+                                try
+                                {
+                                    using var s = new Shell(id =>
+                                    {
+                                        if (id == 4 && gate.TryBeginQuitOnSta(paused))
+                                        {
+                                            quitThreadId = Environment.CurrentManagedThreadId;
+                                            wantQuit = true;
+                                            HeadlessHost.PostStaQuit();
+                                        }
+                                    }, testing: true);
+                                    s.AppWake += code =>
+                                    {
+                                        if (code == HeadlessHost.WakeAdminTakeover)
+                                        {
+                                            decisionThreadId = Environment.CurrentManagedThreadId;
+                                            gate.ProcessPendingTakeoverOnSta(paused);
+                                            handoffBlockedWhileReserved = !gate.TryBeginUiHandoffOnSta(() => s.BeginAdminTakeoverHandoff());
+                                        }
+                                    };
+                                    s.BindAdminTakeoverHandler(() => gate.RequestTakeoverAsync(() => s.TryPostAppWake(HeadlessHost.WakeAdminTakeover)));
+                                    testShell = s;
+                                    staReady.Set();
+                                    HeadlessHost.RunMessagePump(() => gate.IsExited);
+                                    gate.CompleteLoopExitOnSta(wantQuit, paused, () => s.BeginAdminTakeoverHandoff());
+                                }
+                                catch (Exception ex) { staErr = ex; staReady.Set(); }
+                            });
+                            staThread.SetApartmentState(ApartmentState.STA);
+                            staThread.IsBackground = true;
+                            staThread.Start();
+                            Check(staReady.Wait(3000) && staErr == null && testShell != null, "Headless takeover test STA host started");
+                            var workerResult = System.Threading.Tasks.Task.Run(async () =>
+                            {
+                                int evalCallerTid = Environment.CurrentManagedThreadId;
+                                var decision = await testShell!.EvaluateTakeoverDecisionAsync(CancellationToken.None);
+                                int dispatchCallerTid = Environment.CurrentManagedThreadId;
+                                var sw = Stopwatch.StartNew();
+                                bool posted = testShell.PostDispatch(4);
+                                bool workerQueuePolluted = HeadlessHost.TryConsumePendingQuit();
+                                bool exited = staThread.Join(1500);
+                                long elapsedMs = sw.ElapsedMilliseconds;
+                                return (evalCallerTid, dispatchCallerTid, decision, posted, exited, elapsedMs, workerQueuePolluted);
+                            }).GetAwaiter().GetResult();
+                            Check(staErr == null &&
+                                  workerResult.decision.Accepted && workerResult.decision.Paused &&
+                                  decisionThreadId == staThreadId && decisionThreadId != workerResult.evalCallerTid &&
+                                  handoffBlockedWhileReserved &&
+                                  workerResult.posted && workerResult.exited && workerResult.elapsedMs < 1000 &&
+                                  quitThreadId == staThreadId && quitThreadId != workerResult.dispatchCallerTid &&
+                                  wantQuit && gate.IsExited && !workerResult.workerQueuePolluted,
+                                  $"HeadlessHost cross-thread takeover serializes decision & quit on STA ({workerResult.elapsedMs}ms) without polluting ThreadPool queue");
+
+                            // 2) Aborted takeover before ACK releases reservation cleanly and stale abort callbacks cannot cancel a newer reservation.
+                            var abortGate = new HeadlessTakeoverGate();
+                            var req1 = abortGate.RequestTakeoverAsync(() => true);
+                            abortGate.ProcessPendingTakeoverOnSta(paused: false);
+                            var dec1 = req1.GetAwaiter().GetResult();
+                            Check(dec1.Accepted && !dec1.Paused && dec1.OnAborted != null &&
+                                  abortGate.IsTakeoverReserved && !abortGate.CanRunHeadlessAction &&
+                                  !abortGate.TryBeginUiHandoffOnSta(() => { }),
+                                  "HeadlessTakeoverGate reserves takeover and blocks UI handoff & pause mutations until ACK or abort");
+                            dec1.OnAborted!();
+                            Check(!abortGate.IsTakeoverReserved && abortGate.CanRunHeadlessAction,
+                                  "Aborted takeover before ACK rolls back reservation cleanly");
+                            var req2 = abortGate.RequestTakeoverAsync(() => true);
+                            abortGate.ProcessPendingTakeoverOnSta(paused: true);
+                            var dec2 = req2.GetAwaiter().GetResult();
+                            dec1.OnAborted!(); // stale abort from req1 must not cancel req2
+                            Check(dec2.Accepted && dec2.Paused && abortGate.IsTakeoverReserved,
+                                  "Stale takeover abort callback cannot cancel a newer reservation");
+                            dec2.OnAborted!();
+                            Check(abortGate.TryBeginUiHandoffOnSta(() => { }) && abortGate.IsExited,
+                                  "UI handoff succeeds cleanly once takeover reservation is released");
+
+                            // 3) Seamless takeover across HeadlessHost -> App handoff window (both direct rebind wait & displaced pending takeover) + Dispose unblock.
+                            using var handoffShell = new Shell(_ => { }, testing: true);
+                            handoffShell.BeginAdminTakeoverHandoff();
+                            var waitRebindTask = System.Threading.Tasks.Task.Run(() => handoffShell.EvaluateTakeoverDecisionAsync(CancellationToken.None, handoffWaitMs: 2500));
+                            Thread.Sleep(40);
+                            Check(!waitRebindTask.IsCompleted, "Shell waits for App rebind during HeadlessHost -> App handoff instead of returning spurious BUSY");
+                            handoffShell.RebindDispatch(_ => { });
+                            handoffShell.BindAdminTakeoverHandler(() => System.Threading.Tasks.Task.FromResult(new TakeoverDecision(Accepted: true, Paused: true)));
+                            Check(waitRebindTask.Wait(1500) && waitRebindTask.Result.Accepted && waitRebindTask.Result.Paused,
+                                  "Shell completes takeover using newly rebound App handler once UI handoff finishes");
+
+                            var raceGate = new HeadlessTakeoverGate();
+                            using var queuedPending = new ManualResetEventSlim(false);
+                            handoffShell.BindAdminTakeoverHandler(() => raceGate.RequestTakeoverAsync(() => { queuedPending.Set(); return true; }));
+                            var displacedTask = System.Threading.Tasks.Task.Run(() => handoffShell.EvaluateTakeoverDecisionAsync(CancellationToken.None, handoffWaitMs: 2500));
+                            Check(queuedPending.Wait(1500), "Concurrent takeover queued on headless gate");
+                            Check(raceGate.TryBeginUiHandoffOnSta(() => handoffShell.BeginAdminTakeoverHandoff()),
+                                  "UI handoff transitions Shell into handoff-rebind state atomically");
+                            Thread.Sleep(40);
+                            Check(!displacedTask.IsCompleted, "Displaced headless takeover automatically transitions to awaiting App rebind");
+                            handoffShell.BindAdminTakeoverHandler(() => System.Threading.Tasks.Task.FromResult(new TakeoverDecision(Accepted: true, Paused: false)));
+                            Check(displacedTask.Wait(1500) && displacedTask.Result.Accepted && !displacedTask.Result.Paused,
+                                  "Displaced headless takeover succeeds via rebound App handler without losing request");
+
+                            handoffShell.BeginAdminTakeoverHandoff();
+                            var disposeWaitTask = System.Threading.Tasks.Task.Run(() => handoffShell.EvaluateTakeoverDecisionAsync(CancellationToken.None, handoffWaitMs: 5000));
+                            Thread.Sleep(40);
+                            handoffShell.Dispose();
+                            Check(disposeWaitTask.Wait(1000) && !disposeWaitTask.Result.Accepted,
+                                  "Shell.Dispose immediately unblocks in-flight handoff takeover evaluation");
+                        }
+
                         // ProfileDraftSession.MergeInto must keep Working reference-stable & arrays disjoint so follow-up TouchSwipe/KeyPicker edits work immediately after Save
                         {
                             var committedProf = new Profile { Mode = OutputMode.XInput, TouchSwipe = true };

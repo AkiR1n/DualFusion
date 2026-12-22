@@ -12,7 +12,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DualFusion;
 
-internal readonly record struct TakeoverDecision(bool Accepted, bool Paused);
+internal readonly record struct TakeoverDecision(bool Accepted, bool Paused, Action? OnAborted = null, bool HandedOff = false);
 
 internal readonly record struct SingleInstanceLease(
     bool Acquired,
@@ -103,6 +103,7 @@ internal sealed class Shell : IDisposable
     const uint WmTrayCallback = 0x8041;
     const uint WmTrayWheel = 0x8042;
     const uint WmAppWake = 0x8043;
+    const uint WmDispatchAction = 0x8044;
     const uint DbtDevnodesChanged = 0x0007;
     const uint DbtDeviceArrival = 0x8000;
     const uint DbtDeviceRemoveComplete = 0x8004;
@@ -131,6 +132,7 @@ internal sealed class Shell : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool AppendMenu(nint h, uint flags, nuint id, string label);
     [DllImport("user32.dll")] static extern uint TrackPopupMenu(nint menu, uint flags, int x, int y, int reserved, nint hwnd, nint rect);
     [DllImport("user32.dll")] static extern bool DestroyMenu(nint menu);
+    [DllImport("user32.dll")] static extern bool EndMenu();
     [DllImport("user32.dll")] static extern bool GetCursorPos(out WinPoint point);
     [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(nint hwnd);
@@ -162,8 +164,10 @@ internal sealed class Shell : IDisposable
     readonly LowLevelMouseProc mouseHookProc;
     readonly uint recreated = RegisterWindowMessage("TaskbarCreated");
     readonly bool testingMode;
-    Action<int> dispatch;
+    readonly object takeoverGate = new();
+    volatile Action<int> dispatch;
     Func<Task<TakeoverDecision>>? takeoverHandler;
+    TaskCompletionSource<Func<Task<TakeoverDecision>>?>? handoffRebindTcs;
     CancellationTokenSource? takeoverCts;
     Task? takeoverTask;
     long lastWakeTick;
@@ -178,7 +182,7 @@ internal sealed class Shell : IDisposable
     long lastTrayWheelTick;
     volatile bool trayRectValid;
     bool timerRunning;
-    bool disposed;
+    volatile bool disposed;
 
     public nint Hwnd => hostHwnd;
     public bool HasTray { get; private set; }
@@ -266,14 +270,70 @@ internal sealed class Shell : IDisposable
 
     public void RebindDispatch(Action<int> newDispatch) => dispatch = newDispatch;
 
+    internal void BeginAdminTakeoverHandoff()
+    {
+        lock (takeoverGate)
+        {
+            if (disposed) return;
+            takeoverHandler = null;
+            handoffRebindTcs ??= new TaskCompletionSource<Func<Task<TakeoverDecision>>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+    }
+
     public void BindAdminTakeoverHandler(Func<Task<TakeoverDecision>>? handler)
     {
-        takeoverHandler = handler;
-        if (testingMode || VirtualSense.Elevated || disposed || handler == null) return;
-        if (takeoverCts != null) return;
-        takeoverCts = new CancellationTokenSource();
-        var token = takeoverCts.Token;
-        takeoverTask = Task.Run(() => RunAdminTakeoverServerAsync(token));
+        TaskCompletionSource<Func<Task<TakeoverDecision>>?>? waiting = null;
+        lock (takeoverGate)
+        {
+            if (disposed) return;
+            takeoverHandler = handler;
+            if (handler != null && handoffRebindTcs != null)
+            {
+                waiting = handoffRebindTcs;
+                handoffRebindTcs = null;
+            }
+            if (!testingMode && !VirtualSense.Elevated && handler != null && takeoverCts == null)
+            {
+                takeoverCts = new CancellationTokenSource();
+                var token = takeoverCts.Token;
+                takeoverTask = Task.Run(() => RunAdminTakeoverServerAsync(token));
+            }
+        }
+        waiting?.TrySetResult(handler);
+    }
+
+    internal async Task<TakeoverDecision> EvaluateTakeoverDecisionAsync(CancellationToken ct, int handoffWaitMs = 3000)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            Func<Task<TakeoverDecision>>? handler;
+            Task<Func<Task<TakeoverDecision>>?>? rebindTask;
+            lock (takeoverGate)
+            {
+                if (disposed) return new(false, false);
+                handler = takeoverHandler;
+                rebindTask = handoffRebindTcs?.Task;
+            }
+
+            if (handler == null)
+            {
+                if (rebindTask == null) return new(false, false);
+                using var handoffCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                handoffCts.CancelAfter(handoffWaitMs);
+                try { handler = await rebindTask.WaitAsync(handoffCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return new(false, false); }
+                if (handler == null) return new(false, false);
+            }
+
+            TakeoverDecision decision;
+            try { decision = await handler().WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return new(false, false); }
+
+            if (decision.HandedOff) continue;
+            return decision;
+        }
+        return new(false, false);
     }
 
     internal static PipeSecurity CreateAdminOnlyPipeSecurity()
@@ -365,27 +425,35 @@ internal sealed class Shell : IDisposable
                     continue;
                 }
 
-                var handler = takeoverHandler;
-                if (handler == null || !server.IsConnected)
+                if (!server.IsConnected) continue;
+
+                var decision = await EvaluateTakeoverDecisionAsync(ct).ConfigureAwait(false);
+                if (!decision.Accepted)
                 {
-                    try { await writer.WriteLineAsync("BUSY").ConfigureAwait(false); } catch { }
+                    if (server.IsConnected)
+                        try { await writer.WriteLineAsync("BUSY").ConfigureAwait(false); } catch { }
                     continue;
                 }
 
-                TakeoverDecision decision;
-                try { decision = await handler().ConfigureAwait(false); }
-                catch { decision = new(false, false); }
-
-                if (!decision.Accepted || !server.IsConnected)
+                if (!server.IsConnected)
                 {
-                    try { await writer.WriteLineAsync("BUSY").ConfigureAwait(false); } catch { }
+                    decision.OnAborted?.Invoke();
                     continue;
                 }
 
                 Log.Write($"已验证同程序管理员实例 (pid={clientPid})，正在交接退出");
-                await writer.WriteLineAsync(decision.Paused ? "ACK:1" : "ACK:0").ConfigureAwait(false);
-                // Handler triggers graceful quit right after ACK is flushed to the connected requester.
-                dispatch(4);
+                try
+                {
+                    await writer.WriteLineAsync(decision.Paused ? "ACK:1" : "ACK:0").ConfigureAwait(false);
+                }
+                catch
+                {
+                    decision.OnAborted?.Invoke();
+                    throw;
+                }
+                // Marshal quit onto the Shell host window STA thread right after ACK is flushed
+                // so HeadlessHost's PostQuitMessage(0) wakes GetMessageW immediately on the STA thread.
+                PostDispatch(4);
                 break;
             }
             catch (OperationCanceledException)
@@ -413,10 +481,18 @@ internal sealed class Shell : IDisposable
         }
     }
 
-    public void PostAppWake(int code = 0)
+    internal bool TryPostAppWake(int code = 0)
     {
-        if (!disposed && hostHwnd != 0)
-            PostMessageW(hostHwnd, WmAppWake, code, 0);
+        nint hwnd = Volatile.Read(ref hostHwnd);
+        return !disposed && hwnd != 0 && PostMessageW(hwnd, WmAppWake, code, 0);
+    }
+
+    public void PostAppWake(int code = 0) => TryPostAppWake(code);
+
+    internal bool PostDispatch(int id)
+    {
+        nint hwnd = Volatile.Read(ref hostHwnd);
+        return !disposed && hwnd != 0 && PostMessageW(hwnd, WmDispatchAction, id, 0);
     }
 
     public void StartTimer(uint intervalMs)
@@ -746,6 +822,14 @@ internal sealed class Shell : IDisposable
             AppWake?.Invoke(unchecked((int)w));
             return 0;
         }
+        if (msg == WmDispatchAction)
+        {
+            if (disposed) return 0;
+            int action = unchecked((int)w);
+            if (action == 4) EndMenu();
+            dispatch(action);
+            return 0;
+        }
         if (WakeMessage != 0 && msg == WakeMessage)
         {
             long now = Environment.TickCount64;
@@ -810,20 +894,30 @@ internal sealed class Shell : IDisposable
 
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
-        takeoverHandler = null;
-        if (takeoverCts != null)
+        TaskCompletionSource<Func<Task<TakeoverDecision>>?>? waiting;
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (takeoverGate)
         {
-            var cts = takeoverCts;
+            if (disposed) return;
+            disposed = true;
+            takeoverHandler = null;
+            waiting = handoffRebindTcs;
+            handoffRebindTcs = null;
+            cts = takeoverCts;
             takeoverCts = null;
+            task = takeoverTask;
+            takeoverTask = null;
+        }
+        waiting?.TrySetResult(null);
+        if (cts != null)
+        {
             try { cts.Cancel(); } catch { }
-            if (takeoverTask != null)
+            if (task != null)
             {
-                try { takeoverTask.Wait(300); } catch { }
-                if (takeoverTask.IsCompleted) { try { cts.Dispose(); } catch { } }
-                else _ = takeoverTask.ContinueWith(_ => { try { cts.Dispose(); } catch { } }, TaskScheduler.Default);
-                takeoverTask = null;
+                try { task.Wait(300); } catch { }
+                if (task.IsCompleted) { try { cts.Dispose(); } catch { } }
+                else _ = task.ContinueWith(_ => { try { cts.Dispose(); } catch { } }, TaskScheduler.Default);
             }
             else
             {
@@ -835,7 +929,12 @@ internal sealed class Shell : IDisposable
         foreach (int id in ids) if (id != 0 && !testingMode) Native.UnregisterHotKey(data.hwnd, id);
         if (HasTray) Shell_NotifyIcon(2, ref data);
         if (data.icon != 0) { DestroyIcon(data.icon); data.icon = 0; }
-        if (hostHwnd != 0) { DestroyWindow(hostHwnd); hostHwnd = 0; }
+        nint hwnd = Volatile.Read(ref hostHwnd);
+        if (hwnd != 0)
+        {
+            Volatile.Write(ref hostHwnd, 0);
+            DestroyWindow(hwnd);
+        }
         if (ReferenceEquals(activeInstance, this)) activeInstance = null;
     }
 }

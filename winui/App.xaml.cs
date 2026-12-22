@@ -118,7 +118,8 @@ public partial class App : Application
     bool timerFast = true;
     long hiddenSinceTick;
     bool idleGcDone;
-    bool quitting, dirty, dark;
+    volatile bool quitting;
+    bool dirty, dark;
     long nextInfo, saveAt, nextProcessSweep;
     string focused = "", conflict = "", saveError = "", startupWarning = "";
     internal string Audio = "";
