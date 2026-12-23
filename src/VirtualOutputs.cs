@@ -123,6 +123,14 @@ sealed class DualShock : ITarget
     public int Motors=>motors;
     readonly Thread feedback;
     volatile bool closing;
+    int disposedFlag;
+    int cleanupParticipants;
+    void CompleteClientCleanup(){
+        // Dispose ViGEmClient ONLY after both Dispose() and the feedback thread have finished touching pad/client.
+        if(Interlocked.Increment(ref cleanupParticipants)==2){
+            try{client.Dispose();}catch{}
+        }
+    }
     void Feedback(){
         try{
             while(!closing){
@@ -133,6 +141,10 @@ sealed class DualShock : ITarget
                 if(report.Length>=6 && report[0]==5 && (report[1]&1)!=0)motors=(report[5]<<8)|report[4];
             }
         }catch(Exception e){if(!closing)Log.Write("DS4 反馈："+e.Message);}
+        finally{
+            motors=0;
+            CompleteClientCleanup();
+        }
     }
     public DualShock(){
         try{
@@ -163,9 +175,19 @@ sealed class DualShock : ITarget
         pad.SubmitReport();
     }
     public void Dispose(){
+        if(Interlocked.Exchange(ref disposedFlag,1)!=0)return;
         closing=true;
-        feedback.Join();
-        try{try{Submit(default);}finally{pad.Disconnect();}}finally{client.Dispose();}
+        try{
+            try{Submit(default);}catch{}
+            try{pad.Disconnect();}catch{}
+            try{
+                if(!feedback.Join(600))
+                    Log.Write("DS4 反馈线程关闭超时（将在后台安全释放 ViGEmClient）");
+            }catch{}
+        }finally{
+            motors=0;
+            CompleteClientCleanup();
+        }
     }
 }
 
@@ -289,7 +311,7 @@ sealed class VirtualSense : ITarget
                 if(packet.ReportId!=2 || packet.Source!=HMOutputSource.HidOutput)return;
                 var body=packet.Data.Span;
                 if(body.Length>=48 && body[0]==2)body=body[1..];
-                if(body.Length>=4 && (body[0]&3)!=0)motors=(body[3]<<8)|body[2];
+                if(body.Length>=4 && ((body[0]&3)!=0 || (body.Length>38 && (body[38]&0x04)!=0)))motors=(body[3]<<8)|body[2];
                 if(body.Length>=4){
                     FullOutputReceived?.Invoke(body.Length > 47 ? body[..47] : body);
                 }

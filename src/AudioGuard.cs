@@ -257,7 +257,7 @@ internal sealed class AudioGuard : IDisposable
                     using var client = verifyDev.AudioClient;
                     var mix = client.MixFormat;
                     uint mask = ReadChannelMask(mix);
-                    if (mix.Channels == 4 && (mask == QuadChannelMask || mask == 0x603u))
+                    if (IsQuadraphonic(mix.Channels, mask))
                         return (true, true, L.T("已自动配置为四声道 (4ch Quadraphonic)", "Automatically configured to Quadraphonic (4ch)"));
                 }
             }
@@ -315,8 +315,8 @@ internal sealed class AudioGuard : IDisposable
             || s.Contains("VID_", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool ShouldCacheMeta(bool isDualSense, string? devNodeId) =>
-        isDualSense || IsRecognizedHardwareDevNode(devNodeId);
+    internal static bool ShouldCacheMeta(bool isDualSense, string? devNodeId, bool? isPhysical = null) =>
+        isDualSense ? isPhysical.HasValue : IsRecognizedHardwareDevNode(devNodeId);
 
     static string ReadRegStringOrMulti(object? raw) => raw switch
     {
@@ -460,9 +460,9 @@ internal sealed class AudioGuard : IDisposable
         }
 
         var meta = new EndpointMeta(displayName, devNode, isDs, isPhysical);
-        // NEVER cache a negative result solely because regIface ("Wireless Controller") populated before devNode!
-        // Only cache once hardware identity (devNode) is confirmed or DualSense identity already matched.
-        if (ShouldCacheMeta(isDs, devNode))
+        // NEVER cache a negative result solely because regIface ("Wireless Controller") populated before devNode,
+        // and NEVER cache a DualSense endpoint whose physical-vs-virtual classification is still unresolved during hotplug!
+        if (ShouldCacheMeta(isDs, devNode, isPhysical))
         {
             if (EndpointMetaCache.Count > 256) EndpointMetaCache.Clear();
             EndpointMetaCache[id] = meta;

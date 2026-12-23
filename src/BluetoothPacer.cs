@@ -124,8 +124,13 @@ internal sealed class BluetoothPacer : IDisposable
     readonly byte[] pendingBody47 = new byte[47];
     readonly byte[] tickState47 = new byte[47];
     bool hasPendingState;
+    int stateRetryCount;
+    bool loggedStateRetryExhausted;
     volatile bool needVoiceCoilInit;
     volatile bool voiceCoilActive;
+    volatile bool hapticsCoilActive;
+    volatile bool classicRumbleLatched;
+    volatile bool disposeJoinTimedOut;
     volatile int cfgRumblePct = 80;
     volatile int cfgSpeakerVol = -1; // -1 = Auto, 0 = Haptics-only (0x32), 1..100 = Audio+Haptics (0x36)
     volatile int cfgAudioRoute;      // 0 = Speaker, 1 = Headphone
@@ -192,6 +197,8 @@ internal sealed class BluetoothPacer : IDisposable
     public bool IsOpusAvailable => encoder.IsAvailable;
     public bool IsAudioStreaming => audioStreaming;
     public bool IsMicDuplexActive => cfgAllowBtMic && cfgHidHideActive && micStreaming;
+    public bool HasActiveClassicRumble => classicRumbleLatched;
+    public bool DisposeJoinTimedOut => disposeJoinTimedOut;
     public long Packets31Sent => Interlocked.Read(ref packets31);
     public long Packets32Sent => Interlocked.Read(ref packets32);
     public long Packets36Sent => Interlocked.Read(ref packets36);
@@ -319,9 +326,24 @@ internal sealed class BluetoothPacer : IDisposable
     public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted, bool overrideTriggers = false, bool overrideLight = false, bool suppressGameMicLed = false)
     {
         bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted || cfgAllowBtMic != p.AllowBtMic;
+        bool needZeroClassicRumble = false;
         lock (stateGate)
         {
-            cfgRumblePct = Math.Clamp(p.Rumble, 0, 100);
+            int newRumble = Math.Clamp(p.Rumble, 0, 100);
+            if (newRumble == 0 && classicRumbleLatched)
+            {
+                Span<byte> stopBody = stackalloc byte[47];
+                stopBody.Clear();
+                stopBody[0] = 0x03;
+                stopBody[38] = 0x04;
+                if (!hasPendingState) Array.Clear(pendingBody47);
+                MergeStateBody47(pendingBody47, stopBody);
+                hasPendingState = true;
+                stateRetryCount = 0;
+                loggedStateRetryExhausted = false;
+                needZeroClassicRumble = true;
+            }
+            cfgRumblePct = newRumble;
             cfgSpeakerVol = p.Speaker;
             cfgAudioRoute = (int)p.BtAudio;
             cfgMicMuted = micMuted;
@@ -334,6 +356,10 @@ internal sealed class BluetoothPacer : IDisposable
         if (routeOrVolChanged && (voiceCoilActive || IsMicDuplexActive))
         {
             needVoiceCoilInit = true;
+            SignalWake();
+        }
+        else if (needZeroClassicRumble)
+        {
             SignalWake();
         }
     }
@@ -350,7 +376,7 @@ internal sealed class BluetoothPacer : IDisposable
         target47[1] |= f1;
         target47[38] |= f2;
 
-        if ((f0 & 0x03) != 0)
+        if ((f0 & 0x03) != 0 || (f2 & 0x04) != 0)
         {
             target47[2] = incoming47[2];
             target47[3] = incoming47[3];
@@ -385,24 +411,36 @@ internal sealed class BluetoothPacer : IDisposable
         Interlocked.Exchange(ref lastHid02Packed, packed);
         if (Interlocked.Exchange(ref loggedFirstHidOut, 1) == 0)
             Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 ({FormatPackedHid02(packed)})");
-        if ((usbBody47[0] & 0x03) != 0 && (usbBody47[2] != 0 || usbBody47[3] != 0))
-            voiceCoilActive = false;
-
+        bool hasGameRumbleFlag = (usbBody47[0] & 0x03) != 0 || (usbBody47.Length > 38 && (usbBody47[38] & 0x04) != 0);
         Span<byte> prepared = stackalloc byte[47];
         bool merged = false;
         lock (stateGate)
         {
+            int scale = Math.Clamp(cfgRumblePct, 0, 100);
+            bool nonZeroRumble = hasGameRumbleFlag && ((usbBody47[2] * scale / 100) != 0 || (usbBody47[3] * scale / 100) != 0);
+            if (nonZeroRumble)
+            {
+                classicRumbleLatched = true;
+                hapticsCoilActive = false;
+                voiceCoilActive = false;
+            }
+            // Allow (0,0) motor stops whenever classic rumble is latched OR 4ch voice-coil haptics are NOT active
+            // (so speaker-only games like Days Gone never strip motor stops while ZZZ's active 4ch haptics still strip idle zeros).
+            bool allowStop = classicRumbleLatched || !hapticsCoilActive;
             Reports.PreparePassthroughBody47(prepared, usbBody47, cfgRumblePct,
                 voiceCoilActive: voiceCoilActive,
                 preserveMic: IsMicDuplexActive && !(cfgMicMuted || hostMicMuted),
                 overrideTriggers: cfgOverrideTriggers,
                 overrideLight: cfgOverrideLight,
-                suppressGameMicLed: cfgSuppressGameMicLed);
+                suppressGameMicLed: cfgSuppressGameMicLed,
+                allowMotorStop: allowStop);
             if (prepared[0] != 0 || prepared[1] != 0 || prepared[38] != 0)
             {
                 if (!hasPendingState) Array.Clear(pendingBody47);
                 MergeStateBody47(pendingBody47, prepared);
                 hasPendingState = true;
+                stateRetryCount = 0;
+                loggedStateRetryExhausted = false;
                 merged = true;
             }
         }
@@ -418,6 +456,8 @@ internal sealed class BluetoothPacer : IDisposable
             if (!hasPendingState) Array.Clear(pendingBody47);
             MergeStateBody47(pendingBody47, body);
             hasPendingState = true;
+            stateRetryCount = 0;
+            loggedStateRetryExhausted = false;
         }
         SignalWake();
     }
@@ -540,12 +580,40 @@ internal sealed class BluetoothPacer : IDisposable
         if (peakA > 16 || peakH > 20) SignalWake();
     }
 
-    void SafeWrite(byte[] data, int count, ref long counter)
+    // Merges an older failed state body underneath a newer pending body so newer fields win while
+    // critical commands (such as a failed motor-stop or trigger-release) are never silently lost.
+    internal static void RequeueFailedState47(Span<byte> pending47, ref bool hasPending, ReadOnlySpan<byte> failed47)
+    {
+        if (failed47.Length < 47 || pending47.Length < 47) return;
+        if (!hasPending)
+        {
+            failed47[..47].CopyTo(pending47);
+            hasPending = true;
+            return;
+        }
+        Span<byte> combined = stackalloc byte[47];
+        combined.Clear();
+        MergeStateBody47(combined, failed47);
+        MergeStateBody47(combined, pending47);
+        combined.CopyTo(pending47);
+        hasPending = true;
+    }
+
+    enum WriteOutcome { Ok, Busy, Failed }
+
+    WriteOutcome SafeWrite(byte[] data, int count, ref long counter)
     {
         try
         {
             stream.Write(data, count);
             Interlocked.Increment(ref counter);
+            return WriteOutcome.Ok;
+        }
+        catch (WriteBusyException ex)
+        {
+            lastWriteError = $"{ex.GetType().Name}: {ex.Message} (id=0x{data[0]:X2} len={count})";
+            stop.WaitOne(15);
+            return WriteOutcome.Busy;
         }
         catch (Exception ex)
         {
@@ -554,6 +622,7 @@ internal sealed class BluetoothPacer : IDisposable
             if (Interlocked.Exchange(ref loggedFirstWriteErr, 1) == 0)
                 Log.Write("蓝牙起搏写入失败：" + lastWriteError);
             stop.WaitOne(20);
+            return WriteOutcome.Failed;
         }
     }
 
@@ -744,7 +813,10 @@ internal sealed class BluetoothPacer : IDisposable
             if (hapNonSilent || testingHaptics) hapHoldTicks = HapticsHoldoverTicks;
             else if (hapHoldTicks > 0) hapHoldTicks--;
 
-            // 3. Merge voice-coil & audio routing init into the same atomic state block when HD haptics/audio activates
+            // 3. Merge voice-coil & audio routing init into the same atomic state block when HD haptics/audio activates.
+            // Keep hapticsCoilActive strictly bounded to active 4ch voice-coil haptics (expiring once hapHoldTicks==0),
+            // never sticky from speaker-only or mic audio!
+            hapticsCoilActive = hapNonSilent || testingHaptics || hapHoldTicks > 0;
             if ((hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit) && (!voiceCoilActive || needVoiceCoilInit))
             {
                 voiceCoilActive = true;
@@ -760,6 +832,55 @@ internal sealed class BluetoothPacer : IDisposable
                 hasState = true;
             }
 
+            void HandleStateWriteOutcome(WriteOutcome outcome)
+            {
+                if (!hasState) return;
+                bool stateHadRumbleFlag = (tickState47[0] & 0x03) != 0 || (tickState47[38] & 0x04) != 0;
+                bool stateWasMotorStop = stateHadRumbleFlag && tickState47[2] == 0 && tickState47[3] == 0;
+                if (outcome == WriteOutcome.Ok)
+                {
+                    lock (stateGate)
+                    {
+                        stateRetryCount = 0;
+                        loggedStateRetryExhausted = false;
+                        if (stateWasMotorStop)
+                        {
+                            bool newerNonZeroPending = hasPendingState
+                                && ((pendingBody47[0] & 0x03) != 0 || (pendingBody47[38] & 0x04) != 0)
+                                && (pendingBody47[2] != 0 || pendingBody47[3] != 0);
+                            if (!newerNonZeroPending) classicRumbleLatched = false;
+                        }
+                    }
+                }
+                else if (outcome == WriteOutcome.Busy && !disposed)
+                {
+                    // Previous I/O is still completing: preserve pending stop/state WITHOUT consuming retry budget.
+                    lock (stateGate)
+                    {
+                        RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
+                    }
+                }
+                else if (!disposed)
+                {
+                    bool logExhausted = false;
+                    lock (stateGate)
+                    {
+                        if (stateRetryCount < 5)
+                        {
+                            stateRetryCount++;
+                            RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
+                        }
+                        else if (!loggedStateRetryExhausted)
+                        {
+                            loggedStateRetryExhausted = true;
+                            logExhausted = true;
+                        }
+                    }
+                    if (logExhausted)
+                        Log.Write("蓝牙反馈状态连续写入失败已达重试上限（新指令到来时将自动重置重试）");
+                }
+            }
+
             // 4. Send ONE unified Bluetooth output packet with a single monotonic seq (multiplexing 0x90 state inside 0x36/0x33!)
             // Keep pure haptics (when speaker channels are quiet) on low-latency Report 0x32/0x33 (bufferDepth=0x20)
             // instead of wrapping silent Opus in Report 0x36 (bufferDepth=0x50), and hold steady across brief gaps
@@ -773,7 +894,8 @@ internal sealed class BluetoothPacer : IDisposable
                 {
                     BuildReport36(txBuf, ref seqBt, hap64, opus200, (BtAudioRoute)cfgAudioRoute == BtAudioRoute.Headphone, duplexMic,
                         state47: hasState ? tickState47 : default);
-                    SafeWrite(txBuf, btWriteLen, ref packets36);
+                    var outcome = SafeWrite(txBuf, btWriteLen, ref packets36);
+                    HandleStateWriteOutcome(outcome);
                     continue;
                 }
             }
@@ -785,12 +907,14 @@ internal sealed class BluetoothPacer : IDisposable
                     BuildReport33WithState(txBuf, ref seqBt, tickState47, hap64, duplexMic);
                 else
                     BuildReport32(txBuf, ref seqBt, hap64, duplexMic);
-                SafeWrite(txBuf, btWriteLen, ref packets32);
+                var outcome = SafeWrite(txBuf, btWriteLen, ref packets32);
+                HandleStateWriteOutcome(outcome);
             }
             else if (hasState)
             {
                 int stateLen = Reports.WriteBtState31(txBuf, seqBt++, tickState47);
-                SafeWrite(txBuf, stateLen, ref packets31);
+                var outcome = SafeWrite(txBuf, stateLen, ref packets31);
+                HandleStateWriteOutcome(outcome);
             }
             else if (silentTicks < 12 && (packets32 > 0 || packets36 > 0))
             {
@@ -1226,6 +1350,11 @@ internal sealed class BluetoothPacer : IDisposable
         if (pacerThread.Join(1500))
         {
             CleanupPacerResources();
+        }
+        else
+        {
+            disposeJoinTimedOut = true;
+            Log.Write("蓝牙起搏线程关闭超时（将跳过死句柄清理写入并在后台收尾）");
         }
     }
 }

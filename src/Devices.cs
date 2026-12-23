@@ -85,7 +85,8 @@ static class Reports
         bool overrideTriggers = false,
         bool overrideLight = false,
         bool suppressGameRumble = false,
-        bool suppressGameMicLed = false)
+        bool suppressGameMicLed = false,
+        bool allowMotorStop = false)
     {
         dst47.Clear();
         int copyLen = Math.Min(47, usbBody47.Length);
@@ -110,7 +111,7 @@ static class Reports
                 // Games like ZZZ send valid_flag0=0x0D (compatible_vibration | R/L triggers) with motors=(0,0) during HD haptics.
                 // Clearing both classic (valid_flag0 0x03) and enhanced (valid_flag2 0x04) rumble bits when motors are 0
                 // prevents firmware from fighting 0x32/0x36 voice-coil haptics.
-                if (voiceCoilActive && dst47[2] == 0 && dst47[3] == 0)
+                if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
                 {
                     dst47[0] = (byte)(dst47[0] & ~0x03);
                     dst47[38] = (byte)(dst47[38] & ~0x04);
@@ -147,7 +148,8 @@ static class Reports
         bool overrideLight = false,
         bool suppressGameRumble = false,
         bool suppressGameMicLed = false,
-        bool voiceCoilActive = false)
+        bool voiceCoilActive = false,
+        bool allowMotorStop = false)
     {
         dst47.Clear();
         if (usbBody47.Length < 4) return false;
@@ -170,7 +172,7 @@ static class Reports
                 int scale = Math.Clamp(rumblePct, 0, 100);
                 dst47[2] = (byte)(dst47[2] * scale / 100);
                 dst47[3] = (byte)(dst47[3] * scale / 100);
-                if (voiceCoilActive && dst47[2] == 0 && dst47[3] == 0)
+                if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
                 {
                     dst47[0] = (byte)(dst47[0] & ~0x03);
                     dst47[38] = (byte)(dst47[38] & ~0x04);
@@ -281,6 +283,34 @@ static class Reports
         new TriggerSetting(TriggerStyle.Constant, 10, 50),
         new TriggerSetting(TriggerStyle.Constant, 10, 50));
 
+    static bool TryWriteOverlappedBounded(string normPath, byte[] pkt, int timeoutMs = 150)
+    {
+        const uint FileFlagOverlapped = 0x40000000u;
+        var handle = CreateFileW(normPath, 0x40000000u, 3u, 0, 3u, FileFlagOverlapped, 0);
+        if (handle.IsInvalid) { handle.Dispose(); return false; }
+        var fs = new FileStream(handle, FileAccess.Write, pkt.Length, isAsync: true);
+        var cts = new System.Threading.CancellationTokenSource(timeoutMs);
+        var writeTask = fs.WriteAsync(pkt.AsMemory(), cts.Token).AsTask();
+        bool done;
+        try { done = writeTask.Wait(timeoutMs); }
+        catch { done = false; }
+        if (done && writeTask.IsCompletedSuccessfully)
+        {
+            try { fs.Dispose(); } catch { }
+            try { cts.Dispose(); } catch { }
+            return true;
+        }
+        // Hard deadline exceeded or faulted: move cancellation & handle teardown off the caller thread
+        // so a wedged HID driver can never block Direct-mode / Engine callers during cleanup.
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            try { cts.Cancel(); } catch { }
+            try { fs.Dispose(); } catch { }
+            _ = writeTask.ContinueWith(_ => { try { cts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
+        });
+        return false;
+    }
+
     public static bool TryWriteTriggerLoad(string? devicePath, bool active, bool isBluetooth = false)
     {
         if (isBluetooth) return false;
@@ -288,14 +318,9 @@ static class Reports
         {
             string norm = NormalizeDevicePath(devicePath);
             if (norm.Length == 0) return false;
-            using var handle = CreateFileW(norm, 0x40000000u, 3u, 0, 3u, 0u, 0);
-            if (handle.IsInvalid) return false;
-            using var fs = new FileStream(handle, FileAccess.Write, 48, isAsync: false);
             var prof = new Profile { Mode = OutputMode.XInput, Adaptive = active ? LoadTestTriggers : null, Resistance = 0 };
             var pkt = Make(false, 0, prof, 0, light: false, triggers: true, vibration: false);
-            fs.Write(pkt, 0, pkt.Length);
-            fs.Flush();
-            return true;
+            return TryWriteOverlappedBounded(norm, pkt, timeoutMs: 150);
         }
         catch { return false; }
     }
@@ -310,16 +335,9 @@ static class Reports
             string norm=NormalizeDevicePath(devicePath);
             if(norm.Length>0)
             {
-                // Fast path: write 48-byte USB report 0x02 directly without SetupDi HID enumeration.
-                using var handle=CreateFileW(norm,0x40000000u,3u,0,3u,0u,0);
-                if(!handle.IsInvalid)
-                {
-                    using var fs=new FileStream(handle,FileAccess.Write,48,isAsync:false);
-                    var pkt=MakeMicLed(false,0,muted);
-                    fs.Write(pkt,0,pkt.Length);
-                    fs.Flush();
-                    return true;
-                }
+                // Fast path: write 48-byte USB report 0x02 directly without SetupDi HID enumeration (overlapped bounded 150ms).
+                var pkt=MakeMicLed(false,0,muted);
+                if(TryWriteOverlappedBounded(norm,pkt,timeoutMs:150)) return true;
             }
             HidDevice? target=null;
             foreach(var d in DeviceList.Local.GetHidDevices(0x054c))
@@ -518,24 +536,37 @@ static class Reports
             return new("", false, false, "");
         }
     }
+    internal static bool TryRunBounded(Action work, int timeoutMs)
+    {
+        var t = System.Threading.Tasks.Task.Run(() => { try { work(); } catch { } });
+        try { return t.Wait(timeoutMs); }
+        catch { return false; }
+    }
+
     public static HidStream Open(HidDevice d,bool enhanced=false)
     {
         var s=d.Open();
         s.ReadTimeout=450;s.WriteTimeout=120;
         if(enhanced && d.GetMaxInputReportLength()>64){
             byte[] calibration=new byte[41]; calibration[0]=5;
-            try{s.GetFeature(calibration);}catch(IOException){}
+            if(!TryRunBounded(() => s.GetFeature(calibration), 400))
+                Log.Write("蓝牙运动传感器初始化 (GetFeature 0x05) 超时，将继续以当前模式运行");
         }
         return s;
     }
 }
+
+sealed class WriteBusyException() : TimeoutException(L.T("手柄写入繁忙超时","Controller write busy timeout"));
 
 sealed class InputStream : IDisposable
 {
     readonly HidStream? shared;
     readonly FileStream? exclusive;
     readonly object writeGate = new();
+    int disposedFlag;
+    internal const int WriteGateTimeoutMs = 250;
     public bool Locked=>exclusive!=null;
+    public bool IsDisposed => System.Threading.Volatile.Read(ref disposedFlag) != 0;
     public int MaxOutputReportLength { get; }
     public InputStream(HidDevice device,bool request,bool enhanced){
         int maxOut = 0;
@@ -555,47 +586,167 @@ sealed class InputStream : IDisposable
     [DllImport("hid.dll")] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle handle,[In,Out]byte[] buffer,int length);
     public void EnableMotion(){
         var buf=new byte[41];buf[0]=5;
-        if(exclusive!=null)HidD_GetFeature(exclusive.SafeFileHandle,buf,buf.Length);
-        else try{shared!.GetFeature(buf);}catch(IOException){}
+        if(exclusive!=null)Reports.TryRunBounded(() => HidD_GetFeature(exclusive.SafeFileHandle,buf,buf.Length), 400);
+        else Reports.TryRunBounded(() => shared!.GetFeature(buf), 400);
     }
     System.Threading.CancellationTokenSource readTimeout = new();
     System.Threading.CancellationTokenSource writeTimeout = new();
+    System.Threading.Tasks.Task<int>? pendingExclusiveRead;
+    System.Threading.Tasks.Task? pendingExclusiveWrite;
     public int Read(byte[] data,int wait=450){
+        if (IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
         if(shared!=null){
             if(shared.ReadTimeout!=wait)shared.ReadTimeout=wait;
             return shared.Read(data,0,data.Length);
         }
-        readTimeout.CancelAfter(wait);
-        try{return exclusive!.ReadAsync(data.AsMemory(),readTimeout.Token).AsTask().GetAwaiter().GetResult();}
-        catch(OperationCanceledException) when(readTimeout.IsCancellationRequested){
-            throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
-        }finally{
-            if(!readTimeout.TryReset()){
-                readTimeout.Dispose();
-                readTimeout=new();
+        // Never overlap a second ReadAsync while an earlier timed-out exclusive read is still stuck in the kernel;
+        // wait up to min(wait, 50ms) so callers never hot-spin when Raw Input registration fails.
+        if (pendingExclusiveRead != null)
+        {
+            if (!pendingExclusiveRead.IsCompleted)
+            {
+                try { pendingExclusiveRead.Wait(Math.Clamp(wait, 10, 50)); } catch { }
+            }
+            if (!pendingExclusiveRead.IsCompleted)
+                throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
+            var finished = pendingExclusiveRead;
+            pendingExclusiveRead = null;
+            // Discard stale bytes from the previously timed-out read and issue a fresh read below.
+            if (finished.IsFaulted) _ = finished.Exception;
+        }
+        var localCts = readTimeout;
+        localCts.CancelAfter(wait);
+        var opBuf = new byte[data.Length];
+        var readTask = exclusive!.ReadAsync(opBuf, 0, opBuf.Length, localCts.Token);
+        bool detached = false;
+        try
+        {
+            bool completed;
+            try { completed = readTask.Wait(wait + 30); }
+            catch (AggregateException ae) when (ae.InnerException is OperationCanceledException)
+            {
+                throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
+            }
+            catch (AggregateException ae) when (ae.InnerException != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ae.InnerException).Throw();
+                return 0;
+            }
+            if (!completed)
+            {
+                detached = true;
+                pendingExclusiveRead = readTask;
+                try { localCts.Cancel(); } catch { }
+                readTimeout = new();
+                _ = readTask.ContinueWith(_ => { try { localCts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
+                throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
+            }
+            int got = readTask.Result;
+            if (got > 0) Buffer.BlockCopy(opBuf, 0, data, 0, Math.Min(got, data.Length));
+            return got;
+        }
+        finally
+        {
+            if (!detached && !IsDisposed && !localCts.TryReset())
+            {
+                try { localCts.Dispose(); } catch { }
+                readTimeout = new();
             }
         }
     }
+    internal static bool RunUnderBoundedGate(object gate, int timeoutMs, Func<bool> isDisposed, Action action)
+    {
+        if (isDisposed()) throw new ObjectDisposedException(nameof(InputStream));
+        bool entered = System.Threading.Monitor.TryEnter(gate, timeoutMs);
+        if (!entered) return false;
+        try
+        {
+            if (isDisposed()) throw new ObjectDisposedException(nameof(InputStream));
+            action();
+            return true;
+        }
+        finally
+        {
+            System.Threading.Monitor.Exit(gate);
+        }
+    }
+
     public void Write(byte[] data) => Write(data, data.Length);
     public void Write(byte[] data, int count){
-        lock (writeGate)
+        bool entered = RunUnderBoundedGate(writeGate, WriteGateTimeoutMs, () => IsDisposed, () =>
         {
             if(shared!=null){shared.Write(data,0,count);return;}
-            writeTimeout.CancelAfter(150);
-            try{exclusive!.WriteAsync(data.AsMemory(0,count),writeTimeout.Token).AsTask().GetAwaiter().GetResult();}
-            finally{
-                if(!writeTimeout.TryReset()){
-                    writeTimeout.Dispose();
-                    writeTimeout=new();
+            // Never overlap a new exclusive WriteAsync while an earlier timed-out write is still pending in the kernel;
+            // wait briefly (40ms) for in-flight completion, otherwise throw WriteBusyException so callers requeue without burning retry budget.
+            if (pendingExclusiveWrite != null)
+            {
+                if (!pendingExclusiveWrite.IsCompleted)
+                {
+                    try { pendingExclusiveWrite.Wait(40); } catch { }
+                }
+                if (!pendingExclusiveWrite.IsCompleted)
+                    throw new WriteBusyException();
+                var finishedWrite = pendingExclusiveWrite;
+                pendingExclusiveWrite = null;
+                if (finishedWrite.IsFaulted) _ = finishedWrite.Exception;
+            }
+            var localCts = writeTimeout;
+            localCts.CancelAfter(150);
+            // Copy into an operation-owned buffer so caller buffer reuse (outBuf/txBuf) can never mutate in-flight I/O.
+            var opBuf = new byte[count];
+            Buffer.BlockCopy(data, 0, opBuf, 0, count);
+            var writeTask = exclusive!.WriteAsync(opBuf, 0, count, localCts.Token);
+            bool detached = false;
+            try
+            {
+                bool completed;
+                try { completed = writeTask.Wait(180); }
+                catch (AggregateException ae) when (ae.InnerException is OperationCanceledException)
+                {
+                    throw new TimeoutException(L.T("手柄写入超时","Controller write timed out"));
+                }
+                catch (AggregateException ae) when (ae.InnerException != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ae.InnerException).Throw();
+                    return;
+                }
+                if (!completed)
+                {
+                    detached = true;
+                    pendingExclusiveWrite = writeTask;
+                    try { localCts.Cancel(); } catch { }
+                    // Detach timed-out CTS so Reset/Dispose never races with the still-running async I/O.
+                    writeTimeout = new();
+                    _ = writeTask.ContinueWith(_ => { try { localCts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
+                    throw new TimeoutException(L.T("手柄写入超时","Controller write timed out"));
                 }
             }
-        }
+            finally
+            {
+                if (!detached && !IsDisposed && !localCts.TryReset())
+                {
+                    try { localCts.Dispose(); } catch { }
+                    writeTimeout = new();
+                }
+            }
+        });
+        if (!entered)
+            throw new WriteBusyException();
     }
     public void Dispose(){
-        shared?.Dispose();
-        exclusive?.Dispose();
-        readTimeout.Dispose();
-        lock (writeGate) { writeTimeout.Dispose(); }
+        if (System.Threading.Interlocked.Exchange(ref disposedFlag, 1) != 0) return;
+        // Cancel pending async tokens and close underlying HID handles FIRST so any stalled BT/USB
+        // HidStream.Write unwinds immediately instead of deadlocking Dispose() on writeGate.
+        try{readTimeout.Cancel();}catch{}
+        try{writeTimeout.Cancel();}catch{}
+        try{shared?.Dispose();}catch{}
+        try{exclusive?.Dispose();}catch{}
+        try{readTimeout.Dispose();}catch{}
+        if (System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs))
+        {
+            try{writeTimeout.Dispose();}catch{}
+            finally{System.Threading.Monitor.Exit(writeGate);}
+        }
     }
 }
 
@@ -656,14 +807,23 @@ sealed class Xbox : ITarget
     }
     public void Submit(Output o,ReadOnlySpan<byte> raw=default,bool touch=false)
     {
-        pad.SetButtonsFull(o.Buttons);
-        pad.LeftTrigger=o.LT;pad.RightTrigger=o.RT;
-        pad.LeftThumbX=o.LX;pad.LeftThumbY=o.LY;
-        pad.RightThumbX=o.RX;pad.RightThumbY=o.RY;
-        pad.SubmitReport();
+        try
+        {
+            pad.SetButtonsFull(o.Buttons);
+            pad.LeftTrigger=o.LT;pad.RightTrigger=o.RT;
+            pad.LeftThumbX=o.LX;pad.LeftThumbY=o.LY;
+            pad.RightThumbX=o.RX;pad.RightThumbY=o.RY;
+            pad.SubmitReport();
+        }
+        catch
+        {
+            motors = 0;
+            throw;
+        }
     }
     public void Dispose(){
-        try{try{Submit(default);}finally{pad.Disconnect();}}finally{client.Dispose();}
+        motors = 0;
+        try{try{Submit(default);}catch{}finally{try{pad.Disconnect();}catch{}}}finally{client.Dispose();}
     }
 }
 

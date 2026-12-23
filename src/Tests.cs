@@ -2439,9 +2439,10 @@ static class Tests
 
                         Check(!AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: null) &&
                               !AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: @"SWD\MMDEVAPI\{0.0.0.00000000}.{1234}") &&
-                              AudioGuard.ShouldCacheMeta(isDualSense: true, devNodeId: null) &&
+                              !AudioGuard.ShouldCacheMeta(isDualSense: true, devNodeId: null) &&
+                              AudioGuard.ShouldCacheMeta(isDualSense: true, devNodeId: null, isPhysical: true) &&
                               AudioGuard.ShouldCacheMeta(isDualSense: false, devNodeId: @"USB\VID_045E&PID_028E\1234"),
-                              "AudioGuard.ShouldCacheMeta prevents hotplug & SWD-only negative-cache poisoning (M7)");
+                              "AudioGuard.ShouldCacheMeta prevents hotplug, SWD-only & unresolved DualSense cache poisoning (M7)");
 
                         Check(BluetoothPacer.SoftLimitSample(12000) == 12000 &&
                               BluetoothPacer.SoftLimitSample(-20000) == -20000 &&
@@ -3101,6 +3102,116 @@ static class Tests
                                   detMin.HasContent && !detMin.HasHaptics &&
                                   detHap.HasContent && detHap.HasHaptics,
                                   "UsbAudioBridge.DetectContent handles thresholds, short.MinValue safely, and 4ch haptics detection");
+
+                            // Regression: Days Gone enhanced-only rumble (valid_flag2=0x04 with valid_flag0&0x03==0)
+                            // must preserve motor bytes on both start and stop through MergeStateBody47.
+                            var enhTarget = new byte[47];
+                            var enhStart = new byte[47];
+                            enhStart[0] = 0x0C; // R2 + L2 triggers only in f0
+                            enhStart[2] = 180;
+                            enhStart[3] = 220;
+                            enhStart[38] = 0x04; // COMPATIBLE_VIBRATION2
+                            BluetoothPacer.MergeStateBody47(enhTarget, enhStart);
+                            bool enhStartOk = (enhTarget[38] & 0x04) != 0 && enhTarget[2] == 180 && enhTarget[3] == 220;
+                            var enhStop = new byte[47];
+                            enhStop[38] = 0x04;
+                            enhStop[2] = 0;
+                            enhStop[3] = 0;
+                            BluetoothPacer.MergeStateBody47(enhTarget, enhStop);
+                            bool enhStopOk = (enhTarget[38] & 0x04) != 0 && enhTarget[2] == 0 && enhTarget[3] == 0;
+                            Check(enhStartOk && enhStopOk,
+                                  "BluetoothPacer.MergeStateBody47 preserves valid_flag2=0x04 enhanced rumble start & stop");
+
+                            // Regression: Riders Republic / ZZZ motor-stop coexistence under voiceCoilActive
+                            var stopIn = new byte[47];
+                            stopIn[0] = 0x03;
+                            stopIn[2] = 0;
+                            stopIn[3] = 0;
+                            stopIn[38] = 0x04;
+                            var stopAllowOut = new byte[47];
+                            var stopStripOut = new byte[47];
+                            Reports.PreparePassthroughBody47(stopAllowOut, stopIn, 100, voiceCoilActive: true, allowMotorStop: true);
+                            Reports.PreparePassthroughBody47(stopStripOut, stopIn, 100, voiceCoilActive: true, allowMotorStop: false);
+                            var usbStopAllowOut = new byte[47];
+                            var usbStopStripOut = new byte[47];
+                            bool usbAllowOk = Reports.TryPrepareUsbPassthroughBody47(usbStopAllowOut, stopIn, 100, voiceCoilActive: true, allowMotorStop: true);
+                            bool usbStripOk = Reports.TryPrepareUsbPassthroughBody47(usbStopStripOut, stopIn, 100, voiceCoilActive: true, allowMotorStop: false);
+                            Check((stopAllowOut[0] & 0x03) == 0x03 && (stopAllowOut[38] & 0x04) == 0x04 &&
+                                  (stopStripOut[0] & 0x03) == 0 && (stopStripOut[38] & 0x04) == 0 &&
+                                  usbAllowOk && (usbStopAllowOut[0] & 0x03) == 0x03 && !usbStripOk,
+                                  "PreparePassthroughBody47 & TryPrepareUsbPassthroughBody47 keep motor-stop when allowMotorStop=true and strip idle zeros when false");
+
+                            // Regression: Failed state requeue merges failed stop underneath newer state so newer fields win while stop survives
+                            var reqPending = new byte[47];
+                            bool reqHas = true;
+                            reqPending[0] = 0x04; // newer R2 trigger update
+                            reqPending[10] = 0x21;
+                            var reqFailed = new byte[47];
+                            reqFailed[0] = 0x03; // older failed motor stop
+                            reqFailed[2] = 0;
+                            reqFailed[3] = 0;
+                            reqFailed[10] = 0x05; // older trigger must NOT overwrite newer R2 trigger
+                            BluetoothPacer.RequeueFailedState47(reqPending, ref reqHas, reqFailed);
+                            Check(reqHas && (reqPending[0] & 0x07) == 0x07 && reqPending[2] == 0 && reqPending[3] == 0 && reqPending[10] == 0x21,
+                                  "BluetoothPacer.RequeueFailedState47 preserves failed motor-stop while keeping newer pending trigger fields");
+
+                            // Regression: InputStream bounded write gate times out cleanly instead of deadlocking when held
+                            var testGate = new object();
+                            bool heldEntered = false;
+                            using (var holdReady = new ManualResetEventSlim(false))
+                            using (var holdRelease = new ManualResetEventSlim(false))
+                            {
+                                var holder = new Thread(() =>
+                                {
+                                    lock (testGate)
+                                    {
+                                        holdReady.Set();
+                                        holdRelease.Wait(2000);
+                                    }
+                                }) { IsBackground = true };
+                                holder.Start();
+                                holdReady.Wait(1000);
+                                var gateSw = Stopwatch.StartNew();
+                                heldEntered = InputStream.RunUnderBoundedGate(testGate, 40, () => false, () => { });
+                                gateSw.Stop();
+                                holdRelease.Set();
+                                holder.Join(1000);
+                                bool disposedThrows = false;
+                                try { InputStream.RunUnderBoundedGate(testGate, 40, () => true, () => { }); }
+                                catch (ObjectDisposedException) { disposedThrows = true; }
+                                Check(!heldEntered && gateSw.ElapsedMilliseconds < 500 && disposedThrows,
+                                      $"InputStream.RunUnderBoundedGate fails bounded on contention ({gateSw.ElapsedMilliseconds}ms) and rejects disposed stream");
+                            }
+
+                            // Regression: AudioGuard.ShouldCacheMeta never caches unresolved DualSense physical/virtual identity
+                            Check(!AudioGuard.ShouldCacheMeta(true, @"USB\VID_054C&PID_0CE6\1", isPhysical: null) &&
+                                  AudioGuard.ShouldCacheMeta(true, @"USB\VID_054C&PID_0CE6\1", isPhysical: true) &&
+                                  AudioGuard.ShouldCacheMeta(true, @"USB\VID_054C&PID_0CE6\1", isPhysical: false) &&
+                                  !AudioGuard.ShouldCacheMeta(false, @"SWD\MMDEVAPI\pending", isPhysical: null),
+                                  "AudioGuard.ShouldCacheMeta defers caching until DualSense physical/virtual classification resolves");
+
+                            // Regression: UsbAudioBridge.PackToQuad & ScaleQuadHapticsInPlace scale rear haptics without altering speaker audio
+                            var qSrc = new byte[8];
+                            BinaryPrimitives.WriteInt16LittleEndian(qSrc.AsSpan(0, 2), 10000);
+                            BinaryPrimitives.WriteInt16LittleEndian(qSrc.AsSpan(2, 2), -10000);
+                            BinaryPrimitives.WriteInt16LittleEndian(qSrc.AsSpan(4, 2), 20000);
+                            BinaryPrimitives.WriteInt16LittleEndian(qSrc.AsSpan(6, 2), -20000);
+                            var qHalf = new byte[8];
+                            var qZero = new byte[8];
+                            UsbAudioBridge.PackToQuad(qSrc, 4, 1, qHalf, hapticPct: 50);
+                            UsbAudioBridge.PackToQuad(qSrc, 4, 1, qZero, hapticPct: 0);
+                            var qInPlace = (byte[])qSrc.Clone();
+                            UsbAudioBridge.ScaleQuadHapticsInPlace(qInPlace, 1, 25);
+                            Check(BinaryPrimitives.ReadInt16LittleEndian(qHalf.AsSpan(0, 2)) == 10000 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qHalf.AsSpan(4, 2)) == 10000 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qHalf.AsSpan(6, 2)) == -10000 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qZero.AsSpan(0, 2)) == 10000 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qZero.AsSpan(4, 2)) == 0 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qZero.AsSpan(6, 2)) == 0 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qInPlace.AsSpan(0, 2)) == 10000 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qInPlace.AsSpan(4, 2)) == 5000 &&
+                                  BinaryPrimitives.ReadInt16LittleEndian(qInPlace.AsSpan(6, 2)) == -5000,
+                                  "UsbAudioBridge scales wired 4ch rear haptic channels by Rumble slider while keeping speaker channels intact");
                         }
                     }
                 }

@@ -2416,6 +2416,8 @@ internal sealed class QuickFlyout : UserControl
     internal void Sync()
     {
         syncing = true;
+        try
+        {
         var p = Edited;
         var mode = CommittedMode;
         if (mode != OutputMode.Direct) lastVirtualMode = mode;
@@ -2502,7 +2504,11 @@ internal sealed class QuickFlyout : UserControl
         ApplyMicButtons();
         lastTelemetryKey = default;
         lastStatusKey = default;
-        syncing = false;
+        }
+        finally
+        {
+            syncing = false;
+        }
         UpdateWindowTargetSize();
     }
 

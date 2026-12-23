@@ -277,6 +277,9 @@ sealed class Takeover : IDisposable
                 File.Delete(Journal);
                 Log.Write("HidHide 已撤销本次接管规则");
                 return true;
+            }catch(System.ComponentModel.Win32Exception e) when (e.NativeErrorCode is 2 or 3){
+                Log.Write("HidHide 驱动未就绪，跳过恢复重试："+e.Message);
+                return false;
             }catch(Exception e){
                 if(attempt==14)Log.Write("HidHide 恢复失败："+e.Message);
                 else Thread.Sleep(90);
@@ -323,6 +326,12 @@ sealed class Takeover : IDisposable
         if(lease==null || watcher?.HasExited!=false)return false;
         using var h=new HideDriver();
         return lease.Ready(h);
+    }
+    public bool ValidFor(string devicePath){
+        if(lease==null)return false;
+        string expected;
+        try{expected=DeviceId(devicePath);}catch{return false;}
+        return lease.Device.Equals(expected,StringComparison.OrdinalIgnoreCase) && Valid();
     }
     public void Release(bool cycleOnRelease = false){
         if(lease==null)return;

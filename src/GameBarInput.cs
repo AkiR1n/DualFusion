@@ -469,7 +469,9 @@ sealed class PassiveHidReader : IDisposable
     const uint OpenExisting = 3u;
     const uint FileFlagOverlapped = 0x40000000u;
     const int ErrorIoPending = 997;
+    const int ErrorNotFound = 1168;
     const uint WaitObject0 = 0u;
+    const uint CancelWaitTimeoutMs = 500u;
 
     SafeFileHandle? handle;
     SafeWaitHandle? ioEvent;
@@ -636,6 +638,7 @@ sealed class PassiveHidReader : IDisposable
         var h = handle;
         handle = null;
         activePath = "";
+        bool ioSettled = !ioPending;
         if (h != null)
         {
             if (ioPending && overlappedPtr != 0 && !h.IsInvalid)
@@ -643,28 +646,86 @@ sealed class PassiveHidReader : IDisposable
                 try
                 {
                     if (CancelIoEx(h, overlappedPtr))
-                        GetOverlappedResult(h, overlappedPtr, out _, bWait: true);
+                    {
+                        if (ioEvent != null && WaitForSingleObject(ioEvent, CancelWaitTimeoutMs) == WaitObject0)
+                        {
+                            GetOverlappedResult(h, overlappedPtr, out _, bWait: false);
+                            ioSettled = true;
+                        }
+                    }
+                    else if (Marshal.GetLastWin32Error() == ErrorNotFound)
+                    {
+                        // ERROR_NOT_FOUND can mean already completed OR mismatched request; positively verify completion.
+                        if (GetOverlappedResult(h, overlappedPtr, out _, bWait: false)
+                            || (ioEvent != null && WaitForSingleObject(ioEvent, 0) == WaitObject0))
+                            ioSettled = true;
+                    }
                 }
                 catch { }
+            }
+            else
+            {
+                ioSettled = true;
             }
             ioPending = false;
             try { h.Dispose(); } catch { }
         }
-        if (overlappedPtr != 0)
+        else
         {
-            Marshal.FreeHGlobal(overlappedPtr);
+            ioSettled = true;
+        }
+
+        // Only release overlapped struct / pinned buffer / event once the kernel IRP is confirmed settled;
+        // if a wedged driver ignored CancelIoEx past CancelWaitTimeoutMs, hand off ownership to a background
+        // waiter so the Engine thread never blocks, kernel UAF is impossible, and memory is reclaimed once signaled.
+        if (ioSettled)
+        {
+            if (overlappedPtr != 0)
+            {
+                Marshal.FreeHGlobal(overlappedPtr);
+                overlappedPtr = 0;
+            }
+            if (bufPin.IsAllocated)
+            {
+                bufPin.Free();
+                bufPtr = 0;
+            }
+            readBuf = null;
+            if (ioEvent != null)
+            {
+                try { ioEvent.Dispose(); } catch { }
+                ioEvent = null;
+            }
+        }
+        else
+        {
+            Log.Write("被动 HID 读取取消超时，已转入后台等待释放避免引擎卡死");
+            nint deferredOv = overlappedPtr;
+            GCHandle deferredPin = bufPin;
+            SafeWaitHandle? deferredEv = ioEvent;
             overlappedPtr = 0;
-        }
-        if (bufPin.IsAllocated)
-        {
-            bufPin.Free();
+            bufPin = default;
             bufPtr = 0;
-        }
-        readBuf = null;
-        if (ioEvent != null)
-        {
-            try { ioEvent.Dispose(); } catch { }
+            readBuf = null;
             ioEvent = null;
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                bool signaled = false;
+                try
+                {
+                    if (deferredEv != null && !deferredEv.IsInvalid)
+                        signaled = WaitForSingleObject(deferredEv, uint.MaxValue) == WaitObject0;
+                }
+                catch { }
+                // ONLY free OVERLAPPED and pinned buffer when WaitForSingleObject explicitly returned WAIT_OBJECT_0
+                // (never on WAIT_FAILED or exception while the kernel IRP could still touch those addresses).
+                if (signaled)
+                {
+                    if (deferredOv != 0) try { Marshal.FreeHGlobal(deferredOv); } catch { }
+                    if (deferredPin.IsAllocated) try { deferredPin.Free(); } catch { }
+                    if (deferredEv != null) try { deferredEv.Dispose(); } catch { }
+                }
+            });
         }
     }
 

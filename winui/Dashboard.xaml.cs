@@ -839,11 +839,17 @@ public sealed partial class Dashboard : UserControl
     internal void Sync()
     {
         syncing = true;
-        if (motor != null) motor.Value = Edited.Rumble;
-        Heading();
-        if (window.AppWindow.IsVisible && Route == CompanionRoute.Profiles)
-            BuildEditor();
-        syncing = false;
+        try
+        {
+            if (motor != null) motor.Value = Edited.Rumble;
+            Heading();
+            if (window.AppWindow.IsVisible && Route == CompanionRoute.Profiles)
+                BuildEditor();
+        }
+        finally
+        {
+            syncing = false;
+        }
     }
 
     int lastPressedBits;
