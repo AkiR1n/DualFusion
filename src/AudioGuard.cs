@@ -131,6 +131,8 @@ internal sealed class AudioGuard : IDisposable
         string? expectedRenderId = null,
         string? expectedCaptureId = null)
     {
+        // Microsoft Store Policy 10.2.8: never call undocumented IPolicyConfig::SetDefaultEndpoint on Store/MSIX builds.
+        if (StoreEnv.IsStoreBuild || StoreEnv.IsPackaged) return (false, false);
         if (!snap.HasAnyRender && !snap.HasAnyCapture) return (false, false);
         bool restoredRender = false, restoredCapture = false;
         object? rawPolicy = null;

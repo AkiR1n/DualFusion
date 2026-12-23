@@ -126,10 +126,19 @@ internal sealed class BluetoothPacer : IDisposable
     bool hasPendingState;
     int stateRetryCount;
     bool loggedStateRetryExhausted;
+    long restoreGen;
+    long rumbleGen;
+    volatile bool needLightbarInit;
+    volatile bool lightbarInitSent;
+    long lightbarInitNextRetryMs;
     volatile bool needVoiceCoilInit;
+    volatile bool explicitVoiceCoilRestore;
     volatile bool voiceCoilActive;
     volatile bool hapticsCoilActive;
     volatile bool classicRumbleLatched;
+    volatile bool classicRumbleModeLatched;
+    volatile bool touchedTriggers;
+    volatile bool touchedLight;
     volatile bool disposeJoinTimedOut;
     volatile int cfgRumblePct = 80;
     volatile int cfgSpeakerVol = -1; // -1 = Auto, 0 = Haptics-only (0x32), 1..100 = Audio+Haptics (0x36)
@@ -198,7 +207,38 @@ internal sealed class BluetoothPacer : IDisposable
     public bool IsAudioStreaming => audioStreaming;
     public bool IsMicDuplexActive => cfgAllowBtMic && cfgHidHideActive && micStreaming;
     public bool HasActiveClassicRumble => classicRumbleLatched;
+    public bool HasTouchedTriggers => touchedTriggers;
+    public bool HasTouchedLight => touchedLight;
     public bool DisposeJoinTimedOut => disposeJoinTimedOut;
+    public bool IsLightbarInitSent => lightbarInitSent;
+    public void RequestLightbarInit()
+    {
+        bool wake = false;
+        lock (stateGate)
+        {
+            if (lightbarInitSent) return;
+            if (!needLightbarInit)
+            {
+                needLightbarInit = true;
+                wake = true;
+            }
+            else if (Environment.TickCount64 >= Volatile.Read(ref lightbarInitNextRetryMs))
+            {
+                wake = true;
+            }
+        }
+        if (wake) SignalWake();
+    }
+    public void SetHidHideActive(bool active)
+    {
+        bool prev = cfgHidHideActive;
+        cfgHidHideActive = active;
+        if (active && !prev && cfgAllowBtMic && micStreaming)
+        {
+            needVoiceCoilInit = true;
+            SignalWake();
+        }
+    }
     public long Packets31Sent => Interlocked.Read(ref packets31);
     public long Packets32Sent => Interlocked.Read(ref packets32);
     public long Packets36Sent => Interlocked.Read(ref packets36);
@@ -394,11 +434,10 @@ internal sealed class BluetoothPacer : IDisposable
         if ((f1 & 0x10) != 0 && incoming47.Length > 43) target47[43] = incoming47[43];
         if ((f1 & 0x40) != 0 && incoming47.Length > 36) target47[36] = incoming47[36];
         if ((f1 & 0x80) != 0 && incoming47.Length > 37) target47[37] = incoming47[37];
-        if ((f2 & 0x02) != 0 && incoming47.Length > 42)
-        {
+        if ((f2 & 0x02) != 0 && incoming47.Length > 41)
             target47[41] = incoming47[41];
+        if ((f2 & 0x01) != 0 && incoming47.Length > 42)
             target47[42] = incoming47[42];
-        }
     }
 
     public void EnqueueStatePassthrough(ReadOnlySpan<byte> usbBody47)
@@ -412,17 +451,53 @@ internal sealed class BluetoothPacer : IDisposable
         if (Interlocked.Exchange(ref loggedFirstHidOut, 1) == 0)
             Log.Write($"蓝牙复合 DS5 收到首帧游戏 0x02 输出 ({FormatPackedHid02(packed)})");
         bool hasGameRumbleFlag = (usbBody47[0] & 0x03) != 0 || (usbBody47.Length > 38 && (usbBody47[38] & 0x04) != 0);
+        bool isZeroFlagRestore = usbBody47[0] == 0 && usbBody47[1] == 0 && (usbBody47.Length <= 38 || usbBody47[38] == 0);
         Span<byte> prepared = stackalloc byte[47];
         bool merged = false;
+        bool wakeForVoiceCoilRestore = false;
         lock (stateGate)
         {
+            // Per SDL3 SDL_hidapi_ps5.c: a game restores native audio haptics after classic rumble by sending a zero-flag 0x02 report.
+            // Bump restoreGen and strip any queued stale classic/enhanced rumble bits from pendingBody47 so OR-merging voice-coil
+            // init or requeuing an in-flight failed write never re-latches stale rumble!
+            // Keep classicRumbleLatched asserted until the physical voice-coil restore write returns WriteOutcome.Ok so Reset()
+            // during the restore window never skips physical motor cleanup; also check classicRumbleModeLatched so a zero-flag
+            // restore arriving after a flagged (0,0) stop still exits classic-rumble mode on firmware.
+            bool hasPendingRumble = hasPendingState && ((pendingBody47[0] & 0x03) != 0 || (pendingBody47[38] & 0x04) != 0);
+            if (isZeroFlagRestore)
+            {
+                restoreGen++;
+                if (classicRumbleLatched || classicRumbleModeLatched || hasPendingRumble)
+                {
+                    if (hasPendingState)
+                    {
+                        pendingBody47[0] = (byte)(pendingBody47[0] & ~0x03);
+                        pendingBody47[38] = (byte)(pendingBody47[38] & ~0x04);
+                        pendingBody47[2] = 0;
+                        pendingBody47[3] = 0;
+                        if (pendingBody47[0] == 0 && pendingBody47[1] == 0 && pendingBody47[38] == 0)
+                            hasPendingState = false;
+                    }
+                    explicitVoiceCoilRestore = true;
+                    stateRetryCount = 0;
+                    loggedStateRetryExhausted = false;
+                    wakeForVoiceCoilRestore = true;
+                }
+            }
             int scale = Math.Clamp(cfgRumblePct, 0, 100);
             bool nonZeroRumble = hasGameRumbleFlag && ((usbBody47[2] * scale / 100) != 0 || (usbBody47[3] * scale / 100) != 0);
             if (nonZeroRumble)
             {
+                rumbleGen++;
                 classicRumbleLatched = true;
+                classicRumbleModeLatched = true;
+                explicitVoiceCoilRestore = false;
                 hapticsCoilActive = false;
                 voiceCoilActive = false;
+            }
+            else if (hasGameRumbleFlag)
+            {
+                classicRumbleModeLatched = true;
             }
             // Allow (0,0) motor stops whenever classic rumble is latched OR 4ch voice-coil haptics are NOT active
             // (so speaker-only games like Days Gone never strip motor stops while ZZZ's active 4ch haptics still strip idle zeros).
@@ -436,6 +511,8 @@ internal sealed class BluetoothPacer : IDisposable
                 allowMotorStop: allowStop);
             if (prepared[0] != 0 || prepared[1] != 0 || prepared[38] != 0)
             {
+                if ((prepared[0] & 0x0C) != 0) touchedTriggers = true;
+                if ((prepared[1] & 0x1C) != 0 || (prepared[38] & 0x03) != 0) touchedLight = true;
                 if (!hasPendingState) Array.Clear(pendingBody47);
                 MergeStateBody47(pendingBody47, prepared);
                 hasPendingState = true;
@@ -444,15 +521,32 @@ internal sealed class BluetoothPacer : IDisposable
                 merged = true;
             }
         }
-        if (merged) SignalWake();
+        if (merged || wakeForVoiceCoilRestore) SignalWake();
     }
 
     public void EnqueueCustomState31(ReadOnlySpan<byte> btReport78)
     {
         if (disposed || btReport78.Length < 50) return;
         var body = btReport78.Slice(3, 47);
+        bool hasCustomRumble = (body[0] & 0x03) != 0 || (body[38] & 0x04) != 0;
+        bool nonZeroCustomRumble = hasCustomRumble && (body[2] != 0 || body[3] != 0);
         lock (stateGate)
         {
+            if (nonZeroCustomRumble)
+            {
+                rumbleGen++;
+                classicRumbleLatched = true;
+                classicRumbleModeLatched = true;
+                explicitVoiceCoilRestore = false;
+                hapticsCoilActive = false;
+                voiceCoilActive = false;
+            }
+            else if (hasCustomRumble)
+            {
+                classicRumbleModeLatched = true;
+            }
+            if ((body[0] & 0x0C) != 0) touchedTriggers = true;
+            if ((body[1] & 0x1C) != 0 || (body[38] & 0x03) != 0) touchedLight = true;
             if (!hasPendingState) Array.Clear(pendingBody47);
             MergeStateBody47(pendingBody47, body);
             hasPendingState = true;
@@ -653,7 +747,13 @@ internal sealed class BluetoothPacer : IDisposable
             {
             if (idleSleep)
             {
-                if (WaitHandle.WaitAny(idleWaits, 5000) == 0) break;
+                int idleWaitMs = 5000;
+                if (needLightbarInit)
+                {
+                    long rem = Volatile.Read(ref lightbarInitNextRetryMs) - Environment.TickCount64;
+                    idleWaitMs = (int)Math.Clamp(rem, 1, 5000);
+                }
+                if (WaitHandle.WaitAny(idleWaits, idleWaitMs) == 0) break;
                 idleSleep = false;
                 nextTick = Stopwatch.GetTimestamp();
             }
@@ -678,10 +778,38 @@ internal sealed class BluetoothPacer : IDisposable
                 if (now - nextTick > tickTicks * 4) nextTick = now + (long)Math.Round(tickTicks);
             }
 
+            // 0. If Bluetooth startup lightbar initialization (LIGHT_OUT) is pending, send it as its OWN standalone
+            // 0x31 packet BEFORE draining/merging any pending RGB color updates, and only mark complete on physical WriteOutcome.Ok.
+            if (needLightbarInit && Environment.TickCount64 >= Volatile.Read(ref lightbarInitNextRetryMs))
+            {
+                Array.Clear(scratch47);
+                scratch47[38] = 0x02; // valid_flag2 bit 1: lightbar_setup_control_enable
+                scratch47[41] = 0x02; // lightbar_setup: LIGHT_OUT (fade startup animation out)
+                int initLen = Reports.WriteBtState31(txBuf, seqBt++, scratch47);
+                var initOutcome = SafeWrite(txBuf, initLen, ref packets31);
+                if (initOutcome == WriteOutcome.Ok)
+                {
+                    lock (stateGate)
+                    {
+                        needLightbarInit = false;
+                        lightbarInitSent = true;
+                    }
+                }
+                else if (initOutcome == WriteOutcome.Failed)
+                {
+                    Volatile.Write(ref lightbarInitNextRetryMs, Environment.TickCount64 + 1000);
+                }
+                continue;
+            }
+
             // 1. Drain losslessly coalesced game 0x02 / custom 0x31 state (triggers, lightbar, LEDs, classic rumble)
             bool hasState = false;
+            long drainedRestoreGen;
+            long drainedRumbleGen;
             lock (stateGate)
             {
+                drainedRestoreGen = restoreGen;
+                drainedRumbleGen = rumbleGen;
                 if (hasPendingState)
                 {
                     Buffer.BlockCopy(pendingBody47, 0, tickState47, 0, 47);
@@ -697,6 +825,7 @@ internal sealed class BluetoothPacer : IDisposable
                 if (!testTriggerActive)
                 {
                     testTriggerActive = true;
+                    touchedTriggers = true;
                     Array.Clear(scratch47);
                     scratch47[0] = 0x04 | 0x08;
                     scratch47[1] = 0x40; // motor_power_reduction = 0x00 (100% trigger force)
@@ -815,21 +944,55 @@ internal sealed class BluetoothPacer : IDisposable
 
             // 3. Merge voice-coil & audio routing init into the same atomic state block when HD haptics/audio activates.
             // Keep hapticsCoilActive strictly bounded to active 4ch voice-coil haptics (expiring once hapHoldTicks==0),
-            // never sticky from speaker-only or mic audio!
+            // never sticky from speaker-only or mic audio! Audio/mic/volume callbacks (needVoiceCoilInit) defer until
+            // active classic rumble ends (!classicRumbleLatched); only an explicit zero-flag restore (explicitVoiceCoilRestore)
+            // preempts classicRumbleLatched to exit classic-rumble mode immediately.
             hapticsCoilActive = hapNonSilent || testingHaptics || hapHoldTicks > 0;
-            if ((hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit) && (!voiceCoilActive || needVoiceCoilInit))
+            bool tickHasLiveRumble = hasState && ((tickState47[0] & 0x03) != 0 || (tickState47[38] & 0x04) != 0);
+            bool allowVoiceCoilNow = (!classicRumbleLatched && (!voiceCoilActive || needVoiceCoilInit)) || explicitVoiceCoilRestore;
+            if ((hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit || explicitVoiceCoilRestore) && allowVoiceCoilNow)
             {
-                voiceCoilActive = true;
-                needVoiceCoilInit = false;
-                Reports.FillBtVoiceCoilInitBody(
-                    scratch47,
-                    (BtAudioRoute)cfgAudioRoute,
-                    testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol,
-                    effMicMuted,
-                    hostMicPct);
-                if (!hasState) Array.Clear(tickState47);
-                MergeStateBody47(tickState47, scratch47);
-                hasState = true;
+                bool restoredSinceDrain;
+                lock (stateGate)
+                {
+                    restoredSinceDrain = restoreGen != drainedRestoreGen;
+                }
+                if (tickHasLiveRumble && restoredSinceDrain)
+                {
+                    tickState47[0] = (byte)(tickState47[0] & ~0x03);
+                    tickState47[38] = (byte)(tickState47[38] & ~0x04);
+                    tickState47[2] = 0;
+                    tickState47[3] = 0;
+                    tickHasLiveRumble = false;
+                }
+                // Never strip or clobber a legitimate live non-zero classic rumble command (e.g., UI rumble test or active game rumble);
+                // only merge voice-coil init when no non-zero rumble is active on this tick.
+                if (!tickHasLiveRumble || (tickState47[2] == 0 && tickState47[3] == 0))
+                {
+                    if (tickHasLiveRumble)
+                    {
+                        tickState47[0] = (byte)(tickState47[0] & ~0x03);
+                        tickState47[38] = (byte)(tickState47[38] & ~0x04);
+                        tickState47[2] = 0;
+                        tickState47[3] = 0;
+                    }
+                    // Clear needVoiceCoilInit BEFORE reading live audio/mic routing parameters so any concurrent
+                    // UAC volume/mute callback arriving after our read reasserts needVoiceCoilInit for the next tick.
+                    voiceCoilActive = true;
+                    needVoiceCoilInit = false;
+                    explicitVoiceCoilRestore = false;
+                    int liveSpeakerVol = cfgSpeakerVol >= 0 ? Math.Clamp(cfgSpeakerVol, 0, 100) : (hostSpeakerMuted ? 0 : hostSpeakerPct);
+                    bool liveMicMuted = cfgMicMuted || hostMicMuted;
+                    Reports.FillBtVoiceCoilInitBody(
+                        scratch47,
+                        (BtAudioRoute)cfgAudioRoute,
+                        testingSpeaker && liveSpeakerVol == 0 ? 85 : liveSpeakerVol,
+                        liveMicMuted,
+                        hostMicPct);
+                    if (!hasState) Array.Clear(tickState47);
+                    MergeStateBody47(tickState47, scratch47);
+                    hasState = true;
+                }
             }
 
             void HandleStateWriteOutcome(WriteOutcome outcome)
@@ -837,27 +1000,42 @@ internal sealed class BluetoothPacer : IDisposable
                 if (!hasState) return;
                 bool stateHadRumbleFlag = (tickState47[0] & 0x03) != 0 || (tickState47[38] & 0x04) != 0;
                 bool stateWasMotorStop = stateHadRumbleFlag && tickState47[2] == 0 && tickState47[3] == 0;
+                bool stateWasVoiceCoilInit = !stateHadRumbleFlag && (tickState47[0] & 0xF0) == 0xF0;
                 if (outcome == WriteOutcome.Ok)
                 {
                     lock (stateGate)
                     {
                         stateRetryCount = 0;
                         loggedStateRetryExhausted = false;
-                        if (stateWasMotorStop)
+                        bool newerRumbleArrived = rumbleGen != drainedRumbleGen || (hasPendingState
+                            && ((pendingBody47[0] & 0x03) != 0 || (pendingBody47[38] & 0x04) != 0)
+                            && (pendingBody47[2] != 0 || pendingBody47[3] != 0));
+                        if (stateWasVoiceCoilInit && !newerRumbleArrived)
                         {
-                            bool newerNonZeroPending = hasPendingState
-                                && ((pendingBody47[0] & 0x03) != 0 || (pendingBody47[38] & 0x04) != 0)
-                                && (pendingBody47[2] != 0 || pendingBody47[3] != 0);
-                            if (!newerNonZeroPending) classicRumbleLatched = false;
+                            classicRumbleLatched = false;
+                            classicRumbleModeLatched = false;
+                        }
+                        else if (stateWasMotorStop && !newerRumbleArrived)
+                        {
+                            classicRumbleLatched = false;
                         }
                     }
                 }
                 else if (outcome == WriteOutcome.Busy && !disposed)
                 {
-                    // Previous I/O is still completing: preserve pending stop/state WITHOUT consuming retry budget.
+                    // Previous I/O is still completing: preserve pending stop/state WITHOUT consuming retry budget,
+                    // stripping stale classic/enhanced rumble if a newer zero-flag restore arrived while in flight.
                     lock (stateGate)
                     {
-                        RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
+                        if (restoreGen != drainedRestoreGen)
+                        {
+                            tickState47[0] = (byte)(tickState47[0] & ~0x03);
+                            tickState47[38] = (byte)(tickState47[38] & ~0x04);
+                            tickState47[2] = 0;
+                            tickState47[3] = 0;
+                        }
+                        if (tickState47[0] != 0 || tickState47[1] != 0 || tickState47[38] != 0)
+                            RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
                     }
                 }
                 else if (!disposed)
@@ -865,15 +1043,29 @@ internal sealed class BluetoothPacer : IDisposable
                     bool logExhausted = false;
                     lock (stateGate)
                     {
-                        if (stateRetryCount < 5)
+                        if (restoreGen != drainedRestoreGen)
                         {
-                            stateRetryCount++;
-                            RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
+                            tickState47[0] = (byte)(tickState47[0] & ~0x03);
+                            tickState47[38] = (byte)(tickState47[38] & ~0x04);
+                            tickState47[2] = 0;
+                            tickState47[3] = 0;
                         }
-                        else if (!loggedStateRetryExhausted)
+                        if (tickState47[0] != 0 || tickState47[1] != 0 || tickState47[38] != 0)
                         {
-                            loggedStateRetryExhausted = true;
-                            logExhausted = true;
+                            if (stateRetryCount < 5)
+                            {
+                                stateRetryCount++;
+                                RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
+                            }
+                            else
+                            {
+                                if (stateWasVoiceCoilInit) voiceCoilActive = false;
+                                if (!loggedStateRetryExhausted)
+                                {
+                                    loggedStateRetryExhausted = true;
+                                    logExhausted = true;
+                                }
+                            }
                         }
                     }
                     if (logExhausted)
@@ -932,7 +1124,8 @@ internal sealed class BluetoothPacer : IDisposable
                     audioPeakPct = 0;
                 }
                 // Enter zero-CPU event-driven sleep once silent, with instant wake on new audio/haptics/state/mic.
-                if (!audioStreaming && !duplexMic && !needVoiceCoilInit &&
+                if (!audioStreaming && !duplexMic && !explicitVoiceCoilRestore && !(needVoiceCoilInit && !classicRumbleLatched) &&
+                    !(needLightbarInit && Environment.TickCount64 >= Volatile.Read(ref lightbarInitNextRetryMs)) &&
                     audioHoldTicks == 0 && hapHoldTicks == 0 &&
                     testHapticsTicksLeft == 0 && testSpeakerTicksLeft == 0 && testTriggerTicksLeft == 0 &&
                     Volatile.Read(ref hapWrite) == Volatile.Read(ref hapRead) &&
@@ -1213,24 +1406,18 @@ internal sealed class BluetoothPacer : IDisposable
     // M3d: Pre-Frame.Parse filter for 0xD4 wireless microphone Opus uplink frames on Bluetooth 0x31 channel.
     // Verified DualSense BT layout (LinuxAudio4Dualsense5):
     //   [0]=0x31, [1]=bt hdr (low nibble != 0x01 for audio sub-frames), [2]=sub hdr, [3]=0xD4 (48 kHz mono Opus TOC),
-    //   [3..len-4)=Opus packet (~71 bytes), [len-4..len)=CRC32.
+    //   [3..len-4)=Opus packet (71 bytes), [74..78)=CRC32 (seed 0xA1).
+    // Strictly requires non-gamepad low nibble != 0x01, exact 78-byte BT report length, AND valid BT input CRC32
+    // so valid gamepad frames (even when LY=0xD4, RX=0xFF, RY=0xFE) and corrupt RF packets never reach Opus.
     public static bool TryExtractBtMicPacket(ReadOnlySpan<byte> rawBtInput, out ReadOnlySpan<byte> opusPacket)
     {
         opusPacket = default;
-        if (rawBtInput.Length < 16 || rawBtInput[0] != 0x31) return false;
-        // Guard against real gamepad reports where LY (raw[3]) equals 0xD4 (212):
-        // real gamepad 0x31 frames have (raw[1] & 0x0F) == 0x01 (and random non-Opus bytes at [4..5]).
-        if (rawBtInput[3] == MicSubpacketTag &&
-            ((rawBtInput[1] & 0x0F) != 0x01 || (rawBtInput[4] == 0xFF && rawBtInput[5] == 0xFE)))
-        {
-            int payloadLen = rawBtInput.Length - 3 - 4;
-            if (payloadLen > 0)
-            {
-                opusPacket = rawBtInput.Slice(3, payloadLen);
-                return true;
-            }
-        }
-        return false;
+        if (rawBtInput.Length != 78 || rawBtInput[0] != 0x31) return false;
+        if ((rawBtInput[1] & 0x0F) == 0x01 || rawBtInput[3] != MicSubpacketTag) return false;
+        uint expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(rawBtInput.Slice(74, 4));
+        if (expectedCrc != Reports.Crc(0xa1, rawBtInput[..74])) return false;
+        opusPacket = rawBtInput.Slice(3, 71);
+        return true;
     }
 
     public void ObserveNonGamepad31(ReadOnlySpan<byte> rawBtInput)

@@ -3,6 +3,94 @@ using System.Buffers.Binary;
 
 namespace DualFusion;
 
+readonly record struct ImuCalibration(
+    bool Valid,
+    short GyroPitchBias, float GyroPitchScale,
+    short GyroYawBias, float GyroYawScale,
+    short GyroRollBias, float GyroRollScale,
+    short AccelXBias, float AccelXScale,
+    short AccelYBias, float AccelYScale,
+    short AccelZBias, float AccelZScale)
+{
+    public static readonly ImuCalibration Identity = new(false, 0, 1f, 0, 1f, 0, 1f, 0, 1f, 0, 1f, 0, 1f);
+
+    // Parses Sony DualSense / DualSense Edge Feature Report 0x05 (41 bytes) per Linux hid-playstation.c & SDL3 SDL_hidapi_ps5.c.
+    // Returns Identity (Valid=false) if report is truncated (<41B), fails BT 0xA3 CRC, or has degenerate/corrupt factory values.
+    public static ImuCalibration ParseFeature05(ReadOnlySpan<byte> buf, bool isBluetooth = false)
+    {
+        if (buf.Length < 41 || buf[0] != 0x05) return Identity;
+        if (isBluetooth && BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(37, 4)) != Reports.Crc(0xa3, buf[..37]))
+            return Identity;
+        short gpBias = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(1, 2));
+        short gyBias = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(3, 2));
+        short grBias = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(5, 2));
+        short gpPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(7, 2));
+        short gpMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(9, 2));
+        short gyPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(11, 2));
+        short gyMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(13, 2));
+        short grPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(15, 2));
+        short grMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(17, 2));
+        short speedPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(19, 2));
+        short speedMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(21, 2));
+        short axPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(23, 2));
+        short axMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(25, 2));
+        short ayPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(27, 2));
+        short ayMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(29, 2));
+        short azPlus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(31, 2));
+        short azMinus = BinaryPrimitives.ReadInt16LittleEndian(buf.Slice(33, 2));
+
+        int speed2x = speedPlus + speedMinus;
+        int gpDenom = Math.Abs(gpPlus - gpBias) + Math.Abs(gpMinus - gpBias);
+        int gyDenom = Math.Abs(gyPlus - gyBias) + Math.Abs(gyMinus - gyBias);
+        int grDenom = Math.Abs(grPlus - grBias) + Math.Abs(grMinus - grBias);
+        int axRange = axPlus - axMinus;
+        int ayRange = ayPlus - ayMinus;
+        int azRange = azPlus - azMinus;
+        if (speed2x <= 0 || gpDenom <= 0 || gyDenom <= 0 || grDenom <= 0 || axRange <= 0 || ayRange <= 0 || azRange <= 0)
+            return Identity;
+
+        // Normalize around nominal DualSense gyro scale (16 LSB/deg/s -> 1024/64 = 16) and accel scale (8192 LSB/g).
+        float gpScale = (speed2x * 16.0f) / gpDenom;
+        float gyScale = (speed2x * 16.0f) / gyDenom;
+        float grScale = (speed2x * 16.0f) / grDenom;
+        short axBias = (short)(axPlus - axRange / 2);
+        short ayBias = (short)(ayPlus - ayRange / 2);
+        short azBias = (short)(azPlus - azRange / 2);
+        float axScale = (2.0f * 8192.0f) / axRange;
+        float ayScale = (2.0f * 8192.0f) / ayRange;
+        float azScale = (2.0f * 8192.0f) / azRange;
+
+        static bool OkBias(short b) => Math.Abs((int)b) <= 1024;
+        static bool OkScale(float s) => float.IsFinite(s) && s >= 0.5f && s <= 1.5f;
+        if (!OkBias(gpBias) || !OkBias(gyBias) || !OkBias(grBias) ||
+            !OkBias(axBias) || !OkBias(ayBias) || !OkBias(azBias) ||
+            !OkScale(gpScale) || !OkScale(gyScale) || !OkScale(grScale) ||
+            !OkScale(axScale) || !OkScale(ayScale) || !OkScale(azScale))
+            return Identity;
+
+        return new ImuCalibration(true,
+            gpBias, gpScale, gyBias, gyScale, grBias, grScale,
+            axBias, axScale, ayBias, ayScale, azBias, azScale);
+    }
+
+    static short ApplyAxis(short raw, short bias, float scale) =>
+        (short)Math.Clamp((int)Math.Round((raw - bias) * scale), short.MinValue, short.MaxValue);
+
+    public Frame Apply(Frame f)
+    {
+        if (!Valid || !f.Full) return f;
+        return f with
+        {
+            Pitch = ApplyAxis(f.Pitch, GyroPitchBias, GyroPitchScale),
+            Yaw = ApplyAxis(f.Yaw, GyroYawBias, GyroYawScale),
+            Roll = ApplyAxis(f.Roll, GyroRollBias, GyroRollScale),
+            AccelX = ApplyAxis(f.AccelX, AccelXBias, AccelXScale),
+            AccelY = ApplyAxis(f.AccelY, AccelYBias, AccelYScale),
+            AccelZ = ApplyAxis(f.AccelZ, AccelZBias, AccelZScale)
+        };
+    }
+}
+
 readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int Bits,short Pitch,short Yaw,int Battery,bool Charging,bool Full,bool BT,int TouchX=-1,int TouchY=-1,int Finger=-1,int TouchX2=-1,int TouchY2=-1,int Finger2=-1,uint SensorTimestamp=0,short Roll=0,short AccelX=0,short AccelY=0,short AccelZ=0)
 {
     public int Contacts=>(Finger>=0?1:0)+(Finger2>=0?1:0);
@@ -21,14 +109,17 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         bool bt=b[0]==0x31 || b.Length!=64;
         bool full=b[0]==0x31 || b.Length==64;
         // Standard DualSense BT 0x31 gamepad input has low nibble 0x01 (high nibble may carry rolling BT seq) or 0x00 in synthetic tests.
-        // Non-gamepad 0x31 sub-frames (e.g., 0xD4 mic audio, low nibble != 0/1) MUST NOT be parsed as controller input!
-        if(b[0]==0x31 && (b.Length!=78 || (b[1]&0x0F) is not (0x00 or 0x01) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
+        // Non-gamepad 0x31 sub-frames (e.g., 0x31 0x10 0x47 0xD4 mic audio, or low nibble != 0/1) MUST NOT be parsed as controller input!
+        if(b[0]==0x31 && (b.Length!=78 || (b[1]&0x0F) is not (0x00 or 0x01) || ((b[1]&0x0F)!=0x01 && b[3]==BluetoothPacer.MicSubpacketTag) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
         b=b[(b[0]==0x31?2:1)..];
         byte f=b[full?7:4], s=b[full?8:5], t=b[full?9:6];
         int bits=(f>>4) | ((f&15) switch {0=>16,1=>144,2=>128,3=>160,4=>32,5=>96,6=>64,7=>80,_=>0});
         // On BT simple report 0x01 (!full), byte t bits 2..7 are a 6-bit rolling packet counter — never read them as Mute/Edge buttons!
         bits |= ((s&0x30)<<4) | ((s&3)<<10) | ((s&0xc0)<<6) | (full ? (((t&7)<<16) | ((t&0xf0)<<15)) : ((t&3)<<16));
         byte l=b[full?4:7],r=b[full?5:8];
+        // Per SDL3 SDL_hidapi_ps5.c: treat asserted digital L2/R2 bits with zero analog values as full press (Edge trigger-lock/simple-report edge cases).
+        if(l==0 && (s&0x04)!=0) l=255;
+        if(r==0 && (s&0x08)!=0) r=255;
         if(l>0) bits|=1<<14;
         if(r>0) bits|=1<<15;
         // Both slots have an independent activity bit and 7-bit tracking ID.

@@ -1362,7 +1362,7 @@ static class Tests
                     // M3b: Voice-coil init packet keeps classic rumble OFF (bits 0..1 = 0), sets audio flags + mic route + power reduction=0 + CRC32
                     var vcInit = Reports.MakeBtVoiceCoilInit(3, BtAudioRoute.Speaker, 80, micMuted: false);
                     Check(vcInit.Length == 78 && vcInit[0] == 0x31 && (vcInit[3] & 0x03) == 0 && (vcInit[3] & 0xF0) == 0xF0 &&
-                          (vcInit[4] & 0xC3) == 0xC3 && vcInit[8] >= 0x3D && vcInit[9] == 0x40 && vcInit[10] == 0x39 && vcInit[12] == 0x00 &&
+                          (vcInit[4] & 0xC3) == 0xC3 && vcInit[8] >= 0x3D && vcInit[9] == 0x40 && vcInit[10] == 0x39 && vcInit[12] == 0x00 && vcInit[41] == 0x00 &&
                           System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(vcInit.AsSpan(74)) == Reports.Crc(0xa2, vcInit.AsSpan(0, 74)),
                           "M3b BT voice-coil init packet configures DSP audio/haptics/mic and CRC32");
 
@@ -1406,12 +1406,19 @@ static class Tests
                     // while a normal BT 0x31 gamepad frame (even with LY == 0xD4!) passes untouched.
                     var micIn = new byte[78];
                     micIn[0] = 0x31; micIn[1] = 0x10; micIn[2] = 0x47; micIn[3] = BluetoothPacer.MicSubpacketTag; micIn[4] = 0xFF; micIn[5] = 0xFE;
-                    Check(BluetoothPacer.TryExtractBtMicPacket(micIn, out var micSpan) && micSpan.Length == 71 && micSpan[0] == BluetoothPacer.MicSubpacketTag,
-                          "M3d 0xD4 BT mic Opus uplink packet extracted cleanly at offset 3 before Frame.Parse");
+                    BinaryPrimitives.WriteUInt32LittleEndian(micIn.AsSpan(74, 4), Reports.Crc(0xa1, micIn.AsSpan(0, 74)));
+                    var micBadCrc = (byte[])micIn.Clone();
+                    micBadCrc[74] ^= 0xFF;
+                    Check(BluetoothPacer.TryExtractBtMicPacket(micIn, out var micSpan) && micSpan.Length == 71 && micSpan[0] == BluetoothPacer.MicSubpacketTag &&
+                          !BluetoothPacer.TryExtractBtMicPacket(micBadCrc, out _),
+                          "M3d 0xD4 BT mic Opus uplink packet extracted cleanly at offset 3 and rejects bad CRC");
                     var gpWithLyD4 = (byte[])bt.Clone();
-                    gpWithLyD4[1] = 0x01; gpWithLyD4[3] = BluetoothPacer.MicSubpacketTag; gpWithLyD4[4] = 0x80; gpWithLyD4[5] = 0x80;
+                    gpWithLyD4[1] = 0x01; gpWithLyD4[3] = BluetoothPacer.MicSubpacketTag; gpWithLyD4[4] = 0xFF; gpWithLyD4[5] = 0xFE;
+                    BinaryPrimitives.WriteUInt32LittleEndian(gpWithLyD4.AsSpan(74, 4), Reports.Crc(0xa1, gpWithLyD4.AsSpan(0, 74)));
                     Check(!BluetoothPacer.TryExtractBtMicPacket(bt, out _) && !BluetoothPacer.TryExtractBtMicPacket(gpWithLyD4, out _),
-                          "M3d normal BT 0x31 gamepad input packet (including LY==0xD4) not misclassified as mic");
+                          "M3d normal BT 0x31 gamepad input packet (including LY=0xD4 RX=0xFF RY=0xFE) not misclassified as mic");
+                    Check(!Frame.Parse(micIn, out _) && Frame.Parse(gpWithLyD4, out _),
+                          "M3d Frame.Parse rejects 0x31 0x10 0x47 0xD4 mic packet while accepting BT gamepad frame with LY=0xD4");
                     using var opusDec = new NativeOpusDecoder();
                     Check(opusDec.IsAvailable, "M3d native libopus 48 kHz mono decoder initializes cleanly");
                     Check(BluetoothPacer.MapHostSpeakerDbToPct(0) == 100 && BluetoothPacer.MapHostSpeakerDbToPct(-100) == 0 &&
@@ -2507,10 +2514,13 @@ static class Tests
                         wiredBody[2] = 0; wiredBody[3] = 0;
                         wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + enhanced rumble (0x04)
                         var wiredPrep = new byte[47];
+                        var wiredPrepNoOv = new byte[47];
                         Check(Reports.TryPrepareUsbPassthroughBody47(wiredPrep, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
                               (wiredPrep[0] & 0x03) == 0 && (wiredPrep[0] & 0x0C) == 0 && (wiredPrep[0] & 0xF0) == 0xF0 &&
-                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x04) == 0 && (wiredPrep[38] & 0x02) == 0x02,
-                              "TryPrepareUsbPassthroughBody47 strips classic (0x03) & enhanced (0x04) zero-motor rumble while preserving USB audio routing");
+                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x04) == 0 && (wiredPrep[38] & 0x03) == 0 &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredPrepNoOv, wiredBody, 80, overrideTriggers: false, overrideLight: false, suppressGameMicLed: false, voiceCoilActive: true) &&
+                              (wiredPrepNoOv[38] & 0x02) == 0x02,
+                              "TryPrepareUsbPassthroughBody47 strips classic/enhanced zero-motor rumble & f2 lightbar setup under overrideLight while keeping f2&0x02 without overrideLight");
 
                         var btPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btPrep, wiredBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
@@ -3212,6 +3222,120 @@ static class Tests
                                   BinaryPrimitives.ReadInt16LittleEndian(qInPlace.AsSpan(4, 2)) == 5000 &&
                                   BinaryPrimitives.ReadInt16LittleEndian(qInPlace.AsSpan(6, 2)) == -5000,
                                   "UsbAudioBridge scales wired 4ch rear haptic channels by Rumble slider while keeping speaker channels intact");
+
+                            // Protocol compliance regressions (P1-1, P1-2, P2-1..P2-7):
+                            // P1-1: DualSense Edge 63-byte body starting with valid_flag0=0x02 must NOT strip byte 0; 64-byte prefixed must strip ReportId=2.
+                            var edgeBody63 = new byte[63];
+                            edgeBody63[0] = 0x02; edgeBody63[2] = 0x88; edgeBody63[3] = 0x99;
+                            var edgePrefixed64 = new byte[64];
+                            edgePrefixed64[0] = 0x02; edgePrefixed64[1] = 0x03; edgePrefixed64[3] = 0xAA;
+                            var ds5Prefixed48 = new byte[48];
+                            ds5Prefixed48[0] = 0x02; ds5Prefixed48[1] = 0x03; ds5Prefixed48[3] = 0xBB;
+                            var ext63 = VirtualSense.ExtractUsbOutputBody(edgeBody63, edge: true);
+                            var ext64 = VirtualSense.ExtractUsbOutputBody(edgePrefixed64, edge: true);
+                            var ext48 = VirtualSense.ExtractUsbOutputBody(ds5Prefixed48, edge: false);
+                            Check(ext63.Length == 63 && ext63[0] == 0x02 && ext63[2] == 0x88 &&
+                                  ext64.Length == 63 && ext64[0] == 0x03 && ext64[2] == 0xAA &&
+                                  ext48.Length == 47 && ext48[0] == 0x03 && ext48[2] == 0xBB,
+                                  "VirtualSense.ExtractUsbOutputBody preserves Edge 63B body[0]==0x02 and strips true report-ID prefix");
+
+                            // P1-2: Edge USB 0x02 output padding to 64B while leaving BT 0x31 untouched.
+                            Check(InputStream.EffectiveWriteLength(0x02, 48, 64) == 64 &&
+                                  InputStream.EffectiveWriteLength(0x02, 48, 48) == 48 &&
+                                  InputStream.EffectiveWriteLength(0x31, 78, 547) == 78,
+                                  "InputStream.EffectiveWriteLength pads Edge USB 0x02 to 64B without altering BT reports");
+
+                            // P2-1 + P2-3: Firmware 0x20 parsing (USB & BT 0xA3 CRC), V2 rumble (0x04, DS_FEATURE_VERSION(2,21)=0x0215), legacy half-amplitude, and LIGHT_OUT (0x02) init.
+                            var fw20 = new byte[64];
+                            fw20[0] = 0x20;
+                            BinaryPrimitives.WriteUInt16LittleEndian(fw20.AsSpan(44, 2), 0x0215);
+                            BinaryPrimitives.WriteUInt32LittleEndian(fw20.AsSpan(60, 4), Reports.Crc(0xa3, fw20.AsSpan(0, 60)));
+                            var fw20BadCrc = (byte[])fw20.Clone(); fw20BadCrc[60] ^= 0xFF;
+                            ushort parsedFw = Reports.ParseFirmwareUpdateVersion20(fw20, isBluetooth: true);
+                            ushort parsedFwBad = Reports.ParseFirmwareUpdateVersion20(fw20BadCrc, isBluetooth: true);
+                            var v2Pkt = Reports.Make(false, 0, new Profile { Rumble = 100 }, 0x8040, false, false, true, useVibrationV2: true);
+                            var legHalfPkt = Reports.Make(false, 0, new Profile { Rumble = 100 }, 0x8040, false, false, true, useVibrationV2: false, legacyHalfAmplitude: true);
+                            var lbInitPkt = Reports.MakeLightbarInit(true, 1);
+                            Check(parsedFw == 0x0215 && parsedFwBad == 0 &&
+                                  Reports.ResolveUseVibrationV2(false, false, 0x0215) &&
+                                  !Reports.ResolveUseVibrationV2(false, false, 0x0214) &&
+                                  Reports.ResolveUseVibrationV2(true, false, 0x0100) &&
+                                  v2Pkt[1] == 0x02 && v2Pkt[39] == 0x04 && v2Pkt[3] == 0x40 && v2Pkt[4] == 0x80 &&
+                                  legHalfPkt[1] == 0x03 && legHalfPkt[3] == 0x20 && legHalfPkt[4] == 0x40 &&
+                                  lbInitPkt[3 + 38] == 0x02 && lbInitPkt[3 + 41] == 0x02,
+                                  "Reports firmware 0x20 (BT 0xA3 CRC) V2 rumble (0x0215 / 0x04), legacy half-amplitude, and BT LIGHT_OUT (0x02) init");
+
+                            // P2-2: Feature Report 0x05 factory IMU calibration parse (USB & BT 0xA3 CRC) + apply + truncated/corrupt rejection.
+                            var cal05 = new byte[41];
+                            cal05[0] = 0x05;
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(1, 2), 10);    // gpBias
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(3, 2), -20);   // gyBias
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(5, 2), 5);     // grBias
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(7, 2), 8650);  // gpPlus (+8640 from bias)
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(9, 2), -8630); // gpMinus (-8640 from bias)
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(11, 2), 8620);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(13, 2), -8660);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(15, 2), 8645);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(17, 2), -8635);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(19, 2), 540);  // speedPlus
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(21, 2), 540);  // speedMinus (2x=1080 -> 1080*16=17280 = denom -> scale=1.0)
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(23, 2), 8192);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(25, 2), -8192);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(27, 2), 8192);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(29, 2), -8192);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(31, 2), 8192);
+                            BinaryPrimitives.WriteInt16LittleEndian(cal05.AsSpan(33, 2), -8192);
+                            BinaryPrimitives.WriteUInt32LittleEndian(cal05.AsSpan(37, 4), Reports.Crc(0xa3, cal05.AsSpan(0, 37)));
+                            var cal05BadCrc = (byte[])cal05.Clone(); cal05BadCrc[37] ^= 0xFF;
+                            var parsedCal = ImuCalibration.ParseFeature05(cal05, isBluetooth: true);
+                            var badCrcCal = ImuCalibration.ParseFeature05(cal05BadCrc, isBluetooth: true);
+                            var shortCal = ImuCalibration.ParseFeature05(cal05.AsSpan(0, 35), isBluetooth: false);
+                            var calFrame = parsedCal.Apply(new Frame(128, 128, 128, 128, 0, 0, 0, Pitch: 110, Yaw: -120, Battery: 80, Charging: false, Full: true, BT: false, Roll: 15));
+                            var badCal = ImuCalibration.ParseFeature05(new byte[41]);
+                            Check(parsedCal.Valid && !badCrcCal.Valid && !shortCal.Valid && !badCal.Valid &&
+                                  calFrame.Pitch == 100 && calFrame.Yaw == -100 && calFrame.Roll == 10,
+                                  "ImuCalibration.ParseFeature05 validates 41B/BT 0xA3 CRC, applies factory bias/scale, and rejects corrupt/truncated calibration");
+
+                            // P2-4: LED brightness bit (f2 & 0x01) merges independently without setup-only overwrite, & overrideLight clears f2 & 0x03.
+                            var ledMerge = new byte[47];
+                            var ledBrightOnly = new byte[47];
+                            ledBrightOnly[38] = 0x01; ledBrightOnly[42] = 0x02;
+                            var ledSetupOnly = new byte[47];
+                            ledSetupOnly[38] = 0x02; ledSetupOnly[41] = 0x02; ledSetupOnly[42] = 0x00;
+                            BluetoothPacer.MergeStateBody47(ledMerge, ledBrightOnly);
+                            BluetoothPacer.MergeStateBody47(ledMerge, ledSetupOnly);
+                            var ledOvIn = new byte[47];
+                            ledOvIn[1] = 0x04; ledOvIn[38] = 0x03; ledOvIn[41] = 0x02; ledOvIn[42] = 0x01;
+                            var ledOvOut = new byte[47];
+                            Reports.PreparePassthroughBody47(ledOvOut, ledOvIn, 100, overrideLight: true);
+                            Check((ledMerge[38] & 0x03) == 0x03 && ledMerge[41] == 0x02 && ledMerge[42] == 0x02 && (ledOvOut[38] & 0x03) == 0,
+                                  "MergeStateBody47 preserves f2&0x01 brightness across setup-only merges and overrideLight strips f2&0x03");
+
+                            // P2-5: Digital L2/R2 fallback when analog axis == 0 but digital button bit asserted.
+                            var digTrigUsb = new byte[64];
+                            digTrigUsb[0] = 0x01; digTrigUsb[1] = digTrigUsb[2] = digTrigUsb[3] = digTrigUsb[4] = 128;
+                            digTrigUsb[8] = 0x08; // neutral hat
+                            digTrigUsb[9] = 0x0C; // digital L2 | R2 while analog LT/RT bytes [5],[6] stay 0
+                            Check(Frame.Parse(digTrigUsb, out var digF) && digF.LT == 255 && digF.RT == 255 && digF.Held(14) && digF.Held(15),
+                                  "Frame.Parse applies SDL3 digital L2/R2 fallback when analog bytes are zero");
+
+                            // P2-6: DS4 Ex full battery maps DS5 status=2 (0x2A) -> DS4 0x1B (cable + FULL=11) on both USB and BT.
+                            var ds5FullUsb = new byte[64]; ds5FullUsb[0] = 0x01; ds5FullUsb[53] = 0x2A;
+                            var ds5FullBt = new byte[78]; ds5FullBt[0] = 0x31; ds5FullBt[54] = 0x2A;
+                            var ds4FullUsb = new byte[63]; var ds4FullBt = new byte[63];
+                            SonyReport.PackDs4Ex(ds4FullUsb, default, ds5FullUsb, 0, false);
+                            SonyReport.PackDs4Ex(ds4FullBt, default, ds5FullBt, 0, false);
+                            Check(ds4FullUsb[29] == 0x1B && ds4FullBt[29] == 0x1B,
+                                  "SonyReport.PackDs4Ex maps DS5 full battery (0x2A) to DS4 0x1B (cable + FULL=11) over USB & BT");
+
+                            // P2-7: GIP ParseGipRumble ignores unmasked channel padding >100 and continuous 0xEB survives >10s (up to 30s).
+                            byte[] gipTrigOnlyWithPad = [80, 70, 0xFF, 0xFF, 255, 0, 0xEB];
+                            var chCont = XboxOneGip.MakeMotorChannel(80, duration: 255, delay: 0, repeat: 0xEB, nowMs: 1000);
+                            Check(XboxOneGip.ParseGipRumble(0x0C, gipTrigOnlyWithPad, out byte bmPad, out byte pLt, out byte pRt, out byte pLm, out byte pRm, out _, out _, out _) &&
+                                  bmPad == 0x0C && pLt == 80 && pRt == 70 && pLm == 0 && pRm == 0 &&
+                                  XboxOneGip.EvaluateMotor(ref chCont, 16_000) == 80 &&
+                                  XboxOneGip.EvaluateMotor(ref chCont, 32_000) == 0,
+                                  "XboxOneGip ignores unmasked >100 padding bytes and sustains continuous 0xEB rumble past 10s up to 30s watchdog");
                         }
                     }
                 }

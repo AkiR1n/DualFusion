@@ -85,11 +85,13 @@ static class SonyReport
             dst63[11] = 0x20; // nominal sensor temperature byte
             // Copy 6-axis IMU directly (GyroX/Y/Z + AccelX/Y/Z: 12 bytes, identical Sony PlayStation frame).
             body.Slice(15, 12).CopyTo(dst63.Slice(12, 12));
-            // Battery level (0..10) + cable bit (0x10 for wired USB or charging).
+            // Battery level (0..10) + cable bit (0x10); per Linux hid-playstation.c DS4_BATTERY_STATUS_FULL = 11 (0x0B) -> 0x1B when full.
             byte power = body[52];
+            int status = (power >> 4) & 0x0F;
             int lvl = Math.Clamp(power & 0x0F, 0, 10);
-            bool cable = raw[0] != 0x31 || (power >> 4) == 1;
-            dst63[29] = (byte)((cable ? 0x10 : 0) | lvl);
+            bool cable = raw[0] != 0x31 || status is 1 or 2;
+            int ds4Lvl = status == 2 ? 11 : lvl;
+            dst63[29] = (byte)((cable ? 0x10 : 0) | ds4Lvl);
             // Active 2-finger touchpad packet
             dst63[32] = 1;
             dst63[33] = body[40]; // touch packet counter
@@ -289,6 +291,17 @@ sealed class VirtualSense : ITarget
             throw new IOException(L.T("HIDMaestro 设备描述不匹配","HIDMaestro device profile mismatch"));
         return profile;
     }
+    // HIDMaestro already separates ReportId (2) into packet.ReportId, leaving raw payload bytes (47B for DualSense, 63B for DualSense Edge).
+    // Only strip a leading report-ID 0x02 byte when the buffer actually includes the full report-ID prefix (48B for DS5, 64B for Edge);
+    // never strip byte 0 from a 63-byte Edge payload whose valid_flag0 happens to equal 0x02 (HAPTICS_SELECT)!
+    internal static ReadOnlySpan<byte> ExtractUsbOutputBody(ReadOnlySpan<byte> rawData, bool edge)
+    {
+        int expectedWithId = edge ? 64 : 48;
+        if (rawData.Length == expectedWithId && rawData[0] == 2)
+            return rawData[1..];
+        return rawData;
+    }
+
     public VirtualSense(bool edge,bool composite=false){
         if(!Elevated)throw new IOException(IsUsbipAvailable()
             ? L.T("DS5 / DSE 需要管理员权限运行（已检测到 USB/IP 驱动，请以管理员身份启动）。","DS5 / DSE requires Administrator privileges (USB/IP driver detected; run as administrator).")
@@ -309,8 +322,7 @@ sealed class VirtualSense : ITarget
             pad=context.CreateController(Persona(context,edge,composite));
             pad.OutputReceived+=(_,packet)=>{
                 if(packet.ReportId!=2 || packet.Source!=HMOutputSource.HidOutput)return;
-                var body=packet.Data.Span;
-                if(body.Length>=48 && body[0]==2)body=body[1..];
+                var body=ExtractUsbOutputBody(packet.Data.Span, edge);
                 if(body.Length>=4 && ((body[0]&3)!=0 || (body.Length>38 && (body[38]&0x04)!=0)))motors=(body[3]<<8)|body[2];
                 if(body.Length>=4){
                     FullOutputReceived?.Invoke(body.Length > 47 ? body[..47] : body);
@@ -370,8 +382,8 @@ sealed class XboxOneGip : IImpulseTarget
         int period = ch.OnMs + ch.OffMs;
         if (period <= 0) { ch.Level = 0; return 0; }
         long totalMs = ch.Cycles <= 0
-            ? 10_000L
-            : Math.Min(10_000L, (long)ch.Cycles * period - ch.OffMs);
+            ? 30_000L
+            : Math.Min(30_000L, (long)ch.Cycles * period - ch.OffMs);
         if (elapsed >= totalMs)
         {
             ch.Level = 0;
@@ -392,7 +404,9 @@ sealed class XboxOneGip : IImpulseTarget
             StartMs = nowMs,
             OnMs = duration * 10,
             OffMs = delay * 10,
-            Cycles = repeat >= 0xE0 ? 0 : repeat + 1
+            // Per Linux xone & Windows xboxgip.sys: 0xEB / 0xFF signal continuous playback (bounded by 30s safety watchdog);
+            // finite repeat counts run repeat + 1 cycles.
+            Cycles = repeat is 0xEB or 0xFF ? 0 : repeat + 1
         };
     }
 
@@ -490,12 +504,16 @@ sealed class XboxOneGip : IImpulseTarget
             return false;
         }
         if (bm == 0 || (bm & 0xF0) != 0) return false;
-        if (data[off] > 100 || data[off + 1] > 100 || data[off + 2] > 100 || data[off + 3] > 100) return false;
+        // Validate motor intensity (0..100) strictly for channels enabled in bitmap so unmasked padding bytes cannot drop valid packets.
+        if (((bm & 0x08) != 0 && data[off] > 100) ||
+            ((bm & 0x04) != 0 && data[off + 1] > 100) ||
+            ((bm & 0x02) != 0 && data[off + 2] > 100) ||
+            ((bm & 0x01) != 0 && data[off + 3] > 100)) return false;
         bitmap = bm;
-        lt = data[off];
-        rt = data[off + 1];
-        lm = data[off + 2];
-        rm = data[off + 3];
+        lt = (bm & 0x08) != 0 ? data[off] : (byte)0;
+        rt = (bm & 0x04) != 0 ? data[off + 1] : (byte)0;
+        lm = (bm & 0x02) != 0 ? data[off + 2] : (byte)0;
+        rm = (bm & 0x01) != 0 ? data[off + 3] : (byte)0;
         duration = data[off + 4];
         delay = data[off + 5];
         repeat = data[off + 6];

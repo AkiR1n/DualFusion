@@ -22,7 +22,7 @@ static class Reports
         foreach(byte b in bytes)Add(b);
         return ~c;
     }
-    public static int WriteTo(Span<byte> data,bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false)
+    public static int WriteTo(Span<byte> data,bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false,bool useVibrationV2=false,bool legacyHalfAmplitude=false,bool lightbarSetupOut=false)
     {
         int len=bt?78:48;
         data[..len].Clear();
@@ -30,9 +30,24 @@ static class Reports
         if(bt){data[1]=(byte)(seq<<4);data[2]=0x10;}
         var b=data.Slice(bt?3:1,len-(bt?3:1));
         if(vibration){
-            b[0]|=3;
-            b[2]=(byte)((motors&255)*p.Rumble/100);
-            b[3]=(byte)(((motors>>8)&255)*p.Rumble/100);
+            int mRight = (motors&255)*p.Rumble/100;
+            int mLeft = ((motors>>8)&255)*p.Rumble/100;
+            if (useVibrationV2)
+            {
+                // Per Linux hid-playstation.c & SDL3 SDL_hidapi_ps5.c (DualSense FW >= 2.21 & DualSense Edge):
+                // HAPTICS_SELECT (0x02) + COMPATIBLE_VIBRATION2 (valid_flag2 0x04) with full linear amplitude.
+                b[0] |= 0x02;
+                b[38] |= 0x04;
+                b[2] = (byte)mRight;
+                b[3] = (byte)mLeft;
+            }
+            else
+            {
+                b[0] |= 0x03;
+                if (legacyHalfAmplitude) { mRight >>= 1; mLeft >>= 1; }
+                b[2] = (byte)mRight;
+                b[3] = (byte)mLeft;
+            }
         }
         if(triggers){
             b[0]|=12;
@@ -49,8 +64,17 @@ static class Reports
             b[1]|=1;
             b[8]=(byte)(micMuted?1:0);
         }
+        if(lightbarSetupOut){
+            // Per hid-playstation.c dualsense_reset_leds: release firmware BT startup lightbar animation (LIGHT_OUT = 0x02).
+            b[38]|=0x02;
+            b[41]=0x02;
+        }
         if(light){
-            if(p.Light==0)b[1]|=8;
+            if(p.Light==0){
+                b[1]|=8;
+                b[38]|=0x02;
+                b[41]=0x02;
+            }
             else {
                 b[1]|=4;
                 (int r,int g,int blue)=p.Light switch {1=>(26,110,255),2=>(8,190,130),3=>(152,55,235),4=>(255,65,12),_=>(0,0,0)};
@@ -61,12 +85,15 @@ static class Reports
         return len;
     }
 
-    public static byte[] Make(bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false)
+    public static byte[] Make(bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false,bool useVibrationV2=false,bool legacyHalfAmplitude=false,bool lightbarSetupOut=false)
     {
         byte[] data=new byte[bt?78:48];
-        WriteTo(data,bt,seq,p,motors,light,triggers,vibration,micLed,micMuted);
+        WriteTo(data,bt,seq,p,motors,light,triggers,vibration,micLed,micMuted,useVibrationV2,legacyHalfAmplitude,lightbarSetupOut);
         return data;
     }
+
+    public static byte[] MakeLightbarInit(bool bt, int seq) =>
+        Make(bt, seq, new Profile(), 0, light: false, triggers: false, vibration: false, lightbarSetupOut: true);
 
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path,uint access,uint share,nint attr,uint mode,uint flags,nint template);
@@ -121,7 +148,10 @@ static class Reports
         if (overrideTriggers)
             dst47[0] = (byte)(dst47[0] & ~0x0C);
         if (overrideLight)
+        {
             dst47[1] = (byte)(dst47[1] & ~0x0C);
+            dst47[38] = (byte)(dst47[38] & ~0x03);
+        }
         if (suppressGameMicLed)
             dst47[1] = (byte)(dst47[1] & ~0x01);
         // In BT composite audio mode, DualFusion owns BT audio routing & DAC volume; don't let USB 0x02 reset BT audio flags.
@@ -182,7 +212,10 @@ static class Reports
         if (overrideTriggers)
             dst47[0] = (byte)(dst47[0] & ~0x0C);
         if (overrideLight)
+        {
             dst47[1] = (byte)(dst47[1] & ~0x0C);
+            dst47[38] = (byte)(dst47[38] & ~0x03);
+        }
         if (suppressGameMicLed)
             dst47[1] = (byte)(dst47[1] & ~0x01);
 
@@ -269,7 +302,7 @@ static class Reports
         b[9] = micMuted ? (byte)0x10 : (byte)0x00; // power_save_control: clear bit 4 (0x10) so mic DSP stays awake
         b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil & adaptive trigger amplitude
         b[37] = 0x02;                    // audio_control2: speaker preamp +6 dB
-        b[38] = 0x02;                    // valid_flag2: enable internal haptics low-pass filter
+        // Leave valid_flag2 (b[38]) = 0x00 (bit 1 is LIGHTBAR_SETUP_CONTROL_ENABLE and must not clobber lightbar_setup/LIGHT_OUT).
     }
 
     public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
@@ -311,6 +344,30 @@ static class Reports
         return false;
     }
 
+    // Parses DualSense Feature Report 0x20 (64 bytes): update_version at LE uint16 offset 44..45 (per hid-playstation.c & SDL3).
+    // On Bluetooth, verifies the trailing 4-byte feature CRC32 (seed 0xA3 per hid-playstation.c:79,844).
+    internal static ushort ParseFirmwareUpdateVersion20(ReadOnlySpan<byte> buf, bool isBluetooth = false)
+    {
+        if (buf.Length < 64 || buf[0] != 0x20) return 0;
+        if (isBluetooth && BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(60, 4)) != Crc(0xa3, buf[..60]))
+            return 0;
+        return BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(44, 2));
+    }
+
+    // Per Linux hid-playstation.c: DS_FEATURE_VERSION(2, 21) = (2 << 8) | 21 = 0x0215 (DualSense Edge always supports V2).
+    internal const ushort VibrationV2MinVersion = 0x0215;
+
+    internal static bool ResolveUseVibrationV2(bool isEdge, bool isBluetooth, ushort updateVersion) =>
+        isEdge || (updateVersion == 0 && isBluetooth) || updateVersion >= VibrationV2MinVersion;
+
+    static byte[] PadUsbReportIfNeeded(byte[] pkt, int targetLen)
+    {
+        if (targetLen <= pkt.Length) return pkt;
+        var padded = new byte[targetLen];
+        Buffer.BlockCopy(pkt, 0, padded, 0, pkt.Length);
+        return padded;
+    }
+
     public static bool TryWriteTriggerLoad(string? devicePath, bool active, bool isBluetooth = false)
     {
         if (isBluetooth) return false;
@@ -318,8 +375,9 @@ static class Reports
         {
             string norm = NormalizeDevicePath(devicePath);
             if (norm.Length == 0) return false;
+            bool isEdge = norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase);
             var prof = new Profile { Mode = OutputMode.XInput, Adaptive = active ? LoadTestTriggers : null, Resistance = 0 };
-            var pkt = Make(false, 0, prof, 0, light: false, triggers: true, vibration: false);
+            var pkt = PadUsbReportIfNeeded(Make(false, 0, prof, 0, light: false, triggers: true, vibration: false), isEdge ? 64 : 48);
             return TryWriteOverlappedBounded(norm, pkt, timeoutMs: 150);
         }
         catch { return false; }
@@ -335,8 +393,9 @@ static class Reports
             string norm=NormalizeDevicePath(devicePath);
             if(norm.Length>0)
             {
-                // Fast path: write 48-byte USB report 0x02 directly without SetupDi HID enumeration (overlapped bounded 150ms).
-                var pkt=MakeMicLed(false,0,muted);
+                // Fast path: write USB report 0x02 directly without SetupDi HID enumeration (padded to 64B for DualSense Edge).
+                bool isEdge = norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase);
+                var pkt=PadUsbReportIfNeeded(MakeMicLed(false,0,muted), isEdge ? 64 : 48);
                 if(TryWriteOverlappedBounded(norm,pkt,timeoutMs:150)) return true;
             }
             HidDevice? target=null;
@@ -356,7 +415,7 @@ static class Reports
             if(target==null)return false;
             using var s=target.Open();
             s.WriteTimeout=120;
-            var fallbackPkt=MakeMicLed(false,0,muted);
+            var fallbackPkt=PadUsbReportIfNeeded(MakeMicLed(false,0,muted), target.ProductID == 0x0df2 ? 64 : 48);
             s.Write(fallbackPkt,0,fallbackPkt.Length);
             return true;
         }
@@ -568,26 +627,61 @@ sealed class InputStream : IDisposable
     public bool Locked=>exclusive!=null;
     public bool IsDisposed => System.Threading.Volatile.Read(ref disposedFlag) != 0;
     public int MaxOutputReportLength { get; }
+    public ImuCalibration Calibration { get; private set; } = ImuCalibration.Identity;
+    public ushort FirmwareUpdateVersion { get; private set; }
+    public bool UseVibrationV2 { get; private set; }
+    public bool UseLegacyHalfRumble => !UseVibrationV2 && FirmwareUpdateVersion > 0 && FirmwareUpdateVersion < Reports.VibrationV2MinVersion;
+    readonly bool isBtTransport;
     public InputStream(HidDevice device,bool request,bool enhanced){
         int maxOut = 0;
         try { maxOut = device.GetMaxOutputReportLength(); } catch { }
         MaxOutputReportLength = maxOut;
+        bool isBt = false;
+        try { isBt = device.GetMaxInputReportLength() > 64; } catch { }
+        isBtTransport = isBt;
+        bool isEdge = device.ProductID == 0x0df2;
         if(request){
             try{
                 exclusive=new FileStream(device.DevicePath,FileMode.Open,FileAccess.ReadWrite,FileShare.None,1,FileOptions.Asynchronous);
-                if(enhanced && device.GetMaxInputReportLength()>64)EnableMotion();
+                if(enhanced) InitializeDeviceFeatures(isBt, isEdge);
+                else UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, 0);
                 return;
             }catch(Exception e) when(e is IOException or UnauthorizedAccessException){
                 exclusive?.Dispose();exclusive=null;
             }
         }
-        shared=Reports.Open(device,enhanced);
+        shared=Reports.Open(device,enhanced: false);
+        if(enhanced) InitializeDeviceFeatures(isBt, isEdge);
+        else UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, 0);
     }
     [DllImport("hid.dll")] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle handle,[In,Out]byte[] buffer,int length);
+    bool TryGetFeature(byte[] buf, int timeoutMs = 400)
+    {
+        bool ok = false;
+        if (exclusive != null)
+            Reports.TryRunBounded(() => { ok = HidD_GetFeature(exclusive.SafeFileHandle, buf, buf.Length); }, timeoutMs);
+        else if (shared != null)
+            Reports.TryRunBounded(() => { shared.GetFeature(buf); ok = true; }, timeoutMs);
+        return ok;
+    }
+    void InitializeDeviceFeatures(bool isBt, bool isEdge)
+    {
+        // Feature Report 0x05: activates BT 0x31 enhanced input AND supplies factory 6-axis gyro/accel calibration (USB & BT).
+        EnableMotion();
+        // Feature Report 0x20: supplies DualSense update_version (LE uint16 at bytes 44..45) for FW >= 0x0215 V2 rumble selection.
+        var fwBuf = new byte[64];
+        fwBuf[0] = 0x20;
+        if (TryGetFeature(fwBuf, 400))
+            FirmwareUpdateVersion = Reports.ParseFirmwareUpdateVersion20(fwBuf, isBluetooth: isBt);
+        UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, FirmwareUpdateVersion);
+    }
     public void EnableMotion(){
         var buf=new byte[41];buf[0]=5;
-        if(exclusive!=null)Reports.TryRunBounded(() => HidD_GetFeature(exclusive.SafeFileHandle,buf,buf.Length), 400);
-        else Reports.TryRunBounded(() => shared!.GetFeature(buf), 400);
+        if(TryGetFeature(buf, 400))
+        {
+            var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
+            if (cal.Valid) Calibration = cal;
+        }
     }
     System.Threading.CancellationTokenSource readTimeout = new();
     System.Threading.CancellationTokenSource writeTimeout = new();
@@ -671,11 +765,29 @@ sealed class InputStream : IDisposable
         }
     }
 
+    // DualSense Edge USB HID descriptor requires 64-byte output report 0x02 (1 ID + 63 payload) vs 48 bytes for standard DualSense.
+    // Pad USB 0x02 writes to MaxOutputReportLength (when 48 < maxOutLen <= 64) without altering BT 0x31/0x32/0x36 lengths.
+    internal static int EffectiveWriteLength(byte reportId, int count, int maxOutLen) =>
+        reportId == 0x02 && count < maxOutLen && maxOutLen <= 64 ? maxOutLen : count;
+
     public void Write(byte[] data) => Write(data, data.Length);
     public void Write(byte[] data, int count){
+        int effLen = count > 0 ? EffectiveWriteLength(data[0], count, MaxOutputReportLength) : count;
         bool entered = RunUnderBoundedGate(writeGate, WriteGateTimeoutMs, () => IsDisposed, () =>
         {
-            if(shared!=null){shared.Write(data,0,count);return;}
+            if(shared!=null){
+                if (effLen > count)
+                {
+                    var padBuf = new byte[effLen];
+                    Buffer.BlockCopy(data, 0, padBuf, 0, count);
+                    shared.Write(padBuf, 0, effLen);
+                }
+                else
+                {
+                    shared.Write(data, 0, count);
+                }
+                return;
+            }
             // Never overlap a new exclusive WriteAsync while an earlier timed-out write is still pending in the kernel;
             // wait briefly (40ms) for in-flight completion, otherwise throw WriteBusyException so callers requeue without burning retry budget.
             if (pendingExclusiveWrite != null)
@@ -692,10 +804,10 @@ sealed class InputStream : IDisposable
             }
             var localCts = writeTimeout;
             localCts.CancelAfter(150);
-            // Copy into an operation-owned buffer so caller buffer reuse (outBuf/txBuf) can never mutate in-flight I/O.
-            var opBuf = new byte[count];
+            // Copy into an operation-owned buffer (padded to effLen for Edge 64B USB 0x02) so caller buffer reuse can never mutate in-flight I/O.
+            var opBuf = new byte[effLen];
             Buffer.BlockCopy(data, 0, opBuf, 0, count);
-            var writeTask = exclusive!.WriteAsync(opBuf, 0, count, localCts.Token);
+            var writeTask = exclusive!.WriteAsync(opBuf, 0, effLen, localCts.Token);
             bool detached = false;
             try
             {

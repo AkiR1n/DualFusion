@@ -1739,7 +1739,8 @@ sealed class Engine : IDisposable
                     double perFrame=totalElapsed/rawBatch.Count;
                     for(int i=0;i<rawBatch.Count;i++){
                         if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
-                        ProcessFrame(rawBatch[i].Frame,perFrame,received);
+                        var kbF = stream.Calibration.Valid ? stream.Calibration.Apply(rawBatch[i].Frame) : rawBatch[i].Frame;
+                        ProcessFrame(kbF,perFrame,received);
                     }
                 }else{
                     if(kbQuietSince<0) kbQuietSince=tick;
@@ -1789,6 +1790,17 @@ sealed class Engine : IDisposable
             var rxAt=ObserveInput==null?default:DateTimeOffset.UtcNow;
             if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
             if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
+            // Silently ignore Bluetooth 0xD4 wireless mic uplink & non-gamepad 0x31 sub-frames without resetting held keys,
+            // while still advancing silence/focus-loss checks so held keys/mouse cannot stick if gamepad frames cease.
+            if(bt && (BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out _) || (len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01)))){
+                long nonGameTick = Environment.TickCount64;
+                if(kbQuietSince<0) kbQuietSince=nonGameTick;
+                RetryDanglingInputs(nonGameTick, keys, mouse);
+                CheckKeyboardIdleOrFocusLoss(nonGameTick);
+                if(nonGameTick - kbQuietSince >= (bt ? 2500 : 1500))
+                    throw new TimeoutException(L.T("手柄输入超时","Controller input timed out"));
+                continue;
+            }
             if(!Frame.Parse(raw.AsSpan(0,len),out var frame)){
                 if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
@@ -1796,6 +1808,7 @@ sealed class Engine : IDisposable
                 Report(null);continue;
             }
             kbQuietSince=-1;
+            if (stream.Calibration.Valid) frame = stream.Calibration.Apply(frame);
             error="";
             long ticks=kbClock.ElapsedTicks;
             double elapsed=kbPrevTicks==0?0.004:(ticks-kbPrevTicks)/(double)Stopwatch.Frequency;
@@ -1845,11 +1858,16 @@ sealed class Engine : IDisposable
         var direct02Prepared = new byte[47];
         bool direct02Active = false;
         bool direct02HasPending = false;
+        bool direct02RestoreHapticsRequested = false;
+        long direct02RestoreGen = 0;
+        long direct02RumbleGen = 0;
         int direct02Retries = 0;
         bool direct02RetryExhaustedLogged = false;
         bool direct02TouchedTriggers = false, direct02TouchedLight = false, direct02TouchedMotors = false;
         bool usbLegacyRumbleLatched = false;
+        bool btDirectRumbleLatched = false;
         bool skipResetDeviceWrites = false;
+        bool resetOnlyIfActiveCleanup = false;
         int direct02LoggedFirst = 0;
         long lastDirect02Write = -100;
         void EnqueueDirect02(ReadOnlySpan<byte> body47)
@@ -1861,11 +1879,32 @@ sealed class Engine : IDisposable
                 byte lTrig = body47.Length > 21 ? body47[21] : (byte)0;
                 Log.Write($"{(bt ? "蓝牙" : "有线")}虚拟 DS5 收到首帧游戏 0x02 输出 (f0=0x{body47[0]:X2} f1=0x{body47[1]:X2} R={rTrig:X2} L={lTrig:X2} m={body47[2]},{body47[3]})");
             }
+            bool isZeroFlagRestore = body47[0] == 0 && body47[1] == 0 && (body47.Length <= 38 || body47[38] == 0);
             lock (direct02Gate)
             {
+                if (isZeroFlagRestore)
+                {
+                    direct02RestoreGen++;
+                    if (direct02HasPending)
+                    {
+                        direct02Pending[0] = (byte)(direct02Pending[0] & ~0x03);
+                        direct02Pending[38] = (byte)(direct02Pending[38] & ~0x04);
+                        direct02Pending[2] = 0;
+                        direct02Pending[3] = 0;
+                        if (direct02Pending[0] == 0 && direct02Pending[1] == 0 && direct02Pending[38] == 0)
+                            direct02HasPending = false;
+                    }
+                    direct02RestoreHapticsRequested = true;
+                    return;
+                }
                 if (!direct02HasPending) Array.Clear(direct02Pending);
                 BluetoothPacer.MergeStateBody47(direct02Pending, body47);
                 direct02HasPending = true;
+                if ((body47[0] & 0x03) != 0 || (body47.Length > 38 && (body47[38] & 0x04) != 0))
+                {
+                    direct02RumbleGen++;
+                    direct02RestoreHapticsRequested = false;
+                }
                 direct02Retries = 0;
                 direct02RetryExhaustedLogged = false;
             }
@@ -1894,6 +1933,7 @@ sealed class Engine : IDisposable
         btAudioWarning="";
         string EffectiveWarning()=>warning!=""?warning:filterWarning!=""?filterWarning:btAudioWarning;
         bool lit=false,resist=false,feedbackError=false,loadTestActive=false,impulseTestActive=false;
+        bool btLightbarInitDone=!bt;
         bool pendingImpulse=false,hwImpulseActive=false;
         int lastImpL=0,lastImpR=0;
         long lastImpulseTestRev=0;
@@ -2056,8 +2096,22 @@ sealed class Engine : IDisposable
         {
             if(!direct02Active || (feedbackError && nowMs-lastDirect02Write<=1000) || nowMs-lastDirect02Write<(bt?14:4)) return;
             bool got02=false;
+            bool wantExplicitRestore=false;
+            long drainedDirect02RestoreGen;
+            long drainedDirect02RumbleGen;
+            bool needExplicitRestoreNow = !isTestPulse && motors == 0 && (bt
+                ? (btDirectRumbleLatched || direct02TouchedMotors)
+                : (usbLegacyRumbleLatched || direct02TouchedMotors));
             lock(direct02Gate){
-                if(direct02HasPending){
+                drainedDirect02RestoreGen=direct02RestoreGen;
+                drainedDirect02RumbleGen=direct02RumbleGen;
+                // Prioritize an explicit zero-flag audio-haptics restore ahead of continuous trigger/LED-only packets
+                // so steady trigger/LED updates can never starve the restore; pending triggers/LEDs flush next tick.
+                if(direct02RestoreHapticsRequested && !isTestPulse && motors==0){
+                    direct02RestoreHapticsRequested=false;
+                    if(needExplicitRestoreNow) wantExplicitRestore=true;
+                }
+                if(!wantExplicitRestore && direct02HasPending){
                     Buffer.BlockCopy(direct02Pending,0,direct02Scratch,0,47);
                     direct02HasPending=false;
                     got02=true;
@@ -2081,6 +2135,7 @@ sealed class Engine : IDisposable
                     if(sendingNonZeroMotors){
                         direct02TouchedMotors=true;
                         if(!bt)usbLegacyRumbleLatched=true;
+                        else btDirectRumbleLatched=true;
                     }
                     try{
                         int pktLen=bt?Reports.WriteBtState31(outBuf,seq++,direct02Prepared):Reports.WriteUsbState02(outBuf,direct02Prepared);
@@ -2094,6 +2149,7 @@ sealed class Engine : IDisposable
                             if(!sendingNonZeroMotors){
                                 direct02TouchedMotors=false;
                                 if(!bt)usbLegacyRumbleLatched=true;
+                                else btDirectRumbleLatched=true;
                                 if(!bt && usbVoiceCoil && !isTestPulse){
                                     try{
                                         stream.Write(Reports.MakeUsbRestoreAudioHaptics());
@@ -2108,10 +2164,18 @@ sealed class Engine : IDisposable
                             }catch{}
                         }
                     }catch(WriteBusyException){
-                        // Prior exclusive write still completing: preserve pending stop/state WITHOUT consuming retry budget.
+                        // Prior exclusive write still completing: preserve pending stop/state WITHOUT consuming retry budget,
+                        // stripping stale classic/enhanced rumble if a newer zero-flag restore arrived while in flight.
                         lastDirect02Write=nowMs;
                         lock(direct02Gate){
-                            BluetoothPacer.RequeueFailedState47(direct02Pending,ref direct02HasPending,direct02Scratch);
+                            if(direct02RestoreGen!=drainedDirect02RestoreGen){
+                                direct02Scratch[0]=(byte)(direct02Scratch[0]&~0x03);
+                                direct02Scratch[38]=(byte)(direct02Scratch[38]&~0x04);
+                                direct02Scratch[2]=0;
+                                direct02Scratch[3]=0;
+                            }
+                            if(direct02Scratch[0]!=0 || direct02Scratch[1]!=0 || direct02Scratch[38]!=0)
+                                BluetoothPacer.RequeueFailedState47(direct02Pending,ref direct02HasPending,direct02Scratch);
                         }
                     }catch(Exception e){
                         if(!feedbackError)Log.Write(e.Message);
@@ -2121,12 +2185,20 @@ sealed class Engine : IDisposable
                         // Preserve failed stop/state packet underneath any newer incoming 0x02 so transient write errors never leave motors stuck.
                         bool logExhaust = false;
                         lock(direct02Gate){
-                            if(direct02Retries<5){
-                                direct02Retries++;
-                                BluetoothPacer.RequeueFailedState47(direct02Pending,ref direct02HasPending,direct02Scratch);
-                            }else if(!direct02RetryExhaustedLogged){
-                                direct02RetryExhaustedLogged=true;
-                                logExhaust=true;
+                            if(direct02RestoreGen!=drainedDirect02RestoreGen){
+                                direct02Scratch[0]=(byte)(direct02Scratch[0]&~0x03);
+                                direct02Scratch[38]=(byte)(direct02Scratch[38]&~0x04);
+                                direct02Scratch[2]=0;
+                                direct02Scratch[3]=0;
+                            }
+                            if(direct02Scratch[0]!=0 || direct02Scratch[1]!=0 || direct02Scratch[38]!=0){
+                                if(direct02Retries<5){
+                                    direct02Retries++;
+                                    BluetoothPacer.RequeueFailedState47(direct02Pending,ref direct02HasPending,direct02Scratch);
+                                }else if(!direct02RetryExhaustedLogged){
+                                    direct02RetryExhaustedLogged=true;
+                                    logExhaust=true;
+                                }
                             }
                         }
                         if(logExhaust)Log.Write("有线 0x02 反馈连续写入失败已达重试上限（新指令到来时将自动重置重试）");
@@ -2141,13 +2213,32 @@ sealed class Engine : IDisposable
                         lastDirect02Write=nowMs;
                     }catch{}
                 }
-            }else if(!bt && usbVoiceCoil && usbLegacyRumbleLatched && !isTestPulse && motors==0 && !direct02TouchedMotors){
-                try{
-                    stream.Write(Reports.MakeUsbRestoreAudioHaptics());
-                    usbLegacyRumbleLatched=false;
-                    direct02TouchedMotors=false;
-                    lastDirect02Write=nowMs;
-                }catch{}
+            }else if(!isTestPulse && motors==0){
+                if(!bt && ((wantExplicitRestore && (usbLegacyRumbleLatched || direct02TouchedMotors)) || (usbVoiceCoil && usbLegacyRumbleLatched && !direct02TouchedMotors))){
+                    try{
+                        stream.Write(Reports.MakeUsbRestoreAudioHaptics());
+                        usbLegacyRumbleLatched=false;
+                        direct02TouchedMotors=false;
+                        lastDirect02Write=nowMs;
+                    }catch{
+                        lastDirect02Write=nowMs;
+                        if(wantExplicitRestore) lock(direct02Gate){ if(direct02RumbleGen==drainedDirect02RumbleGen) direct02RestoreHapticsRequested=true; }
+                    }
+                }else if(bt && wantExplicitRestore && (btDirectRumbleLatched || direct02TouchedMotors)){
+                    try{
+                        Span<byte> restore47=stackalloc byte[47];
+                        restore47.Clear();
+                        restore47[1]=0x40; // motor_power_reduction = 0 (full audio-haptics power), classic/enhanced rumble bits clear
+                        int pktLen=Reports.WriteBtState31(outBuf,seq++,restore47);
+                        stream.Write(outBuf,pktLen);
+                        btDirectRumbleLatched=false;
+                        direct02TouchedMotors=false;
+                        lastDirect02Write=nowMs;
+                    }catch{
+                        lastDirect02Write=nowMs;
+                        lock(direct02Gate){ if(direct02RumbleGen==drainedDirect02RumbleGen) direct02RestoreHapticsRequested=true; }
+                    }
+                }
             }
         }
         void ServiceExpiredPhysicalEffects(long wallNow)
@@ -2193,7 +2284,20 @@ sealed class Engine : IDisposable
                 return;
             }
             bool wantLoad = wallNow < Interlocked.Read(ref TriggerLoadTestUntil);
-            if (wantLoad) return;
+            // Per P2-7: during HID input silence (including during trigger load test), service Xbox One GIP main-motor
+            // expiration or single-channel / duty-cycle changes whenever liveGipMotors diverges from active motors.
+            bool isPulseActive = wallNow < Interlocked.Read(ref PulseUntil);
+            int liveGipMotors = target is IImpulseTarget ? (effective.Rumble == 0 ? 0 : target.Motors) : motors;
+            bool changedMainRumble = !isPulseActive && target is IImpulseTarget && liveGipMotors != motors;
+            if (wantLoad)
+            {
+                if (changedMainRumble && (lastFailedRestoreMs == 0 || wallNow - lastFailedRestoreMs >= 100))
+                {
+                    bool okMain = Write(effective, liveGipMotors, false, false, true);
+                    lastFailedRestoreMs = okMain ? 0 : wallNow;
+                }
+                return;
+            }
             var req = pendingImpulseTest;
             var (wantTest, _, _) = EvaluateImpulseRequest(req, effective.Xbox, false, currentXboxGen, wallNow, impulseTestActive, lastImpulseTestRev);
             if (req != null && (req.OwnerGeneration != currentXboxGen || wallNow >= req.UntilMs || !effective.Xbox))
@@ -2208,35 +2312,47 @@ sealed class Engine : IDisposable
                 if (il <= 2 && ir <= 2) expiredGip = true;
             }
             bool needZero = expiredLoad || expiredTest || expiredGip || (pendingImpulse && !wantTest && lastImpL == 0 && lastImpR == 0);
-            if (!needZero) return;
+            if (!needZero && !changedMainRumble) return;
             if (lastFailedRestoreMs != 0 && wallNow - lastFailedRestoreMs < 100) return;
             if (expiredTest || expiredGip)
             {
                 lastImpL = 0;
                 lastImpR = 0;
             }
-            bool cleared = TryClearExpiredPhysicalImpulse(
-                expiredLoad,
-                expiredTest,
-                expiredGip,
-                pendingImpulse && !wantTest && lastImpL == 0 && lastImpR == 0,
-                () => Write(effective, motors, false, true, false),
-                ref loadTestActive,
-                ref impulseTestActive,
-                ref lastImpulseTestRev,
-                ref hwImpulseActive,
-                ref pendingImpulse);
-            lastFailedRestoreMs = cleared ? 0 : wallNow;
+            if (needZero)
+            {
+                int targetMotors = changedMainRumble ? liveGipMotors : motors;
+                bool cleared = TryClearExpiredPhysicalImpulse(
+                    expiredLoad,
+                    expiredTest,
+                    expiredGip,
+                    pendingImpulse && !wantTest && lastImpL == 0 && lastImpR == 0,
+                    () => Write(effective, targetMotors, false, true, changedMainRumble),
+                    ref loadTestActive,
+                    ref impulseTestActive,
+                    ref lastImpulseTestRev,
+                    ref hwImpulseActive,
+                    ref pendingImpulse);
+                lastFailedRestoreMs = cleared ? 0 : wallNow;
+            }
+            else if (changedMainRumble)
+            {
+                bool okMain = Write(effective, liveGipMotors, false, false, true);
+                lastFailedRestoreMs = okMain ? 0 : wallNow;
+            }
         }
         bool Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false)
         {
             try{
-                int n=Reports.WriteTo(outBuf,bt,seq++,p,next,led,triggers,vib,micLed,micMuted);
+                int n=Reports.WriteTo(outBuf,bt,seq++,p,next,led,triggers,vib,micLed,micMuted,
+                    useVibrationV2: stream.UseVibrationV2,
+                    legacyHalfAmplitude: stream.UseLegacyHalfRumble);
                 if(btPacer!=null)btPacer.EnqueueCustomState31(outBuf.AsSpan(0,n));
                 else stream.Write(outBuf,n);
                 if(vib){
                     motors=next;
                     if(!bt)usbLegacyRumbleLatched=true;
+                    else btDirectRumbleLatched=true;
                 }
                 if(led)lit=p.Light!=0;
                 if(triggers)resist=p.HasResistance;
@@ -2265,7 +2381,7 @@ sealed class Engine : IDisposable
             pendingImpulseTest = null;
             currentXboxGen = 0;
             Interlocked.Exchange(ref activeXboxSessionGen, 0);
-            lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
+            lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); }
             Interlocked.Increment(ref compositeSessionGen);
             if(compositeAudioCts!=null){
                 var ctsToCancel=compositeAudioCts;
@@ -2294,18 +2410,24 @@ sealed class Engine : IDisposable
             }
             bool pacerTimedOut = false;
             bool btHadClassicRumble = false;
+            bool btHadTouchedTriggers = false;
+            bool btHadTouchedLight = false;
             if(btPacer!=null){
                 activeBtPacer=null;
-                btHadClassicRumble = btPacer.HasActiveClassicRumble;
                 try{btPacer.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 pacerTimedOut = btPacer.DisposeJoinTimedOut;
+                btHadClassicRumble = btPacer.HasActiveClassicRumble;
+                btHadTouchedTriggers = btPacer.HasTouchedTriggers;
+                btHadTouchedLight = btPacer.HasTouchedLight;
                 btPacer=null;
             }
-            bool clearLed = lit || direct02TouchedLight;
+            bool clearLed = lit || direct02TouchedLight || btHadTouchedLight;
+            bool clearTrigNow = clearTrig || btHadTouchedTriggers;
             bool clearVib = motors!=0 || direct02TouchedMotors || btHadClassicRumble;
-            bool deviceStillPresent = !skipResetDeviceWrites && !pacerTimedOut && Reports.IsDevicePresent(d.DevicePath);
+            bool needAnyCleanup = clearLed || clearTrigNow || clearVib || (!bt && usbLegacyRumbleLatched);
+            bool deviceStillPresent = !skipResetDeviceWrites && !pacerTimedOut && (!resetOnlyIfActiveCleanup || needAnyCleanup) && Reports.IsDevicePresent(d.DevicePath);
             if(deviceStillPresent){
-                if(clearLed || clearTrig || clearVib)Write(new(),0,clearLed,clearTrig,clearVib);
+                if(clearLed || clearTrigNow || clearVib)Write(new(),0,clearLed,clearTrigNow,clearVib);
                 if(!bt && usbLegacyRumbleLatched){
                     try{
                         stream.Write(Reports.MakeUsbRestoreAudioHaptics());
@@ -2315,6 +2437,7 @@ sealed class Engine : IDisposable
             }else{
                 usbLegacyRumbleLatched=false;
             }
+            btDirectRumbleLatched=false;
             direct02TouchedLight = direct02TouchedTriggers = direct02TouchedMotors = false;
             if(target!=null){
                 try{target.Dispose();}catch(Exception e){Log.Write(e.Message);}
@@ -2380,7 +2503,8 @@ sealed class Engine : IDisposable
                             rawReceiver.Stop();
                             rawInput=false;
                             rawForHidStall=false;
-                            skipResetDeviceWrites=true;
+                            // Evaluate cleanup eligibility inside Reset() AFTER unsubscribing and joining btPacer.
+                            resetOnlyIfActiveCleanup=true;
                             throw new TimeoutException(L.T("手柄输入超时","Controller input timed out"));
                         }
                         if(rawForHidStall && !GameBarFocused && tickRaw-lastRawRxTick>=650){
@@ -2442,7 +2566,10 @@ sealed class Engine : IDisposable
                         ServiceExpiredPhysicalEffects(tick);
                         // Enforce absolute silence deadline BEFORE re-entering Raw Input failover so a wedged
                         // HID handle can never ping-pong endlessly between HidStream timeout and 650ms Raw Input.
-                        if(tick-quietSince>=(bt?1800:1500)){skipResetDeviceWrites=true;throw;}
+                        if(tick-quietSince>=(bt?1800:1500)){
+                            resetOnlyIfActiveCleanup=true;
+                            throw;
+                        }
                         // Outside Game Bar: if Windows GameInput / focus arbitration pauses background HidStream reads
                         // (typical when HidHide is off), seamlessly fail over to Raw Input without dropping the virtual pad!
                         if(tick-quietSince>=(bt?180:90) && !rawInput && rawReceiver.Start()){
@@ -2473,7 +2600,8 @@ sealed class Engine : IDisposable
                 if(!ResolveDesired().Virtual || Restart || stop.WaitOne(0))break;
                 if(fromOverlay && !rawForHidStall && !GameBarFocused)continue;
                 if(len==0){skipResetDeviceWrites=true;throw new IOException(L.T("连接已断开","Controller disconnected"));}
-                // M3d: Strip 0xD4 wireless microphone Opus uplink frames BEFORE Frame.Parse so sticks/buttons are never corrupted.
+                // M3d: Strip 0xD4 wireless microphone Opus uplink frames BEFORE Frame.Parse so sticks/buttons are never corrupted
+                // (even when btPacer == null, valid 0x31 0x10 0x47 0xD4 mic sub-frames must never leak into gamepad parsing!).
                 if(bt && BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out var micPayload)){
                     btPacer?.FeedMicPayload(micPayload, raw.AsSpan(0,len));
                     long nonGameTick = Environment.TickCount64;
@@ -2482,7 +2610,7 @@ sealed class Engine : IDisposable
                     ServiceExpiredPhysicalEffects(nonGameTick);
                     if (nonGameTick - lastValidFrameTick >= 2500)
                     {
-                        skipResetDeviceWrites = true;
+                        resetOnlyIfActiveCleanup = true;
                         throw new TimeoutException(L.T("手柄输入超时","Controller input timed out"));
                     }
                     continue;
@@ -2496,7 +2624,7 @@ sealed class Engine : IDisposable
                     ServiceExpiredPhysicalEffects(nonGameTick);
                     if (nonGameTick - lastValidFrameTick >= 2500)
                     {
-                        skipResetDeviceWrites = true;
+                        resetOnlyIfActiveCleanup = true;
                         throw new TimeoutException(L.T("手柄输入超时","Controller input timed out"));
                     }
                     continue;
@@ -2510,6 +2638,7 @@ sealed class Engine : IDisposable
                     if(invalid>45)throw new IOException(L.T("无法解析手柄报告","Unable to parse controller report"));
                     continue;
                 }
+                if (stream.Calibration.Valid) f = stream.Calibration.Apply(f);
                 quietSince=-1;
                 zeroedOnQuiet=false;
                 lastValidFrameTick=Environment.TickCount64;
@@ -2607,7 +2736,7 @@ sealed class Engine : IDisposable
                                             }else{
                                                 createdBridge = new UsbAudioBridge(createdVs.UsbAudio);
                                                 createdBridge.SetRumblePct(effective.Rumble);
-                                                lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
+                                                lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); }
                                                 direct02LoggedFirst = 0;
                                                 direct02Active = true;
                                                 createdVs.FullOutputReceived += EnqueueDirect02;
@@ -2617,7 +2746,7 @@ sealed class Engine : IDisposable
                                         }
                                         else
                                         {
-                                            lock (direct02Gate) { direct02HasPending = false; Array.Clear(direct02Pending); }
+                                            lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); }
                                             direct02LoggedFirst = 0;
                                             direct02Active = true;
                                             createdVs.FullOutputReceived += EnqueueDirect02;
@@ -2667,7 +2796,7 @@ sealed class Engine : IDisposable
                                                 bool WaitOrCancel(int ms) => !StillCurrent() || WaitHandle.WaitAny(waits, ms) == 0 || !StillCurrent();
                                                 string mountedVirtualRenderId = "";
                                                 string mountedVirtualCaptureId = "";
-                                                bool allowQuadAutoConfig = !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged;
+                                                bool allowSystemAudioConfig = !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged;
                                                 bool restoredRenderDefaultsOnce = false;
                                                 bool restoredCaptureDefaultsOnce = false;
                                                 bool loggedMountTimeout = false;
@@ -2678,7 +2807,7 @@ sealed class Engine : IDisposable
                                                 long monitorStartTick = Environment.TickCount64;
                                                 void TryRestoreDefaultsOnceOnMount(bool hasRender, bool hasCapture)
                                                 {
-                                                    if (!StillCurrent()) return;
+                                                    if (!StillCurrent() || !allowSystemAudioConfig) return;
                                                     bool wantRender = hasRender && !restoredRenderDefaultsOnce && mountedVirtualRenderId.Length > 0;
                                                     bool wantCapture = hasCapture && !restoredCaptureDefaultsOnce && mountedVirtualCaptureId.Length > 0;
                                                     if (!wantRender && !wantCapture) return;
@@ -2711,7 +2840,7 @@ sealed class Engine : IDisposable
                                                         quadSettledIds.Add(endpointId);
                                                         return true;
                                                     }
-                                                    if (!allowQuadAutoConfig || quadSettledIds.Contains(endpointId))
+                                                    if (!allowSystemAudioConfig || quadSettledIds.Contains(endpointId))
                                                         return false;
                                                     autoQuadAttempts.TryGetValue(endpointId, out int tries);
                                                     if (tries >= 3) return false;
@@ -2735,7 +2864,7 @@ sealed class Engine : IDisposable
                                                     if (!StillCurrent()) return false;
                                                     if (ah.RenderId.Length > 0) mountedVirtualRenderId = ah.RenderId;
                                                     if (ah.CaptureId.Length > 0) mountedVirtualCaptureId = ah.CaptureId;
-                                                    if ((ah.HasRender && !restoredRenderDefaultsOnce) || (ah.HasCapture && !restoredCaptureDefaultsOnce))
+                                                    if (allowSystemAudioConfig && ((ah.HasRender && !restoredRenderDefaultsOnce) || (ah.HasCapture && !restoredCaptureDefaultsOnce)))
                                                     {
                                                         TryRestoreDefaultsOnceOnMount(ah.HasRender, ah.HasCapture);
                                                         ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
@@ -2743,8 +2872,15 @@ sealed class Engine : IDisposable
                                                     }
                                                     if (!volOk && ah.HasRender)
                                                     {
-                                                        var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
-                                                        if (ok) volOk = true;
+                                                        if (allowSystemAudioConfig)
+                                                        {
+                                                            var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
+                                                            if (ok) volOk = true;
+                                                        }
+                                                        else
+                                                        {
+                                                            volOk = true;
+                                                        }
                                                     }
                                                     if (ah.HasRender && ah.RenderId.Length > 0)
                                                     {
@@ -2839,8 +2975,16 @@ sealed class Engine : IDisposable
                                                     if (!StillCurrent()) return;
                                                     if (preAh.HasRender)
                                                     {
-                                                        var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
-                                                        if (ok) { volOk = true; break; }
+                                                        if (allowSystemAudioConfig)
+                                                        {
+                                                            var (ok, _) = AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true);
+                                                            if (ok) { volOk = true; break; }
+                                                        }
+                                                        else
+                                                        {
+                                                            volOk = true;
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                                 if (volOk && WaitOrCancel(500)) return;
@@ -2976,11 +3120,13 @@ sealed class Engine : IDisposable
                         bool needStopImp = lastImpL > 0 || lastImpR > 0 || hwImpulseActive || impulseTestActive || loadTestActive || pendingImpulse;
                         if(motors!=0 || needStopImp){
                             lastImpL=0;lastImpR=0;
-                            bool led=pendingFeedback && (p.Light!=0 || lit),triggers=needStopImp || (pendingFeedback && (p.HasResistance || resist || p.Adaptive!=null));
+                            bool allowLed=!bt || btLightbarInitDone || p.Light==0;
+                            bool led=allowLed && pendingFeedback && (p.Light!=0 || lit);
+                            bool triggers=needStopImp || (pendingFeedback && (p.HasResistance || resist || p.Adaptive!=null));
                             bool okStop = Write(p,0,led,triggers,motors!=0);
                             if(okStop){
                                 if(needStopImp){hwImpulseActive=false;impulseTestActive=false;loadTestActive=false;lastImpulseTestRev=0;pendingImpulse=false;}
-                                if(pendingFeedback){feedback=now;pendingFeedback=false;}
+                                if(pendingFeedback){feedback=now;if(allowLed)pendingFeedback=false;}
                             }else if(needStopImp){
                                 pendingImpulse=true;
                             }
@@ -3094,6 +3240,7 @@ sealed class Engine : IDisposable
                         try{
                             if(!filter.Active)filter.Start(d.DevicePath, cycleHandle: false);
                             if(!filter.ValidFor(d.DevicePath))throw new IOException(L.T("HidHide 规则发生变化，请重新连接。","HidHide rules changed; please reconnect."));
+                            btPacer?.SetHidHideActive(filter.Active);
                             filterWarning=filter.SteamAllowlisted
                                 ? L.T("HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。", "Steam is allowlisted in HidHide. Remove Steam in HidHide Client to prevent double input.")
                                 : "";
@@ -3101,6 +3248,7 @@ sealed class Engine : IDisposable
                             filterWarning=L.T("HidHide 正忙，等待重新核验。","HidHide is busy; re-verifying soon.");
                         }catch(Exception e){
                             filter.Release(cycleOnRelease: false);
+                            btPacer?.SetHidHideActive(false);
                             filterWarning=L.T("未接管 · ","Not cloaked · ")+e.Message;
                         }
                     }
@@ -3217,6 +3365,50 @@ sealed class Engine : IDisposable
                                 overrideTriggers: fbProfile.HasResistance || fbProfile.Adaptive != null || wantLoadTest,
                                 overrideLight: fbProfile.Light != 0,
                                 suppressGameMicLed: desiredLed >= 0);
+                        // Per Linux hid-playstation.c & SDL3 SDL_hidapi_ps5.c: once BT startup LED animation completes
+                        // (sensor_timestamp >= 10,200,000 ticks ~= 3.4s, or fallback after 3.5s), send one-shot LIGHT_OUT (0x02)
+                        // as its own packet BEFORE sending custom RGB colors on Bluetooth so firmware never ignores them.
+                        // When btPacer is active, wait until btPacer physically succeeds writing standalone LIGHT_OUT before sending RGB.
+                        bool awaitingBtLightbarInit = false;
+                        if (!btLightbarInitDone && fbProfile.Light != 0)
+                        {
+                            bool startupReady = !f.Full || f.SensorTimestamp >= 10_200_000u || now >= 3500;
+                            if (!startupReady)
+                            {
+                                led = false;
+                            }
+                            else if (btPacer != null)
+                            {
+                                if (btPacer.IsLightbarInitSent)
+                                {
+                                    btLightbarInitDone = true;
+                                    pendingFeedback = true;
+                                    led = true;
+                                }
+                                else
+                                {
+                                    btPacer.RequestLightbarInit();
+                                    awaitingBtLightbarInit = true;
+                                    led = false;
+                                }
+                            }
+                            else if (!feedbackError || now - feedback > 1000)
+                            {
+                                try
+                                {
+                                    var initPkt = Reports.MakeLightbarInit(true, seq++);
+                                    stream.Write(initPkt);
+                                    btLightbarInitDone = true;
+                                    pendingFeedback = true;
+                                    led = true;
+                                }
+                                catch { led = false; }
+                            }
+                            else
+                            {
+                                led = false;
+                            }
+                        }
                         if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
                             bool wroteOk = Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1);
                             if(wroteOk){
@@ -3225,9 +3417,12 @@ sealed class Engine : IDisposable
                                     hwImpulseActive = useImpulse && (lastImpL > 0 || lastImpR > 0);
                                     pendingImpulse = false;
                                 }
-                                pendingFeedback=false;
+                                pendingFeedback=awaitingBtLightbarInit;
                                 pendingMicLed=false;
                             }
+                            feedback=now;
+                        }else if(awaitingBtLightbarInit){
+                            pendingFeedback=true;
                             feedback=now;
                         }else if(!led && !triggers && !vib && !sendMicLed){
                             pendingFeedback=false;
