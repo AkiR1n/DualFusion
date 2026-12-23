@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -106,6 +107,7 @@ internal sealed class QuickFlyout : UserControl
     internal readonly PageSlider RumbleSlider;
     readonly TextBlock rumbleVal;
     readonly Button rumbleTestBtn;
+    readonly Button virtualVolBtn;
     readonly TextBlock virtualVolLabel;
     readonly PageSlider virtualSpeakerSlider;
     readonly TextBlock virtualSpeakerVal;
@@ -126,19 +128,16 @@ internal sealed class QuickFlyout : UserControl
     readonly Grid directBtRow;
     readonly Border directBtStatusDot;
     readonly TextBlock directBtOnlyText;
-    readonly Ellipse directBtBlueDot;
-    readonly TextBlock directBtBtnText;
-    readonly Button directBtHapticsBtn;
     readonly TextBlock directAutoMuteLabel;
     readonly ToggleSwitch directAutoMuteToggle;
     readonly Button directMapBtn;
     readonly TextBlock directMapBtnText;
-    readonly Button directHwTestBtn;
-    readonly TextBlock directHwTestBtnText;
+    readonly Button directFullModeBtn;
+    readonly TextBlock directFullModeBtnText;
     readonly Button directBtMapBtn;
     readonly TextBlock directBtMapBtnText;
-    readonly Button directBtHwTestBtn;
-    readonly TextBlock directBtHwTestBtnText;
+    readonly Button directBtFullModeBtn;
+    readonly TextBlock directBtFullModeBtnText;
     readonly MenuFlyout btAudioMenu;
     readonly ToggleMenuFlyoutItem btRouteSpeakerItem;
     readonly ToggleMenuFlyoutItem btRouteHeadphoneItem;
@@ -154,7 +153,6 @@ internal sealed class QuickFlyout : UserControl
     readonly MenuFlyoutItem directChimeMenuItem;
     readonly MenuFlyoutItem directRefreshMenuItem;
     readonly MenuFlyoutItem directSoundMenuItem;
-    readonly ToggleMenuFlyoutItem directAutoMuteMenuItem;
     readonly TextBlock directVolLabel;
     readonly PageSlider directSpeakerSlider;
     readonly TextBlock directSpeakerVal;
@@ -537,7 +535,7 @@ internal sealed class QuickFlyout : UserControl
         hwContainer.RightTapped += (_, e) => { e.Handled = true; app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
 
         shieldGlyph = new FontIcon { Glyph = "\uEA18", FontFamily = IconFont, FontSize = 11.5 };
-        shieldText = new TextBlock { Text = L.T("未隐藏", "Visible"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+        shieldText = new TextBlock { Text = L.T("未隐藏", "Visible"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, -1, 0, 1) };
         shieldPill = new Button
         {
             Padding = new Thickness(8, 3, 8, 3),
@@ -633,7 +631,8 @@ internal sealed class QuickFlyout : UserControl
             FontSize = 11.5,
             MaxWidth = 148,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, -1, 0, 1)
         };
         noticeBadgeBtn = new Button
         {
@@ -706,6 +705,7 @@ internal sealed class QuickFlyout : UserControl
             Edited.BtAudio = BtAudioRoute.Speaker;
             SyncBtAudioMenu();
             app.ChangeLive();
+            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion?.BuildEditor();
         };
         btRouteHeadphoneItem = new ToggleMenuFlyoutItem { Text = L.T("3.5mm 耳机", "3.5mm Headset") };
         btRouteHeadphoneItem.Click += (_, _) =>
@@ -713,6 +713,7 @@ internal sealed class QuickFlyout : UserControl
             Edited.BtAudio = BtAudioRoute.Headphone;
             SyncBtAudioMenu();
             app.ChangeLive();
+            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion?.BuildEditor();
         };
         btAllowMicItem = new ToggleMenuFlyoutItem { Text = L.T("允许无线麦克风（需 HidHide）", "Allow Wireless Mic (HidHide)") };
         btAllowMicItem.Click += (_, _) =>
@@ -720,6 +721,7 @@ internal sealed class QuickFlyout : UserControl
             Edited.AllowBtMic = btAllowMicItem.IsChecked;
             SyncBtAudioMenu();
             app.ChangeLive();
+            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion?.BuildEditor();
         };
         btAudioMenu.Items.Add(btRouteSpeakerItem);
         btAudioMenu.Items.Add(btRouteHeadphoneItem);
@@ -737,17 +739,48 @@ internal sealed class QuickFlyout : UserControl
             }
         };
         virtualVolLabel = new TextBlock { Text = L.T("音量", "Volume"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
-        virtualVolLabel.Tapped += (_, _) =>
+        virtualVolBtn = new Button
         {
-            if (lastBtCompositeUi) { SyncBtAudioMenu(); btAudioMenu.ShowAt(virtualVolLabel); }
+            Content = virtualVolLabel,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            BorderThickness = new Thickness(0),
+            MinWidth = 0,
+            MinHeight = 0,
+            Height = 24,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(4),
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+            IsHitTestVisible = false
+        };
+        virtualVolBtn.Click += (_, _) =>
+        {
+            if (lastBtCompositeUi) { SyncBtAudioMenu(); btAudioMenu.ShowAt(virtualVolBtn); }
         };
         virtualMicBtn.RightTapped += (_, e) =>
         {
             if (lastBtCompositeUi) { e.Handled = true; SyncBtAudioMenu(); btAudioMenu.ShowAt(virtualMicBtn); }
         };
-        var vRow2 = MakeSliderActionRow(virtualVolLabel, virtualSpeakerSlider, virtualSpeakerVal, virtualMicBtn);
+        var vRow2 = MakeSliderActionRow(virtualVolBtn, virtualSpeakerSlider, virtualSpeakerVal, virtualMicBtn);
 
         touchStatusText = new TextBlock { Text = L.T("触控板鼠标", "Touchpad Mouse"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        touchStatusText.Tapped += (_, _) =>
+        {
+            app.CancelModeCandidate();
+            bool openSwipes = (!Edited.TouchMouse && Edited.TouchSwipe) || (!Edited.TouchMouse && !Edited.TouchSwipe && GetPreferTouchSwipe(Edited));
+            if (openSwipes)
+            {
+                app.OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+                app.companion?.SelectMappingLayer(0);
+            }
+            else
+            {
+                app.OpenCompanion(CompanionRoute.Feel);
+            }
+        };
         TouchMouseToggle = new ToggleSwitch
         {
             OffContent = "",
@@ -757,14 +790,34 @@ internal sealed class QuickFlyout : UserControl
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center
         };
-        AutomationProperties.SetName(TouchMouseToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
+        AutomationProperties.SetName(TouchMouseToggle, L.T("启用触控板功能", "Enable touchpad feature"));
         TouchMouseToggle.Toggled += (_, _) =>
         {
-            if (syncing || Edited.TouchMouse == TouchMouseToggle.IsOn) return;
-            Edited.TouchMouse = TouchMouseToggle.IsOn;
-            app.Draft.Bind(Edited);
+            if (syncing) return;
+            bool wasActive = Edited.TouchMouse || Edited.TouchSwipe;
+            if (TouchMouseToggle.IsOn == wasActive) return;
+            if (TouchMouseToggle.IsOn)
+            {
+                if (GetPreferTouchSwipe(Edited))
+                {
+                    Edited.TouchSwipe = true;
+                    Edited.TouchMouse = false;
+                }
+                else
+                {
+                    Edited.TouchMouse = true;
+                    Edited.TouchSwipe = false;
+                }
+            }
+            else
+            {
+                SetPreferTouchSwipe(Edited, Edited.TouchSwipe && !Edited.TouchMouse);
+                Edited.TouchMouse = false;
+                Edited.TouchSwipe = false;
+            }
+            app.Draft.SyncTouchToggleFrom(Edited);
             app.ChangeLive();
-            if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion?.BuildEditor();
+            if (app.Coordinator.CurrentRoute is CompanionRoute.Feel or CompanionRoute.Mapping) app.companion?.BuildEditor();
             Sync();
         };
         var vRow3 = new Grid { ColumnSpacing = 8, MinHeight = 28 };
@@ -813,7 +866,7 @@ internal sealed class QuickFlyout : UserControl
 
         // ---- Frameless Section 2: Direct Mode (2 Compact Icon-Driven Rows) ----
         ch4Dot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), VerticalAlignment = VerticalAlignment.Center };
-        ch4Text = new TextBlock { Text = L.T("正在检查声音…", "Checking audio…"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        ch4Text = new TextBlock { Text = L.T("正在检查声音…", "Checking audio…"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, -1, 0, 1) };
 
         directPrimaryActionBtn = new Button
         {
@@ -840,18 +893,9 @@ internal sealed class QuickFlyout : UserControl
         directRefreshMenuItem.Click += (_, _) => { directTempStatusUntil = 0; nextAudioCheckTick = 0; RefreshAudioHealthAsync(force: true); };
         directSoundMenuItem = new MenuFlyoutItem { Text = L.T("Windows 声音设置", "Windows Sound Settings"), Icon = new FontIcon { Glyph = "\uE713" } };
         directSoundMenuItem.Click += (_, _) => OpenWindowsSound();
-        directAutoMuteMenuItem = new ToggleMenuFlyoutItem { Text = L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode") };
-        directAutoMuteMenuItem.Click += (_, _) =>
-        {
-            Edited.MuteMic = directAutoMuteMenuItem.IsChecked;
-            app.ChangeLive();
-            Sync();
-        };
         directMoreMenu.Items.Add(directChimeMenuItem);
         directMoreMenu.Items.Add(directRefreshMenuItem);
         directMoreMenu.Items.Add(directSoundMenuItem);
-        directMoreMenu.Items.Add(new MenuFlyoutSeparator());
-        directMoreMenu.Items.Add(directAutoMuteMenuItem);
 
         directMoreBtn = new Button
         {
@@ -969,62 +1013,23 @@ internal sealed class QuickFlyout : UserControl
         };
         directBtOnlyText = new TextBlock
         {
-            Text = L.T("蓝牙直连", "BT Direct"),
+            Text = L.T("蓝牙直连", "Bluetooth Direct"),
             FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
+            Opacity = 0.86,
             VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, -1, 0, 1),
             TextTrimming = TextTrimming.CharacterEllipsis
         };
-        directBtBlueDot = new Ellipse
-        {
-            Width = 8,
-            Height = 8,
-            VerticalAlignment = VerticalAlignment.Center,
-            Fill = new SolidColorBrush(ProtocolTheme.DS5)
-        };
-        directBtBtnText = new TextBlock
-        {
-            Text = L.T("全功能模式", "Full Mode"),
-            FontSize = 11.5,
-            FontWeight = FontWeights.Medium,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        directBtHapticsBtn = new Button
-        {
-            Height = 28,
-            Padding = new Thickness(9, 0, 10, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(4),
-            Style = (Style)Application.Current.Resources["DefaultButtonStyle"],
-            Content = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
-                VerticalAlignment = VerticalAlignment.Center,
-                Children = { directBtBlueDot, directBtBtnText }
-            }
-        };
-        AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
-        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
-        directBtHapticsBtn.Click += async (_, _) =>
-        {
-            await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
-            Sync();
-        };
-        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 32 };
+        directBtRow = new Grid { ColumnSpacing = 8, MinHeight = 30 };
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         directBtRow.ColumnDefinitions.Add(new ColumnDefinition());
-        directBtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         directBtRow.Children.Add(directBtStatusDot);
         Grid.SetColumn(directBtOnlyText, 1);
-        Grid.SetColumn(directBtHapticsBtn, 2);
         directBtRow.Children.Add(directBtOnlyText);
-        directBtRow.Children.Add(directBtHapticsBtn);
 
-        (Button mapBtn, TextBlock mapText, Button hwBtn, TextBlock hwText, Grid row) MakeDirectActionBar()
+        (Button mapBtn, TextBlock mapText, Button fullBtn, TextBlock fullText, Grid row) MakeDirectActionBar(bool isBtBar)
         {
-            var mt = new TextBlock { Text = L.T("按键与摇杆配置", "Buttons & Sticks"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            var mt = new TextBlock { Text = L.T("快捷键与映射", "Shortcuts & Map"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
             var mb = new Button
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -1034,34 +1039,45 @@ internal sealed class QuickFlyout : UserControl
                 CornerRadius = new CornerRadius(4),
                 Content = MakePopoutBtnContent("\uE765", mt)
             };
-            AutomationProperties.SetName(mb, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
+            AutomationProperties.SetName(mb, L.T("打开按键与快捷键配置弹出菜单", "Open shortcuts and button mappings"));
             mb.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
 
-            var ht = new TextBlock { Text = L.T("硬件测试", "HW Test"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-            var hb = new Button
+            var ft = new TextBlock { Text = L.T("全功能模式", "Full Mode"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            var fb = new Button
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Padding = new Thickness(10, 6, 8, 6),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                Padding = new Thickness(9, 6, 9, 6),
                 MinHeight = 32,
                 CornerRadius = new CornerRadius(4),
-                Content = MakePopoutBtnContent("\uE9D9", ht)
+                Style = (Style)Application.Current.Resources[isBtBar ? "AccentButtonStyle" : "DefaultButtonStyle"],
+                Content = ft
             };
-            AutomationProperties.SetName(hb, L.T("打开硬件测试面板", "Open hardware test panel"));
-            hb.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
+            AutomationProperties.SetName(fb, isBtBar
+                ? L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)")
+                : L.T("切换至有线全功能模式（虚拟 DS5）", "Switch to Wired Full Mode (Virtual DS5)"));
+            ToolTipService.SetToolTip(fb, isBtBar
+                ? L.T("切至蓝牙复合 DS5：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic")
+                : L.T("切至有线虚拟 DS5：启用完整按键映射、体感、触控板与 4ch 声学触觉", "Switch to Wired Virtual DS5 for full remaps, gyro, touchpad & 4ch haptics"));
+            fb.Click += async (_, _) =>
+            {
+                if (app.CurrentTransportIsBt) await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
+                else await app.EnableWiredFullModeAsync(XamlRoot, RequestedTheme);
+                Sync();
+            };
 
             var bar = new Grid { ColumnSpacing = 8 };
-            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             bar.Children.Add(mb);
-            Grid.SetColumn(hb, 1);
-            bar.Children.Add(hb);
-            return (mb, mt, hb, ht, bar);
+            Grid.SetColumn(fb, 1);
+            bar.Children.Add(fb);
+            return (mb, mt, fb, ft, bar);
         }
 
         Grid dRow4, dBtRow4;
-        (directMapBtn, directMapBtnText, directHwTestBtn, directHwTestBtnText, dRow4) = MakeDirectActionBar();
-        (directBtMapBtn, directBtMapBtnText, directBtHwTestBtn, directBtHwTestBtnText, dBtRow4) = MakeDirectActionBar();
+        (directMapBtn, directMapBtnText, directFullModeBtn, directFullModeBtnText, dRow4) = MakeDirectActionBar(isBtBar: false);
+        (directBtMapBtn, directBtMapBtnText, directBtFullModeBtn, directBtFullModeBtnText, dBtRow4) = MakeDirectActionBar(isBtBar: true);
 
         directUsbHost = MakeModeSection(directUsbPanel, dRow4);
         directBtHost = new StackPanel
@@ -1164,7 +1180,12 @@ internal sealed class QuickFlyout : UserControl
         {
             if (syncing || Edited.TouchMouse == kbdTouchToggle.IsOn) return;
             Edited.TouchMouse = kbdTouchToggle.IsOn;
-            app.Draft.Bind(Edited);
+            if (Edited.TouchMouse)
+            {
+                Edited.TouchSwipe = false;
+                SetPreferTouchSwipe(Edited, false);
+            }
+            app.Draft.SyncTouchToggleFrom(Edited);
             app.ChangeLive();
             if (app.Coordinator.CurrentRoute is CompanionRoute.KeyboardMapping or CompanionRoute.Feel) app.companion?.BuildEditor();
             Sync();
@@ -1363,17 +1384,17 @@ internal sealed class QuickFlyout : UserControl
         AutomationProperties.SetName(RumbleSlider, L.T("震动强度", "Rumble intensity"));
         AutomationProperties.SetName(rumbleTestBtn, L.T("振动测试", "Rumble test"));
         ToolTipService.SetToolTip(rumbleTestBtn, L.T("振动测试", "Rumble test"));
-        rumbleRowLabel.Text = L.T("震动", "Rumble");
-        virtualVolLabel.Text = L.T("音量", "Volume");
+        rumbleRowLabel.Text = lastBtCompositeUi ? L.T("触觉", "Haptics") : L.T("震动", "Rumble");
+        virtualVolLabel.Text = lastBtCompositeUi ? L.T("音量 ▾", "Vol ▾") : L.T("音量", "Volume");
+        ToolTipService.SetToolTip(virtualVolBtn, lastBtCompositeUi ? L.T("点击切换扬声器 / 3.5mm 耳机 / 无线麦", "Click to switch speaker / 3.5mm headset / wireless mic") : null);
         AutomationProperties.SetName(virtualSpeakerSlider, L.T("手柄音量", "Controller volume"));
-        AutomationProperties.SetName(TouchMouseToggle, L.T("启用触控板鼠标", "Enable touchpad mouse"));
+        AutomationProperties.SetName(TouchMouseToggle, L.T("启用触控板功能", "Enable touchpad feature"));
         AutomationProperties.SetName(MappingPopoutBtn, L.T("打开按键与摇杆配置弹出菜单", "Open button and stick mappings"));
         feelBtnText.Text = L.T("高级手感", "Feel & Gyro");
         AutomationProperties.SetName(FeelPopoutBtn, L.T("打开高级手感弹出菜单", "Open feel, touchpad, and gyro settings"));
         directChimeMenuItem.Text = L.T("试听扬声器", "Test Speaker Chime");
         directRefreshMenuItem.Text = L.T("重新检测", "Re-check Audio");
         directSoundMenuItem.Text = L.T("Windows 声音设置", "Windows Sound Settings");
-        directAutoMuteMenuItem.Text = L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode");
         AutomationProperties.SetName(directMoreBtn, L.T("更多声音选项", "More audio options"));
         ToolTipService.SetToolTip(directMoreBtn, L.T("声音选项", "Audio options"));
         AutomationProperties.SetName(directSpeakerSlider, L.T("手柄音量（同时影响扬声器和原生振动）", "Controller volume (speaker & native haptics)"));
@@ -1383,17 +1404,19 @@ internal sealed class QuickFlyout : UserControl
         directVolLabel.Text = L.T("音量", "Volume");
         directAutoMuteLabel.Text = L.T("直连自动静音麦", "Auto-mute Mic");
         AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
-        directBtOnlyText.Text = L.T("蓝牙直连", "BT Direct");
-        directBtBtnText.Text = L.T("全功能模式", "Full Mode");
-        AutomationProperties.SetName(directBtHapticsBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
-        ToolTipService.SetToolTip(directBtHapticsBtn, L.T("切至 DS5 复合模式：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
+        directBtOnlyText.Text = L.T("蓝牙直连", "Bluetooth Direct");
+        directFullModeBtnText.Text = directBtFullModeBtnText.Text = L.T("全功能模式", "Full Mode");
+        AutomationProperties.SetName(directFullModeBtn, L.T("切换至有线全功能模式（虚拟 DS5）", "Switch to Wired Full Mode (Virtual DS5)"));
+        ToolTipService.SetToolTip(directFullModeBtn, L.T("切至有线虚拟 DS5：启用完整按键映射、体感、触控板与 4ch 声学触觉", "Switch to Wired Virtual DS5 for full remaps, gyro, touchpad & 4ch haptics"));
+        AutomationProperties.SetName(directBtFullModeBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
+        ToolTipService.SetToolTip(directBtFullModeBtn, L.T("切至蓝牙复合 DS5：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
         btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
-        directMapBtnText.Text = directBtMapBtnText.Text = L.T("按键与摇杆配置", "Buttons & Sticks");
-        directHwTestBtnText.Text = directBtHwTestBtnText.Text = L.T("硬件测试", "HW Test");
-        AutomationProperties.SetName(directHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
-        AutomationProperties.SetName(directBtHwTestBtn, L.T("打开硬件测试面板", "Open hardware test panel"));
+        directMapBtnText.Text = directBtMapBtnText.Text = L.T("快捷键与映射", "Shortcuts & Map");
+        string directMapA11y = L.T("打开按键与快捷键配置弹出菜单", "Open shortcuts and button mappings");
+        AutomationProperties.SetName(directMapBtn, directMapA11y);
+        AutomationProperties.SetName(directBtMapBtn, directMapA11y);
         kbdPresetBtn.Content = L.T("桌面预设", "Desktop Preset");
         AutomationProperties.SetName(kbdPresetBtn, L.T("一键应用桌面键鼠预设", "Apply desktop mouse & keyboard preset"));
         ToolTipService.SetToolTip(kbdPresetBtn, L.T("一键配置桌面键鼠（左转盘滚轮 · 右鼠标 · ×/R2 左键）", "Apply desktop mouse & keyboard preset"));
@@ -1551,12 +1574,12 @@ internal sealed class QuickFlyout : UserControl
         return g;
     }
 
-    static Grid MakeSliderActionRow(TextBlock label, PageSlider slider, TextBlock valueText, FrameworkElement trailing)
+    static Grid MakeSliderActionRow(FrameworkElement label, PageSlider slider, TextBlock valueText, FrameworkElement trailing)
     {
         var row = new Grid { ColumnSpacing = 7, MinHeight = 32 };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50) });
         row.ColumnDefinitions.Add(new ColumnDefinition());
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         label.VerticalAlignment = VerticalAlignment.Center;
         slider.VerticalAlignment = VerticalAlignment.Center;
@@ -1578,7 +1601,8 @@ internal sealed class QuickFlyout : UserControl
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         g.ColumnDefinitions.Add(new ColumnDefinition());
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        g.Children.Add(new FontIcon { Glyph = glyph, FontFamily = IconFont, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Opacity = 0.85 });
+        g.Children.Add(new FontIcon { Glyph = glyph, FontFamily = IconFont, FontSize = 13.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Opacity = 0.85 });
+        label.Margin = new Thickness(0, -1, 0, 1);
         Grid.SetColumn(label, 1);
         g.Children.Add(label);
         var chev = new FontIcon { Glyph = "\uE76C", FontFamily = IconFont, FontSize = 10, Opacity = 0.56, VerticalAlignment = VerticalAlignment.Center };
@@ -1868,6 +1892,17 @@ internal sealed class QuickFlyout : UserControl
         Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
     }
 
+    internal void AnimateExternalModeChange(OutputMode prevMode, OutputMode nextMode, int dir)
+    {
+        lastPreviewedMode = nextMode;
+        lastVisualKey = default;
+        lastTelemetryKey = default;
+        if (prevMode != nextMode)
+            Orb.TriggerModeSweep(prevMode, nextMode, dir);
+        Sync();
+        Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
+    }
+
     void OnFillTimerTick()
     {
         if (!app.ModeCandidate.Active || app.ModeCandidate.FromTray || app.Paused)
@@ -1875,12 +1910,8 @@ internal sealed class QuickFlyout : UserControl
             fillTimer.Stop();
             return;
         }
-        long now = Environment.TickCount64;
-        if (app.ModeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
-        {
+        if (app.TryCommitDueModeCandidateFromUi() || !app.ModeCandidate.Active)
             fillTimer.Stop();
-            app.CommitModeCandidateFromUi(targetMode, profileKey);
-        }
     }
 
     internal void RefreshCandidateVisuals(double? progressOverrideForTesting = null)
@@ -2316,7 +2347,6 @@ internal sealed class QuickFlyout : UserControl
             AutomationProperties.SetName(btn, tip);
             ToolTipService.SetToolTip(btn, tip);
         }
-        directAutoMuteMenuItem.IsChecked = Edited.MuteMic;
     }
 
     void UpdateDirectFollowStyle()
@@ -2413,6 +2443,17 @@ internal sealed class QuickFlyout : UserControl
         btAllowMicItem.IsChecked = Edited.AllowBtMic;
     }
 
+    readonly Dictionary<string, bool> preferTouchSwipeByProfile = new(StringComparer.OrdinalIgnoreCase);
+
+    bool GetPreferTouchSwipe(Profile p) =>
+        preferTouchSwipeByProfile.TryGetValue(ModeCandidateController.KeyFor(p), out bool v) && v;
+
+    void SetPreferTouchSwipe(Profile p, bool value) =>
+        preferTouchSwipeByProfile[ModeCandidateController.KeyFor(p)] = value;
+
+    internal void ClearTouchSwipePreference(Profile p) =>
+        preferTouchSwipeByProfile.Remove(ModeCandidateController.KeyFor(p));
+
     internal void Sync()
     {
         syncing = true;
@@ -2456,19 +2497,30 @@ internal sealed class QuickFlyout : UserControl
             TouchDialMode.Right => L.T(" · 右转盘", " · R-Dial"),
             _ => ""
         };
+        if (p.TouchMouse)
+            SetPreferTouchSwipe(p, false);
+        else if (p.TouchSwipe)
+            SetPreferTouchSwipe(p, true);
+        bool preferSwipe = GetPreferTouchSwipe(p);
+
         string touchLabelText = p.TouchMouse
             ? L.F("触控板鼠标 · {0}%{1}", "Touchpad Mouse · {0}%{1}", p.TouchSensitivity, dialTag)
-            : L.T("触控板鼠标", "Touchpad Mouse");
+            : (p.TouchSwipe || preferSwipe)
+                ? L.T("触控板 · 四向轻扫", "Touchpad · 4-Way Swipes")
+                : L.T("触控板鼠标", "Touchpad Mouse");
         touchStatusText.Text = touchLabelText;
-        TouchMouseToggle.IsOn = p.TouchMouse;
-        kbdTouchLabel.Text = touchLabelText;
+        TouchMouseToggle.IsOn = p.TouchMouse || p.TouchSwipe;
+        kbdTouchLabel.Text = p.TouchMouse
+            ? L.F("触控板鼠标 · {0}%{1}", "Touchpad Mouse · {0}%{1}", p.TouchSensitivity, dialTag)
+            : L.T("触控板鼠标", "Touchpad Mouse");
         kbdTouchToggle.IsOn = p.TouchMouse;
 
         int modKeys = CountVirtualModifiedKeys(p);
         string mapBtnLabel = modKeys > 0 ? L.F("按键与摇杆 · {0} 改", "Mappings · {0}", modKeys) : L.T("按键与摇杆配置", "Buttons & Sticks");
+        string directMapLabel = modKeys > 0 ? L.F("快捷键与映射 · {0} 改", "Shortcuts · {0}", modKeys) : L.T("快捷键与映射", "Shortcuts & Map");
         mappingBtnText.Text = mapBtnLabel;
-        directMapBtnText.Text = mapBtnLabel;
-        directBtMapBtnText.Text = mapBtnLabel;
+        directMapBtnText.Text = directMapLabel;
+        directBtMapBtnText.Text = directMapLabel;
 
         static string StickShort(StickKeyboardMode m) => m switch
         {
@@ -2535,7 +2587,7 @@ internal sealed class QuickFlyout : UserControl
         bool chg = !paused && connected && s.EffectiveCharging;
         Orb.Update(model, orbMode, paused, waiting, isDirectOrb, bat, chg, !paused && committed is not (OutputMode.Direct or OutputMode.Keyboard) && s.Managed, dark);
 
-        bool isBtEarly = connected && (s.Raw is Frame rf0 ? rf0.BT : s.ProbedBluetooth);
+        bool isBtEarly = connected ? (s.Raw is Frame rf0 ? rf0.BT : s.ProbedBluetooth) : app.CurrentTransportIsBt;
         var modes = ProtocolTheme.ModesFor(model, orbMode, isBtEarly);
         if (!ReferenceEquals(modes, activeModes)) RebuildProtocolRail(modes);
 
@@ -2545,7 +2597,6 @@ internal sealed class QuickFlyout : UserControl
             lastVisualKey = visualKey;
             bloomLayer.Background = GlassBackdrop.ThemeAmbientBloom(accentColor, dark, paused || waiting);
             profileSwatch.Update(committed, model, dark);
-            directBtBlueDot.Fill = new SolidColorBrush(ProtocolTheme.OutputColor(OutputMode.DS5, model, false, false, dark));
 
             for (int i = 0; i < activeModes.Length; i++)
             {
@@ -2675,7 +2726,7 @@ internal sealed class QuickFlyout : UserControl
         }
 
         bool editingOther = app.active != null && Edited != app.active;
-        bool btNoUsbAudio = connected && isBt && lastAudio.RenderState == EndpointState.Missing && lastAudio.CaptureState == EndpointState.Missing;
+        bool btDirectUi = isBtEarly;
         bool canRumble = !paused && !s.Released && s.Virtual && s.Raw != null && Edited.Rumble > 0;
         // Actionable-only footer badge (Scheme A): classify the exact displayed warning cleanly so save/audio/driver errors
         // always receive their matching remedy and Store DS5/DSE prerequisite prompts preserve target mode & transport.
@@ -2725,17 +2776,20 @@ internal sealed class QuickFlyout : UserControl
             }
         }
 
-        bool btCompositeUi = connected && isBt && committed is OutputMode.DS5 or OutputMode.DSE;
+        bool btCompositeUi = isBtEarly && committed is OutputMode.DS5 or OutputMode.DSE;
         if (btCompositeUi != lastBtCompositeUi)
         {
             lastBtCompositeUi = btCompositeUi;
             rumbleRowLabel.Text = btCompositeUi ? L.T("触觉", "Haptics") : L.T("震动", "Rumble");
             virtualVolLabel.Text = btCompositeUi ? L.T("音量 ▾", "Vol ▾") : L.T("音量", "Volume");
-            ToolTipService.SetToolTip(virtualVolLabel, btCompositeUi ? L.T("点击切换扬声器 / 3.5mm 耳机 / 无线麦", "Click to switch speaker / 3.5mm headset / wireless mic") : null);
+            virtualVolBtn.IsHitTestVisible = btCompositeUi;
+            virtualVolBtn.Padding = btCompositeUi ? new Thickness(4, 0, 4, 0) : new Thickness(0);
+            virtualVolBtn.Margin = btCompositeUi ? new Thickness(-4, 0, 0, 0) : new Thickness(0);
+            ToolTipService.SetToolTip(virtualVolBtn, btCompositeUi ? L.T("点击切换扬声器 / 3.5mm 耳机 / 无线麦", "Click to switch speaker / 3.5mm headset / wireless mic") : null);
             virtualSpeakerVal.Text = FormatVirtualVolumeText(Edited.Speaker, btCompositeUi);
         }
 
-        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, noticeKind, committed, isBt, problem, btNoUsbAudio, canRumble);
+        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, noticeKind, committed, isBtEarly, problem, btDirectUi, canRumble);
         if (lastStatusKey != statusKey)
         {
             lastStatusKey = statusKey;
@@ -2759,8 +2813,8 @@ internal sealed class QuickFlyout : UserControl
                 previewStatusLine.Visibility = Visibility.Collapsed;
             }
 
-            directUsbHost.Visibility = btNoUsbAudio ? Visibility.Collapsed : Visibility.Visible;
-            directBtHost.Visibility = btNoUsbAudio ? Visibility.Visible : Visibility.Collapsed;
+            directUsbHost.Visibility = btDirectUi ? Visibility.Collapsed : Visibility.Visible;
+            directBtHost.Visibility = btDirectUi ? Visibility.Visible : Visibility.Collapsed;
             rumbleTestBtn.IsEnabled = canRumble;
 
             if (noticeKind != FooterNoticeKind.None)
@@ -2804,8 +2858,9 @@ internal sealed class QuickFlyout : UserControl
                 }
                 else
                 {
-                    noticeActionHandler = null;
-                    noticeActionBtn.Visibility = Visibility.Collapsed;
+                    noticeActionBtn.Content = L.T("打开调试", "Open Debug");
+                    noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsDebug, toggleIfSame: false); };
+                    noticeActionBtn.Visibility = Visibility.Visible;
                     noticeRecheckBtn.Visibility = Visibility.Collapsed;
                 }
                 noticeBadgeBtn.Visibility = Visibility.Visible;

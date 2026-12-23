@@ -17,7 +17,8 @@ namespace DualFusion;
 // Created on the UI thread. No window, mutable profile or engine reference leaves it.
 internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,int EditingIndex,
     bool Paused,bool Manage,bool Auto,bool KeepRunning,bool? AlwaysAdmin,bool GameBar,
-    TriggerPair Triggers,string Theme,double Scale,string? SettingsJson,InputEntry[]? Operations,long Dropped)
+    TriggerPair Triggers,string Theme,double Scale,string? SettingsJson,InputEntry[]? Operations,long Dropped,
+    BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false)
 {
     static readonly JsonSerializerOptions Json=new(Settings.Format){
         IgnoreReadOnlyProperties=false,
@@ -36,32 +37,68 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
     string Link=>!Status.Connected?L.T("未连接","Disconnected"):(Status.Raw is Frame f?f.BT:Status.ProbedBluetooth)?L.T("蓝牙","Bluetooth"):"USB";
     string Actual=>Paused?L.T("已暂停","Paused"):Status.Released?L.T("直连","Direct"):Status.Raw==null?L.T("未连接","Disconnected"):
         Status.Mode==OutputMode.Direct?L.T("输出未就绪","Not ready"):Status.Mode.ToString();
+    static string ReadUsbipFilterState(){
+        try{
+            using var key=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\usbip2_filter");
+            if(key==null)return L.T("未安装","Absent");
+            int start=key.GetValue("Start") is int v?v:-1;
+            return start switch{
+                0 or 1 or 2 or 3 => L.T("已注册","Registered"),
+                4 => L.T("已禁用","Disabled"),
+                _ => L.T("未知","Unknown")
+            };
+        }catch{return L.T("未知","Unknown");}
+    }
+    static string ReadOverclockBrief(){
+        try{
+            var oc=Overclock.Inspect();
+            if(oc.DualSenseEdgeFound && !oc.DualSenseUsbFound)return "Edge 1000Hz";
+            if(oc.FilterEnabled)return oc.ConfiguredInterval>0?$"1000Hz (bInterval={oc.ConfiguredInterval})":"1000Hz";
+            return oc.ServiceInstalled?L.T("250Hz (已装 hidusbf)","250Hz (hidusbf installed)"):"250Hz";
+        }catch{return L.T("未知","Unknown");}
+    }
     internal string Summary(string[] components){
         var raw=Status.Raw;
         var pad=raw==null?(Status.Connected?$"{Status.Model} / {Link} / {L.T("直连","Direct")}{(Status.Rate>0?$" / {Status.Rate} Hz":"")}":Link):$"{Status.Model} / {Link} / {(raw.Value.Full?L.T("完整报告","Full Report"):L.T("基础报告","Basic Report"))} / {Status.Rate} Hz";
         var names=Components.Names;
         string Driver(int i)=>names[i].Name+" "+components[i];
-        return string.Join("\n",L.IsEnglish?new[]{
+        string gipState=Status.XboxOneGipActive?L.T("Xbox One GIP 运行中","Xbox One GIP Active")
+            :Status.XboxOneGipFallback?L.T("GIP 回退 Xbox 360","GIP Fallback (Xbox 360)")
+            :Active.XboxImpulseTriggers?L.T("GIP 已启用(待生效)","GIP Enabled (Pending)")
+            :L.T("关闭","Off");
+        string btRadio=App.Testing?"Test BT":BluetoothProbe.GetPrimaryRadioName();
+        string usbipFilter=App.Testing?"Registered":ReadUsbipFilterState();
+        string ocBrief=App.Testing?"250Hz":ReadOverclockBrief();
+        string btLine=BtDebug.Active
+            ? (L.IsEnglish
+                ? $"- BT Audio/Haptics: Opus {(BtDebug.IsOpusAvailable?"ON":"OFF")} / {(BtDebug.AsyncWritePoolActive?"Async4":"Sync")} / Route {Active.BtAudio} / Mic {Flag(Active.AllowBtMic)} / 0x39 {BtDebug.Packets39} / Ring {BtDebug.RingLevelMs}ms / UR {BtDebug.AudioUnderruns} / Trim {BtDebug.AudioTrims} / Drop {BtDebug.WriteDrops} / Err {BtDebug.WriteErrors}"
+                : $"- 蓝牙音频/触觉　Opus {(BtDebug.IsOpusAvailable?"开":"关")} / {(BtDebug.AsyncWritePoolActive?"Async4":"Sync")} / 路由 {(Active.BtAudio==BtAudioRoute.Headphone?"3.5mm耳机":"手柄扬声器")} / 无线麦 {Flag(Active.AllowBtMic)} / 0x39 {BtDebug.Packets39} / 缓冲 {BtDebug.RingLevelMs}ms / 欠载 {BtDebug.AudioUnderruns} / 裁剪 {BtDebug.AudioTrims} / 丢包 {BtDebug.WriteDrops} / 错误 {BtDebug.WriteErrors}")
+            : "";
+        bool effBt=Status.Raw is Frame fbt?fbt.BT:Status.ProbedBluetooth;
+        string configuredMode=ProtocolTheme.OutputFullName(Active.ModeFor(effBt));
+        var lines=new List<string>(L.IsEnglish?new[]{
             $"### DualFusion {Version}",
             $"- System: {WindowsBuild()} / {RuntimeInformation.OSArchitecture} / {CultureInfo.CurrentUICulture.Name} / Scale {Scale:P0}",
             $"- Runtime: .NET {Environment.Version} / WinUI {components[8]} / {(VirtualSense.Elevated?"Admin":"Standard")}",
-            $"- Controller: {pad}",
-            $"- Output: {Active.ModeName} → {Actual} / {(ActiveIndex>0?"Game Profile":"Global Profile")} / Auto-switch {Flag(Auto)}",
+            $"- Controller: {pad}{(btRadio.Length>0?$" / BT Adapter {Mask(btRadio)}":"")} / OC {ocBrief}",
+            $"- Output: {configuredMode} → {Actual} / {(ActiveIndex>0?"Game Profile":"Global Profile")} / Auto-switch {Flag(Auto)} / GIP {gipState}{(UsbAudioBridgeActive?" / Wired 4ch Bridge ON":"")}",
             $"- Cloaking: Global {Flag(Manage)} / Active {Flag(Status.Managed)} / Exclusive {Flag(Active.Exclusive)}",
-            $"- Drivers: {Driver(0)} / {Driver(1)} / {Driver(2)}",
-            $"- Mapping: DZ L {Active.Left}% R {Active.Right}% Trig {Active.Trigger}% / Curve {Active.Curve}% / TouchMouse {Flag(Active.TouchMouse)} / Gyro {Flag(Active.Gyro!=0)}",
+            $"- Drivers: {Driver(0)} / {Driver(1)} / {Driver(2)} / usbip2_filter {usbipFilter}",
+            $"- Mapping: DZ L {Active.Left}% R {Active.Right}% Trig {Active.Trigger}% / Curve {Active.Curve}% / Touch {(Active.TouchMouse?"Mouse":Active.TouchSwipe?"Swipes":"Off")} / Gyro {Flag(Active.Gyro!=0)}",
             $"- Adaptive Triggers: {(Triggers.Enabled?"Global Override":Active.TriggerEffects?.Enabled==true?"Profile":Active.Resistance>0?"Constant":"Off")} / Game Bar {Flag(GameBar)} / Warning {Flag(Status.Warning.Length!=0)}"
         }:new[]{
             $"### DualFusion {Version}",
             $"- 系统　{WindowsBuild()} / {RuntimeInformation.OSArchitecture} / {CultureInfo.CurrentUICulture.Name} / 缩放 {Scale:P0}",
             $"- 运行环境　.NET {Environment.Version} / WinUI {components[8]} / {(VirtualSense.Elevated?"管理员":"标准权限")}",
-            $"- 手柄　{pad}",
-            $"- 输出　{Active.ModeName} → {Actual} / {(ActiveIndex>0?"应用方案":"全局方案")} / 自动切换 {Flag(Auto)}",
+            $"- 手柄　{pad}{(btRadio.Length>0?$" / 蓝牙网卡 {Mask(btRadio)}":"")} / 超频 {ocBrief}",
+            $"- 输出　{configuredMode} → {Actual} / {(ActiveIndex>0?"应用方案":"全局方案")} / 自动切换 {Flag(Auto)} / GIP {gipState}{(UsbAudioBridgeActive?" / 有线4ch桥接开":"")}",
             $"- 接管　全局 {Flag(Manage)} / 当前 {Flag(Status.Managed)} / 请求独占 {Flag(Active.Exclusive)}",
-            $"- 驱动　{Driver(0)} / {Driver(1)} / {Driver(2)}",
-            $"- 映射　死区 L {Active.Left}% R {Active.Right}% 扳机 {Active.Trigger}% / 曲线 {Active.Curve}% / 触控鼠标 {Flag(Active.TouchMouse)} / 体感 {Flag(Active.Gyro!=0)}",
+            $"- 驱动　{Driver(0)} / {Driver(1)} / {Driver(2)} / usbip2_filter {usbipFilter}",
+            $"- 映射　死区 L {Active.Left}% R {Active.Right}% 扳机 {Active.Trigger}% / 曲线 {Active.Curve}% / 触控板 {(Active.TouchMouse?"鼠标":Active.TouchSwipe?"四向轻扫":"关")} / 体感 {Flag(Active.Gyro!=0)}",
             $"- 自适应扳机　{(Triggers.Enabled?"全局覆盖":Active.TriggerEffects?.Enabled==true?"当前方案":Active.Resistance>0?"固定阻力":"关闭")} / Game Bar 接管 {Flag(GameBar)} / 警告 {Flag(Status.Warning.Length!=0)}"
         });
+        if(btLine.Length>0)lines.Add(btLine);
+        return string.Join("\n",lines);
     }
     internal static string SettingsSnapshot(App app){
         var look=app.Look;
@@ -147,11 +184,24 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 Data("devices.json",Devices(original));
                 var f=Status.Raw;
                 bool effBt=f?.BT??Status.ProbedBluetooth;
+                string btRadio=App.Testing?"Test BT":BluetoothProbe.GetPrimaryRadioName();
                 Data("status.json",new{
                     Status.Model,Connection=Link,Status.Rate,FullReport=f?.Full,Battery=f?.Battery,Charging=f?.Charging,
                     Paused,Manage,Status.Managed,Status.Released,Requested=Active.ModeFor(effBt),UsbMode=Active.Mode,BluetoothMode=Active.BluetoothMode,Actual,ActiveIndex,EditingIndex,
+                    Status.XboxOneGipActive,Status.XboxOneGipFallback,UsbAudioBridgeActive,
+                    BtAudioRoute=Active.BtAudio,Active.AllowBtMic,
+                    BtRadio=original?btRadio:Mask(btRadio),
+                    UsbipFilter=App.Testing?"Registered":ReadUsbipFilterState(),
+                    Overclock=App.Testing?"250Hz":ReadOverclockBrief(),
+                    BtDebug=BtDebug.Active?new{
+                        BtDebug.IsOpusAvailable,BtDebug.OpusVersion,BtDebug.AsyncWritePoolActive,BtDebug.VoiceCoilActive,
+                        BtDebug.AudioStreaming,BtDebug.MicDuplexActive,BtDebug.Packets31,BtDebug.Packets32,BtDebug.Packets39,
+                        BtDebug.RingLevelMs,BtDebug.AudioUnderruns,BtDebug.AudioTrims,BtDebug.WriteDrops,BtDebug.WriteErrors,
+                        LastWriteError=original?BtDebug.LastWriteError:Mask(BtDebug.LastWriteError)
+                    }:null,
                     GameBar,Auto,KeepRunning,AlwaysAdmin,Theme,Scale,Note=Mask(Status.Note),Warning=Mask(Status.Warning)});
                 Add("settings.json",SettingsJson!);
+                Log.Flush();
                 var logs=new Dictionary<string,string>();
                 foreach(string log in new[]{"helper.log","helper.log.old","setup.log","setup.log.old"}){
                     if(source==null){logs[log]="test";continue;}

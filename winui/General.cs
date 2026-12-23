@@ -335,7 +335,7 @@ public sealed partial class Dashboard
             app.SaveGeneral(app.General with{RadialTrigger=(RadialTrigger)radialChoice.SelectedIndex});
             radialSaveBtn.Visibility=Visibility.Collapsed;
         };
-        var radialIcon=KeyVisual.RadialWheelIcon(13.5);
+        var radialIcon=KeyVisual.RadialWheelIcon(RowIconFontSize);
         radialIcon.Opacity=0.82;
         var radialRow=MakeInlineRowIcon(radialIcon,L.T("呼出轮盘","Radial trigger"),null,radialTrailing,compact:true);
         if(StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)

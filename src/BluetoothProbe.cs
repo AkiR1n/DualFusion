@@ -82,8 +82,22 @@ internal static class BluetoothProbe
         public nuint Reserved;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct BluetoothRadioInfo
+    {
+        public uint dwSize;
+        public ulong address;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string szName;
+        public uint ulClassofDevice;
+        public ushort lmpSubversion;
+        public ushort manufacturer;
+    }
+
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     static extern nint BluetoothFindFirstRadio(ref BluetoothFindRadioParams pbtfrp, out nint phRadio);
+
+    [DllImport("BluetoothAPIs.dll", SetLastError = true)]
+    static extern uint BluetoothGetRadioInfo(nint hRadio, ref BluetoothRadioInfo pRadioInfo);
 
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -92,6 +106,37 @@ internal static class BluetoothProbe
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool BluetoothFindRadioClose(nint hFind);
+
+    // Lightweight read-only query for the primary Bluetooth adapter name (e.g. for DebugReport diagnostics).
+    internal static string GetPrimaryRadioName()
+    {
+        try
+        {
+            var findParams = new BluetoothFindRadioParams { dwSize = (uint)Marshal.SizeOf<BluetoothFindRadioParams>() };
+            nint hFind = BluetoothFindFirstRadio(ref findParams, out nint hRadio);
+            if (hFind == 0) return "";
+            try
+            {
+                if (hRadio == 0) return "";
+                try
+                {
+                    var info = new BluetoothRadioInfo { dwSize = (uint)Marshal.SizeOf<BluetoothRadioInfo>() };
+                    if (BluetoothGetRadioInfo(hRadio, ref info) == 0 && !string.IsNullOrWhiteSpace(info.szName))
+                        return info.szName.Trim();
+                }
+                finally
+                {
+                    CloseHandle(hRadio);
+                }
+            }
+            finally
+            {
+                BluetoothFindRadioClose(hFind);
+            }
+        }
+        catch { }
+        return "";
+    }
 
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

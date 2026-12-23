@@ -449,18 +449,51 @@ public partial class App
             }
         }
 
-        // ---- Main Flyout live Rumble & Touchpad Mouse toggle sync ----
+        // ---- Main Flyout live Rumble & Touchpad 3-state toggle sync (must preserve dirty B-tier draft & Swipes round-trip) ----
         Mode(OutputMode.XInput);
         OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
         await Task.Delay(80);
         quickView.RumbleSlider.Value = 57;
         Check(Edited.Rumble == 57, "primary rumble live sync");
+        int origLeftDz = Edited.Left;
+        Draft.Working.Left = 17;
         quickView.TouchMouseToggle.IsOn = true;
         await Task.Delay(40);
-        Check(Edited.TouchMouse && Draft.Working.TouchMouse, "primary touchpad mouse toggle sync");
+        Check(Edited.TouchMouse && Draft.Working.TouchMouse && Draft.Working.Left == 17 && Draft.IsDirty,
+              "primary touchpad mouse toggle syncs live without clobbering dirty draft");
         quickView.TouchMouseToggle.IsOn = false;
         await Task.Delay(40);
-        Check(!Edited.TouchMouse, "primary touchpad mouse toggle off sync");
+        Check(!Edited.TouchMouse && Draft.Working.Left == 17 && Draft.IsDirty,
+              "primary touchpad mouse toggle off preserves dirty draft");
+        DiscardDraft();
+        Check(Edited.Left == origLeftDz && !Draft.IsDirty, "discard restores clean draft after touch toggle");
+
+        // Verify Swipes -> Off -> On restores 4-Way Swipes, and disabling Swipes via Mapping SaveDraft returns toggle to Mouse
+        Edited.TouchMouse = false;
+        Edited.TouchSwipe = true;
+        Draft.SyncTouchToggleFrom(Edited);
+        quickView.Sync();
+        await Task.Delay(40);
+        Check(quickView.TouchMouseToggle.IsOn, "primary touchpad toggle reflects active 4-Way Swipes");
+        quickView.TouchMouseToggle.IsOn = false;
+        await Task.Delay(40);
+        Check(!Edited.TouchSwipe && !Edited.TouchMouse, "primary touchpad toggle off disables active 4-Way Swipes");
+        quickView.TouchMouseToggle.IsOn = true;
+        await Task.Delay(40);
+        Check(Edited.TouchSwipe && !Edited.TouchMouse, "primary touchpad toggle back on restores 4-Way Swipes");
+        Draft.Bind(Edited);
+        Draft.Working.TouchSwipe = false;
+        SaveDraft();
+        await Task.Delay(40);
+        Check(!Edited.TouchSwipe && !Edited.TouchMouse && !quickView.TouchMouseToggle.IsOn,
+              "disabling 4-Way Swipes via Mapping SaveDraft turns off primary toggle");
+        quickView.TouchMouseToggle.IsOn = true;
+        await Task.Delay(40);
+        Check(Edited.TouchMouse && !Edited.TouchSwipe,
+              "re-enabling primary toggle after disabling Swipes in Mapping switches cleanly to Touchpad Mouse");
+        quickView.TouchMouseToggle.IsOn = false;
+        await Task.Delay(40);
+        Check(!Edited.TouchSwipe && !Edited.TouchMouse, "primary touchpad toggle off cleanup");
 
         // ---- KeyVisual & Audio PCM ----
         Check(Profile.Targets.Count(key => new KeyVisual(key).SystemGlyph != null) == 16, "Windows controller glyphs");
@@ -705,6 +738,10 @@ public partial class App
             SaveDraft();
 
             OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+            companion.SelectMappingLayer(0);
+            await Task.Delay(120);
+            Check(companion.Route == CompanionRoute.Mapping && companion.SwipeToggle != null && companion.SwipeToggle.IsOn && Edited.TouchSwipe && !Edited.TouchMouse,
+                  "Mapping Normal layer renders relocated Touchpad 4-Way Swipes toggle cleanly");
             companion.SelectMappingLayer(1);
             await Task.Delay(120);
             Check(companion.Route == CompanionRoute.Mapping && Edited.Chords.Count == 1, "Mapping Shift layer with 2-key Chords renders cleanly");
@@ -713,7 +750,7 @@ public partial class App
 
             OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
             await Task.Delay(120);
-            Check(companion.Route == CompanionRoute.Feel && Edited.TouchSwipe && !Edited.TouchMouse, "Feel page with Touchpad 4-Way Swipes & Xbox One Impulse Triggers renders cleanly");
+            Check(companion.Route == CompanionRoute.Feel && Edited.TouchSwipe && !Edited.TouchMouse, "Feel page renders cleanly with Touchpad Swipes active (mouse feel card hidden) & Xbox One Impulse Triggers");
             await Capture(companion, "companion-feel-v043-dark");
 
             Mode(OutputMode.Keyboard);

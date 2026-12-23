@@ -301,6 +301,7 @@ public sealed partial class Dashboard : UserControl
             BtDebug = null;
             AxisView = null;
             MappingTiles = null;
+            SwipeToggle = null;
             lastComponents = null;
             EditorPending = true;
             return;
@@ -423,6 +424,12 @@ public sealed partial class Dashboard : UserControl
         BuildDebugPage();
     }
 
+    (bool Warn, bool Dark)? lastDiagWarnKey;
+    (string Note, string Name, string Title, string Warn, string Audio)? lastDiagTextKey;
+    (byte LX, byte LY, byte RX, byte RY, byte LT, byte RT, int Btn, bool IsVirtual)? lastReadingsKey;
+    bool? lastReadingsLive;
+    bool? lastReadingsReleased;
+
     void TearDownEmbeddedLog()
     {
         if (embeddedLog != null)
@@ -430,6 +437,19 @@ public sealed partial class Dashboard : UserControl
             LogHost.Children.Clear();
             embeddedLog = null;
         }
+        DebugExport = null;
+        diag = null;
+        diagDetail = null;
+        readings = null;
+        readSticks = null;
+        readTriggers = null;
+        readButtons = null;
+        readingsGrid = null;
+        lastDiagWarnKey = null;
+        lastDiagTextKey = null;
+        lastReadingsKey = null;
+        lastReadingsLive = null;
+        lastReadingsReleased = null;
     }
 
     // ---- Per-Game Auto-Switch Profiles Popout Route (Streamlined) ----
@@ -894,23 +914,58 @@ public sealed partial class Dashboard : UserControl
 
         if (Route is CompanionRoute.SettingsDebug or CompanionRoute.Log)
         {
-            if (readings != null)
+            if (readings != null && readingsGrid != null)
             {
                 if (!app.Paused && !s.Released && s.Raw is Frame f)
                 {
-                    var o = s.Mapped;
-                    readings.Text = L.F("摇杆 L({0},{1}) R({2},{3}) → ({4},{5}) ({6},{7}) · 键 0x{8:X4} · 扳机 {9}/{10}",
-                        "Sticks L({0},{1}) R({2},{3}) → ({4},{5}) ({6},{7}) · Btn 0x{8:X4} · Trig {9}/{10}",
-                        f.LX, f.LY, f.RX, f.RY, o.LX, o.LY, o.RX, o.RY, o.Buttons, o.LT, o.RT);
+                    if (lastReadingsLive != true)
+                    {
+                        lastReadingsLive = true;
+                        lastReadingsReleased = null;
+                        readingsGrid.Visibility = Visibility.Visible;
+                        readings.Visibility = Visibility.Collapsed;
+                    }
+                    bool virt = s.Virtual;
+                    int btnBits = virt ? s.Mapped.Buttons : f.Bits;
+                    var rk = (f.LX, f.LY, f.RX, f.RY, f.LT, f.RT, btnBits, virt);
+                    if (lastReadingsKey != rk)
+                    {
+                        lastReadingsKey = rk;
+                        readSticks!.Text = $"L {f.LX,3},{f.LY,3}  R {f.RX,3},{f.RY,3}";
+                        readTriggers!.Text = $"LT {f.LT,3}  RT {f.RT,3}";
+                        readButtons!.Text = virt ? $"BTN 0x{btnBits:X4}" : $"RAW 0x{btnBits:X6}";
+                    }
                 }
-                else
+                else if (lastReadingsLive != false || lastReadingsReleased != s.Released)
                 {
-                    readings.Text = s.Released ? L.T("原生直连 · 已停止采集", "Direct · Capture paused") : L.T("等待手柄输入", "Waiting for input");
+                    lastReadingsLive = false;
+                    lastReadingsReleased = s.Released;
+                    lastReadingsKey = null;
+                    readingsGrid.Visibility = Visibility.Collapsed;
+                    readings.Visibility = Visibility.Visible;
+                    readings.Text = s.Released ? L.T("原生直连 · 未采集输入", "Direct · Capture paused") : L.T("等待手柄输入", "Waiting for input");
                 }
             }
-            if (diag != null)
+            if (diag != null && diagDetail != null)
             {
-                diag.Text = FormatDebugDiag(s);
+                string activeWarn = !string.IsNullOrWhiteSpace(warning) ? warning : s.Warning;
+                var dk = (s.DisplayNote, s.Name, Edited.Title, activeWarn, app.Audio ?? "");
+                if (lastDiagTextKey != dk)
+                {
+                    lastDiagTextKey = dk;
+                    var (left, right, _) = FormatDebugDiagParts(s, warning);
+                    diag.Text = left;
+                    diagDetail.Text = right;
+                }
+                var warnKey = (!string.IsNullOrWhiteSpace(activeWarn), ActualTheme == ElementTheme.Dark);
+                if (lastDiagWarnKey != warnKey)
+                {
+                    lastDiagWarnKey = warnKey;
+                    if (warnKey.Item1)
+                        diagDetail.Foreground = new SolidColorBrush(warnKey.Item2 ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
+                    else
+                        diagDetail.ClearValue(TextBlock.ForegroundProperty);
+                }
             }
         }
     }

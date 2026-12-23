@@ -262,6 +262,8 @@ sealed class Engine : IDisposable
         Wake();
     }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
+    volatile bool activeUsbBridge;
+    public bool IsUsbAudioBridgeActive => activeUsbBridge;
     public void InjectBtHapticsTest(int durationMs = 800) => activeBtPacer?.InjectHapticsTest(durationMs);
     public void InjectBtSpeakerTest(int durationMs = 800) => activeBtPacer?.InjectSpeakerTest(durationMs);
     public void InjectBtTriggerTest(int durationMs = 2500) => activeBtPacer?.InjectTriggerTest(durationMs);
@@ -2405,6 +2407,7 @@ sealed class Engine : IDisposable
                 try{vsOut.FullOutputReceived-=EnqueueDirect02;}catch{}
             }
             if(usbBridge!=null){
+                activeUsbBridge=false;
                 try{usbBridge.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 usbBridge=null;
             }
@@ -2427,7 +2430,12 @@ sealed class Engine : IDisposable
             bool needAnyCleanup = clearLed || clearTrigNow || clearVib || (!bt && usbLegacyRumbleLatched);
             bool deviceStillPresent = !skipResetDeviceWrites && !pacerTimedOut && (!resetOnlyIfActiveCleanup || needAnyCleanup) && Reports.IsDevicePresent(d.DevicePath);
             if(deviceStillPresent){
-                if(clearLed || clearTrigNow || clearVib)Write(new(),0,clearLed,clearTrigNow,clearVib);
+                if(clearLed || clearTrigNow || clearVib){
+                    if(!Write(new(),0,clearLed,clearTrigNow,clearVib)){
+                        Thread.Sleep(50);
+                        Write(new(),0,clearLed,clearTrigNow,clearVib);
+                    }
+                }
                 if(!bt && usbLegacyRumbleLatched){
                     try{
                         stream.Write(Reports.MakeUsbRestoreAudioHaptics());
@@ -2449,6 +2457,11 @@ sealed class Engine : IDisposable
         try{
             while(!Restart && !stop.WaitOne(0)){
                 if (exclusiveTargetLost) return;
+                if (stream.IsBtWriteTransportFaulted)
+                {
+                    skipResetDeviceWrites = true;
+                    throw new IOException(L.T("蓝牙输出句柄已失效，正在自动重连", "Bluetooth output handle stalled; reconnecting"));
+                }
                 if (HasDanglingInputs && !RetryDanglingInputs(Environment.TickCount64, hybridKeys, mouse))
                     pendingVirtualShortcutSuppress = true;
                 // A foreground change can interrupt a pending HID read before the UI
@@ -2758,6 +2771,7 @@ sealed class Engine : IDisposable
                                         btPacer = createdPacer;
                                         activeBtPacer = createdPacer;
                                         usbBridge = createdBridge;
+                                        activeUsbBridge = createdBridge != null;
                                         createdVs = null;
                                         createdPacer = null;
                                         createdBridge = null;

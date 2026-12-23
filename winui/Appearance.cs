@@ -248,7 +248,7 @@ public sealed partial class Dashboard
         HudPositionChoice=new PageComboBox{
             ItemsSource=posLabels,
             SelectedIndex=(int)app.General.HudPosition,
-            MinWidth=112,
+            MinWidth=104,
             HorizontalAlignment=HorizontalAlignment.Right
         };
         Describe(HudPositionChoice,L.T("状态浮窗位置","Status HUD position"));
@@ -262,7 +262,7 @@ public sealed partial class Dashboard
         RadialPositionChoice=new PageComboBox{
             ItemsSource=posLabels,
             SelectedIndex=(int)app.General.RadialPosition,
-            MinWidth=112,
+            MinWidth=104,
             HorizontalAlignment=HorizontalAlignment.Right
         };
         Describe(RadialPositionChoice,L.T("快捷轮盘位置","Radial menu position"));
@@ -273,10 +273,10 @@ public sealed partial class Dashboard
             app.SaveGeneral(app.General with {RadialPosition=next});
             if(!App.Testing)app.NotifyHud(L.T("快捷轮盘位置","Radial Menu Position"),OverlayPlacement.Labels[(int)next],1400);
         };
-        var overlayGrid=new Grid{ColumnSpacing=12};
-        overlayGrid.ColumnDefinitions.Add(new());
-        overlayGrid.ColumnDefinitions.Add(new());
-        var hudCell=MakeInlineRow(null,L.T("状态浮窗","HUD"),null,HudPositionChoice);
+        var overlayGrid=new Grid{ColumnSpacing=10};
+        overlayGrid.ColumnDefinitions.Add(new(){Width=new GridLength(1.15,GridUnitType.Star)});
+        overlayGrid.ColumnDefinitions.Add(new(){Width=new GridLength(1.0,GridUnitType.Star)});
+        var hudCell=MakeInlineRow("\uE7F4",L.T("状态浮窗","HUD"),null,HudPositionChoice);
         var radialCell=MakeInlineRow(null,L.T("快捷轮盘","Radial"),null,RadialPositionChoice);
         Grid.SetColumn(hudCell,0);
         Grid.SetColumn(radialCell,1);
@@ -303,23 +303,23 @@ public sealed partial class Dashboard
             :look.Glass==GlassLevel.Solid?L.T("未设置 · 实底表面","None · Solid surface"):L.T("未设置 · 使用系统亚克力","None · System acrylic");
         SettingsRow(Page,"\uEB9F",L.T("背景图片","Wallpaper"),picSub,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={choose,remove,reset}},minHeight:42);
 
-        void CompactRangeRow(string title,int current,Action<int> change,bool enabled=true,Action<PageSlider>? bind=null){
+        void CompactRangeRow(string glyph,string title,int current,Action<int> change,bool enabled=true,Action<PageSlider>? bind=null){
             var slider=new PageSlider{Maximum=100,StepFrequency=1,Value=current,Width=148,IsEnabled=enabled,VerticalAlignment=VerticalAlignment.Center};
             var num=new TextBlock{Text=current+"%",Width=36,FontSize=12,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
             slider.ValueChanged+=(_,e)=>{int n=(int)e.NewValue;num.Text=n+"%";change(n);app.ApplyAppearance();};
-            SettingsRow(Page,null,title,null,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={slider,num}},minHeight:36);
+            SettingsRow(Page,glyph,title,null,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={slider,num}},minHeight:36);
             bind?.Invoke(slider);
         }
 
         if(look.Picture!=""){
-            CompactRangeRow(L.T("背景透明度","Transparency"),look.Transparency,n=>look.Transparency=n);
-            CompactRangeRow(L.T("磨砂强度","Blur"),look.Frost,n=>{look.Frost=n;_=app.BlurPicture(true);});
+            CompactRangeRow("\uE793",L.T("背景透明度","Transparency"),look.Transparency,n=>look.Transparency=n);
+            CompactRangeRow("\uE790",L.T("磨砂强度","Blur"),look.Frost,n=>{look.Frost=n;_=app.BlurPicture(true);});
             var dimToggle=new ToggleSwitch{OnContent="",OffContent="",MinWidth=0,Width=40,IsOn=look.AutoDim,VerticalAlignment=VerticalAlignment.Center};
             var dimSlider=new PageSlider{Maximum=100,StepFrequency=1,Value=look.Dim,Width=112,IsEnabled=look.AutoDim,VerticalAlignment=VerticalAlignment.Center};
             var dimNum=new TextBlock{Text=look.Dim+"%",Width=34,FontSize=12,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
             dimSlider.ValueChanged+=(_,e)=>{int n=(int)e.NewValue;dimNum.Text=n+"%";look.Dim=n;app.ApplyAppearance();};
             dimToggle.Toggled+=(_,_)=>{dimSlider.IsEnabled=look.AutoDim=dimToggle.IsOn;app.ApplyAppearance();};
-            SettingsRow(Page,null,L.T("深色压暗","Dark dim"),null,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={dimSlider,dimNum,dimToggle}},minHeight:38);
+            SettingsRow(Page,"\uE708",L.T("深色压暗","Dark dim"),null,new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,Children={dimSlider,dimNum,dimToggle}},minHeight:38);
         }
     }
 }

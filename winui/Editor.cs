@@ -15,7 +15,8 @@ namespace DualFusion;
 
 public sealed partial class Dashboard
 {
-    TextBlock? diag, readings, managedState;
+    TextBlock? diag, diagDetail, readings, readSticks, readTriggers, readButtons, managedState;
+    Grid? readingsGrid;
     readonly Dictionary<int, Border> sourceBadges = new();
     int mappingLayerIndex;
     bool onlyModifiedFilter;
@@ -48,7 +49,7 @@ public sealed partial class Dashboard
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new() { Width = new(width) });
         row.ColumnDefinitions.Add(new());
-        var label = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var label = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, -1, 0, 1) };
         row.Children.Add(label);
         if (control is Control) Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(control, label);
         Grid.SetColumn(control, 1);
@@ -60,6 +61,7 @@ public sealed partial class Dashboard
     readonly Dictionary<string, KeyVisual> icons = new();
     KeyVisual Key(string name) => icons.TryGetValue(name, out var icon) ? icon : icons[name] = new(name);
     internal Grid? MappingTiles;
+    internal ToggleSwitch? SwipeToggle;
 
     static void Describe(FrameworkElement view, string text)
     {
@@ -467,7 +469,7 @@ public sealed partial class Dashboard
         var row = new Grid { ColumnSpacing = 12 };
         row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var label = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var label = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, -1, 0, 1) };
         row.Children.Add(label);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(control, label);
         Grid.SetColumn(control, 1);
@@ -1184,6 +1186,69 @@ public sealed partial class Dashboard
             : [8, 9, 16, 18, 17, 23, 24];
         AddKeyGroup(Page, L.T("系统与触控板", "System & Touchpad"), sysKeys);
 
+        // Touchpad 4-Way Swipe Gestures (mapping-centric shortcuts; works in both Direct and Virtual modes!)
+        SwipeToggle = null;
+        if (mappingLayerIndex == 0)
+        {
+            var swipeDetails = new StackPanel { Spacing = 6, Visibility = p.TouchSwipe ? Visibility.Visible : Visibility.Collapsed };
+            var swipeToggle = SwipeToggle = new ToggleSwitch
+            {
+                OffContent = "",
+                OnContent = "",
+                MinWidth = 0,
+                Width = 40,
+                IsOn = p.TouchSwipe,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            Describe(swipeToggle, L.T("启用触控板四向轻扫手势", "Enable 4-way touchpad swipes"));
+            swipeToggle.Toggled += (_, _) =>
+            {
+                if (syncing || p.TouchSwipe == swipeToggle.IsOn) return;
+                p.TouchSwipe = swipeToggle.IsOn;
+                if (p.TouchSwipe) p.TouchMouse = false; // mutually exclusive with Touchpad Mouse
+                swipeDetails.Visibility = p.TouchSwipe ? Visibility.Visible : Visibility.Collapsed;
+                MarkDraftDirty();
+            };
+            string swipeSub = p.TouchMouse
+                ? L.T("当前启用了触控板鼠标，开启轻扫将自动关闭触控板鼠标", "Touchpad Mouse is active; enabling swipes turns it off")
+                : effMode == OutputMode.Direct
+                    ? L.T("直连模式下可触发电脑键盘/组合键；手柄按键需切至虚拟模式", "Direct mode triggers PC keys/shortcuts; gamepad buttons require a virtual mode")
+                    : L.T("单指上/下/左/右轻扫触发手柄按键或电脑组合键", "1-finger swipes trigger gamepad keys or PC shortcuts");
+            var swipeHeader = MakeInlineRow("\uE962", L.T("触控板四向轻扫", "4-Way Touchpad Swipes"), swipeSub, swipeToggle, compact: true);
+
+            string[] swipeDirs = [L.T("↑ 上滑", "↑ Swipe Up"), L.T("↓ 下滑", "↓ Swipe Down"), L.T("← 左滑", "← Swipe Left"), L.T("→ 右滑", "→ Swipe Right")];
+            var swipeGrid = new Grid { ColumnSpacing = 12, RowSpacing = 6 };
+            swipeGrid.ColumnDefinitions.Add(new());
+            swipeGrid.ColumnDefinitions.Add(new());
+            swipeGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            swipeGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            for (int d = 0; d < 4; d++)
+            {
+                int dir = d;
+                var cell = new Grid { ColumnSpacing = 6 };
+                cell.ColumnDefinitions.Add(new() { Width = new GridLength(L.IsEnglish ? 86 : 62) });
+                cell.ColumnDefinitions.Add(new());
+                cell.Children.Add(new TextBlock { Text = swipeDirs[dir], FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+                var picker = KeyPicker(
+                    swipeDirs[dir],
+                    targets,
+                    Math.Clamp(p.TouchSwipeTargets[dir], 0, targets.Length - 1),
+                    v => { p.TouchSwipeTargets[dir] = v; p.TouchSwipeKeys[dir] = 0; },
+                    modified: p.TouchSwipeTargets[dir] > 0 || p.TouchSwipeKeys[dir] > 0,
+                    getHybrid: () => p.TouchSwipeKeys[dir],
+                    setHybrid: vk => { p.TouchSwipeKeys[dir] = vk; if (vk > 0) p.TouchSwipeTargets[dir] = 0; });
+                picker.Height = 32;
+                Grid.SetColumn(picker, 1);
+                cell.Children.Add(picker);
+                Grid.SetRow(cell, dir / 2);
+                Grid.SetColumn(cell, dir % 2);
+                swipeGrid.Children.Add(cell);
+            }
+            swipeDetails.Margin = new Thickness(RowIconIndent, 0, 0, 0);
+            swipeDetails.Children.Add(swipeGrid);
+            Page.Children.Add(SettingsCard(new StackPanel { Spacing = 8, Children = { swipeHeader, swipeDetails } }, new Thickness(12, 8, 12, 8)));
+        }
+
         // Flat DualSense Edge Extension Section (zero heavy Win10 Expander box!)
         int[] edgeKeys = [19, 20, 21, 22];
         int[] visibleEdge = onlyModifiedFilter ? edgeKeys.Where(IsModified).ToArray() : edgeKeys;
@@ -1303,30 +1368,49 @@ public sealed partial class Dashboard
         return SettingsCard(stack, padding);
     }
 
+    const double RowIconColWidth = 18;
+    const double RowIconSpacing = 10;
+    const double RowIconIndent = RowIconColWidth + RowIconSpacing;
+    const double RowIconFontSize = 14;
+    const double RowTitleFontSize = 12.5;
+    const double RowSubtitleFontSize = 11;
+
     static Grid MakeInlineRow(string? glyph, string title, string? subtitle, FrameworkElement trailing, bool compact = false) =>
         MakeInlineRowIcon(
             string.IsNullOrEmpty(glyph)
                 ? null
-                : new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = 13.5, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center },
-            title, subtitle, trailing, compact);
+                : new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = RowIconFontSize, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center },
+            title, subtitle, trailing, out _, compact);
 
-    static Grid MakeInlineRowIcon(FrameworkElement? icon, string title, string? subtitle, FrameworkElement trailing, bool compact = false)
+    static Grid MakeInlineRowIcon(FrameworkElement? icon, string title, string? subtitle, FrameworkElement trailing, bool compact = false) =>
+        MakeInlineRowIcon(icon, title, subtitle, trailing, out _, compact);
+
+    static Grid MakeInlineRowIcon(FrameworkElement? icon, string title, string? subtitle, FrameworkElement trailing, out TextBlock? subtitleBlock, bool compact = false, double? minHeightOverride = null)
     {
-        var grid = new Grid { ColumnSpacing = 9, MinHeight = compact ? (subtitle == null ? 26 : 32) : (subtitle == null ? 30 : 34) };
+        double minH = minHeightOverride ?? (compact ? (subtitle == null ? 26 : 32) : (subtitle == null ? 30 : 34));
+        var grid = new Grid { ColumnSpacing = RowIconSpacing, MinHeight = minH };
         int col = 0;
         if (icon != null)
         {
-            grid.ColumnDefinitions.Add(new() { Width = new GridLength(16) });
+            grid.ColumnDefinitions.Add(new() { Width = new GridLength(RowIconColWidth) });
             icon.VerticalAlignment = VerticalAlignment.Center;
             icon.HorizontalAlignment = HorizontalAlignment.Center;
             Grid.SetColumn(icon, col++);
             grid.Children.Add(icon);
         }
         grid.ColumnDefinitions.Add(new());
-        var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-        textCol.Children.Add(new TextBlock { Text = title, FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis });
+        // Compensate YaHei / Segoe UI top-heavy ascent metrics (~1 DIP) with net-zero height change so text aligns optically with icons & controls.
+        var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, -1, 0, 1) };
+        textCol.Children.Add(new TextBlock { Text = title, FontSize = RowTitleFontSize, TextTrimming = TextTrimming.CharacterEllipsis });
         if (subtitle != null)
-            textCol.Children.Add(new TextBlock { Text = subtitle, FontSize = 11, Opacity = 0.64, TextTrimming = TextTrimming.CharacterEllipsis });
+        {
+            subtitleBlock = new TextBlock { Text = subtitle, FontSize = RowSubtitleFontSize, Opacity = 0.65, TextTrimming = TextTrimming.CharacterEllipsis };
+            textCol.Children.Add(subtitleBlock);
+        }
+        else
+        {
+            subtitleBlock = null;
+        }
         Grid.SetColumn(textCol, col++);
         grid.Children.Add(textCol);
         grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -1365,36 +1449,10 @@ public sealed partial class Dashboard
 
     Border SettingsRow(Panel host, string? glyph, string title, string? subtitle, FrameworkElement trailing, out TextBlock? subtitleBlock, double minHeight = 38)
     {
-        var grid = new Grid { ColumnSpacing = 10, MinHeight = minHeight - 12 };
-        int col = 0;
-        if (!string.IsNullOrEmpty(glyph))
-        {
-            grid.ColumnDefinitions.Add(new() { Width = new GridLength(18) });
-            var icon = new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = 14, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-            Grid.SetColumn(icon, col++);
-            grid.Children.Add(icon);
-        }
-
-        grid.ColumnDefinitions.Add(new());
-        var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-        textCol.Children.Add(new TextBlock { Text = title, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis });
-        if (subtitle != null)
-        {
-            subtitleBlock = new TextBlock { Text = subtitle, FontSize = 11, Opacity = 0.66, TextTrimming = TextTrimming.CharacterEllipsis };
-            textCol.Children.Add(subtitleBlock);
-        }
-        else
-        {
-            subtitleBlock = null;
-        }
-        Grid.SetColumn(textCol, col++);
-        grid.Children.Add(textCol);
-
-        grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        trailing.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(trailing, col);
-        grid.Children.Add(trailing);
-
+        var icon = string.IsNullOrEmpty(glyph)
+            ? null
+            : new FontIcon { Glyph = glyph, FontFamily = GlassBackdrop.IconFont, FontSize = RowIconFontSize, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+        var grid = MakeInlineRowIcon(icon, title, subtitle, trailing, out subtitleBlock, compact: false, minHeightOverride: Math.Max(24, minHeight - 12));
         var card = SettingsCard(grid, new Thickness(12, 6, 12, 6));
         host.Children.Add(card);
         return card;
@@ -1453,11 +1511,11 @@ public sealed partial class Dashboard
         var p = Edited;
         if (!app.Draft.Matches(p)) app.Draft.Bind(p);
         var draft = app.Draft.Working;
-        motor = null; componentRows = null; diag = null; readings = null; managedState = null;
+        motor = null; componentRows = null; diag = null; diagDetail = null; readings = null; readSticks = null; readTriggers = null; readButtons = null; readingsGrid = null; managedState = null;
         CheckUpdate = null; InstallUpdate = null; updateText = null; AutoUpdate = null; UpdateChannel = null; DebugExport = null;
         LoginToggle = null; SilentToggle = null; AdminToggle = null; HudToggle = null; TrayScrollToggle = null; swatch = null;
         Array.Clear(BindingButtons);
-        MappingTiles = null; AxisView = null;
+        MappingTiles = null; SwipeToggle = null; AxisView = null;
         sourceBadges.Clear();
         AdaptiveSwitch = GlobalOverride = null; TriggerScope = null; EffectMode = new PageComboBox[2];
         Page.Children.Clear();
@@ -1607,8 +1665,11 @@ public sealed partial class Dashboard
         }
         else if (Route == CompanionRoute.Feel)
         {
-            // Section 1: Lighting & Mic (flat Win11 card; Rumble/Volume stay on Main Flyout, hardware tests live in Hardware Test)
-            SettingsSection(Page, L.T("灯效与麦克风", "Lighting & Mic"));
+            // Section 1: Lighting & Audio (BT Composite DS5/DSE also exposes explicit BT audio route & mic)
+            bool btCompositeFeel = app.CurrentTransportIsBt && effMode is OutputMode.DS5 or OutputMode.DSE;
+            SettingsSection(Page, btCompositeFeel
+                ? L.T("灯效与蓝牙音频", "Lighting & BT Audio")
+                : L.T("灯效与麦克风", "Lighting & Mic"));
             var lightChoice = new PageComboBox
             {
                 ItemsSource = new[] { L.T("不接管", "Default"), L.T("蓝色", "Blue"), L.T("青绿", "Teal"), L.T("紫色", "Purple"), L.T("橙色", "Orange"), L.T("熄灭", "Off") },
@@ -1621,7 +1682,7 @@ public sealed partial class Dashboard
                 p.Light = lightChoice.SelectedIndex;
                 app.ChangeLive();
             };
-            var lightRow = MakeInlineRow("\uE793", L.T("灯条颜色", "Lightbar"), L.T("即时生效", "Applies immediately"), lightChoice, compact: true);
+            var lightRow = MakeInlineRow("\uE793", L.T("灯条颜色", "Lightbar"), null, lightChoice, compact: true);
 
             var autoMuteSwitch = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = p.MuteMic, HorizontalAlignment = HorizontalAlignment.Right };
             autoMuteSwitch.Toggled += (_, _) =>
@@ -1632,81 +1693,59 @@ public sealed partial class Dashboard
             };
             var muteRow = MakeInlineRow("\uE720", L.T("切入自动静音麦克风", "Auto-mute mic"), L.T("方案激活时生效", "While profile is active"), autoMuteSwitch, compact: true);
 
-            Page.Children.Add(SettingsGroupCard(lightRow, muteRow));
-
-            // Section 2: Touchpad 3-Mode (Off / Touchpad Mouse / 4-Way Swipes)
-            SettingsSection(Page, L.T("触控板", "Touchpad"));
-            var touchDetails = new StackPanel { Spacing = 6, Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed };
-            var swipeDetails = new StackPanel { Spacing = 6, Visibility = !draft.TouchMouse && draft.TouchSwipe ? Visibility.Visible : Visibility.Collapsed };
-            int touchModeIdx = draft.TouchMouse ? 1 : draft.TouchSwipe ? 2 : 0;
-            var touchModeBox = new PageComboBox
+            if (btCompositeFeel)
             {
-                ItemsSource = new[] { L.T("关闭", "Off"), L.T("触控板鼠标", "Touchpad Mouse"), L.T("四向轻扫手势", "4-Way Swipes") },
-                SelectedIndex = touchModeIdx,
-                Width = 148
-            };
-            touchModeBox.SelectionChanged += (_, _) =>
-            {
-                if (syncing || touchModeBox.SelectedIndex < 0) return;
-                draft.TouchMouse = touchModeBox.SelectedIndex == 1;
-                draft.TouchSwipe = touchModeBox.SelectedIndex == 2;
-                touchDetails.Visibility = draft.TouchMouse ? Visibility.Visible : Visibility.Collapsed;
-                swipeDetails.Visibility = !draft.TouchMouse && draft.TouchSwipe ? Visibility.Visible : Visibility.Collapsed;
-                MarkDraftDirty();
-            };
-            var touchHeaderRow = MakeInlineRow("\uE962", L.T("触控板功能", "Touchpad Mode"),
-                L.T("鼠标光标 · 或单指上/下/左/右轻扫触发快捷键", "Mouse cursor · or 1-finger up/down/left/right swipes"),
-                touchModeBox, compact: true);
+                var btRouteBox = new PageComboBox
+                {
+                    ItemsSource = new[] { L.T("手柄扬声器", "Controller Speaker"), L.T("3.5mm 耳机", "3.5mm Headset") },
+                    SelectedIndex = p.BtAudio == BtAudioRoute.Headphone ? 1 : 0,
+                    Width = L.IsEnglish ? 160 : 136
+                };
+                btRouteBox.SelectionChanged += (_, _) =>
+                {
+                    if (btRouteBox.SelectedIndex < 0 || syncing) return;
+                    p.BtAudio = btRouteBox.SelectedIndex == 1 ? BtAudioRoute.Headphone : BtAudioRoute.Speaker;
+                    app.ChangeLive();
+                    app.quickView?.Sync();
+                };
+                var btRouteRow = MakeInlineRow("\uE7F6", L.T("蓝牙音频输出", "BT Audio Output"),
+                    L.T("耳机插在手柄 3.5mm 孔时切换至耳机", "Switch to Headset when 3.5mm headphones are plugged in"), btRouteBox, compact: true);
 
-            SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 5, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
-            SliderRow(touchDetails, L.T("滑动惯性", "Glide Inertia"), 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
-            Toggle(touchDetails, L.T("轻触点击（单指左键 / 双指右键）", "Tap to click (1F LMB / 2F RMB)"), draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
-            Toggle(touchDetails, L.T("双指滑动滚轮", "Two-finger scroll"), draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
-            Choice(touchDetails, L.T("转盘滚轮", "Rotary Dial"), TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 140);
-            Hint(touchDetails, L.T("开启转盘滚轮后，单指画圈顺时针下滚、逆时针上滚。", "Trace circles clockwise to scroll down, counter-clockwise to scroll up."));
+                var btMicToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = p.AllowBtMic, HorizontalAlignment = HorizontalAlignment.Right };
+                btMicToggle.Toggled += (_, _) =>
+                {
+                    if (syncing) return;
+                    p.AllowBtMic = btMicToggle.IsOn;
+                    app.ChangeLive();
+                    app.quickView?.Sync();
+                };
+                var btMicRow = MakeInlineRow("\uE720", L.T("允许蓝牙无线麦", "Wireless BT Mic"),
+                    L.T("需启用 HidHide；录音时按需唤醒 0xD4 上行", "Requires HidHide; wakes 0xD4 uplink on demand"), btMicToggle, compact: true);
 
-            var swipeTargets = effMode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4
-                ? (L.IsEnglish
-                    ? new[] { "None", "× Cross", "○ Circle", "□ Square", "△ Triangle", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "Create", "Options", "L1", "R1", "L3", "R3", "L2", "R2", "PS" }
-                    : new[] { "不输出", "× 叉", "○ 圆圈", "□ 方块", "△ 三角", "↑", "↓", "←", "→", effMode == OutputMode.DS4 ? "Share" : "创建", effMode == OutputMode.DS4 ? "Options" : "选项", "L1", "R1", "L3", "R3", "L2", "R2", "PS" })
-                : Profile.Targets;
-            string[] swipeDirs = [L.T("↑ 上滑", "↑ Swipe Up"), L.T("↓ 下滑", "↓ Swipe Down"), L.T("← 左滑", "← Swipe Left"), L.T("→ 右滑", "→ Swipe Right")];
-            var swipeGrid = new Grid { ColumnSpacing = 12, RowSpacing = 6 };
-            swipeGrid.ColumnDefinitions.Add(new());
-            swipeGrid.ColumnDefinitions.Add(new());
-            swipeGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-            swipeGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-            for (int d = 0; d < 4; d++)
-            {
-                int dir = d;
-                var cell = new Grid { ColumnSpacing = 6 };
-                cell.ColumnDefinitions.Add(new() { Width = new GridLength(66) });
-                cell.ColumnDefinitions.Add(new());
-                cell.Children.Add(new TextBlock { Text = swipeDirs[dir], FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
-                var picker = KeyPicker(
-                    swipeDirs[dir],
-                    swipeTargets,
-                    Math.Clamp(draft.TouchSwipeTargets[dir], 0, swipeTargets.Length - 1),
-                    v => { draft.TouchSwipeTargets[dir] = v; draft.TouchSwipeKeys[dir] = 0; },
-                    modified: draft.TouchSwipeTargets[dir] > 0 || draft.TouchSwipeKeys[dir] > 0,
-                    getHybrid: () => draft.TouchSwipeKeys[dir],
-                    setHybrid: vk => { draft.TouchSwipeKeys[dir] = vk; if (vk > 0) draft.TouchSwipeTargets[dir] = 0; });
-                picker.Height = 32;
-                Grid.SetColumn(picker, 1);
-                cell.Children.Add(picker);
-                Grid.SetRow(cell, dir / 2);
-                Grid.SetColumn(cell, dir % 2);
-                swipeGrid.Children.Add(cell);
+                Page.Children.Add(SettingsGroupCard(lightRow, btRouteRow, btMicRow, muteRow));
             }
-            swipeDetails.Children.Add(swipeGrid);
-            Hint(swipeDetails, L.T("单指轻扫触控板即可触发手柄按键或电脑组合键（支持截图 / 即时回放）。", "Single-finger swipes trigger gamepad buttons or PC shortcuts (screenshot / replay)."));
+            else
+            {
+                Page.Children.Add(SettingsGroupCard(lightRow, muteRow));
+            }
 
-            var touchStack = new StackPanel { Spacing = 8, Children = { touchHeaderRow, touchDetails, swipeDetails } };
-            Page.Children.Add(SettingsCard(touchStack, new Thickness(12, 8, 12, 8)));
+            // Section 2: Touchpad Mouse Feel (only shown when Touchpad Mouse is enabled; master toggle lives on QuickFlyout)
+            if (draft.TouchMouse)
+            {
+                SettingsSection(Page, L.T("触控板鼠标手感", "Touchpad Mouse Feel"));
+                var touchDetails = new StackPanel { Spacing = 6 };
+                SliderRow(touchDetails, L.T("指针灵敏度", "Pointer Speed"), 5, 250, draft.TouchSensitivity, v => draft.TouchSensitivity = v);
+                SliderRow(touchDetails, L.T("滑动惯性", "Glide Inertia"), 0, 100, draft.TouchInertia, v => draft.TouchInertia = v);
+                Toggle(touchDetails, L.T("轻触点击（单指左键 / 双指右键）", "Tap to click (1F LMB / 2F RMB)"), draft.TouchTapClick, v => draft.TouchTapClick = v, 240);
+                Toggle(touchDetails, L.T("双指滑动滚轮", "Two-finger scroll"), draft.TouchTwoFingerScroll, v => draft.TouchTwoFingerScroll = v, 240);
+                Choice(touchDetails, L.T("转盘滚轮", "Rotary Dial"), TouchDialLabels, (int)draft.TouchDial, v => draft.TouchDial = (TouchDialMode)v, 140);
+                Hint(touchDetails, L.T("开启转盘滚轮后，单指画圈顺时针下滚、逆时针上滚。", "Trace circles clockwise to scroll down, counter-clockwise to scroll up."));
+                Page.Children.Add(SettingsCard(touchDetails, new Thickness(12, 8, 12, 8)));
+            }
 
             // Section 3: Gyro Aim (single flat Win11 card, custom trigger key + mode, progressive disclosure when enabled)
             SettingsSection(Page, L.T("陀螺仪", "Gyro Aim"));
-            var gyroDetails = new StackPanel { Spacing = 6, Visibility = draft.Gyro != 0 ? Visibility.Visible : Visibility.Collapsed };
+            var gyroDetails = new StackPanel { Spacing = 6, Margin = new Thickness(RowIconIndent, 0, 0, 0), Visibility = draft.Gyro != 0 ? Visibility.Visible : Visibility.Collapsed };
             int gyroTargetIdx = draft.Gyro == 0 ? 0 : (draft.Gyro <= 2 ? 1 : 2);
             var gyroTargetBox = new PageComboBox
             {
@@ -1789,7 +1828,7 @@ public sealed partial class Dashboard
             var triggerStack = new StackPanel { Spacing = 8 };
             if (effMode == OutputMode.XInput)
             {
-                var impulseDetails = new StackPanel { Spacing = 6, Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed };
+                var impulseDetails = new StackPanel { Spacing = 6, Margin = new Thickness(RowIconIndent, 0, 0, 0), Visibility = draft.XboxImpulseTriggers ? Visibility.Visible : Visibility.Collapsed };
                 var impulseSetupBtn = new Button
                 {
                     Content = L.T("配置环境", "Setup Env"),
@@ -1927,7 +1966,7 @@ public sealed partial class Dashboard
             }
             if (draft.SupportsNativeTriggersFor(app.CurrentTransportIsBt))
             {
-                var overrideBody = new StackPanel { Spacing = 8, Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
+                var overrideBody = new StackPanel { Spacing = 8, Margin = new Thickness(RowIconIndent, 0, 0, 0), Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
                 var overrideToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
                 overrideToggle.Toggled += (_, _) =>
                 {
@@ -1941,7 +1980,7 @@ public sealed partial class Dashboard
                         draft.Resistance = 0;
                         draft.TriggerEffects = new TriggerPair(true, seeded, seeded) { Synchronized = true };
                         overrideBody.Children.Clear();
-                        AdaptiveControls(overrideBody, draft);
+                        AdaptiveControls(overrideBody, draft, includeScopeIcon: false);
                     }
                     overrideBody.Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed;
                     MarkDraftDirty();
@@ -1950,7 +1989,7 @@ public sealed partial class Dashboard
                     L.T("手动覆盖游戏原生扳机", "Override native game triggers"),
                     L.T("关闭时 100% 透传游戏原生自适应扳机（推荐）；开启后可强制使用自定义阻尼/预设", "Off = full native game triggers (recommended); On = force custom resistance/presets"),
                     overrideToggle, compact: true));
-                AdaptiveControls(overrideBody, draft);
+                AdaptiveControls(overrideBody, draft, includeScopeIcon: false);
                 triggerStack.Children.Add(overrideBody);
             }
             else

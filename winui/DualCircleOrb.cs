@@ -1254,8 +1254,6 @@ internal sealed class DualCircleOrb : Grid
         }
 
         bool structuralChange = this.dark != dark || this.paused != paused || this.waiting != waiting || this.model != nextModel;
-        if ((pendingFillActive || gpuSweepActive) && structuralChange)
-            StopFastSweep(restoreVisual: false);
 
         stateApplied = true;
         this.model = nextModel;
@@ -1267,6 +1265,9 @@ internal sealed class DualCircleOrb : Grid
         this.charging = charging;
         this.managed = managed;
         this.dark = dark;
+
+        if ((pendingFillActive || gpuSweepActive) && structuralChange)
+            StopFastSweep(restoreVisual: false);
 
         if (pendingFillActive || gpuSweepActive)
         {
@@ -2195,6 +2196,10 @@ internal sealed class DualCircleOrb : Grid
         Color directCol = ProtocolTheme.OutputColor(OutputMode.Direct, model, paused, waiting, dark);
         if (outDirectCoreFill != null)
         {
+            if (CompositionMotion.TryGetVisual(outDirectCoreFill, out var vCore))
+            {
+                try { vCore.StopAnimation("Opacity"); vCore.Opacity = 1.0f; } catch { }
+            }
             outDirectCoreFill.Fill = hc
                 ? new SolidColorBrush(Color.FromArgb(0, 0, 0, 0))
                 : new SolidColorBrush(ProtocolTheme.WithAlpha(directCol, dark ? (byte)22 : (byte)18));
@@ -2203,6 +2208,10 @@ internal sealed class DualCircleOrb : Grid
         }
         if (outDirectCenterDot != null)
         {
+            if (CompositionMotion.TryGetVisual(outDirectCenterDot, out var vDot))
+            {
+                try { vDot.StopAnimation("Opacity"); vDot.Opacity = 1.0f; } catch { }
+            }
             outDirectCenterDot.Fill = hc
                 ? (Brush)Application.Current.Resources["SystemControlForegroundBaseHighBrush"]
                 : new SolidColorBrush(directCol);
@@ -2381,7 +2390,14 @@ internal sealed class DualCircleOrb : Grid
 
         outGlyphLayer.Visibility = Visibility.Visible;
         outGlyphLayer.Opacity = 1.0;
-        if (size == OrbSize.Hero) SetLayerTransform(outGlyphLayer, 0f, 1f);
+        if (size == OrbSize.Hero)
+        {
+            if (CompositionMotion.TryGetVisual(outGlyphLayer, out var vGlyph))
+            {
+                try { vGlyph.StopAnimation("Opacity"); vGlyph.Opacity = 1.0f; } catch { }
+            }
+            SetLayerTransform(outGlyphLayer, 0f, 1f);
+        }
         SetGlyphPair(outGlyphFillPath!, outGlyphStrokePath!, fillGeo, strokeGeo, glyphBrush);
 
         if (outIncomingGlyphLayer != null)

@@ -51,11 +51,11 @@ public sealed partial class Dashboard
     }
 
     // Instant 220ms debounced adaptive triggers rendered inside a single flat Win11 card.
-    void AdaptiveControls(Panel container,Profile profile){
+    void AdaptiveControls(Panel container,Profile profile,bool includeScopeIcon=true){
         var scope=TriggerScope=new PageComboBox{ItemsSource=new[]{L.T("当前方案","Current Profile"),L.T("全局覆盖","Global Override")},
             SelectedIndex=app.Triggers.Enabled?1:0,Width=140,HorizontalAlignment=HorizontalAlignment.Right};
-        container.Children.Add(MakeInlineRow("\uE7FC",L.T("生效范围","Scope"),L.T("起点每档 10%，阻力 8 级","10% start steps · 8 force levels"),scope,compact:true));
-        var host=new StackPanel{Spacing=8};
+        container.Children.Add(MakeInlineRow(includeScopeIcon?"\uE7FC":null,L.T("生效范围","Scope"),L.T("起点每档 10%，阻力 8 级","10% start steps · 8 force levels"),scope,compact:true));
+        var host=new StackPanel{Spacing=8,Margin=includeScopeIcon?new Thickness(RowIconIndent,0,0,0):new Thickness(0)};
         container.Children.Add(host);
         void Show(){
             host.Children.Clear();

@@ -401,6 +401,14 @@ internal sealed class ProfileDraftSession
         SyncLiveFieldsFrom(committed);
     }
 
+    public void SyncTouchToggleFrom(Profile committed)
+    {
+        if (!Matches(committed)) return;
+        Baseline.TouchMouse = Working.TouchMouse = committed.TouchMouse;
+        Baseline.TouchSwipe = Working.TouchSwipe = committed.TouchSwipe;
+        SyncLiveFieldsFrom(committed);
+    }
+
     public void Discard()
     {
         Working = Baseline.Copy();

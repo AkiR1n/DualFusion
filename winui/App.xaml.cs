@@ -127,6 +127,7 @@ public partial class App : Application
     internal bool RecentIsForeground => Recent != "" && focused == Recent;
     bool lowBatteryNotified;
     bool? lastTransportBt;
+    long btDisconnectGraceUntilMs;
     Profile? lastHudActive;
     (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTrayTipKey;
 
@@ -136,9 +137,38 @@ public partial class App : Application
         get
         {
             var s = CurrentStatusSnapshot;
-            if (!s.Connected) return false;
-            return s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+            if (s.Connected) return s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+            long now = Environment.TickCount64;
+            if (lastTransportBt == true && btDisconnectGraceUntilMs == 0)
+                btDisconnectGraceUntilMs = now + 3500;
+            return now < btDisconnectGraceUntilMs;
         }
+    }
+
+    bool ReconcileTransportState(Status s, long now, bool syncViews = true)
+    {
+        bool? rawBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+        if (rawBt.HasValue)
+            btDisconnectGraceUntilMs = 0;
+        else if (lastTransportBt == true && btDisconnectGraceUntilMs == 0)
+            btDisconnectGraceUntilMs = now + 3500;
+        bool? effBt = rawBt ?? (now < btDisconnectGraceUntilMs ? true : (bool?)null);
+        if (effBt == lastTransportBt) return false;
+
+        bool prevBt = lastTransportBt == true;
+        bool curBt = effBt == true;
+        lastTransportBt = effBt;
+        if (prevBt == curBt) return false;
+
+        CancelModeCandidate();
+        if (syncViews)
+        {
+            quickView.Sync();
+            companion?.Sync();
+            if (Coordinator.IsCompanionVisible && companion?.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
+                companion.BuildEditor();
+        }
+        return true;
     }
     internal OutputMode ModeOf(Profile p) => p.ModeFor(CurrentTransportIsBt);
     internal string CurrentWarningText
@@ -1254,7 +1284,7 @@ public partial class App : Application
 
         bool applyBtDs5 = plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk) && !(plan.InitialMode.HasValue && plan.InitialModeBluetooth);
         bool applyInitialMode = plan.InitialMode is OutputMode im0 &&
-            !(im0 == OutputMode.DS5 && plan.InitialModeBluetooth && plan.InstallUsbip && !usbipOk);
+            !(im0 is OutputMode.DS5 or OutputMode.DSE && plan.InstallUsbip && !usbipOk);
         if ((applyBtDs5 || applyInitialMode) && Config.Profiles.Count > 0)
         {
             int targetIdx = plan.ProfileIndex >= 0 && plan.ProfileIndex < Config.Profiles.Count
@@ -1370,9 +1400,11 @@ public partial class App : Application
 
         bool applyBtDs5 = plan.EnableBtDs5 && (!plan.InstallUsbip || usbipOk) && !(plan.InitialMode.HasValue && plan.InitialModeBluetooth);
         bool applyInitialMode = plan.InitialMode is OutputMode im1 &&
-            !(im1 == OutputMode.DS5 && plan.InitialModeBluetooth && plan.InstallUsbip && !usbipOk);
+            !(im1 is OutputMode.DS5 or OutputMode.DSE && plan.InstallUsbip && !usbipOk);
         if (applyBtDs5 || applyInitialMode)
         {
+            if (applyBtDs5 || (applyInitialMode && plan.InitialModeBluetooth && plan.InitialMode is OutputMode.DS5 or OutputMode.DSE))
+                btDisconnectGraceUntilMs = Environment.TickCount64 + 4000;
             if (applyBtDs5) Mode(OutputMode.DS5, bluetoothOverride: true);
             if (applyInitialMode && plan.InitialMode is OutputMode chosen)
                 Mode(chosen, bluetoothOverride: plan.InitialModeBluetooth);
@@ -1540,7 +1572,9 @@ public partial class App : Application
         CancelModeCandidate();
         if (Testing)
         {
+            var prevTest = ModeOf(Edited);
             Mode(OutputMode.DS5, bluetoothOverride: true);
+            quickView?.AnimateExternalModeChange(prevTest, OutputMode.DS5, 1);
             return;
         }
 
@@ -1551,7 +1585,10 @@ public partial class App : Application
             bool elevated = VirtualSense.Elevated;
             if (usbip && elevated)
             {
+                var prevMode = ModeOf(Edited);
+                btDisconnectGraceUntilMs = Environment.TickCount64 + 4000;
                 Mode(OutputMode.DS5, bluetoothOverride: true);
+                quickView?.AnimateExternalModeChange(prevMode, OutputMode.DS5, 1);
                 NotifyHud(L.T("蓝牙全功能已启用", "Wireless Full Mode Enabled"),
                     L.T("已配置无线高清触觉、自适应扳机与音频", "Configured wireless HD haptics, adaptive triggers & audio"),
                     2200, OutputMode.DS5);
@@ -1584,7 +1621,83 @@ public partial class App : Application
                 return;
             }
 
-            await ApplySetupPlanInPlaceAsync(plan);
+            var prev = ModeOf(Edited);
+            var outcome = await ApplySetupPlanInPlaceAsync(plan);
+            if (outcome.UsbipOk)
+                quickView?.AnimateExternalModeChange(prev, OutputMode.DS5, 1);
+        }
+        finally
+        {
+            ReleaseModalBusyWithTakeoverHandoff();
+        }
+    }
+
+    internal async Task EnableWiredFullModeAsync(XamlRoot? xamlRoot = null, ElementTheme theme = ElementTheme.Default)
+    {
+        if (Busy || quitting) return;
+        CancelModeCandidate();
+        if (Testing)
+        {
+            var prevTest = ModeOf(Edited);
+            Mode(OutputMode.DS5, bluetoothOverride: false);
+            quickView?.AnimateExternalModeChange(prevTest, OutputMode.DS5, 1);
+            return;
+        }
+
+        Busy = true;
+        try
+        {
+            bool usbip = await Task.Run(VirtualSense.IsUsbipAvailable);
+            bool elevated = VirtualSense.Elevated;
+            if (usbip && elevated)
+            {
+                var prevMode = ModeOf(Edited);
+                Mode(OutputMode.DS5, bluetoothOverride: false);
+                quickView?.AnimateExternalModeChange(prevMode, OutputMode.DS5, 1);
+                NotifyHud(L.T("全功能模式已启用", "Full Mode Enabled"),
+                    L.T("已切至虚拟 DS5：完整映射、体感与 4ch 声学触觉", "Switched to Virtual DS5: full remaps, gyro & 4ch haptics"),
+                    2200, OutputMode.DS5);
+                return;
+            }
+
+            if (StoreEnv.IsStoreBuild)
+            {
+                var root = xamlRoot ?? quickView?.XamlRoot;
+                if (root == null)
+                {
+                    Busy = false;
+                    OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
+                    return;
+                }
+                await ShowStoreUsbipDialogAsync(root, theme, L.T("全功能模式（虚拟 DS5）", "Full Mode (Virtual DS5)"), switchMode: OutputMode.DS5, bluetoothOverride: false);
+                return;
+            }
+
+            var plan = new ElevationSetupPlan(
+                InstallUsbip: !usbip,
+                EnableBtDs5: false,
+                SetAlwaysAdmin: AlwaysAdmin != false,
+                ShowBtReadyHud: false,
+                ProfileIndex: index,
+                InitialMode: OutputMode.DS5,
+                InitialModeBluetooth: false);
+
+            if (!elevated)
+            {
+                await RequestAdminAsync(tray: false, settings: false, setupPlan: plan);
+                return;
+            }
+
+            var prev = ModeOf(Edited);
+            var outcome = await ApplySetupPlanInPlaceAsync(plan);
+            if (outcome.UsbipOk)
+                quickView?.AnimateExternalModeChange(prev, OutputMode.DS5, 1);
+            if (outcome.AllOk)
+            {
+                NotifyHud(L.T("全功能模式已启用", "Full Mode Enabled"),
+                    L.T("已切至虚拟 DS5：完整映射、体感与 4ch 声学触觉", "Switched to Virtual DS5: full remaps, gyro & 4ch haptics"),
+                    2200, OutputMode.DS5);
+            }
         }
         finally
         {
@@ -2121,6 +2234,7 @@ public partial class App : Application
         companion?.Dispose();
         companionWindow?.Close(); quickWindow?.Close();
         if (!Testing && mutex != null) Log.Write("DualFusion 退出");
+        Log.Flush();
         try { elevatedMutex?.Dispose(); } catch { }
         elevatedMutex = null;
         mutex?.Dispose(); Exit();
@@ -2197,10 +2311,11 @@ public partial class App : Application
     {
         if (Paused) return;
         EnsureFastTimer();
+        long now = Environment.TickCount64;
+        ReconcileTransportState(CurrentStatusSnapshot, now);
         var targetProfile = fromTray ? (active ?? Edited) : Edited;
         var currentMode = ModeOf(targetProfile);
         string key = ModeCandidateController.KeyFor(targetProfile);
-        long now = Environment.TickCount64;
         var kind = ModeCandidate.StartOrStep(key, currentMode, nextMode, now, ModeCandidateController.HoverDelayMs, fromTray, dir);
 
         if (kind == CandidateStepKind.RevertedToOrigin)
@@ -2253,13 +2368,23 @@ public partial class App : Application
 
     internal void ConfirmModeCandidateNow()
     {
+        ReconcileTransportState(CurrentStatusSnapshot, Environment.TickCount64);
         if (!ModeCandidate.TryConsumeConfirm(ModeCandidate.Generation, out var targetMode, out var profileKey))
             return;
         CommitModeCandidate(targetMode, profileKey);
     }
 
-    internal void CommitModeCandidateFromUi(OutputMode chosen, string profileKey) =>
-        CommitModeCandidate(chosen, profileKey);
+    internal bool TryCommitDueModeCandidateFromUi()
+    {
+        long now = Environment.TickCount64;
+        ReconcileTransportState(CurrentStatusSnapshot, now);
+        if (!ModeCandidate.Active || ModeCandidate.FromTray || Paused)
+            return false;
+        if (!ModeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
+            return false;
+        CommitModeCandidate(targetMode, profileKey);
+        return true;
+    }
 
     internal void CancelModeCandidate()
     {
@@ -2271,8 +2396,9 @@ public partial class App : Application
     {
         if (steps == 0 || Busy || Paused || !General.TrayScroll) return;
         var s = CurrentStatusSnapshot;
+        ReconcileTransportState(s, Environment.TickCount64);
         var targetProfile = active ?? Edited;
-        bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+        bool isBt = CurrentTransportIsBt;
         var baseMode = ModeCandidate.Active ? ModeCandidate.TargetMode : targetProfile.ModeFor(isBt);
         var modes = ProtocolTheme.ModesFor(s.Model, baseMode, isBt);
         if (modes.Length == 0) return;
@@ -2355,7 +2481,10 @@ public partial class App : Application
         }
 
         // Field-level merge into Edited preserves concurrent C-tier live values (Rumble, Speaker, Light, MuteMic).
+        bool swipeTurnedOff = Edited.TouchSwipe && !Draft.Working.TouchSwipe;
         Draft.MergeInto(Edited);
+        if (swipeTurnedOff && !Edited.TouchSwipe)
+            quickView?.ClearTouchSwipePreference(Edited);
         Save();
         Apply(true);
         RefreshViews();
@@ -2562,6 +2691,13 @@ public partial class App : Application
             engine.DiagnosticsRequested = diag;
             engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
         }
+
+        // Reconcile effective USB/BT transport BEFORE candidate timer commits so a transient
+        // BT disconnect (e.g. HidHide hot-reload) activates grace before any due mode commit runs.
+        var s = CurrentStatusSnapshot;
+        ReconcileTransportState(s, now);
+        bool? effBt = lastTransportBt;
+
         if (ModeCandidate.Active)
         {
             if (Paused || (!ModeCandidate.FromTray && !Coordinator.IsPrimaryVisible))
@@ -2600,7 +2736,6 @@ public partial class App : Application
             }
         }
 
-        var s = CurrentStatusSnapshot;
         bool quick = Coordinator.IsPrimaryVisible;
         bool comp = Coordinator.IsCompanionVisible;
         bool wheelOpen = radial?.IsOpen == true;
@@ -2652,22 +2787,6 @@ public partial class App : Application
                     if (comp && companion?.Route == CompanionRoute.SettingsDrivers) companion.RefreshComponents();
                     RefreshDiagnosticsAsync(s.Xbox, diagTab);
                 }
-            }
-        }
-
-        bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
-        if (effBt != lastTransportBt)
-        {
-            bool prevBt = lastTransportBt == true;
-            bool curBt = effBt == true;
-            lastTransportBt = effBt;
-            if (prevBt != curBt)
-            {
-                CancelModeCandidate();
-                quickView.Sync();
-                companion?.Sync();
-                if (Coordinator.IsCompanionVisible && companion?.Route is CompanionRoute.Mapping or CompanionRoute.Axes or CompanionRoute.Feel or CompanionRoute.KeyboardMapping or CompanionRoute.Profiles)
-                    companion.BuildEditor();
             }
         }
 
