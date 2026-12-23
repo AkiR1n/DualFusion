@@ -26,9 +26,12 @@ internal sealed class NativeOpusEncoder : IOpusFrameEncoder
     const int Channels = 2;
     const int FrameSamples = 480; // 10.0 ms @ 48 kHz
     const int OpusApplicationAudio = 2049;
+    const int OpusApplicationRestrictedLowdelay = 2051; // Pure CELT with zero SILK lookahead/delay buffer (matches DS5_Bridge)
     const int OpusSetBitrateRequest = 4002;
     const int OpusSetVbrRequest = 4006;
     const int OpusSetComplexityRequest = 4010;
+    const int OpusSetExpertFrameDurationRequest = 4040;
+    const int OpusFramesize10Ms = 5003;
     const int OpusSetForceModeRequest = 11002;
     const int ModeCeltOnly = 1002;
 
@@ -81,22 +84,33 @@ internal sealed class NativeOpusEncoder : IOpusFrameEncoder
         return false;
     }
 
-    public NativeOpusEncoder(int bitrateBps = 160000, int complexity = 5)
+    public NativeOpusEncoder(int bitrateBps = 160000, int complexity = 4)
     {
         if (!EnsureLoaded()) return;
         try
         {
-            handle = opus_encoder_create(SampleRate, Channels, OpusApplicationAudio, out int err);
+            handle = opus_encoder_create(SampleRate, Channels, OpusApplicationRestrictedLowdelay, out int err);
             if (handle == 0 || err != 0)
             {
                 if (handle != 0) { opus_encoder_destroy(handle); handle = 0; }
-                return;
+                handle = opus_encoder_create(SampleRate, Channels, OpusApplicationAudio, out err);
+                if (handle == 0 || err != 0)
+                {
+                    if (handle != 0) { opus_encoder_destroy(handle); handle = 0; }
+                    return;
+                }
             }
             // DualSense BT DSP expects strict 200-byte CBR 160 kbps 48 kHz stereo CELT 10 ms frames.
-            opus_encoder_ctl(handle, OpusSetBitrateRequest, bitrateBps);
-            opus_encoder_ctl(handle, OpusSetVbrRequest, 0); // Strict CBR
-            opus_encoder_ctl(handle, OpusSetComplexityRequest, Math.Clamp(complexity, 0, 10));
-            opus_encoder_ctl(handle, OpusSetForceModeRequest, ModeCeltOnly);
+            int rcFrame = opus_encoder_ctl(handle, OpusSetExpertFrameDurationRequest, OpusFramesize10Ms);
+            int rcRate = opus_encoder_ctl(handle, OpusSetBitrateRequest, bitrateBps);
+            int rcVbr = opus_encoder_ctl(handle, OpusSetVbrRequest, 0); // Strict CBR
+            int rcCplx = opus_encoder_ctl(handle, OpusSetComplexityRequest, Math.Clamp(complexity, 0, 10));
+            _ = opus_encoder_ctl(handle, OpusSetForceModeRequest, ModeCeltOnly);
+            if (rcFrame != 0 || rcRate != 0 || rcVbr != 0 || rcCplx != 0)
+            {
+                opus_encoder_destroy(handle);
+                handle = 0;
+            }
         }
         catch
         {

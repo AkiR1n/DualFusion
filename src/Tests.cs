@@ -1359,12 +1359,12 @@ static class Tests
                           System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pt31.AsSpan(74)) == Reports.Crc(0xa2, pt31.AsSpan(0, 74)),
                           "M3a 47-byte 0x02 -> 78-byte BT 0x31 passthrough preserves triggers/RGB and valid CRC32");
 
-                    // M3b: Voice-coil init packet keeps classic rumble OFF (bits 0..1 = 0), sets audio flags + mic route + power reduction=0 + CRC32
+                    // M3b: Voice-coil init packet asserts explicit 0x01 HD audio-haptics restore (classic selector 0x02 clear), sets audio flags + mic route + power reduction=0 + CRC32
                     var vcInit = Reports.MakeBtVoiceCoilInit(3, BtAudioRoute.Speaker, 80, micMuted: false);
-                    Check(vcInit.Length == 78 && vcInit[0] == 0x31 && (vcInit[3] & 0x03) == 0 && (vcInit[3] & 0xF0) == 0xF0 &&
+                    Check(vcInit.Length == 78 && vcInit[0] == 0x31 && (vcInit[3] & 0x03) == 0x01 && (vcInit[3] & 0xF0) == 0xF0 &&
                           (vcInit[4] & 0xC3) == 0xC3 && vcInit[8] >= 0x3D && vcInit[9] == 0x40 && vcInit[10] == 0x39 && vcInit[12] == 0x00 && vcInit[41] == 0x00 &&
                           System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(vcInit.AsSpan(74)) == Reports.Crc(0xa2, vcInit.AsSpan(0, 74)),
-                          "M3b BT voice-coil init packet configures DSP audio/haptics/mic and CRC32");
+                          "M3b BT voice-coil init packet configures DSP audio/haptics/mic (0xF1 restore) and CRC32");
 
                     // M3b: 48 kHz 512-frame stereo haptics -> Butterworth LPF + 16:1 decimation -> 32 stereo frames (64B) -> 0x32 padded to 547B
                     var pcm512 = new short[BluetoothPacer.TickInputFrames * 2];
@@ -1432,8 +1432,8 @@ static class Tests
                     trigOnly[0] = 0x0D; trigOnly[10] = 0x26; trigOnly[11] = 0xFF; trigOnly[21] = 0x21; trigOnly[22] = 0xAA;
                     var prepTrig = new byte[47];
                     Reports.PreparePassthroughBody47(prepTrig, trigOnly, rumblePct: 80, voiceCoilActive: true, preserveMic: true);
-                    Check((prepTrig[0] & 0x03) == 0 && (prepTrig[0] & 0x0C) == 0x0C && (prepTrig[1] & 0x40) != 0 && prepTrig[36] == 0,
-                          "M3e voice-coil passthrough preserves triggers, clears zero-motor classic rumble, and forces 100% trigger power");
+                    Check((prepTrig[0] & 0x03) == 0x01 && (prepTrig[0] & 0x0C) == 0x0C && (prepTrig[1] & 0x40) != 0 && prepTrig[36] == 0,
+                          "M3e voice-coil passthrough preserves triggers and explicit 0x01 HD-haptics restore while keeping classic selector 0x02 clear");
                     var ledOnly = new byte[47];
                     ledOnly[1] = 0x04; ledOnly[44] = 0x10; ledOnly[45] = 0x20; ledOnly[46] = 0x30;
                     BluetoothPacer.MergeStateBody47(merged47, prepTrig);
@@ -2524,8 +2524,13 @@ static class Tests
 
                         var btPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btPrep, wiredBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
-                        Check((btPrep[0] & 0x0F) == 0 && (btPrep[1] & 0x0D) == 0 && (btPrep[1] & 0x40) != 0 && (btPrep[38] & 0x04) == 0,
-                              "PreparePassthroughBody47 blocks game triggers/light/micLed and enhanced rumble when Bluetooth DS5 override is active");
+                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
+                        var btClassicZeroPrep = new byte[47];
+                        Reports.PreparePassthroughBody47(btClassicZeroPrep, classicZeroBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
+                        Check((btPrep[0] & 0x0F) == 0x01 && (btPrep[1] & 0x0D) == 0 && (btPrep[1] & 0x40) != 0 && (btPrep[38] & 0x03) == 0 &&
+                              Reports.IsAudioHapticsRestore(btPrep) && !Reports.IsClassicRumbleCommand(btPrep) &&
+                              (btClassicZeroPrep[0] & 0x0F) == 0 && (btClassicZeroPrep[38] & 0x0F) == 0,
+                              "PreparePassthroughBody47 preserves FD/04 explicit HD haptics restore while stripping triggers/light/micLed and classic 0xFF idle zero rumble");
 
                         byte[] srcStereo2 = [1, 2, 3, 4, 5, 6, 7, 8];
                         var dstQuad2 = new byte[16];
@@ -3336,6 +3341,134 @@ static class Tests
                                   XboxOneGip.EvaluateMotor(ref chCont, 16_000) == 80 &&
                                   XboxOneGip.EvaluateMotor(ref chCont, 32_000) == 0,
                                   "XboxOneGip ignores unmasked >100 padding bytes and sustains continuous 0xEB rumble past 10s up to 30s watchdog");
+
+                            // BT Audio Anti-Stutter: Ring-Cushion pre-buffer, proportional drift-trim (510/512/514), zero partial zero-pad,
+                            // hard-trim preserving cushion, and cross-block C1 Catmull-Rom Hermite resampling.
+                            {
+                                var aRing = new short[8192 * 2];
+                                var aDest = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                                int aR = 0, aW = 0;
+                                bool primed = false;
+                                // Push 480 frames (10ms) and 960 frames (20ms): must wait for AudioPrebufFrames (1280) without stealing partial chunks.
+                                aW += 480;
+                                bool p1 = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int f1, out bool ur1, out bool tr1, out int rem1);
+                                aW += 480;
+                                bool p2 = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int f2, out bool ur2, out bool tr2, out int rem2);
+                                int rBeforePrime = aR;
+                                aW += 480; // 1440 >= 1280 -> primes and drains 512, leaving 928 cushion
+                                bool p3 = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int f3, out bool ur3, out bool tr3, out int rem3);
+                                Check(!p1 && !p2 && !ur1 && !ur2 && rBeforePrime == 0 && p3 && primed && f3 == 512 && aR == 512 && rem3 == 928 && !ur3 && !tr3,
+                                      "PopAudioFrame pre-buffers to >=1280 frames before priming and never steals partial 480-frame chunks");
+
+                                // Simulate 300 ticks of 10.0ms (480f) USB producer vs 10.6667ms (512f) BT consumer: 0 underruns, 0 hard trims!
+                                double prodClock = 0;
+                                int simUr = 0, simTr = 0, simMinRem = int.MaxValue;
+                                for (int tick = 0; tick < 300; tick++)
+                                {
+                                    prodClock += 512.0; // exact 10.6667ms elapsed = 512 frames @ 48kHz
+                                    while (prodClock >= 480.0) { aW += 480; prodClock -= 480.0; }
+                                    bool ok = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int popped, out bool ur, out bool tr, out int rem);
+                                    if (ur) simUr++;
+                                    if (tr) simTr++;
+                                    if (ok && rem < simMinRem) simMinRem = rem;
+                                }
+                                Check(simUr == 0 && simTr == 0 && simMinRem >= 300,
+                                      $"PopAudioFrame 480f/10ms vs 512f/10.67ms steady simulation: 0 underruns, 0 trims (minRem={simMinRem})");
+
+                                // Proportional drift-trim (low < 896 -> 510, high > 2048 -> 514), hard trim (> 3584 -> leaves 1024 cushion),
+                                // underrun (< 510 -> preserves partial frames in ring), and post-stop residue clear when !streaming.
+                                aR = 0; aW = 700; primed = true;
+                                bool lowOk = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int fLow, out _, out _, out int remLow);
+                                aR = 0; aW = 2400; primed = true;
+                                bool hiOk = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int fHi, out _, out bool trHi, out _);
+                                aR = 0; aW = 4000; primed = true;
+                                bool hardOk = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int fHard, out _, out bool trHard, out int remHard);
+                                aR = 0; aW = 400; primed = true;
+                                bool urOk = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: true, ref primed, out int fUr, out bool didUr, out _, out int remUr);
+                                int rAfterUr = aR;
+                                bool stopResidue = BluetoothPacer.PopAudioFrame(aRing, ref aR, ref aW, aDest, streaming: false, ref primed, out _, out _, out _, out int remAfterStop);
+                                Check(lowOk && fLow == 510 && remLow == 190 &&
+                                      hiOk && fHi == 514 && !trHi &&
+                                      hardOk && fHard == 512 && trHard && remHard == BluetoothPacer.AudioTargetCushionFrames &&
+                                      !urOk && fUr == 0 && didUr && !primed && remUr == 400 && rAfterUr == 0 &&
+                                      !stopResidue && remAfterStop == 0 && aR == aW,
+                                      "PopAudioFrame drift-trim (510/514), cushion-preserving hard trim (1024), non-destructive underrun, and post-stop cleanup");
+
+                                // Continuous cross-block 4-point Catmull-Rom Hermite resampler C1 continuity (amplitude + slope),
+                                // 20ms fade-in ramp, short-output safety, and smooth underrun fade-to-zero.
+                                var blockA = new short[512 * 2];
+                                var blockB = new short[512 * 2];
+                                for (int i = 0; i < 1024; i++)
+                                {
+                                    short sample = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 48000.0) * 20000);
+                                    if (i < 512) { blockA[i * 2] = sample; blockA[i * 2 + 1] = sample; }
+                                    else { int j = i - 512; blockB[j * 2] = sample; blockB[j * 2 + 1] = sample; }
+                                }
+                                var outA = new short[480 * 2];
+                                var outB = new short[480 * 2];
+                                BluetoothPacer.ResamplerState rst = default;
+                                bool actA = BluetoothPacer.ResampleContinuousTo480(blockA, 512, outA, 1.0, ref rst);
+                                bool actB = BluetoothPacer.ResampleContinuousTo480(blockB, 512, outB, 1.0, ref rst);
+                                int boundaryStep = Math.Abs(outB[0] - outA[479 * 2]);
+                                int slopeA = outA[479 * 2] - outA[478 * 2];
+                                int slopeB = outB[2] - outB[0];
+                                int slopeJump = Math.Abs(slopeB - slopeA);
+                                BluetoothPacer.ResamplerState fadeSt = new() { FadeInRemaining = BluetoothPacer.AudioUnderrunFadeSamples, FadeInTotal = BluetoothPacer.AudioUnderrunFadeSamples };
+                                var outFade = new short[480 * 2];
+                                BluetoothPacer.ResampleContinuousTo480(blockB, 512, outFade, 1.0, ref fadeSt);
+                                var tinyOut = new short[16];
+                                bool tinyRes = BluetoothPacer.ResampleContinuousTo480(blockA, 512, tinyOut, 1.0, ref fadeSt);
+                                var fadeOutBuf = new short[480 * 2];
+                                BluetoothPacer.EmitUnderrunFadeTo480(fadeOutBuf, ref rst);
+                                Check(actA && actB && boundaryStep <= 1800 && slopeJump <= 250 &&
+                                      outFade[0] == 0 && fadeSt.FadeInRemaining == 0 && !tinyRes &&
+                                      fadeOutBuf[479 * 2] == 0 && rst.LastOutL == 0 && !rst.HasHistory,
+                                      $"ResampleContinuousTo480 C1 continuity (step={boundaryStep}, slopeJump={slopeJump}), 0%->100% de-click fade, short-span guard, and underrun fade");
+
+                                // Report 0x39 batched 2-frame wire layout & CRC verification (DS5_Bridge verified format).
+                                var pkt39 = new byte[BluetoothPacer.Report39LogicalLen];
+                                var h0 = new byte[64]; h0[0] = 0x11; h0[63] = 0x22;
+                                var h1 = new byte[64]; h1[0] = 0x33; h1[63] = 0x44;
+                                var o0 = new byte[200]; o0[0] = 0xEC; o0[199] = 0x55;
+                                var o1 = new byte[200]; o1[0] = 0xFC; o1[199] = 0x66;
+                                int seq39 = 5, cnt39 = 10;
+                                BluetoothPacer.BuildReport39(pkt39, ref seq39, ref cnt39, h0, h1, o0, o1, headset: true, duplexMic: false);
+                                uint crc39 = BinaryPrimitives.ReadUInt32LittleEndian(pkt39.AsSpan(543, 4));
+                                uint expCrc39 = Reports.Crc(0xa2, pkt39.AsSpan(0, 543));
+                                Check(pkt39[0] == 0x39 && pkt39[1] == 0x50 && pkt39[2] == 0x91 && pkt39[3] == 0x06 &&
+                                      pkt39[4] == 0x7E && pkt39[5] == 0x40 && pkt39[8] == 0x40 && pkt39[9] == 12 &&
+                                      pkt39[10] == 0xD2 && pkt39[11] == 0x40 && pkt39[12] == 0x11 && pkt39[75] == 0x22 &&
+                                      pkt39[76] == 0x33 && pkt39[139] == 0x44 && pkt39[140] == 0xD6 && pkt39[141] == 0xC8 &&
+                                      pkt39[142] == 0xEC && pkt39[341] == 0x55 && pkt39[342] == 0xFC && pkt39[541] == 0x66 &&
+                                      pkt39[542] == 0x00 && crc39 == expCrc39 && seq39 == 6 && cnt39 == 12,
+                                      "BuildReport39 matches DS5_Bridge 547B 2-frame batched wire layout (0x7E mask, 0xD2/0xD6, counter+=2, CRC@543)");
+
+                                // Actuator ownership state machine: FillBtVoiceCoilInitBody emits 0xF1 explicit HD restore,
+                                // MergeStateBody47 replaces stale classic selectors on restore (and vice versa), and
+                                // RequeueFailedState47 never lets an older failed classic rumble overwrite a newer restore.
+                                var vcInitBody = new byte[47];
+                                Reports.FillBtVoiceCoilInitBody(vcInitBody, BtAudioRoute.Headphone, 85, micMuted: false);
+                                bool vcOk = vcInitBody[0] == 0xF1 && Reports.IsAudioHapticsRestore(vcInitBody) && !Reports.IsClassicRumbleCommand(vcInitBody);
+                                var mergeOwn = new byte[47];
+                                var classicIn = new byte[47]; classicIn[0] = 0x03; classicIn[2] = 120; classicIn[3] = 90; classicIn[38] = 0x04;
+                                var restoreIn = new byte[47]; restoreIn[0] = 0x0D; restoreIn[10] = 0x21;
+                                BluetoothPacer.MergeStateBody47(mergeOwn, classicIn);
+                                BluetoothPacer.MergeStateBody47(mergeOwn, restoreIn);
+                                bool classicToRestore = (mergeOwn[0] & 0x0F) == 0x0D && (mergeOwn[38] & 0x0C) == 0 && mergeOwn[2] == 0 && mergeOwn[3] == 0 && mergeOwn[10] == 0x21;
+                                BluetoothPacer.MergeStateBody47(mergeOwn, classicIn);
+                                bool restoreToClassic = (mergeOwn[0] & 0x0F) == 0x0F && (mergeOwn[38] & 0x04) == 0x04 && mergeOwn[2] == 120 && mergeOwn[3] == 90 && mergeOwn[10] == 0x21;
+                                var reqOwn = new byte[47]; restoreIn.CopyTo(reqOwn, 0); bool reqOwnHas = true;
+                                BluetoothPacer.RequeueFailedState47(reqOwn, ref reqOwnHas, classicIn);
+                                bool failedClassicUnderRestore = (reqOwn[0] & 0x0F) == 0x0D && (reqOwn[38] & 0x0C) == 0 && reqOwn[2] == 0 && reqOwn[3] == 0;
+                                // DS5_Bridge / ds5_membrane_sink FD/04 snapshot: explicit 0x01 restore takes precedence over f2&0x04 capability bit,
+                                // while f0=0x01 + f2=0x08 (USE_RUMBLE_NOT_HAPTICS2) is classic rumble.
+                                var fd04 = new byte[47]; fd04[0] = 0xFD; fd04[38] = 0x04;
+                                var f0108 = new byte[47]; f0108[0] = 0x01; f0108[38] = 0x08;
+                                bool fd04Ok = Reports.IsAudioHapticsRestore(fd04) && !Reports.IsClassicRumbleCommand(fd04) &&
+                                              !Reports.IsAudioHapticsRestore(f0108) && Reports.IsClassicRumbleCommand(f0108);
+                                Check(vcOk && classicToRestore && restoreToClassic && failedClassicUnderRestore && fd04Ok,
+                                      "Actuator ownership state machine: 0xF1 voice-coil restore + FD/04 precedence + replacement merge + failed-state requeue safety");
+                            }
                         }
                     }
                 }

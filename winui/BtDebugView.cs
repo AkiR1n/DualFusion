@@ -140,7 +140,7 @@ internal sealed class BtDebugView
         head2.ColumnDefinitions.Add(new());
         head2.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         head2.Children.Add(new TextBlock { Text = L.T("实时电平与帧流", "Live Levels & Stream"), FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.86 });
-        pacerSummaryText = new TextBlock { Text = "0x31 0 · 0x32 0 · 0x36 0", FontSize = 11, Opacity = 0.64, VerticalAlignment = VerticalAlignment.Center };
+        pacerSummaryText = new TextBlock { Text = "0x31 0 · 0x32 0 · 0x39 0", FontSize = 11, Opacity = 0.64, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(pacerSummaryText, 1);
         head2.Children.Add(pacerSummaryText);
         s2.Children.Add(head2);
@@ -196,8 +196,8 @@ internal sealed class BtDebugView
         rowA.ColumnDefinitions.Add(new());
         rowA.ColumnDefinitions.Add(new());
         rowA.ColumnDefinitions.Add(new());
-        var bHap = TestBtn("\uE877", L.T("声学触觉", "Haptics"), L.T("直发 0x32 190Hz 左右扫频触觉（绕过游戏）", "Send direct 0x32 190Hz L→R haptics test"), () => app.engine?.InjectBtHapticsTest(900), accent: true);
-        var bSpk = TestBtn("\uE767", L.T("扬声器", "Speaker"), L.T("直发 0x36 440Hz Opus 测试音", "Send direct 0x36 440Hz Opus test tone"), () => app.engine?.InjectBtSpeakerTest(900));
+        var bHap = TestBtn("\uE877", L.T("声学触觉", "Haptics"), L.T("直发 190Hz 左右扫频触觉（绕过游戏，随当前 0x32/0x39 流下发）", "Send direct 190Hz L→R haptics test over active 0x32/0x39 stream"), () => app.engine?.InjectBtHapticsTest(900), accent: true);
+        var bSpk = TestBtn("\uE767", L.T("扬声器", "Speaker"), L.T("直发 0x39 440Hz Opus 测试音", "Send direct 0x39 440Hz Opus test tone"), () => app.engine?.InjectBtSpeakerTest(900));
         var bTrg = TestBtn("\uE7FC", L.T("强阻尼扳机", "Triggers"), L.T("锁定 L2/R2 满阻尼 2.5 秒后自动释放", "Lock L2/R2 full resistance for 2.5s"), () => app.engine?.InjectBtTriggerTest(2500));
         rowA.Children.Add(bHap);
         Grid.SetColumn(bSpk, 1); rowA.Children.Add(bSpk);
@@ -250,7 +250,7 @@ internal sealed class BtDebugView
             errBanner.Visibility = Visibility.Collapsed;
             hid02Text.Text = L.T("游戏指令：--", "Game 0x02: --");
             streamText.Text = L.T("4ch 流：--", "4ch Stream: --");
-            pacerSummaryText.Text = "0x31 0 · 0x32 0 · 0x36 0";
+            pacerSummaryText.Text = "0x31 0 · 0x32 0 · 0x39 0";
             micTagText.Text = L.T("未运行", "Inactive");
             hapScale.ScaleX = audScale.ScaleX = micScale.ScaleX = 0;
             hapPctText.Text = audPctText.Text = micPctText.Text = "0%";
@@ -282,12 +282,12 @@ internal sealed class BtDebugView
                 writeValText.Foreground = okBrush;
                 errBanner.Visibility = Visibility.Collapsed;
             }
-            writeSubText.Text = $"MaxOut {snap.MaxOutLen}B";
+            writeSubText.Text = $"MaxOut {snap.MaxOutLen}B · {(snap.AsyncWritePoolActive ? "Async4" : "Sync")} · Drop {snap.WriteDrops}";
 
-            pacerSummaryText.Text = $"0x31 {snap.Packets31} · 0x32 {snap.Packets32} · 0x36 {snap.Packets36}";
+            pacerSummaryText.Text = $"0x31 {snap.Packets31} · 0x32 {snap.Packets32} · 0x39 {snap.Packets39}";
             hid02Text.Text = L.F("指令 {0} ({1})", "0x02: {0} ({1})", snap.Hid02Count, snap.LastHid02);
             streamText.Text = snap.AudioChunks > 0
-                ? L.F("4ch 流：{0} 帧", "4ch: {0} chunks", snap.AudioChunks)
+                ? L.F("4ch 流：{0} 帧 · 缓冲 {1}ms · 欠载 {2} · 裁剪 {3}", "4ch: {0} · Ring {1}ms · UR {2} · Trim {3}", snap.AudioChunks, snap.RingLevelMs, snap.AudioUnderruns, snap.AudioTrims)
                 : L.T("4ch 流：待机", "4ch: Idle");
 
             micTagText.Text = !snap.AllowBtMic
