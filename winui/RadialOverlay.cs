@@ -643,8 +643,8 @@ internal sealed class RadialOverlay : IDisposable
     {
         if (msg == WmMouseActivate && gamepadMode)
             return MaNoActivate;
-        if (msg == WmDpiChanged && IsOpen)
-            window.DispatcherQueue.TryEnqueue(() => PositionOverlay(anchorForegroundHwnd));
+        if (msg == WmDpiChanged && !disposed && IsOpen)
+            window.DispatcherQueue.TryEnqueue(() => { if (!disposed && IsOpen) PositionOverlay(anchorForegroundHwnd); });
         return DefSubclassProc(h, msg, w, l);
     }
 
@@ -1647,6 +1647,7 @@ internal sealed class RadialOverlay : IDisposable
 
     void PositionOverlay(nint targetHwnd)
     {
+        if (disposed) return;
         var area = ResolveTargetWorkArea(targetHwnd);
 
         if (!App.Testing && !IsOpen)

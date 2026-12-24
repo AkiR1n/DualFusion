@@ -2885,6 +2885,37 @@ static class Tests
                                 long wakeElapsedMs = wakeSw.ElapsedMilliseconds;
                                 Check(wakeExited && wakeErr == null && wakeGate.IsExited && wakeElapsedMs < 1000 && !wakeSawQuit,
                                       $"HeadlessHost WM_NULL wake immediately unblocks GetMessageW from sent-message handoff ({wakeElapsedMs}ms) with zero WM_QUIT");
+
+                                // 6) External WM_QUIT exiting GetMessageW while !gate.IsExited must resolve to silent quit
+                                //    (never cold-launching WinUI) and accept any displaced pending takeover.
+                                const uint wmQuitMsg = 0x0012;
+                                var extGate = new HeadlessTakeoverGate();
+                                var extPendingTakeover = extGate.RequestTakeoverAsync(() => true);
+                                bool extShouldQuit = false, extSawLeftoverQuit = true, extWasExitedBeforeComplete = true;
+                                Exception? extErr = null;
+                                var extSta = new Thread(() =>
+                                {
+                                    try
+                                    {
+                                        using var s = new Shell(_ => { }, testing: true);
+                                        HeadlessHost.PostThreadMessageForTest(wmQuitMsg);
+                                        HeadlessHost.RunMessagePump(() => extGate.IsExited);
+                                        extWasExitedBeforeComplete = extGate.IsExited;
+                                        extShouldQuit = HeadlessHost.ShouldQuitAfterPumpExit(wantQuit: false, extGate);
+                                        extSawLeftoverQuit = HeadlessHost.DrainThreadQueueForTest().SawQuit;
+                                        extGate.CompleteLoopExitOnSta(extShouldQuit, paused: false, () => s.BeginAdminTakeoverHandoff());
+                                    }
+                                    catch (Exception ex) { extErr = ex; }
+                                });
+                                extSta.SetApartmentState(ApartmentState.STA);
+                                extSta.IsBackground = true;
+                                extSta.Start();
+                                Check(extSta.Join(2000) && extErr == null &&
+                                      !extWasExitedBeforeComplete && extShouldQuit &&
+                                      !HeadlessHost.ShouldQuitAfterPumpExit(wantQuit: false, handoffGate) &&
+                                      !extSawLeftoverQuit &&
+                                      extPendingTakeover.Wait(1000) && extPendingTakeover.Result.Accepted && !extPendingTakeover.Result.HandedOff,
+                                      "HeadlessHost external WM_QUIT exits silently instead of cold-launching WinUI and accepts pending takeover");
                             }
                         }
 

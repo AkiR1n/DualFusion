@@ -256,9 +256,13 @@ internal static class HeadlessHost
     // WM_QUIT straight into WinUI's Application.Start on the same STA thread and terminating/crashing it.
     internal static bool WakeMessagePump(Shell? shell)
     {
+        Shell.DismissPopupMenu();
         if (shell != null && shell.PostNullWake()) return true;
         return PostThreadMessageW(GetCurrentThreadId(), WmNull, 0, 0);
     }
+
+    internal static bool ShouldQuitAfterPumpExit(bool wantQuit, HeadlessTakeoverGate gate) =>
+        wantQuit || !gate.IsExited;
 
     internal static bool BeginUiHandoffAndWakePump(HeadlessTakeoverGate gate, Shell? shell)
     {
@@ -780,6 +784,11 @@ internal static class HeadlessHost
 
             // Pure Win32 STA message pump — 0% CPU until event/timer/UI wake.
             RunMessagePump(() => takeoverGate.IsExited);
+            if (ShouldQuitAfterPumpExit(wantQuit, takeoverGate))
+            {
+                wantQuit = true;
+                state.ShouldQuit = true;
+            }
             takeoverGate.CompleteLoopExitOnSta(wantQuit, paused, () => shell.BeginAdminTakeoverHandoff());
 
             shell.StopTimer();

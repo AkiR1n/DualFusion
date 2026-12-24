@@ -877,6 +877,7 @@ public sealed partial class Dashboard : UserControl
 
     internal void Render(Status s, string warning)
     {
+        if (disposed || app.IsQuitting) return;
         bool isDark = ActualTheme == ElementTheme.Dark;
         if (Route is CompanionRoute.Log or CompanionRoute.SettingsDebug) embeddedLog?.Drain();
         if (Route == CompanionRoute.Telemetry) Telemetry?.Render(s, TelemetryFooterText);
@@ -970,5 +971,11 @@ public sealed partial class Dashboard : UserControl
         }
     }
 
-    internal void Dispose() => backdrop.Dispose();
+    bool disposed;
+
+    internal void Dispose()
+    {
+        disposed = true;
+        backdrop.Dispose();
+    }
 }

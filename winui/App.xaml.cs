@@ -871,6 +871,7 @@ public partial class App : Application
                 bool wrote = r.Ok && directUsb && Reports.TryWriteMicLed(devPath, r.Muted, isBluetooth: false);
                 return (r, wrote);
             });
+            if (quitting) return;
             if (res.Ok)
             {
                 engine?.NotifyManualMicToggle();
@@ -2636,6 +2637,7 @@ public partial class App : Application
                 }
                 return (c, a);
             });
+            if (quitting) return;
             conflict = nextConflict;
             if (nextAudio != null) Audio = nextAudio;
         }

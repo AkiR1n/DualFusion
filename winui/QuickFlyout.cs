@@ -2003,6 +2003,7 @@ internal sealed class QuickFlyout : UserControl
 
     void SetDirectTempStatus(string msg, int durationMs = 3600)
     {
+        if (IsClosed) return;
         directTempStatus = msg;
         directTempStatusUntil = Environment.TickCount64 + durationMs;
         ApplyAudioHealth();
@@ -2010,7 +2011,7 @@ internal sealed class QuickFlyout : UserControl
 
     internal async Task ToggleRealMicAsync()
     {
-        if (micToggleBusy || App.Testing) return;
+        if (micToggleBusy || App.Testing || IsClosed) return;
         micToggleBusy = true;
         try
         {
@@ -2026,6 +2027,7 @@ internal sealed class QuickFlyout : UserControl
                 bool wrote = r.Ok && directUsb && Reports.TryWriteMicLed(devPath, r.Muted, isBluetooth: false);
                 return (r, wrote);
             });
+            if (IsClosed) return;
             if (res.Ok)
             {
                 app.engine?.NotifyManualMicToggle();
@@ -2050,13 +2052,14 @@ internal sealed class QuickFlyout : UserControl
 
     internal void NotifyMicStateChanged(bool muted)
     {
+        if (IsClosed) return;
         lastAudio = lastAudio with { CaptureState = EndpointState.Unique, HasCapture = true, MicMuteValid = true, MicMuted = muted };
         ApplyMicButtons();
     }
 
     async Task ToggleHidHideAsync()
     {
-        if (app.Busy) return;
+        if (app.Busy || IsClosed) return;
         if (App.Testing)
         {
             app.SetManage(!app.Manage);
@@ -2070,6 +2073,7 @@ internal sealed class QuickFlyout : UserControl
             return;
         }
         var probe = await Task.Run(Takeover.Inspect);
+        if (IsClosed) return;
         if (!probe.Usable)
         {
             if (probe.Installed)
@@ -2089,7 +2093,7 @@ internal sealed class QuickFlyout : UserControl
 
     async Task OnInlineOverclockClickedAsync()
     {
-        if (ocToggleBusy || app.Busy || App.Testing) return;
+        if (ocToggleBusy || app.Busy || App.Testing || IsClosed) return;
         if (StoreEnv.IsStoreBuild || !VirtualSense.Elevated)
         {
             app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false);
@@ -2102,6 +2106,7 @@ internal sealed class QuickFlyout : UserControl
                 ? L.T("为标准 DualSense 开启微软签名 HIDUSBF NoPatch 1000Hz（免关内存完整性），手柄 USB 会短暂重连约 1 秒。继续？", "Enable Microsoft-signed HIDUSBF NoPatch 1000Hz for standard DualSense (HVCI compatible). USB will briefly reconnect for ~1s. Continue?")
                 : L.T("移除 DualSense 1000Hz 滤镜并恢复原生 250Hz？", "Remove the DualSense 1000Hz filter and restore stock 250Hz?")))
             return;
+        if (IsClosed) return;
 
         ocToggleBusy = true;
         hwRateBtn.IsEnabled = false;
@@ -2111,62 +2116,74 @@ internal sealed class QuickFlyout : UserControl
             string msg = await Task.Run(() => turningOn
                 ? Overclock.Enable1000Hz(() => app.engine?.SuspendForRestart(2400))
                 : Overclock.RestoreDefault(() => app.engine?.SuspendForRestart(2400)));
+            if (IsClosed) return;
             nextOcCheckTick = 0;
             RefreshOverclockHealthAsync();
             app.NotifyHud(turningOn ? L.T("USB 1000Hz 已开启", "USB 1000Hz Enabled") : L.T("已恢复默认 250Hz", "Restored Stock 250Hz"), msg, durationMs: 2200);
         }
         catch (Exception ex)
         {
-            await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("操作未完成", "Action Failed"), ex.Message);
+            if (!IsClosed)
+                await app.ShowMessageAsync(XamlRoot, RequestedTheme, L.T("操作未完成", "Action Failed"), ex.Message);
         }
         finally
         {
             ocToggleBusy = false;
-            hwRateBtn.IsEnabled = true;
-            Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
+            if (!IsClosed)
+            {
+                hwRateBtn.IsEnabled = true;
+                Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
+            }
         }
     }
 
     async Task RunQuadHapticTestAsync()
     {
-        if (App.Testing || audioTestBusy) return;
+        if (App.Testing || audioTestBusy || IsClosed) return;
         audioTestBusy = true;
         directPrimaryActionBtn.IsEnabled = false;
         Orb.TriggerRumbleShake(240);
         try
         {
             string msg = await Task.Run(AudioGuard.PlayQuadHapticsTest);
-            SetDirectTempStatus(msg, 2400);
+            if (!IsClosed) SetDirectTempStatus(msg, 2400);
         }
-        catch (Exception ex) { SetDirectTempStatus(L.T("振动测试失败：", "Rumble test failed: ") + ex.Message, 3800); }
+        catch (Exception ex)
+        {
+            if (!IsClosed) SetDirectTempStatus(L.T("振动测试失败：", "Rumble test failed: ") + ex.Message, 3800);
+        }
         finally
         {
             audioTestBusy = false;
-            directPrimaryActionBtn.IsEnabled = true;
+            if (!IsClosed) directPrimaryActionBtn.IsEnabled = true;
         }
     }
 
     async Task RunSpeakerChimeAsync()
     {
-        if (App.Testing || audioTestBusy) return;
+        if (App.Testing || audioTestBusy || IsClosed) return;
         audioTestBusy = true;
         SetDirectTempStatus(L.T("正在试听扬声器…", "Playing speaker chime…"), 2800);
         try
         {
             string msg = await Task.Run(AudioGuard.PlaySpeakerChime);
-            SetDirectTempStatus(msg, 2800);
+            if (!IsClosed) SetDirectTempStatus(msg, 2800);
         }
-        catch (Exception ex) { SetDirectTempStatus(L.T("试听失败：", "Chime failed: ") + ex.Message, 3500); }
+        catch (Exception ex)
+        {
+            if (!IsClosed) SetDirectTempStatus(L.T("试听失败：", "Chime failed: ") + ex.Message, 3500);
+        }
         finally { audioTestBusy = false; }
     }
 
     async void RefreshOverclockHealthAsync()
     {
-        if (checkingOc || App.Testing) return;
+        if (checkingOc || App.Testing || IsClosed) return;
         checkingOc = true;
         try
         {
             lastOc = await Task.Run(Overclock.Inspect);
+            if (IsClosed) return;
             lastTelemetryKey = default;
             Render(app.CurrentStatusSnapshot, app.CurrentWarningText);
         }
@@ -2176,7 +2193,7 @@ internal sealed class QuickFlyout : UserControl
 
     async void RefreshAudioHealthAsync(bool force = false)
     {
-        if (App.Testing) return;
+        if (App.Testing || IsClosed) return;
         if (checkingAudio)
         {
             pendingAudioRefresh = true;
@@ -2190,7 +2207,7 @@ internal sealed class QuickFlyout : UserControl
         try
         {
             var result = await Task.Run(() => AudioGuard.Inspect(preferVirtual: false));
-            if (seq != audioCheckSeq) return;
+            if (IsClosed || seq != audioCheckSeq) return;
             long liveGen = app.CurrentStatusSnapshot.DeviceGeneration;
             if (!force && devGen != liveGen)
             {
@@ -2220,7 +2237,11 @@ internal sealed class QuickFlyout : UserControl
         finally
         {
             checkingAudio = false;
-            if (pendingAudioRefresh)
+            if (IsClosed)
+            {
+                pendingAudioRefresh = false;
+            }
+            else if (pendingAudioRefresh)
             {
                 pendingAudioRefresh = false;
                 nextAudioCheckTick = 0;
@@ -2572,6 +2593,7 @@ internal sealed class QuickFlyout : UserControl
 
     internal void Render(Status s, string warning)
     {
+        if (IsClosed) return;
         var committed = CommittedMode;
         bool candidatePending = app.ModeCandidate.Active && !app.ModeCandidate.FromTray && !app.Paused;
         var orbMode = candidatePending ? app.ModeCandidate.TargetMode : committed;
@@ -2899,8 +2921,12 @@ internal sealed class QuickFlyout : UserControl
         RefreshCandidateVisuals();
     }
 
+    bool disposed;
+    bool IsClosed => disposed || app.IsQuitting;
+
     internal void Dispose()
     {
+        disposed = true;
         railHideTimer.Stop();
         fillTimer.Stop();
         savedFadeTimer.Stop();

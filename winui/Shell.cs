@@ -572,6 +572,8 @@ internal sealed class Shell : IDisposable
         return !disposed && hwnd != 0 && PostMessageW(hwnd, WmNull, 0, 0);
     }
 
+    internal static void DismissPopupMenu() => EndMenu();
+
     internal bool PostDispatch(int id)
     {
         nint hwnd = Volatile.Read(ref hostHwnd);
@@ -973,6 +975,9 @@ internal sealed class Shell : IDisposable
                     GetCursorPos(out var point);
                     SetForegroundWindow(h);
                     var command = TrackPopupMenu(menu, 0x102, point.X, point.Y, 0, h, 0);
+                    // MSDN Q135788: post WM_NULL after TrackPopupMenu on a hidden tray window so
+                    // subsequent right-clicks and click-away dismissals always behave reliably.
+                    PostMessageW(h, WmNull, 0, 0);
                     if (command != 0) dispatch((int)command);
                 }
                 finally { DestroyMenu(menu); }
