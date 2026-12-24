@@ -8,7 +8,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -20,10 +20,6 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
     TriggerPair Triggers,string Theme,double Scale,string? SettingsJson,InputEntry[]? Operations,long Dropped,
     BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false)
 {
-    static readonly JsonSerializerOptions Json=new(Settings.Format){
-        IgnoreReadOnlyProperties=false,
-        Converters={new JsonStringEnumConverter()}};
-    static readonly JsonSerializerOptions Line=new(Json){WriteIndented=false};
     internal static string Version=>System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(CoreRuntime).Assembly)?.InformationalVersion.Split('+')[0]??typeof(CoreRuntime).Assembly.GetName().Version!.ToString(3);
     static string WindowsBuild(){
         var version=Environment.OSVersion.Version;
@@ -102,28 +98,46 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
     }
     internal static string SettingsSnapshot(App app){
         var look=app.Look;
-        return JsonSerializer.Serialize(new{
-            app.Config.Auto,app.Config.KeepRunning,app.General,app.StartAtLogin,app.Updates,app.AlwaysAdmin,app.Manage,app.Triggers,
-            Theme=new{look.Font,look.Palette,look.Custom,look.FollowSystem,look.Transparency,look.Frost,
-                look.PointerLight,look.AutoDim,look.Dim,HasPicture=look.Picture.Length!=0},
-            Profiles=app.Config.Profiles.Select((p,i)=>new{Index=i,Options=p with{Exe="",Name=""}}),
-            Profile.Sources,Profile.Targets,Keyboard=KeyboardOutput.Labels
-        },Json);
+        var snapshot=new DebugSettingsSnapshot(
+            Auto: app.Config.Auto,
+            KeepRunning: app.Config.KeepRunning,
+            General: app.General,
+            StartAtLogin: app.StartAtLogin,
+            Updates: app.Updates,
+            AlwaysAdmin: app.AlwaysAdmin,
+            Manage: app.Manage,
+            Triggers: app.Triggers,
+            Theme: new DebugThemeSnapshot(
+                look.Font,look.Palette,look.Custom,look.FollowSystem,look.Transparency,look.Frost,
+                look.PointerLight,look.AutoDim,look.Dim,HasPicture: look.Picture.Length!=0),
+            Profiles: app.Config.Profiles.Select((p,i)=>new DebugProfileSnapshot(i,p with{Exe="",Name=""})).ToArray(),
+            Sources: Profile.Sources,
+            Targets: Profile.Targets,
+            Keyboard: KeyboardOutput.Labels);
+        return JsonSerializer.Serialize(snapshot,DebugJsonContext.Relaxed.DebugSettingsSnapshot);
     }
-    static object SystemInfo(){
+    static DebugSystemInfo SystemInfo(){
         using var process=Process.GetCurrentProcess();
-        return new{
-            Version,Windows=WindowsBuild(),OS=RuntimeInformation.OSArchitecture,Process=RuntimeInformation.ProcessArchitecture,
-            Runtime=RuntimeInformation.FrameworkDescription,Language=CultureInfo.CurrentUICulture.Name,
-            Culture=CultureInfo.CurrentCulture.Name,LogicalProcessors=Environment.ProcessorCount,
-            MemoryAvailableToGC=GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,ManagedBytes=GC.GetTotalMemory(false),
-            process.WorkingSet64,process.PrivateMemorySize64,process.HandleCount,
-            UptimeSeconds=(long)(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds,
-            Elevated=VirtualSense.Elevated,GuideButton=GuideSwitch.SystemEnabled()
-        };
+        return new DebugSystemInfo(
+            Version: Version,
+            Windows: WindowsBuild(),
+            OS: RuntimeInformation.OSArchitecture,
+            Process: RuntimeInformation.ProcessArchitecture,
+            Runtime: RuntimeInformation.FrameworkDescription,
+            Language: CultureInfo.CurrentUICulture.Name,
+            Culture: CultureInfo.CurrentCulture.Name,
+            LogicalProcessors: Environment.ProcessorCount,
+            MemoryAvailableToGC: GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
+            ManagedBytes: GC.GetTotalMemory(false),
+            WorkingSet64: process.WorkingSet64,
+            PrivateMemorySize64: process.PrivateMemorySize64,
+            HandleCount: process.HandleCount,
+            UptimeSeconds: (long)(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds,
+            Elevated: VirtualSense.Elevated,
+            GuideButton: GuideSwitch.SystemEnabled());
     }
-    static object Devices(bool original){
-        var devices=new List<object>();
+    static DebugDevicesInfo Devices(bool original){
+        var devices=new List<DebugSonyInterface>();
         var errors=new List<string>();
         var containerAliases=new Dictionary<Guid,string>();
         string? AliasFor(Guid? g){
@@ -143,16 +157,20 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 try{
                     if(d.ProductID is not (0x0ce6 or 0x0df2 or 0x05c4 or 0x09cc))continue;
                     string id=Takeover.DeviceId(d.DevicePath);
-                    devices.Add(new{Vendor="054C",Product=d.ProductID.ToString("X4"),
-                        InputBytes=d.GetMaxInputReportLength(),OutputBytes=d.GetMaxOutputReportLength(),
-                        PhysicalBusDetected=Reports.IsPhysical(d.DevicePath),HidHideAttached=Reports.FilterAttached(id),
-                        ContainerAlias=AliasFor(AudioGuard.TryReadContainerGuidFromRegistry(id))});
+                    devices.Add(new DebugSonyInterface(
+                        Vendor: "054C",
+                        Product: d.ProductID.ToString("X4"),
+                        InputBytes: d.GetMaxInputReportLength(),
+                        OutputBytes: d.GetMaxOutputReportLength(),
+                        PhysicalBusDetected: Reports.IsPhysical(d.DevicePath),
+                        HidHideAttached: Reports.FilterAttached(id),
+                        ContainerAlias: AliasFor(AudioGuard.TryReadContainerGuidFromRegistry(id))));
                 }catch(Exception e){errors.Add("HID "+e.GetType().Name);}
             }
         }catch(Exception e){errors.Add("Enumeration "+e.GetType().Name);}
-        object[] audioEndpoints=[];
+        AudioEndpointDiagnostic[] audioEndpoints=[];
         try{audioEndpoints=AudioGuard.DescribeEndpointsForDiagnostics(AliasFor,includeRawNames:original);}catch(Exception e){errors.Add("AudioEndpoints "+e.GetType().Name);}
-        return new{SonyInterfaces=devices,XInputSlotsUsed=xbox,ControllerAudio=audio,AudioEndpoints=audioEndpoints,Errors=errors};
+        return new DebugDevicesInfo(devices,xbox,audio,audioEndpoints,errors);
     }
     static readonly Regex Sensitive=new(
         @"(?i)(?:[A-Z]:[\\/]|\\\\|(?:HID|USB|BTHENUM|BTHLEDEVICE)[\\#]|file:///)[^\r\n]*|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|\b[\w.-]+@[\w.-]+\.\w+\b|\b(?:\d{1,3}\.){3}\d{1,3}\b",
@@ -175,31 +193,54 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                     using var writer=new StreamWriter(zip.CreateEntry(entry).Open(),new UTF8Encoding(false));
                     writer.Write(body);
                 }
-                void Data(string entry,object value)=>Add(entry,JsonSerializer.Serialize(value,Json));
+                void Data<T>(string entry,T value,JsonTypeInfo<T> typeInfo)=>Add(entry,JsonSerializer.Serialize(value,typeInfo));
                 var components=Components.Read();
                 Add("environment.md",Summary(components));
-                Data("system.json",SystemInfo());
-                Data("components.json",components.Select((value,i)=>new{
-                    Components.Names[i].Name,Components.Names[i].Feature,State=value}));
-                Data("devices.json",Devices(original));
+                Data("system.json",SystemInfo(),DebugJsonContext.Relaxed.DebugSystemInfo);
+                Data("components.json",components.Select((value,i)=>new DebugComponentState(
+                    Components.Names[i].Name,Components.Names[i].Feature,value)).ToArray(),DebugJsonContext.Relaxed.DebugComponentStateArray);
+                Data("devices.json",Devices(original),DebugJsonContext.Relaxed.DebugDevicesInfo);
                 var f=Status.Raw;
                 bool effBt=f?.BT??Status.ProbedBluetooth;
                 string btRadio=App.Testing?"Test BT":BluetoothProbe.GetPrimaryRadioName();
-                Data("status.json",new{
-                    Status.Model,Connection=Link,Status.Rate,FullReport=f?.Full,Battery=f?.Battery,Charging=f?.Charging,
-                    Paused,Manage,Status.Managed,Status.Released,Requested=Active.ModeFor(effBt),UsbMode=Active.Mode,BluetoothMode=Active.BluetoothMode,Actual,ActiveIndex,EditingIndex,
-                    Status.XboxOneGipActive,Status.XboxOneGipFallback,UsbAudioBridgeActive,
-                    BtAudioRoute=Active.BtAudio,Active.AllowBtMic,
-                    BtRadio=original?btRadio:Mask(btRadio),
-                    UsbipFilter=App.Testing?"Registered":ReadUsbipFilterState(),
-                    Overclock=App.Testing?"250Hz":ReadOverclockBrief(),
-                    BtDebug=BtDebug.Active?new{
+                Data("status.json",new DebugStatusSnapshot(
+                    Model: Status.Model,
+                    Connection: Link,
+                    Rate: Status.Rate,
+                    FullReport: f?.Full,
+                    Battery: f?.Battery,
+                    Charging: f?.Charging,
+                    Paused: Paused,
+                    Manage: Manage,
+                    Managed: Status.Managed,
+                    Released: Status.Released,
+                    Requested: Active.ModeFor(effBt),
+                    UsbMode: Active.Mode,
+                    BluetoothMode: Active.BluetoothMode,
+                    Actual: Actual,
+                    ActiveIndex: ActiveIndex,
+                    EditingIndex: EditingIndex,
+                    XboxOneGipActive: Status.XboxOneGipActive,
+                    XboxOneGipFallback: Status.XboxOneGipFallback,
+                    UsbAudioBridgeActive: UsbAudioBridgeActive,
+                    BtAudioRoute: Active.BtAudio,
+                    AllowBtMic: Active.AllowBtMic,
+                    BtRadio: original?btRadio:Mask(btRadio),
+                    UsbipFilter: App.Testing?"Registered":ReadUsbipFilterState(),
+                    Overclock: App.Testing?"250Hz":ReadOverclockBrief(),
+                    BtDebug: BtDebug.Active?new DebugBtSnapshot(
                         BtDebug.IsOpusAvailable,BtDebug.OpusVersion,BtDebug.AsyncWritePoolActive,BtDebug.VoiceCoilActive,
                         BtDebug.AudioStreaming,BtDebug.MicDuplexActive,BtDebug.Packets31,BtDebug.Packets32,BtDebug.Packets39,
                         BtDebug.RingLevelMs,BtDebug.AudioUnderruns,BtDebug.AudioTrims,BtDebug.WriteDrops,BtDebug.WriteErrors,
-                        LastWriteError=original?BtDebug.LastWriteError:Mask(BtDebug.LastWriteError)
-                    }:null,
-                    GameBar,Auto,KeepRunning,AlwaysAdmin,Theme,Scale,Note=Mask(Status.Note),Warning=Mask(Status.Warning)});
+                        LastWriteError: original?BtDebug.LastWriteError:Mask(BtDebug.LastWriteError)):null,
+                    GameBar: GameBar,
+                    Auto: Auto,
+                    KeepRunning: KeepRunning,
+                    AlwaysAdmin: AlwaysAdmin,
+                    Theme: Theme,
+                    Scale: Scale,
+                    Note: Mask(Status.Note),
+                    Warning: Mask(Status.Warning)),DebugJsonContext.Relaxed.DebugStatusSnapshot);
                 Add("settings.json",SettingsJson!);
                 Log.Flush();
                 var logs=new Dictionary<string,string>();
@@ -219,10 +260,16 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 }
                 if(Operations!=null){
                     using var writer=new StreamWriter(zip.CreateEntry("logs/operations.log").Open());
-                    foreach(var row in Operations)writer.WriteLine(JsonSerializer.Serialize(new{row.At,row.Received,row.Submitted,row.Mode,row.Raw,row.Mapped},Line));
+                    foreach(var row in Operations)writer.WriteLine(JsonSerializer.Serialize(new DebugOperationRow(row.At,row.Received,row.Submitted,row.Mode,row.Raw,row.Mapped),DebugLineJsonContext.Relaxed.DebugOperationRow));
                 }
-                Data("manifest.json",new{Format=1,Version,Created=stamp,OriginalLogs=original,Logs=logs,
-                    OperationCount=Operations?.Length,Discarded=Operations==null?(long?)null:Dropped});
+                Data("manifest.json",new DebugManifest(
+                    Format: 1,
+                    Version: Version,
+                    Created: stamp,
+                    OriginalLogs: original,
+                    Logs: logs,
+                    OperationCount: Operations?.Length,
+                    Discarded: Operations==null?(long?)null:Dropped),DebugJsonContext.Relaxed.DebugManifest);
                 Add("README.txt",L.IsEnglish
                     ? "Please review the contents before sharing. environment.md can be pasted directly into a GitHub Issue.\n"
                       +"settings.json lists profiles by index (0 = Global). Profile names, app paths, and wallpaper paths are removed. status.json records active and editing indices.\n"

@@ -1133,9 +1133,9 @@ internal sealed class AudioGuard : IDisposable
         return TryReadContainerGuidFromRegistry(devNodeId);
     }
 
-    internal static object[] DescribeEndpointsForDiagnostics(Func<Guid?, string?> aliasFor, bool includeRawNames = false)
+    internal static AudioEndpointDiagnostic[] DescribeEndpointsForDiagnostics(Func<Guid?, string?> aliasFor, bool includeRawNames = false)
     {
-        var list = new List<object>();
+        var list = new List<AudioEndpointDiagnostic>();
         try
         {
             using var enumerator = new MMDeviceEnumerator();
@@ -1169,20 +1169,18 @@ internal sealed class AudioGuard : IDisposable
                     }
                     string model = NormalizedModelLabel(meta.InstanceId, meta.DisplayName);
                     string scopeLabel = meta.IsPhysical == false ? "Virtual" : meta.IsPhysical == true ? "Physical" : "Unknown";
-                    list.Add(new
-                    {
-                        Flow = d.DataFlow.ToString(),
-                        State = d.State.ToString(),
-                        Model = model,
-                        Name = includeRawNames ? meta.DisplayName : $"{model} ({scopeLabel})",
-                        IsPhysical = meta.IsPhysical,
-                        Channels = ch,
-                        ChannelMask = mask != 0 ? $"0x{mask:X}" : "",
-                        Quadraphonic = d.DataFlow == DataFlow.Render && IsQuadraphonic(ch, mask),
-                        VolumePercent = vol,
-                        Muted = muted,
-                        ContainerAlias = aliasFor(TryReadEndpointContainerGuid(d.ID, meta.InstanceId))
-                    });
+                    list.Add(new AudioEndpointDiagnostic(
+                        Flow: d.DataFlow.ToString(),
+                        State: d.State.ToString(),
+                        Model: model,
+                        Name: includeRawNames ? meta.DisplayName : $"{model} ({scopeLabel})",
+                        IsPhysical: meta.IsPhysical,
+                        Channels: ch,
+                        ChannelMask: mask != 0 ? $"0x{mask:X}" : "",
+                        Quadraphonic: d.DataFlow == DataFlow.Render && IsQuadraphonic(ch, mask),
+                        VolumePercent: vol,
+                        Muted: muted,
+                        ContainerAlias: aliasFor(TryReadEndpointContainerGuid(d.ID, meta.InstanceId))));
                 }
                 catch { }
                 finally { try { d.Dispose(); } catch { } }

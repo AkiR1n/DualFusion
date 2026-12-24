@@ -88,18 +88,18 @@ internal readonly record struct Shortcut(uint Modifiers,uint Key)
 internal sealed record GeneralOptions
 {
     internal const int CurrentOnboardingVersion = 2;
-    public bool Silent {get;init;}
-    public bool HudEnabled {get;init;}=true;
-    public bool TrayScroll {get;init;}=true;
-    public bool LaunchAnimation {get;init;}=true;
-    public AppLanguage Language {get;init;}=AppLanguage.System;
-    public RadialTrigger RadialTrigger {get;init;}=RadialTrigger.MuteHold;
-    public OverlayPosition HudPosition {get;init;}=OverlayPosition.BottomCenter;
-    public OverlayPosition RadialPosition {get;init;}=OverlayPosition.Center;
-    public int OnboardingVersion {get;init;}
-    public Shortcut[] Bindings {get;init;}=[new(3,123),default,default,default,default];
+    public bool Silent {get;set;}
+    public bool HudEnabled {get;set;}=true;
+    public bool TrayScroll {get;set;}=true;
+    public bool LaunchAnimation {get;set;}=true;
+    public AppLanguage Language {get;set;}=AppLanguage.System;
+    public RadialTrigger RadialTrigger {get;set;}=RadialTrigger.MuteHold;
+    public OverlayPosition HudPosition {get;set;}=OverlayPosition.BottomCenter;
+    public OverlayPosition RadialPosition {get;set;}=OverlayPosition.Center;
+    public int OnboardingVersion {get;set;}
+    public Shortcut[] Bindings {get;set;}=[new(3,123),default,default,default,default];
     internal static GeneralOptions Parse(string json){
-        var prefs=JsonSerializer.Deserialize<GeneralOptions>(json)??throw new InvalidDataException();
+        var prefs=JsonSerializer.Deserialize(json,AppJsonContext.Default.GeneralOptions)??throw new InvalidDataException();
         var bindings=prefs.Bindings;
         if(bindings is {Length:4})bindings=[..bindings,default];
         if(bindings is not {Length:Shortcut.Count} || bindings.Any(k=>!k.Valid) ||
@@ -184,7 +184,7 @@ public partial class App
         bool langChanged = next.Language != General.Language;
         if(!Testing){
             Directory.CreateDirectory(Settings.Folder);
-            File.WriteAllText(GeneralFile+".tmp",JsonSerializer.Serialize(next));
+            File.WriteAllText(GeneralFile+".tmp",JsonSerializer.Serialize(next,AppJsonContext.Default.GeneralOptions));
             File.Move(GeneralFile+".tmp",GeneralFile,true);
         }
         General=next;

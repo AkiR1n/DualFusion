@@ -102,14 +102,14 @@ static class Tests
             var triggerPair=new TriggerPair(true,new(TriggerStyle.Progressive,20,100),new(TriggerStyle.Pulse,50,60,17));
             var game=new Profile{Mode=OutputMode.XInput,Resistance=2,Rumble=100};
             var custom=game with{TriggerEffects=triggerPair};
-            var savedEffects=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(custom,Settings.Format))!;
+            var savedEffects=System.Text.Json.JsonSerializer.Deserialize(System.Text.Json.JsonSerializer.Serialize(custom,ProfilesJsonContext.Relaxed.Profile),CoreJsonContext.Default.Profile)!;
             savedEffects.Validate();
             Check(savedEffects.Effective(false,false).Adaptive==triggerPair && game.TriggerEffects==null,"per-profile triggers saved independently");
             var overridePair=triggerPair with{Left=new(TriggerStyle.Constant)};
             Check(custom.Effective(true,false,overridePair).Adaptive==overridePair && custom.Effective(true,false,TriggerPair.Default).Adaptive==triggerPair,"trigger override priority and restore");
             Check(custom.Effective(false,true).Adaptive==null && (custom with{Mode=OutputMode.Keyboard}).Effective(false,false).Adaptive==null,"profile triggers released");
             var on=game.Effective(true,false,triggerPair);
-            Check(on.HasResistance && game.Adaptive==null && TriggerPair.Parse(System.Text.Json.JsonSerializer.Serialize(triggerPair))==triggerPair,"trigger preference round trip and profile isolation");
+            Check(on.HasResistance && game.Adaptive==null && TriggerPair.Parse(System.Text.Json.JsonSerializer.Serialize(triggerPair,CoreJsonContext.Default.TriggerPair))==triggerPair,"trigger preference round trip and profile isolation");
             var effect=Reports.Make(false,0,on,0x7500,false,true,true);
             Check(effect[11]==0x26 && effect[12]==224 && effect[13]==3 && effect[20]==17,"right pulse zones and Hz");
             Check(effect[22]==0x21 && effect[23]==252 && effect[24]==3 && (effect[28]&56)==56,"left progressive ramp");
@@ -171,7 +171,7 @@ static class Tests
                 writer.Submit(neutral,kb,true);writer.Submit(cross,kb,true);
             }
             Check(events.SequenceEqual(new[]{75,-75}),"keyboard dispose releases on disconnect");
-            var restoredKeys=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(kb,Settings.Format))!;
+            var restoredKeys=System.Text.Json.JsonSerializer.Deserialize(System.Text.Json.JsonSerializer.Serialize(kb,ProfilesJsonContext.Relaxed.Profile),CoreJsonContext.Default.Profile)!;
             restoredKeys.Validate();
             Check(restoredKeys.KeyboardKeys.SequenceEqual(kb.KeyboardKeys) && restoredKeys.Mode==OutputMode.Keyboard,"keyboard profile round trip");
             foreach(int[] invalid in new[]{new int[2],Enumerable.Repeat(999,25).ToArray()}){
@@ -615,7 +615,7 @@ static class Tests
                           "Delayed first contact within physical click press window retains press stabilization");
                 }
                 var customTouch=touch with{TouchSensitivity=165,TouchTapClick=false,TouchTwoFingerScroll=false,TouchDial=TouchDialMode.Left};
-                var rtTouch=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(customTouch,Settings.Format))!;
+                var rtTouch=System.Text.Json.JsonSerializer.Deserialize(System.Text.Json.JsonSerializer.Serialize(customTouch,ProfilesJsonContext.Relaxed.Profile),CoreJsonContext.Default.Profile)!;
                 rtTouch.Validate();
                 Check(rtTouch.TouchSensitivity==165 && !rtTouch.TouchTapClick && !rtTouch.TouchTwoFingerScroll && rtTouch.TouchDial==TouchDialMode.Left,"touchpad mouse profile fields round-trip");
 
@@ -659,7 +659,7 @@ static class Tests
                 var desk=new Profile{Mode=OutputMode.Keyboard};
                 desk.ApplyDesktopKeyboardPreset();
                 desk.Validate();
-                var deskRt=System.Text.Json.JsonSerializer.Deserialize<Profile>(System.Text.Json.JsonSerializer.Serialize(desk,Settings.Format))!;
+                var deskRt=System.Text.Json.JsonSerializer.Deserialize(System.Text.Json.JsonSerializer.Serialize(desk,ProfilesJsonContext.Relaxed.Profile),CoreJsonContext.Default.Profile)!;
                 deskRt.Validate();
                 Check(deskRt.KeyboardLeftStick==StickKeyboardMode.WheelDial && deskRt.KeyboardRightStick==StickKeyboardMode.MouseMove &&
                       deskRt.KeyboardKeys[1]==1 && deskRt.KeyboardKeys[2]==2 && deskRt.KeyboardKeys[13]==4 && deskRt.TouchMouse,
@@ -809,11 +809,11 @@ static class Tests
                 context.LoadDefaultProfiles();
                 Check(VirtualSense.Persona(context,true).Id=="dualsense-edge" && VirtualSense.Persona(context,false).Id=="dualsense","HIDMaestro DSE and DS5 profiles + USB IDs");
             }
-            var legacy=System.Text.Json.JsonSerializer.Deserialize<Profile>("{\"Xbox\":true}")!;
+            var legacy=System.Text.Json.JsonSerializer.Deserialize("{\"Xbox\":true}",CoreJsonContext.Default.Profile)!;
             Check(legacy.Mode==OutputMode.XInput && !new Profile().Virtual,"migrate 2.2 Xbox flag");
             Check(legacy.Guide==GuideMethod.Auto,"old Xbox profile without Guide defaults to Auto Game Bar");
             foreach(var method in new[]{GuideMethod.Auto,GuideMethod.Native,GuideMethod.GameBar,GuideMethod.Disabled}){
-                var choice=System.Text.Json.JsonSerializer.Deserialize<Profile>("{\"Guide\":"+(int)method+"}")!;
+                var choice=System.Text.Json.JsonSerializer.Deserialize("{\"Guide\":"+(int)method+"}",CoreJsonContext.Default.Profile)!;
                 choice.Validate();
                 Check(choice.Guide==method,"saved Guide mode "+method);
             }
@@ -826,8 +826,8 @@ static class Tests
             }
             foreach(var modeValue in Enum.GetValues<OutputMode>()){
                 first.Mode=modeValue;
-                var json=System.Text.Json.JsonSerializer.Serialize(first,Settings.Format);
-                var saved=System.Text.Json.JsonSerializer.Deserialize<Profile>(json)!;
+                var json=System.Text.Json.JsonSerializer.Serialize(first,ProfilesJsonContext.Relaxed.Profile);
+                var saved=System.Text.Json.JsonSerializer.Deserialize(json,CoreJsonContext.Default.Profile)!;
                 saved.Validate();
                 Check(saved.Mode==modeValue && saved.TouchInertia==71 && saved.Left==32 && saved.WhileRunning==true && !json.Contains("\"Xbox\""),"round trip "+modeValue);
             }
@@ -1074,7 +1074,7 @@ static class Tests
                 Check(imported.Exe=="" && imported.Name=="目标方案" && imported.Mode==OutputMode.XInput &&
                       imported.Left==19 && imported.Rumble==42 && imported.Speaker==65 && imported.IsTouchSplit,
                       "ToSingleJson / FromSingleJson round trip");
-                var withExeImported=Profile.FromSingleJson(System.Text.Json.JsonSerializer.Serialize(merged,Settings.Format));
+                var withExeImported=Profile.FromSingleJson(System.Text.Json.JsonSerializer.Serialize(merged,ProfilesJsonContext.Relaxed.Profile));
                 Check(withExeImported.Exe=="","FromSingleJson clears Exe");
                 foreach(var badJson in new[]{"","{\"Left\":999}","{\"Speaker\":150}"}){
                     try{Profile.FromSingleJson(badJson);throw new Exception("invalid single json accepted");}
@@ -1264,7 +1264,7 @@ static class Tests
                 // Phase 2: Outer deadzone, Rapid Trigger, Turbo rapid-fire, Hybrid Keyboard/Mouse keys in virtual mode, and legacy JSON backward compatibility
                 {
                     // Legacy JSON without new Phase 2 fields deserializes cleanly with safe defaults
-                    var legacyJson = System.Text.Json.JsonSerializer.Serialize(new { Mode = OutputMode.XInput, Left = 10 });
+                    var legacyJson = $"{{\"Mode\":{(int)OutputMode.XInput},\"Left\":10}}";
                     var migrated = Profile.FromSingleJson(legacyJson);
                     Check(migrated.LeftOuter == 100 && migrated.RightOuter == 100 && !migrated.RapidTrigger &&
                           migrated.TurboMask == 0 && migrated.TurboHz == 12 && !migrated.HasHybridKeys,
@@ -3471,6 +3471,305 @@ static class Tests
                             }
                         }
                     }
+                }
+            }
+            // Source Generator JSON round-trip, backward compatibility, unescaped CJK, and DebugReport DTO contract tests
+            {
+                static bool HasExactKeys(System.Text.Json.JsonElement obj, params string[] expected)
+                {
+                    var actual = new List<string>();
+                    foreach (var prop in obj.EnumerateObject()) actual.Add(prop.Name);
+                    return actual.SequenceEqual(expected);
+                }
+
+                // 1) Legacy profiles.json with "Xbox": true, missing newer fields, and CJK names/paths
+                string tmpProfiles = Path.Combine(Path.GetTempPath(), $"dualfusion-sg-profiles-{Guid.NewGuid():N}.json");
+                try
+                {
+                    const string legacyProfilesJson = """
+                    {
+                      "KeepRunning": true,
+                      "Auto": true,
+                      "Profiles": [
+                        { "Exe": "", "Mode": 0, "Name": "全局默认" },
+                        { "Exe": "D:\\游戏\\黑神话\\b1.exe", "Xbox": true, "Name": "黑神话：悟空", "Left": 12 }
+                      ]
+                    }
+                    """;
+                    File.WriteAllText(tmpProfiles, legacyProfilesJson);
+                    var loadedLegacy = Settings.Load(tmpProfiles);
+                    Check(loadedLegacy.KeepRunning && loadedLegacy.Auto &&
+                          loadedLegacy.Profiles.Count == 2 &&
+                          loadedLegacy.Profiles[0].Mode == OutputMode.Direct &&
+                          loadedLegacy.Profiles[1].Mode == OutputMode.XInput &&
+                          loadedLegacy.Profiles[1].BluetoothMode == null &&
+                          loadedLegacy.Profiles[1].Name == "黑神话：悟空" &&
+                          loadedLegacy.Profiles[1].Left == 12 &&
+                          loadedLegacy.Profiles[1].LeftOuter == 100 &&
+                          loadedLegacy.Profiles[1].Chords.Count == 0,
+                          "SourceGen Settings.Load migrates legacy profiles.json with Xbox:true, missing fields, and CJK names");
+
+                    // Legacy "Xbox": false also migrates to Direct
+                    var legacyXboxFalse = System.Text.Json.JsonSerializer.Deserialize("{\"Xbox\":false}", CoreJsonContext.Default.Profile)!;
+                    Check(legacyXboxFalse.Mode == OutputMode.Direct, "SourceGen Profile migrates legacy Xbox:false to Direct");
+
+                    // Save with ProfilesJsonContext.Relaxed: indented, unescaped CJK, no "Xbox", no null "BluetoothMode", no read-only properties, numeric enums
+                    loadedLegacy.Save(tmpProfiles);
+                    string savedJson = File.ReadAllText(tmpProfiles);
+                    Check(savedJson.Contains("\n  \"Profiles\":", StringComparison.Ordinal) &&
+                          savedJson.Contains("\"黑神话：悟空\"", StringComparison.Ordinal) &&
+                          !savedJson.Contains("\\u9ED1", StringComparison.OrdinalIgnoreCase) &&
+                          !savedJson.Contains("\"Xbox\"", StringComparison.Ordinal) &&
+                          !savedJson.Contains("\"BluetoothMode\"", StringComparison.Ordinal) &&
+                          !savedJson.Contains("\"Virtual\"", StringComparison.Ordinal) &&
+                          !savedJson.Contains("\"ModeName\"", StringComparison.Ordinal) &&
+                          !savedJson.Contains("\"DefaultTitle\"", StringComparison.Ordinal) &&
+                          !savedJson.Contains("\"HasAnyKeyboardControl\"", StringComparison.Ordinal) &&
+                          savedJson.Contains("\"Mode\": 1", StringComparison.Ordinal),
+                          "SourceGen Settings.Save writes indented unescaped CJK JSON, omits LegacyXbox/null BluetoothMode/read-only properties, and preserves numeric enums");
+
+                    // Non-null BluetoothMode, Chords list, and TriggerEffects round-trip cleanly
+                    var richProfile = loadedLegacy.Profiles[1].Copy() with
+                    {
+                        BluetoothMode = OutputMode.DS5,
+                        Chords = [new ChordBinding(10, 11, 17, KeyboardOutput.Pack(0x7B, ctrl: true))],
+                        TriggerEffects = new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 20, 80), new TriggerSetting(TriggerStyle.Bow, 10, 70))
+                    };
+                    loadedLegacy.Profiles[1] = richProfile;
+                    loadedLegacy.Save(tmpProfiles);
+                    string richJson = File.ReadAllText(tmpProfiles);
+                    var reloadedRich = Settings.Load(tmpProfiles);
+                    Check(richJson.Contains("\"BluetoothMode\": 3", StringComparison.Ordinal) &&
+                          !richJson.Contains("\"Valid\"", StringComparison.Ordinal) &&
+                          reloadedRich.Profiles[1].ContentEquals(richProfile) &&
+                          reloadedRich.Profiles[1].BluetoothMode == OutputMode.DS5 &&
+                          reloadedRich.Profiles[1].Chords.SequenceEqual(richProfile.Chords) &&
+                          reloadedRich.Profiles[1].TriggerEffects == richProfile.TriggerEffects,
+                          "SourceGen Settings round-trip preserves non-null BluetoothMode, Chords, and TriggerEffects while omitting read-only Valid");
+                }
+                finally
+                {
+                    try { File.Delete(tmpProfiles); } catch { }
+                    try { File.Delete(tmpProfiles + ".bak"); } catch { }
+                }
+
+                // 2) GeneralOptions legacy partial JSON, 4-slot bindings migration, and full compact round-trip
+                {
+                    var emptyGeneral = GeneralOptions.Parse("{}");
+                    Check(!emptyGeneral.Silent && emptyGeneral.HudEnabled &&
+                          emptyGeneral.TrayScroll && emptyGeneral.LaunchAnimation &&
+                          emptyGeneral.Language == AppLanguage.System &&
+                          emptyGeneral.RadialTrigger == RadialTrigger.MuteHold &&
+                          emptyGeneral.HudPosition == OverlayPosition.BottomCenter &&
+                          emptyGeneral.RadialPosition == OverlayPosition.Center &&
+                          emptyGeneral.OnboardingVersion == 0 &&
+                          emptyGeneral.Bindings.Length == Shortcut.Count &&
+                          emptyGeneral.Bindings[0] == new Shortcut(3, 123),
+                          "SourceGen GeneralOptions.Parse({}) preserves all non-default property initializers");
+
+                    bool nullBindingsRejected = false;
+                    try { GeneralOptions.Parse("{\"Bindings\":null}"); }
+                    catch (InvalidDataException) { nullBindingsRejected = true; }
+                    Check(nullBindingsRejected, "SourceGen GeneralOptions.Parse rejects explicit null Bindings");
+
+                    var oldGeneral = GeneralOptions.Parse("{\"Silent\":true,\"HudEnabled\":false}");
+                    Check(oldGeneral.Silent && !oldGeneral.HudEnabled &&
+                          oldGeneral.TrayScroll && oldGeneral.LaunchAnimation &&
+                          oldGeneral.Language == AppLanguage.System &&
+                          oldGeneral.RadialTrigger == RadialTrigger.MuteHold &&
+                          oldGeneral.HudPosition == OverlayPosition.BottomCenter &&
+                          oldGeneral.RadialPosition == OverlayPosition.Center &&
+                          oldGeneral.OnboardingVersion == 0 &&
+                          oldGeneral.Bindings.Length == Shortcut.Count &&
+                          oldGeneral.Bindings[0] == new Shortcut(3, 123),
+                          "SourceGen GeneralOptions.Parse fills all missing fields from legacy JSON with exact defaults");
+
+                    var old4Slot = GeneralOptions.Parse("{\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
+                    Check(old4Slot.Bindings.Length == 5 && old4Slot.Bindings[4] == default,
+                          "SourceGen GeneralOptions.Parse migrates legacy 4-slot Bindings array to 5 slots");
+
+                    var customGeneral = new GeneralOptions
+                    {
+                        Silent = true,
+                        HudEnabled = false,
+                        TrayScroll = false,
+                        LaunchAnimation = false,
+                        Language = AppLanguage.ZhCn,
+                        RadialTrigger = RadialTrigger.L1R1Options,
+                        HudPosition = OverlayPosition.TopLeft,
+                        RadialPosition = OverlayPosition.BottomRight,
+                        OnboardingVersion = GeneralOptions.CurrentOnboardingVersion,
+                        Bindings = [new(3, 123), new(6, 65), default, default, new(5, 112)]
+                    };
+                    string genJson = System.Text.Json.JsonSerializer.Serialize(customGeneral, AppJsonContext.Default.GeneralOptions);
+                    var genRt = GeneralOptions.Parse(genJson);
+                    Check(!genJson.Contains('\n') && genJson.Contains("\"Language\":1", StringComparison.Ordinal) &&
+                          genRt.Silent == customGeneral.Silent &&
+                          genRt.HudEnabled == customGeneral.HudEnabled &&
+                          genRt.TrayScroll == customGeneral.TrayScroll &&
+                          genRt.LaunchAnimation == customGeneral.LaunchAnimation &&
+                          genRt.Language == customGeneral.Language &&
+                          genRt.RadialTrigger == customGeneral.RadialTrigger &&
+                          genRt.HudPosition == customGeneral.HudPosition &&
+                          genRt.RadialPosition == customGeneral.RadialPosition &&
+                          genRt.OnboardingVersion == customGeneral.OnboardingVersion &&
+                          genRt.Bindings.SequenceEqual(customGeneral.Bindings),
+                          "SourceGen GeneralOptions compact round-trip preserves all fields, numeric enums, and Shortcut[]");
+                }
+
+                // 3) Appearance & UpdateOptions legacy partial JSON and full round-trip
+                {
+                    var oldTheme = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":1,\"Picture\":\"D:\\\\背景.png\"}");
+                    Check(oldTheme.Glass == GlassLevel.High && oldTheme.Layout == PanelLayout.Standard &&
+                          !oldTheme.PointerLight && oldTheme.FollowSystem && oldTheme.Picture == @"D:\背景.png",
+                          "SourceGen Appearance.Parse preserves legacy compatibility and defaults");
+                    string themeJson = System.Text.Json.JsonSerializer.Serialize(oldTheme, AppJsonContext.Default.Appearance);
+                    var themeRt = Appearance.Parse(themeJson);
+                    Check(!themeJson.Contains('\n') && themeRt.Glass == GlassLevel.High && themeRt.Picture == @"D:\背景.png" && themeRt.Custom == 0x2882ed,
+                          "SourceGen Appearance compact round-trip preserves all fields");
+
+                    var emptyUpdates = UpdateOptions.Parse("{}");
+                    var partialUpdates = UpdateOptions.Parse("{\"Automatic\":true}");
+                    Check(emptyUpdates.Startup && !emptyUpdates.Automatic && !emptyUpdates.Preview &&
+                          emptyUpdates.Mirror == MirrorMode.Default && emptyUpdates.CustomMirror == "" &&
+                          partialUpdates.Startup && partialUpdates.Automatic && partialUpdates.Mirror == MirrorMode.Default,
+                          "SourceGen UpdateOptions.Parse preserves positional record default parameters for legacy/partial JSON");
+                    var customUpdates = new UpdateOptions(Startup: false, Automatic: true, Preview: true, Mirror: MirrorMode.Custom, CustomMirror: "https://my.proxy.dev/");
+                    string updJson = System.Text.Json.JsonSerializer.Serialize(customUpdates, AppJsonContext.Default.UpdateOptions);
+                    Check(!updJson.Contains('\n') && UpdateOptions.Parse(updJson) == customUpdates,
+                          "SourceGen UpdateOptions compact round-trip preserves all fields");
+                }
+
+                // 4) TriggerPair, TriggerSetting, ChordBinding partial JSON & HideChange stream round-trip
+                {
+                    var partialPair = TriggerPair.Parse("{\"Enabled\":true,\"Left\":{\"Style\":1},\"Right\":{\"Style\":2}}");
+                    Check(partialPair.Enabled && !partialPair.Synchronized &&
+                          partialPair.Left == new TriggerSetting(TriggerStyle.Constant, 20, 35, 15) &&
+                          partialPair.Right == new TriggerSetting(TriggerStyle.Progressive, 20, 35, 15),
+                          "SourceGen TriggerPair/TriggerSetting partial JSON preserves positional defaults and omitted Synchronized=false");
+
+                    var partialChordProf = Profile.FromSingleJson("{\"Chords\":[{\"KeyA\":10,\"KeyB\":11}]}");
+                    Check(partialChordProf.Chords.Count == 1 && partialChordProf.Chords[0] == new ChordBinding(10, 11, 0, 0),
+                          "SourceGen ChordBinding partial JSON preserves positional default TargetGamepad=0 and TargetKey=0");
+
+                    var tp = new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 30, 85, 20), new TriggerSetting(TriggerStyle.Weapon, 30, 85, 20)) { Synchronized = true };
+                    string tpJson = System.Text.Json.JsonSerializer.Serialize(tp, CoreJsonContext.Default.TriggerPair);
+                    var tpRt = TriggerPair.Parse(tpJson);
+                    Check(!tpJson.Contains('\n') && tpJson.Contains("\"Style\":4", StringComparison.Ordinal) &&
+                          tpJson.Contains("\"Valid\":true", StringComparison.Ordinal) && tpRt == tp,
+                          "SourceGen TriggerPair compact round-trip preserves Synchronized, styles, and default Valid serialization");
+
+                    var hc = new HideChange(@"HID\VID_054C&PID_0CE6\7&1234", @"C:\Program Files\DualFusion\DualFusion.exe", true, false, 4242);
+                    using var hcStream = new MemoryStream();
+                    System.Text.Json.JsonSerializer.Serialize(hcStream, hc, CoreJsonContext.Default.HideChange);
+                    string hcJson = System.Text.Encoding.UTF8.GetString(hcStream.ToArray());
+                    var hcRt = System.Text.Json.JsonSerializer.Deserialize(hcJson, CoreJsonContext.Default.HideChange);
+                    using var hcDoc = System.Text.Json.JsonDocument.Parse(hcJson);
+                    Check(hcRt == hc && HasExactKeys(hcDoc.RootElement, "Device", "Image", "AddApp", "Activate", "Owner"),
+                          "SourceGen HideChange stream round-trip preserves exact JSON keys and values");
+                }
+
+                // 5) DebugReport DTO serialization: exact key names/order, string enums, read-only properties, unescaped CJK, and JSONL single-line format
+                {
+                    var dbgProfile = new Profile { Mode = OutputMode.XInput, BluetoothMode = OutputMode.DS5, Name = "中文测试方案" };
+                    var dbgSettings = new DebugSettingsSnapshot(
+                        Auto: true,
+                        KeepRunning: false,
+                        General: new GeneralOptions { Language = AppLanguage.ZhCn, RadialTrigger = RadialTrigger.MuteHold },
+                        StartAtLogin: true,
+                        Updates: new UpdateOptions(Mirror: MirrorMode.Default),
+                        AlwaysAdmin: null,
+                        Manage: true,
+                        Triggers: new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 20, 75), new TriggerSetting(TriggerStyle.Bow, 10, 60)),
+                        Theme: new DebugThemeSnapshot("微软雅黑", 1, 0x2882ed, true, 32, 25, false, true, 42, false),
+                        Profiles: [new DebugProfileSnapshot(0, dbgProfile with { Exe = "", Name = "" })],
+                        Sources: ["□ 方块", "× 叉"],
+                        Targets: ["不输出", "A"],
+                        Keyboard: new Dictionary<int, string> { [0] = "不输出", [32] = "Space" });
+                    string settingsJson = System.Text.Json.JsonSerializer.Serialize(dbgSettings, DebugJsonContext.Relaxed.DebugSettingsSnapshot);
+                    using var settingsDoc = System.Text.Json.JsonDocument.Parse(settingsJson);
+                    var sRoot = settingsDoc.RootElement;
+                    var p0 = sRoot.GetProperty("Profiles")[0];
+                    var p0Opts = p0.GetProperty("Options");
+                    Check(HasExactKeys(sRoot, "Auto", "KeepRunning", "General", "StartAtLogin", "Updates", "AlwaysAdmin", "Manage", "Triggers", "Theme", "Profiles", "Sources", "Targets", "Keyboard") &&
+                          HasExactKeys(sRoot.GetProperty("Theme"), "Font", "Palette", "Custom", "FollowSystem", "Transparency", "Frost", "PointerLight", "AutoDim", "Dim", "HasPicture") &&
+                          HasExactKeys(p0, "Index", "Options") &&
+                          p0Opts.GetProperty("Mode").GetString() == "XInput" &&
+                          p0Opts.GetProperty("BluetoothMode").GetString() == "DS5" &&
+                          p0Opts.TryGetProperty("Virtual", out _) &&
+                          p0Opts.TryGetProperty("ModeName", out _) &&
+                          sRoot.GetProperty("General").GetProperty("Language").GetString() == "ZhCn" &&
+                          sRoot.GetProperty("Triggers").GetProperty("Left").GetProperty("Style").GetString() == "Weapon" &&
+                          settingsJson.Contains("\"微软雅黑\"", StringComparison.Ordinal) &&
+                          settingsJson.Contains("\"不输出\"", StringComparison.Ordinal) &&
+                          !settingsJson.Contains("\\u5FAE", StringComparison.OrdinalIgnoreCase),
+                          "SourceGen DebugSettingsSnapshot preserves exact keys, read-only properties, string enums, and unescaped CJK");
+
+                    var dbgSys = new DebugSystemInfo("0.4.2", "Windows 11", System.Runtime.InteropServices.Architecture.X64, System.Runtime.InteropServices.Architecture.X64,
+                        ".NET 10", "zh-CN", "zh-CN", 16, 1000, 200, 300, 400, 50, 60, false, true);
+                    string sysJson = System.Text.Json.JsonSerializer.Serialize(dbgSys, DebugJsonContext.Relaxed.DebugSystemInfo);
+                    using var sysDoc = System.Text.Json.JsonDocument.Parse(sysJson);
+                    Check(HasExactKeys(sysDoc.RootElement, "Version", "Windows", "OS", "Process", "Runtime", "Language", "Culture", "LogicalProcessors",
+                              "MemoryAvailableToGC", "ManagedBytes", "WorkingSet64", "PrivateMemorySize64", "HandleCount", "UptimeSeconds", "Elevated", "GuideButton") &&
+                          sysDoc.RootElement.GetProperty("OS").GetString() == "X64",
+                          "SourceGen DebugSystemInfo preserves exact keys and string Architecture enum");
+
+                    var dbgComp = new[] { new DebugComponentState("HidHide", "独占接管", "就绪") };
+                    string compJson = System.Text.Json.JsonSerializer.Serialize(dbgComp, DebugJsonContext.Relaxed.DebugComponentStateArray);
+                    using var compDoc = System.Text.Json.JsonDocument.Parse(compJson);
+                    Check(HasExactKeys(compDoc.RootElement[0], "Name", "Feature", "State") && compJson.Contains("\"独占接管\"", StringComparison.Ordinal),
+                          "SourceGen DebugComponentState[] preserves exact keys and unescaped CJK");
+
+                    var dbgDev = new DebugDevicesInfo(
+                        [new DebugSonyInterface("054C", "0CE6", 64, 48, true, true, "C1")],
+                        1, "4ch",
+                        [new AudioEndpointDiagnostic("Render", "Active", "DualSense", "DualSense (Physical)", true, 4, "0x33", true, 80, false, "C1")],
+                        []);
+                    string devJson = System.Text.Json.JsonSerializer.Serialize(dbgDev, DebugJsonContext.Relaxed.DebugDevicesInfo);
+                    using var devDoc = System.Text.Json.JsonDocument.Parse(devJson);
+                    Check(HasExactKeys(devDoc.RootElement, "SonyInterfaces", "XInputSlotsUsed", "ControllerAudio", "AudioEndpoints", "Errors") &&
+                          HasExactKeys(devDoc.RootElement.GetProperty("SonyInterfaces")[0], "Vendor", "Product", "InputBytes", "OutputBytes", "PhysicalBusDetected", "HidHideAttached", "ContainerAlias") &&
+                          HasExactKeys(devDoc.RootElement.GetProperty("AudioEndpoints")[0], "Flow", "State", "Model", "Name", "IsPhysical", "Channels", "ChannelMask", "Quadraphonic", "VolumePercent", "Muted", "ContainerAlias"),
+                          "SourceGen DebugDevicesInfo & AudioEndpointDiagnostic preserve exact keys");
+
+                    var dbgStatus = new DebugStatusSnapshot(
+                        "DualSense", "蓝牙", 500, true, 90, false, false, true, true, false,
+                        OutputMode.DS5, OutputMode.XInput, null, "DS5", 0, 0,
+                        false, false, false, BtAudioRoute.Headphone, true, "Intel BT", "Registered", "250Hz",
+                        new DebugBtSnapshot(true, "Opus 1.5", true, true, true, false, 10, 20, 30, 12, 0, 0, 0, 0, ""),
+                        false, true, false, false, "Dark", 1.25, "正常", "");
+                    string statusJson = System.Text.Json.JsonSerializer.Serialize(dbgStatus, DebugJsonContext.Relaxed.DebugStatusSnapshot);
+                    using var statusDoc = System.Text.Json.JsonDocument.Parse(statusJson);
+                    var stRoot = statusDoc.RootElement;
+                    Check(HasExactKeys(stRoot, "Model", "Connection", "Rate", "FullReport", "Battery", "Charging", "Paused", "Manage", "Managed", "Released",
+                              "Requested", "UsbMode", "BluetoothMode", "Actual", "ActiveIndex", "EditingIndex", "XboxOneGipActive", "XboxOneGipFallback",
+                              "UsbAudioBridgeActive", "BtAudioRoute", "AllowBtMic", "BtRadio", "UsbipFilter", "Overclock", "BtDebug",
+                              "GameBar", "Auto", "KeepRunning", "AlwaysAdmin", "Theme", "Scale", "Note", "Warning") &&
+                          HasExactKeys(stRoot.GetProperty("BtDebug"), "IsOpusAvailable", "OpusVersion", "AsyncWritePoolActive", "VoiceCoilActive",
+                              "AudioStreaming", "MicDuplexActive", "Packets31", "Packets32", "Packets39", "RingLevelMs",
+                              "AudioUnderruns", "AudioTrims", "WriteDrops", "WriteErrors", "LastWriteError") &&
+                          stRoot.GetProperty("Requested").GetString() == "DS5" &&
+                          stRoot.GetProperty("UsbMode").GetString() == "XInput" &&
+                          stRoot.GetProperty("BluetoothMode").ValueKind == System.Text.Json.JsonValueKind.Null &&
+                          stRoot.GetProperty("BtAudioRoute").GetString() == "Headphone" &&
+                          statusJson.Contains("\"蓝牙\"", StringComparison.Ordinal),
+                          "SourceGen DebugStatusSnapshot preserves all 33 keys, BtDebug 15 keys, explicit null BluetoothMode, string enums, and unescaped CJK");
+
+                    var dbgManifest = new DebugManifest(1, "0.4.2", DateTimeOffset.UtcNow, false, new Dictionary<string, string> { ["helper.log"] = "included" }, 3, 0);
+                    string manJson = System.Text.Json.JsonSerializer.Serialize(dbgManifest, DebugJsonContext.Relaxed.DebugManifest);
+                    using var manDoc = System.Text.Json.JsonDocument.Parse(manJson);
+                    Check(HasExactKeys(manDoc.RootElement, "Format", "Version", "Created", "OriginalLogs", "Logs", "OperationCount", "Discarded"),
+                          "SourceGen DebugManifest preserves exact keys");
+
+                    var opRow = new DebugOperationRow(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, OutputMode.XInput, "× 叉 按下", "A 按下");
+                    string opLine = System.Text.Json.JsonSerializer.Serialize(opRow, DebugLineJsonContext.Relaxed.DebugOperationRow);
+                    using var opDoc = System.Text.Json.JsonDocument.Parse(opLine);
+                    Check(!opLine.Contains('\n') && !opLine.Contains('\r') &&
+                          HasExactKeys(opDoc.RootElement, "At", "Received", "Submitted", "Mode", "Raw", "Mapped") &&
+                          opDoc.RootElement.GetProperty("Mode").GetString() == "XInput" &&
+                          opLine.Contains("\"× 叉 按下\"", StringComparison.Ordinal) &&
+                          !opLine.Contains("\\u53C9", StringComparison.OrdinalIgnoreCase),
+                          "SourceGen DebugOperationRow writes single-line JSONL with exact key order, string enum, and unescaped CJK");
                 }
             }
             if(mode=="--gip-test"){
