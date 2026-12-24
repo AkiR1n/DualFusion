@@ -1183,22 +1183,22 @@ internal sealed class OnboardingWindow : IDisposable
                     0f);
 
                 var easeOut = c.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0.0f), new Vector2(1.0f, 1.0f));
-                var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
-                var sAnim = c.CreateVector3KeyFrameAnimation();
-                sAnim.InsertKeyFrame(1f, new Vector3(outScale, outScale, 1f), easeOut);
-                sAnim.Duration = TimeSpan.FromMilliseconds(135);
-                var oAnim = c.CreateScalarKeyFrameAnimation();
-                oAnim.InsertKeyFrame(1f, 0f, easeOut);
-                oAnim.Duration = TimeSpan.FromMilliseconds(125);
-                outV.StartAnimation("Scale", sAnim);
-                outV.StartAnimation("Opacity", oAnim);
-                batch.End();
-                batch.Completed += (_, _) =>
+                CompositionMotion.RunAnimationBatch(c, () =>
+                {
+                    var sAnim = c.CreateVector3KeyFrameAnimation();
+                    sAnim.InsertKeyFrame(1f, new Vector3(outScale, outScale, 1f), easeOut);
+                    sAnim.Duration = TimeSpan.FromMilliseconds(135);
+                    var oAnim = c.CreateScalarKeyFrameAnimation();
+                    oAnim.InsertKeyFrame(1f, 0f, easeOut);
+                    oAnim.Duration = TimeSpan.FromMilliseconds(125);
+                    outV.StartAnimation("Scale", sAnim);
+                    outV.StartAnimation("Opacity", oAnim);
+                }, () =>
                 {
                     if (disposed || closing || gen != leftTransitionGen) return;
                     outgoing.Visibility = Visibility.Collapsed;
                     ResetPanelVisual(outgoing);
-                };
+                });
             }
             catch
             {

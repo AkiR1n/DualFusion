@@ -14,7 +14,8 @@ internal enum TaskQueryOutcome
     Absent = 0,
     Present = 1,
     AccessDenied = 2,
-    Error = 3
+    Error = 3,
+    Disabled = 4
 }
 
 // Official Windows Task Scheduler helper for GitHub desktop builds only.
@@ -30,12 +31,13 @@ internal static class ElevatedStartupTask
     const string LoginName = "DualFusion";
     const int TaskCreateOrUpdate = 6;
     const int TaskLogonInteractiveToken = 3;
+    const int TaskEnumHidden = 1;
     const int HrFileNotFound = unchecked((int)0x80070002);
     const int HrPathNotFound = unchecked((int)0x80070003);
     const int HrAccessDenied = unchecked((int)0x80070005);
 
     static readonly object Gate = new();
-    // 0 = unknown, 1 = confirmed absent, 2 = confirmed present
+    // 0 = unknown, 1 = confirmed absent or disabled (inactive), 2 = confirmed present and enabled
     static volatile int cachedState;
 
     static bool Allowed => !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged && CoreRuntime.IsInstalled;
@@ -136,6 +138,41 @@ internal static class ElevatedStartupTask
         };
     }
 
+    internal static TaskQueryOutcome ClassifyRegisteredTask(bool taskExists, object? enabledValue)
+    {
+        if (!taskExists) return TaskQueryOutcome.Absent;
+        return enabledValue switch
+        {
+            bool b => b ? TaskQueryOutcome.Present : TaskQueryOutcome.Disabled,
+            short s => s != 0 ? TaskQueryOutcome.Present : TaskQueryOutcome.Disabled,
+            int i => i != 0 ? TaskQueryOutcome.Present : TaskQueryOutcome.Disabled,
+            _ => TaskQueryOutcome.Error
+        };
+    }
+
+    internal static TaskQueryOutcome CombineOutcomes(TaskQueryOutcome primary, TaskQueryOutcome legacy)
+    {
+        if (primary == TaskQueryOutcome.Present || legacy == TaskQueryOutcome.Present)
+            return TaskQueryOutcome.Present;
+        if (primary == TaskQueryOutcome.AccessDenied || legacy == TaskQueryOutcome.AccessDenied)
+            return TaskQueryOutcome.AccessDenied;
+        if (primary == TaskQueryOutcome.Error || legacy == TaskQueryOutcome.Error)
+            return TaskQueryOutcome.Error;
+        if (primary == TaskQueryOutcome.Disabled || legacy == TaskQueryOutcome.Disabled)
+            return TaskQueryOutcome.Disabled;
+        return TaskQueryOutcome.Absent;
+    }
+
+    internal static bool? ToActiveState(TaskQueryOutcome outcome) => outcome switch
+    {
+        TaskQueryOutcome.Present => true,
+        TaskQueryOutcome.Absent or TaskQueryOutcome.Disabled => false,
+        _ => null
+    };
+
+    internal static bool ShouldDeleteFolder(int taskCount, int folderCount) =>
+        taskCount == 0 && folderCount == 0;
+
     static void ReleaseCom(object? obj)
     {
         if (obj != null && Marshal.IsComObject(obj))
@@ -160,13 +197,47 @@ internal static class ElevatedStartupTask
         try
         {
             task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, [leafName]);
-            return task != null ? TaskQueryOutcome.Present : TaskQueryOutcome.Absent;
+            if (task == null) return TaskQueryOutcome.Absent;
+            object? enabled = task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
+            return ClassifyRegisteredTask(taskExists: true, enabled);
         }
         catch (Exception ex)
         {
             return ClassifyException(ex);
         }
         finally { ReleaseCom(task); }
+    }
+
+    static void TryDeleteEmptyFolder(object svc, Type svcType, ref object? folder)
+    {
+        object? tasks = null;
+        object? subFolders = null;
+        object? root = null;
+        try
+        {
+            if (folder == null) return;
+            tasks = folder.GetType().InvokeMember("GetTasks", BindingFlags.InvokeMethod, null, folder, [TaskEnumHidden]);
+            subFolders = folder.GetType().InvokeMember("GetFolders", BindingFlags.InvokeMethod, null, folder, [0]);
+            if (tasks == null || subFolders == null) return;
+            int taskCount = Convert.ToInt32(tasks.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, tasks, null));
+            int folderCount = Convert.ToInt32(subFolders.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, subFolders, null));
+            if (!ShouldDeleteFolder(taskCount, folderCount)) return;
+
+            ReleaseCom(subFolders); subFolders = null;
+            ReleaseCom(tasks); tasks = null;
+            ReleaseCom(folder); folder = null;
+
+            root = svcType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, [@"\"]);
+            if (root == null) return;
+            root.GetType().InvokeMember("DeleteFolder", BindingFlags.InvokeMethod, null, root, ["DualFusion", 0]);
+        }
+        catch { }
+        finally
+        {
+            ReleaseCom(root);
+            ReleaseCom(subFolders);
+            ReleaseCom(tasks);
+        }
     }
 
     static TaskQueryOutcome DeleteSingleTask(object folder, string leafName)
@@ -210,16 +281,10 @@ internal static class ElevatedStartupTask
                 if (primary == TaskQueryOutcome.Present) { cachedState = 2; return TaskQueryOutcome.Present; }
 
                 var legacy = leaf != LegacyLeafName ? QuerySingleTask(folder, LegacyLeafName) : TaskQueryOutcome.Absent;
-                if (legacy == TaskQueryOutcome.Present) { cachedState = 2; return TaskQueryOutcome.Present; }
-
-                if (primary == TaskQueryOutcome.AccessDenied || legacy == TaskQueryOutcome.AccessDenied)
-                    return TaskQueryOutcome.AccessDenied;
-                if (primary == TaskQueryOutcome.Absent && legacy == TaskQueryOutcome.Absent)
-                {
-                    cachedState = 1;
-                    return TaskQueryOutcome.Absent;
-                }
-                return TaskQueryOutcome.Error;
+                var combined = CombineOutcomes(primary, legacy);
+                if (combined == TaskQueryOutcome.Present) cachedState = 2;
+                else if (combined is TaskQueryOutcome.Absent or TaskQueryOutcome.Disabled) cachedState = 1;
+                return combined;
             }
             catch (Exception ex)
             {
@@ -233,13 +298,8 @@ internal static class ElevatedStartupTask
         }
     }
 
-    // Distinguishes confirmed presence (true), confirmed absence (false), and access-denied/query failure (null).
-    internal static bool? QueryState() => QueryDetailed() switch
-    {
-        TaskQueryOutcome.Present => true,
-        TaskQueryOutcome.Absent => false,
-        _ => null
-    };
+    // Distinguishes confirmed enabled presence (true), confirmed absent/disabled state (false), and access-denied/query failure (null).
+    internal static bool? QueryState() => ToActiveState(QueryDetailed());
 
     internal static bool Exists() => QueryDetailed() == TaskQueryOutcome.Present;
 
@@ -325,6 +385,8 @@ internal static class ElevatedStartupTask
                 if (r1 != TaskQueryOutcome.Absent || r2 != TaskQueryOutcome.Absent) return false;
 
                 bool verified = QueryDetailed() == TaskQueryOutcome.Absent;
+                if (verified)
+                    TryDeleteEmptyFolder(svc, svcType, ref folder);
                 return verified;
             }
             catch
@@ -384,6 +446,8 @@ internal static class ElevatedStartupTask
                             throw new IOException(L.T("切换到普通开机启动需要管理员权限以移除原管理员任务，请先提权重启。", "Switching to standard login startup requires Administrator privileges to remove the existing elevated task. Relaunch as admin first."));
                         if (taskState == TaskQueryOutcome.AccessDenied)
                             throw new IOException(L.T("无法访问现有管理员开机任务，请先提权重启。", "Cannot access the existing elevated startup task. Relaunch as Administrator first."));
+                        if (taskState == TaskQueryOutcome.Disabled)
+                            throw new IOException(L.T("现有管理员开机任务已被禁用，重新开启或清理需要管理员权限，请先提权重启。", "The existing elevated startup task is disabled. Relaunch as Administrator to re-enable or remove it."));
                     }
                 }
                 run.SetValue(LoginName, command, RegistryValueKind.String);
