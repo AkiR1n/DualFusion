@@ -55,7 +55,7 @@ internal sealed class HandoffState
 }
 
 // Serializes HeadlessHost lifecycle transitions (UI handoff, quit, pause) against background
-// admin takeover pipe requests so takeover decisions and PostQuitMessage(0) always run on the STA thread.
+// admin takeover pipe requests so takeover decisions and pump exit wakes always run on the STA thread.
 internal sealed class HeadlessTakeoverGate
 {
     readonly object gate = new();
@@ -225,12 +225,14 @@ internal static class HeadlessHost
     [StructLayout(LayoutKind.Sequential)]
     struct Msg { public nint Hwnd; public uint Id; public nuint WParam; public nint LParam; public uint Time; public int X, Y; public uint Private; }
 
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, nint hwnd, uint min, uint max);
     [DllImport("user32.dll")] static extern bool PeekMessageW(out Msg msg, nint hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint threadId, uint msg, nuint wParam, nint lParam);
     [DllImport("user32.dll")] static extern bool TranslateMessage(in Msg msg);
     [DllImport("user32.dll")] static extern nint DispatchMessageW(in Msg msg);
-    [DllImport("user32.dll")] static extern void PostQuitMessage(int exitCode);
 
+    const uint WmNull = 0x0000;
     const uint WmQuit = 0x0012;
     const uint PmRemove = 0x0001;
     const int WakeRadialOpen = 1;
@@ -246,12 +248,45 @@ internal static class HeadlessHost
             TranslateMessage(in msg);
             DispatchMessageW(in msg);
         }
-        // Drain any unconsumed WM_QUIT posted on exit so WinUI's Application.Start gets a clean STA queue.
-        PeekMessageW(out _, 0, WmQuit, WmQuit, PmRemove);
     }
 
-    internal static void PostStaQuit() => PostQuitMessage(0);
-    internal static bool TryConsumePendingQuit() => PeekMessageW(out _, 0, WmQuit, WmQuit, PmRemove);
+    // Wake a possibly blocked GetMessageW on the STA thread without calling PostQuitMessage(0).
+    // PostQuitMessage arms the thread-wide QS_QUIT flag, and NtUserPeekMessage(..., WM_QUIT, WM_QUIT, PM_REMOVE)
+    // does NOT synthesize or consume WM_QUIT while any other posted message remains in the queue — leaking
+    // WM_QUIT straight into WinUI's Application.Start on the same STA thread and terminating/crashing it.
+    internal static bool WakeMessagePump(Shell? shell)
+    {
+        if (shell != null && shell.PostNullWake()) return true;
+        return PostThreadMessageW(GetCurrentThreadId(), WmNull, 0, 0);
+    }
+
+    internal static bool BeginUiHandoffAndWakePump(HeadlessTakeoverGate gate, Shell? shell)
+    {
+        if (!gate.TryBeginUiHandoffOnSta(() => shell?.BeginAdminTakeoverHandoff())) return false;
+        WakeMessagePump(shell);
+        return true;
+    }
+
+    internal static bool BeginQuitAndWakePump(HeadlessTakeoverGate gate, Shell? shell, bool paused)
+    {
+        shell?.TryConsumeCommittedTakeover();
+        if (!gate.TryBeginQuitOnSta(paused)) return false;
+        WakeMessagePump(shell);
+        return true;
+    }
+
+    internal static bool PostThreadMessageForTest(uint msg) => PostThreadMessageW(GetCurrentThreadId(), msg, 0, 0);
+
+    internal static (bool SawQuit, bool SawTargetMsg) DrainThreadQueueForTest(uint targetMsg = 0)
+    {
+        bool sawQuit = false, sawTarget = false;
+        while (PeekMessageW(out var msg, 0, 0, 0, PmRemove))
+        {
+            if (msg.Id == WmQuit) sawQuit = true;
+            if (targetMsg != 0 && msg.Id == targetMsg) sawTarget = true;
+        }
+        return (sawQuit, sawTarget);
+    }
 
     static SingleInstanceLease? preAcquiredLease;
 
@@ -400,7 +435,7 @@ internal static class HeadlessHost
             void RequestUiHandoff(HandoffActionKind action, CompanionRoute route = CompanionRoute.None, long radialEpoch = 0,
                 string hudTitle = "", string hudSub = "", int hudMs = 1800, OutputMode? hudMode = null, int scrollSteps = 0)
             {
-                if (!takeoverGate.TryBeginUiHandoffOnSta(() => shell?.BeginAdminTakeoverHandoff())) return;
+                if (!BeginUiHandoffAndWakePump(takeoverGate, shell)) return;
                 state.Action = action;
                 state.ActionRoute = route;
                 state.RadialEpoch = radialEpoch;
@@ -409,16 +444,13 @@ internal static class HeadlessHost
                 state.HudDurationMs = hudMs;
                 state.HudModeOverride = hudMode;
                 state.TrayScrollSteps = scrollSteps;
-                PostQuitMessage(0);
             }
 
             void RequestQuit()
             {
-                shell?.TryConsumeCommittedTakeover();
-                if (!takeoverGate.TryBeginQuitOnSta(paused)) return;
+                if (!BeginQuitAndWakePump(takeoverGate, shell, paused)) return;
                 wantQuit = true;
                 state.ShouldQuit = true;
-                PostQuitMessage(0);
             }
 
             bool CurrentTransportIsBt()

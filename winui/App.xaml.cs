@@ -119,6 +119,7 @@ public partial class App : Application
     long hiddenSinceTick;
     bool idleGcDone;
     volatile bool quitting;
+    internal bool IsQuitting => quitting;
     bool dirty, dark;
     long nextInfo, saveAt, nextProcessSweep;
     string focused = "", conflict = "", saveError = "", startupWarning = "";
@@ -1129,7 +1130,7 @@ public partial class App : Application
 
     internal void ShowQuick()
     {
-        if (Busy) return;
+        if (Busy || quitting) return;
         if (onboarding is { IsVisible: true })
         {
             try { onboarding.HostWindow.Activate(); } catch { }
@@ -2660,7 +2661,8 @@ public partial class App : Application
 
     internal void Tick()
     {
-        if (!quitting && shell?.TryConsumeCommittedTakeover() == true)
+        if (quitting) return;
+        if (shell?.TryConsumeCommittedTakeover() == true)
         {
             Quit();
             return;
