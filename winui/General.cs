@@ -97,6 +97,10 @@ internal sealed record GeneralOptions
     public OverlayPosition HudPosition {get;set;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;set;}=OverlayPosition.Center;
     public int OnboardingVersion {get;set;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HeadphoneSafeCap {get;set;}
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool EffectiveHeadphoneSafeCap=>HeadphoneSafeCap ?? !StoreEnv.IsStoreBuild;
     public Shortcut[] Bindings {get;set;}=[new(3,123),default,default,default,default];
     internal static GeneralOptions Parse(string json){
         var prefs=JsonSerializer.Deserialize(json,AppJsonContext.Default.GeneralOptions)??throw new InvalidDataException();

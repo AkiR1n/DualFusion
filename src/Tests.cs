@@ -2659,6 +2659,23 @@ static class Tests
                             float afterClampHigh = agTest.SavedRenderBaselineForTest;
                             agTest.AdoptSavedRenderBaseline(80, clampOnly: false); // explicit set updates baseline
                             float afterSet = agTest.SavedRenderBaselineForTest;
+                            int prevSafetyState = AudioGuard.PhysicalHeadphoneSafetyState;
+                            try
+                            {
+                                AudioGuard.SetPhysicalHeadphoneSafetyState(-1); // Unknown jack before first HID report -> must clamp restore!
+                                bool unknownClamps = AudioGuard.IsPhysicalHeadphoneSafetyActive;
+                                AudioGuard.SetPhysicalHeadphoneSafetyState(1); // Plugged -> must clamp restore!
+                                bool pluggedClamps = AudioGuard.IsPhysicalHeadphoneSafetyActive;
+                                AudioGuard.SetPhysicalHeadphoneSafetyState(0); // Confirmed unplugged -> safe to restore full baseline
+                                bool unpluggedFree = !AudioGuard.IsPhysicalHeadphoneSafetyActive;
+                                Check(unknownClamps && pluggedClamps && unpluggedFree,
+                                      "AudioGuard tri-state PhysicalHeadphoneSafetyState clamps both unknown (-1) and plugged (1) states until confirmed unplugged (0)");
+                            }
+                            finally
+                            {
+                                AudioGuard.SetPhysicalHeadphoneSafetyState(prevSafetyState);
+                            }
+
                             float safeReleaseHp = AudioGuard.ComputeSafeReleaseRestoreScalar(1.0f, headphoneSafetyActive: true);
                             float safeReleaseSpk = AudioGuard.ComputeSafeReleaseRestoreScalar(1.0f, headphoneSafetyActive: false);
                             Check(Math.Abs(afterClamp - 0.35f) < 0.001f &&
@@ -3922,9 +3939,17 @@ static class Tests
                           emptyGeneral.HudPosition == OverlayPosition.BottomCenter &&
                           emptyGeneral.RadialPosition == OverlayPosition.Center &&
                           emptyGeneral.OnboardingVersion == 0 &&
+                          emptyGeneral.HeadphoneSafeCap == null &&
+                          emptyGeneral.EffectiveHeadphoneSafeCap == !StoreEnv.IsStoreBuild &&
                           emptyGeneral.Bindings.Length == Shortcut.Count &&
                           emptyGeneral.Bindings[0] == new Shortcut(3, 123),
                           "SourceGen GeneralOptions.Parse({}) preserves all non-default property initializers");
+                    var optInGen = GeneralOptions.Parse("{\"HeadphoneSafeCap\":true}");
+                    var optOutGen = GeneralOptions.Parse("{\"HeadphoneSafeCap\":false}");
+                    string defaultGenJson = System.Text.Json.JsonSerializer.Serialize(emptyGeneral, AppJsonContext.Default.GeneralOptions);
+                    Check(optInGen.EffectiveHeadphoneSafeCap && !optOutGen.EffectiveHeadphoneSafeCap &&
+                          !defaultGenJson.Contains("HeadphoneSafeCap", StringComparison.Ordinal),
+                          "SourceGen GeneralOptions.HeadphoneSafeCap omits null default and round-trips explicit opt-in/opt-out");
 
                     bool nullBindingsRejected = false;
                     try { GeneralOptions.Parse("{\"Bindings\":null}"); }

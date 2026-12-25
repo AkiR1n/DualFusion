@@ -153,6 +153,7 @@ internal sealed class QuickFlyout : UserControl
     readonly MenuFlyoutItem directChimeMenuItem;
     readonly MenuFlyoutItem directRefreshMenuItem;
     readonly MenuFlyoutItem directSoundMenuItem;
+    readonly ToggleMenuFlyoutItem directHeadphoneCapMenuItem;
     readonly TextBlock directVolLabel;
     readonly PageSlider directSpeakerSlider;
     readonly TextBlock directSpeakerVal;
@@ -893,9 +894,17 @@ internal sealed class QuickFlyout : UserControl
         directRefreshMenuItem.Click += (_, _) => { directTempStatusUntil = 0; nextAudioCheckTick = 0; RefreshAudioHealthAsync(force: true); };
         directSoundMenuItem = new MenuFlyoutItem { Text = L.T("Windows 声音设置", "Windows Sound Settings"), Icon = new FontIcon { Glyph = "\uE713" } };
         directSoundMenuItem.Click += (_, _) => OpenWindowsSound();
+        directHeadphoneCapMenuItem = new ToggleMenuFlyoutItem { Text = L.T("3.5mm 插入自动限幅 (35%)", "3.5mm Plug-in Auto Cap (35%)"), IsChecked = app.General.EffectiveHeadphoneSafeCap };
+        directHeadphoneCapMenuItem.Click += (_, _) =>
+        {
+            app.SaveGeneral(app.General with { HeadphoneSafeCap = directHeadphoneCapMenuItem.IsChecked });
+            Sync();
+        };
         directMoreMenu.Items.Add(directChimeMenuItem);
         directMoreMenu.Items.Add(directRefreshMenuItem);
         directMoreMenu.Items.Add(directSoundMenuItem);
+        directMoreMenu.Items.Add(new MenuFlyoutSeparator());
+        directMoreMenu.Items.Add(directHeadphoneCapMenuItem);
 
         directMoreBtn = new Button
         {
@@ -1411,6 +1420,8 @@ internal sealed class QuickFlyout : UserControl
         directChimeMenuItem.Text = L.T("试听扬声器", "Test Speaker Chime");
         directRefreshMenuItem.Text = L.T("重新检测", "Re-check Audio");
         directSoundMenuItem.Text = L.T("Windows 声音设置", "Windows Sound Settings");
+        directHeadphoneCapMenuItem.Text = L.T("3.5mm 插入自动限幅 (35%)", "3.5mm Plug-in Auto Cap (35%)");
+        directHeadphoneCapMenuItem.IsChecked = app.General.EffectiveHeadphoneSafeCap;
         AutomationProperties.SetName(directMoreBtn, L.T("更多声音选项", "More audio options"));
         ToolTipService.SetToolTip(directMoreBtn, L.T("声音选项", "Audio options"));
         AutomationProperties.SetName(directSpeakerSlider, L.T("手柄音量（同时影响扬声器和原生振动）", "Controller volume (speaker & native haptics)"));
@@ -2067,9 +2078,10 @@ internal sealed class QuickFlyout : UserControl
                 return;
             }
             bool stillSameDevice = startGen == 0 || app.CurrentStatusSnapshot.DeviceGeneration == startGen;
-            bool safeToRaise = res.FinalVolume <= AudioGuard.SafeHeadphoneMaxPercent ||
-                (app.CurrentStatusSnapshot.EffectiveHeadphoneState == false && !AudioGuard.IsPhysicalHeadphoneSafetyActive);
-            if (stillSameDevice)
+            bool sameEndpoint = string.IsNullOrEmpty(lastAudio.RenderId) || string.Equals(lastAudio.RenderId, res.RenderId, StringComparison.OrdinalIgnoreCase);
+            bool confirmedSpeakerOnly = app.CurrentStatusSnapshot.EffectiveHeadphoneState == false && AudioGuard.PhysicalHeadphoneSafetyState == 0;
+            bool safeToRaise = res.FinalVolume <= AudioGuard.SafeHeadphoneMaxPercent || confirmedSpeakerOnly;
+            if (stillSameDevice && sameEndpoint)
             {
                 app.engine?.NotifyPersistentRenderBaseline(res.FinalVolume, clampOnly: !safeToRaise);
                 if (Edited == targetProfile && targetProfile.Speaker >= 0 && targetProfile.Speaker != res.FinalVolume && safeToRaise)
@@ -2690,6 +2702,7 @@ internal sealed class QuickFlyout : UserControl
         }
         UpdateDirectFollowStyle();
         directAutoMuteToggle.IsOn = p.MuteMic;
+        directHeadphoneCapMenuItem.IsChecked = app.General.EffectiveHeadphoneSafeCap;
 
         string dialTag = p.TouchDial switch
         {

@@ -273,7 +273,7 @@ sealed class Engine : IDisposable
     public bool ConsumePendingHeadphonePlug() => Interlocked.Exchange(ref pendingHeadphonePlug, 0) != 0;
     void RaisePhysicalHeadphonePlugged()
     {
-        AudioGuard.SetPhysicalHeadphoneSafetyActive(true);
+        AudioGuard.SetPhysicalHeadphoneSafetyState(1);
         Interlocked.Exchange(ref pendingHeadphonePlug, 1);
         PhysicalHeadphonePluggedRequested?.Invoke();
     }
@@ -1109,7 +1109,7 @@ sealed class Engine : IDisposable
                                 PhysicalMicTapRequested?.Invoke();
                             if (item.Frame.Full)
                             {
-                                if (!probe.Bluetooth) AudioGuard.SetPhysicalHeadphoneSafetyActive(item.Frame.HeadphonePlugged);
+                                if (!probe.Bluetooth) AudioGuard.SetPhysicalHeadphoneSafetyState(item.Frame.HeadphonePlugged ? 1 : 0);
                                 if (passiveHeadphone != item.Frame.HeadphonePlugged)
                                 {
                                     passiveHeadphone = item.Frame.HeadphonePlugged;
@@ -1432,7 +1432,7 @@ sealed class Engine : IDisposable
                                 passiveChg = false;
                                 passiveFull = false;
                                 passiveHeadphone = null;
-                                if (!updated.Connected || updated.Bluetooth) AudioGuard.SetPhysicalHeadphoneSafetyActive(false);
+                                AudioGuard.SetPhysicalHeadphoneSafetyState(-1);
                                 lastRawFrameTick = tick;
                                 lastSelectedPath = updated.Path;
                                 devGen = Interlocked.Increment(ref deviceGenCounter);
@@ -1741,7 +1741,7 @@ sealed class Engine : IDisposable
             HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
             if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
                 PhysicalMicTapRequested?.Invoke();
-            if(!bt && frame.Full) AudioGuard.SetPhysicalHeadphoneSafetyActive(frame.HeadphonePlugged);
+            if(!bt && frame.Full) AudioGuard.SetPhysicalHeadphoneSafetyState(frame.HeadphonePlugged ? 1 : 0);
             if(!bt && !IsPaused && headphoneDetector.Update(frame,devGen))
                 RaisePhysicalHeadphonePlugged();
             if(radialSuppressed){
@@ -3285,7 +3285,7 @@ sealed class Engine : IDisposable
                 HandleRadialFrame(f,wallNow,out bool radialSuppressed,out var guarded,out bool psSuppressed,out bool touchSuppressed);
                 if(!radialSuppressed && (!bt || btPacer!=null) && muteTap.Update(f,RadialMode,!IsPaused && p.Keys[18]==0,wallNow))
                     PhysicalMicTapRequested?.Invoke();
-                if(!bt && f.Full) AudioGuard.SetPhysicalHeadphoneSafetyActive(f.HeadphonePlugged);
+                if(!bt && f.Full) AudioGuard.SetPhysicalHeadphoneSafetyState(f.HeadphonePlugged ? 1 : 0);
                 if(!bt && !IsPaused && headphoneDetector.Update(f,devGen))
                     RaisePhysicalHeadphonePlugged();
                 if(radialSuppressed){

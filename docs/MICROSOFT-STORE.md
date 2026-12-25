@@ -83,7 +83,7 @@
   > • 开源纯净、零遥测：不收集任何用户数据，支持浅色 / 深色跟随系统与实底 / 亚克力外观自定义。
 - **What's new in this version**：
   > • 蓝牙音频与高清触觉重构：切换索尼原生双帧 `0x39` 蓝牙音频与 4 槽异步写入，大幅改善手柄 3.5mm 耳机播放流畅度，支持主界面「音量 ▾」一键切换扬声器 / 3.5mm 耳机 / 无线麦
-  > • 有线直连与 3.5mm 听力保护：有线直连新增四声道校准与触觉测试入口；实时识别手柄 3.5mm 耳机插入，音量高于 35% 时自动一次性限幅至 35% 防炸耳；新增有线虚拟 DS5 四声道音频桥接
+  > • 有线直连与 3.5mm 听力保护：有线直连新增四声道校准与触觉测试入口；实时识别手柄 3.5mm 耳机插入，支持在直连声音菜单按需开启 35% 自动限幅保护（默认提示不擅自改动系统音量）；新增有线虚拟 DS5 四声道音频桥接
   > • 引导、操控与界面升级：新增三步式轮盘实操引导（OOBE）、双键弦按（Chord）、组合快捷键与四向触控板轻扫，优化触控板防漂移与全局排版对齐、单行调试工具栏
   > • 实验性功能与底层稳定性：支持可选 Xbox One GIP 扳机震动与震动测试；全面迁移 `.NET 10` JSON 源生成，修复静默托盘接管、COM 资源释放与 64 位快捷键粘连问题
 - **Search terms（最多 7 个）**：
@@ -109,7 +109,7 @@
   > • Open Source & Privacy-First: Zero telemetry, zero cloud sync, and full Light/Dark/Acrylic theming.
 - **What's new in this version**:
   > • Rebuilt Bluetooth 3.5mm headset audio & HD haptics on Sony's 2-frame `0x39` carrier with 4-slot async writes and quick Speaker / 3.5mm Headset / Wireless Mic switching
-  > • Wired Direct 4ch calibration & real-time 3.5mm headset insertion protection (automatically caps volume above 35% down to 35% on plug-in), plus wired Virtual DS5 4ch audio bridging
+  > • Wired Direct 4ch calibration & real-time 3.5mm headset insertion detection with opt-in 35% auto volume safety cap (in Direct audio options), plus wired Virtual DS5 4ch audio bridging
   > • Added 3-step onboarding with interactive mode wheel, 2-button chords, combo shortcuts, 4-way touchpad swipes, drift-free touchpad feel, unified UI typography alignment, and compact diagnostics
   > • Added experimental Xbox One GIP impulse triggers with in-app test, migrated JSON serialization to `.NET 10` source generation, and hardened silent-tray handoff, COM/HID lifetimes, and 64-bit shortcut release
 - **Search terms (up to 7)**:
@@ -127,7 +127,7 @@ DualFusion is a Windows 10/11 desktop companion for Sony DualSense and DualSense
 
 2. Optional third-party driver dependencies & elevation disclosure (Policy 10.2.4):
 - No kernel-mode drivers (.sys) or certificate installers are bundled inside this MSIX package.
-- Core features (Native Direct audio/haptics control & 3.5mm headset safety cap, Keyboard/Mouse mapping, Profiles, Radial Overlay, Appearance, and Hardware Test UI) work completely standalone at standard privilege with no third-party drivers.
+- Core features (Native Direct audio/haptics control & opt-in 3.5mm headset volume safety cap defaulting OFF until enabled in Direct audio options, Keyboard/Mouse mapping, Profiles, Radial Overlay, Appearance, and Hardware Test UI) work completely standalone at standard privilege with no third-party drivers.
 - Optional external drivers (linked via external browser URLs in Settings -> Drivers and transparently disclosed at the top of both English and Chinese Store descriptions):
   * ViGEmBus (optional, standard privilege): virtual Xbox 360 & DualShock 4 emulation.
   * HidHide (optional, standard privilege): hides physical controller in virtual modes to prevent double input.

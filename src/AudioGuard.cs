@@ -282,10 +282,19 @@ internal sealed class AudioGuard : IDisposable
     public const int SafeHeadphoneMaxPercent = 35;
 
     static readonly object physicalVolumeGate = new();
-    static volatile int physicalHeadphoneSafetyActive;
+    static int physicalHeadphoneSafetyState = -1; // -1 = unknown, 0 = confirmed unplugged, 1 = confirmed plugged
 
-    public static bool IsPhysicalHeadphoneSafetyActive => Volatile.Read(ref physicalHeadphoneSafetyActive) != 0;
-    public static void SetPhysicalHeadphoneSafetyActive(bool active) => Volatile.Write(ref physicalHeadphoneSafetyActive, active ? 1 : 0);
+    public static int PhysicalHeadphoneSafetyState => Volatile.Read(ref physicalHeadphoneSafetyState);
+    public static bool IsPhysicalHeadphoneSafetyActive => Volatile.Read(ref physicalHeadphoneSafetyState) != 0;
+    public static void SetPhysicalHeadphoneSafetyState(int state)
+    {
+        int norm = state > 0 ? 1 : state == 0 ? 0 : -1;
+        if (Volatile.Read(ref physicalHeadphoneSafetyState) == norm) return;
+        lock (physicalVolumeGate)
+        {
+            Volatile.Write(ref physicalHeadphoneSafetyState, norm);
+        }
+    }
 
     static readonly AudioHealth Empty = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "");
     static readonly AudioHealth Failed = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "",
@@ -1044,7 +1053,7 @@ internal sealed class AudioGuard : IDisposable
             ? OptimalDirectSpeakerPercent
             : (currentPercent <= 0 || currentPercent > SafeHeadphoneMaxPercent ? SafeHeadphoneMaxPercent : currentPercent);
 
-    public static (bool Ok, bool IsQuad, bool ChangedQuad, int FinalVolume, bool RestoredDefaults, string Message) ConfigurePhysicalDirectAudio(
+    public static (bool Ok, bool IsQuad, bool ChangedQuad, int FinalVolume, bool RestoredDefaults, string RenderId, string Message) ConfigurePhysicalDirectAudio(
         Func<bool?> getHeadphoneState,
         DefaultAudioSnapshot savedDefaults,
         long expectedDeviceGen = 0,
@@ -1053,11 +1062,11 @@ internal sealed class AudioGuard : IDisposable
         InvalidateCache();
         var before = Inspect(preferVirtual: false, strictScope: true);
         if (before.RenderState == EndpointState.Disabled)
-            return (false, false, false, 0, false, L.T("DualSense 扬声器已在 Windows 声音设置中被禁用，请先启用。", "DualSense speaker is disabled in Windows Sound settings. Enable it first."));
+            return (false, false, false, 0, false, "", L.T("DualSense 扬声器已在 Windows 声音设置中被禁用，请先启用。", "DualSense speaker is disabled in Windows Sound settings. Enable it first."));
         if (before.RenderState == EndpointState.Ambiguous)
-            return (false, false, false, 0, false, L.T("检测到多个 DualSense 播放设备，请只连接一只手柄。", "Multiple DualSense playback devices detected. Connect only one controller."));
+            return (false, false, false, 0, false, "", L.T("检测到多个 DualSense 播放设备，请只连接一只手柄。", "Multiple DualSense playback devices detected. Connect only one controller."));
         if (before.RenderState != EndpointState.Unique || string.IsNullOrEmpty(before.RenderId))
-            return (false, false, false, 0, false, L.T("未找到 DualSense USB 播放设备，请检查 USB 连接。", "Physical DualSense playback device not found. Check USB connection."));
+            return (false, false, false, 0, false, "", L.T("未找到 DualSense USB 播放设备，请检查 USB 连接。", "Physical DualSense playback device not found. Check USB connection."));
 
         bool changedQuad = false;
         string quadErr = "";
@@ -1072,18 +1081,24 @@ internal sealed class AudioGuard : IDisposable
         bool? liveHp;
         lock (physicalVolumeGate)
         {
-            if (expectedDeviceGen != 0 && getDeviceGen != null && getDeviceGen() != expectedDeviceGen)
-                return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("手柄连接状态已变化，已取消音量写入。", "Controller connection changed; volume update canceled."));
-
-            liveHp = IsPhysicalHeadphoneSafetyActive ? true : getHeadphoneState();
             MMDevice? speaker = null;
             try
             {
                 (speaker, string? findErr) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
                 if (speaker == null)
-                    return (false, before.Quadraphonic, changedQuad, finalVol, false, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
                 if (!string.Equals(speaker.ID, before.RenderId, StringComparison.OrdinalIgnoreCase))
-                    return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("手柄音频端点已切换，请重试。", "Controller audio endpoint changed; please retry."));
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("手柄音频端点已切换，请重试。", "Controller audio endpoint changed; please retry."));
+                if (expectedDeviceGen != 0 && getDeviceGen != null && getDeviceGen() != expectedDeviceGen)
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("手柄连接状态已变化，已取消音量写入。", "Controller connection changed; volume update canceled."));
+
+                // Re-sample jack state AFTER endpoint enumeration while holding physicalVolumeGate
+                // so SetPhysicalHeadphoneSafetyState cannot transition concurrently mid-write.
+                int safetyState = PhysicalHeadphoneSafetyState;
+                bool? cbHp = getHeadphoneState();
+                liveHp = (safetyState == 1 || cbHp == true) ? true
+                    : (safetyState == 0 && cbHp == false) ? false
+                    : (bool?)null;
 
                 var vol = speaker.AudioEndpointVolume;
                 int curPct = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
@@ -1093,12 +1108,12 @@ internal sealed class AudioGuard : IDisposable
                     vol.MasterVolumeLevelScalar = targetPct / 100f;
                 finalVol = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
                 if (liveHp != false && finalVol > SafeHeadphoneMaxPercent)
-                    return (false, before.Quadraphonic, changedQuad, finalVol, false, L.F("未能确认安全耳机音量（当前 {0}%），已保持静音。", "Could not verify safe headset volume ({0}%); kept muted.", finalVol));
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.F("未能确认安全耳机音量（当前 {0}%），已保持静音。", "Could not verify safe headset volume ({0}%); kept muted.", finalVol));
                 if (vol.Mute) vol.Mute = false;
             }
             catch (Exception ex)
             {
-                return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
+                return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
             }
             finally
             {
@@ -1125,8 +1140,11 @@ internal sealed class AudioGuard : IDisposable
 
         InvalidateCache();
         var after = Inspect(preferVirtual: false, strictScope: true);
-        bool isQuad = after.RenderState == EndpointState.Unique && after.Quadraphonic;
-        if (after.RenderState == EndpointState.Unique && after.VolumeValid)
+        if (after.RenderState != EndpointState.Unique || !string.Equals(after.RenderId, before.RenderId, StringComparison.OrdinalIgnoreCase))
+            return (false, false, changedQuad, finalVol, restoredDefaults, before.RenderId, L.T("手柄音频端点在配置过程中已变化，请重试。", "Controller audio endpoint changed during setup; please retry."));
+
+        bool isQuad = after.Quadraphonic;
+        if (after.VolumeValid)
             finalVol = after.VolumePercent;
 
         string msg;
@@ -1150,7 +1168,7 @@ internal sealed class AudioGuard : IDisposable
                 ? L.F("音量已调至 {0}% · 请在声音设置中确认四声道", "Volume set to {0}% · Confirm Quadraphonic in Sound settings", finalVol)
                 : L.F("自动切四声道未生效（{0}），请在声音设置手动选择", "Auto 4ch did not apply ({0}); select Quadraphonic in Sound settings", quadErr);
         }
-        return (true, isQuad, changedQuad, finalVol, restoredDefaults, msg);
+        return (true, isQuad, changedQuad, finalVol, restoredDefaults, before.RenderId, msg);
     }
 
     static Exception? PlayWasapiLowLatency(MMDevice speaker, IWaveProvider provider, int timeoutMs)

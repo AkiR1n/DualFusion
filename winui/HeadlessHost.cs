@@ -740,6 +740,27 @@ internal static class HeadlessHost
                 {
                     if (paused || Interlocked.CompareExchange(ref headphoneCapBusy, 1, 0) != 0) return;
                     engine.ConsumePendingHeadphonePlug();
+                    if (!general.EffectiveHeadphoneSafeCap)
+                    {
+                        _ = Task.Run(() =>
+                        {
+                            try
+                            {
+                                var h = AudioGuard.Inspect(preferVirtual: false, strictScope: true);
+                                if (h.RenderState == EndpointState.Unique && h.VolumeValid && h.VolumePercent > AudioGuard.SafeHeadphoneMaxPercent &&
+                                    general.HudEnabled && takeoverGate.CanRunHeadlessAction)
+                                {
+                                    Interlocked.Exchange(ref pendingMicHud, Tuple.Create(
+                                        L.T("检测到 3.5mm 耳机插入", "3.5mm Headset Connected"),
+                                        L.F("当前手柄音量 {0}%，可在直连声音菜单开启自动限幅", "Controller volume is {0}%; enable auto-cap in Direct audio menu", h.VolumePercent),
+                                        2600));
+                                    shell.PostAppWake(WakeMicHud);
+                                }
+                            }
+                            finally { Volatile.Write(ref headphoneCapBusy, 0); }
+                        });
+                        return;
+                    }
                     var curProf = active ?? config.Profiles[0];
                     bool wiredDirect = !CurrentTransportIsBt() && curProf.ModeFor(false) == OutputMode.Direct;
                     bool clampedProfile = false;
