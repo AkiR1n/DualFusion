@@ -13,7 +13,7 @@
     <AssemblyName>DualFusion</AssemblyName>
     <Product>DualFusion</Product>
     <Title>DualFusion</Title>
-    <Version>0.4.2</Version>
+    <Version>0.5.0</Version>
     <StorePackage Condition="'$(StorePackage)' == ''">false</StorePackage>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <DefineConstants Condition="'$(StorePackage)' == 'true'">$(DefineConstants);DUALFUSION_STORE</DefineConstants>
