@@ -1397,94 +1397,92 @@ internal sealed class DualCircleOrb : Grid
             vIn.Opacity = 0f;
             vOut.Opacity = 0f;
 
-            var batch = comp.CreateScopedBatch(CompositionBatchTypes.Animation);
+            CompositionMotion.RunAnimationBatch(comp, () =>
+            {
+                // Positions: 0..0.36 converge -> 0.36..0.63 hold center -> 0.63..1.0 spring split
+                var offA = comp.CreateVector2KeyFrameAnimation();
+                offA.InsertKeyFrame(0.0f, new Vector2(midX - hdx * 1.40f, midY - hdy * 1.40f));
+                offA.InsertKeyFrame(0.36f, new Vector2(midX, midY), easeInOut);
+                offA.InsertKeyFrame(0.63f, new Vector2(midX, midY));
+                offA.InsertKeyFrame(1.0f, new Vector2((float)ix, (float)iy), easeBack);
+                offA.Duration = totalDur;
+                shapeA.StartAnimation("Offset", offA);
 
-            // Positions: 0..0.36 converge -> 0.36..0.63 hold center -> 0.63..1.0 spring split
-            var offA = comp.CreateVector2KeyFrameAnimation();
-            offA.InsertKeyFrame(0.0f, new Vector2(midX - hdx * 1.40f, midY - hdy * 1.40f));
-            offA.InsertKeyFrame(0.36f, new Vector2(midX, midY), easeInOut);
-            offA.InsertKeyFrame(0.63f, new Vector2(midX, midY));
-            offA.InsertKeyFrame(1.0f, new Vector2((float)ix, (float)iy), easeBack);
-            offA.Duration = totalDur;
-            shapeA.StartAnimation("Offset", offA);
+                var offB = comp.CreateVector2KeyFrameAnimation();
+                offB.InsertKeyFrame(0.0f, new Vector2(midX + hdx * 1.40f, midY + hdy * 1.40f));
+                offB.InsertKeyFrame(0.36f, new Vector2(midX, midY), easeInOut);
+                offB.InsertKeyFrame(0.63f, new Vector2(midX, midY));
+                offB.InsertKeyFrame(1.0f, new Vector2((float)ox, (float)oy), easeBack);
+                offB.Duration = totalDur;
+                shapeB.StartAnimation("Offset", offB);
 
-            var offB = comp.CreateVector2KeyFrameAnimation();
-            offB.InsertKeyFrame(0.0f, new Vector2(midX + hdx * 1.40f, midY + hdy * 1.40f));
-            offB.InsertKeyFrame(0.36f, new Vector2(midX, midY), easeInOut);
-            offB.InsertKeyFrame(0.63f, new Vector2(midX, midY));
-            offB.InsertKeyFrame(1.0f, new Vector2((float)ox, (float)oy), easeBack);
-            offB.Duration = totalDur;
-            shapeB.StartAnimation("Offset", offB);
+                // Center bloom scale
+                var sc = comp.CreateVector2KeyFrameAnimation();
+                sc.InsertKeyFrame(0.0f, Vector2.One);
+                sc.InsertKeyFrame(0.36f, Vector2.One);
+                sc.InsertKeyFrame(0.50f, new Vector2(1.08f, 1.08f), easeOut);
+                sc.InsertKeyFrame(0.63f, Vector2.One, easeInOut);
+                sc.InsertKeyFrame(1.0f, Vector2.One);
+                sc.Duration = totalDur;
+                shapeA.StartAnimation("Scale", sc);
+                shapeB.StartAnimation("Scale", sc);
 
-            // Center bloom scale
-            var sc = comp.CreateVector2KeyFrameAnimation();
-            sc.InsertKeyFrame(0.0f, Vector2.One);
-            sc.InsertKeyFrame(0.36f, Vector2.One);
-            sc.InsertKeyFrame(0.50f, new Vector2(1.08f, 1.08f), easeOut);
-            sc.InsertKeyFrame(0.63f, Vector2.One, easeInOut);
-            sc.InsertKeyFrame(1.0f, Vector2.One);
-            sc.Duration = totalDur;
-            shapeA.StartAnimation("Scale", sc);
-            shapeB.StartAnimation("Scale", sc);
+                // Color transitions
+                var colAAnim = comp.CreateColorKeyFrameAnimation();
+                colAAnim.InsertKeyFrame(0.0f, neutralRing);
+                colAAnim.InsertKeyFrame(0.46f, fusionBlue, easeOut);
+                colAAnim.InsertKeyFrame(0.63f, fusionBlue);
+                colAAnim.InsertKeyFrame(1.0f, finalIn, easeOut);
+                colAAnim.Duration = totalDur;
+                brushA.StartAnimation("Color", colAAnim);
 
-            // Color transitions
-            var colAAnim = comp.CreateColorKeyFrameAnimation();
-            colAAnim.InsertKeyFrame(0.0f, neutralRing);
-            colAAnim.InsertKeyFrame(0.46f, fusionBlue, easeOut);
-            colAAnim.InsertKeyFrame(0.63f, fusionBlue);
-            colAAnim.InsertKeyFrame(1.0f, finalIn, easeOut);
-            colAAnim.Duration = totalDur;
-            brushA.StartAnimation("Color", colAAnim);
+                var colBAnim = comp.CreateColorKeyFrameAnimation();
+                colBAnim.InsertKeyFrame(0.0f, neutralRing);
+                colBAnim.InsertKeyFrame(0.46f, fusionBlue, easeOut);
+                colBAnim.InsertKeyFrame(0.63f, fusionBlue);
+                colBAnim.InsertKeyFrame(1.0f, finalOut, easeOut);
+                colBAnim.Duration = totalDur;
+                brushB.StartAnimation("Color", colBAnim);
 
-            var colBAnim = comp.CreateColorKeyFrameAnimation();
-            colBAnim.InsertKeyFrame(0.0f, neutralRing);
-            colBAnim.InsertKeyFrame(0.46f, fusionBlue, easeOut);
-            colBAnim.InsertKeyFrame(0.63f, fusionBlue);
-            colBAnim.InsertKeyFrame(1.0f, finalOut, easeOut);
-            colBAnim.Duration = totalDur;
-            brushB.StartAnimation("Color", colBAnim);
+                // Expanding center pulse ring (0.36..0.68)
+                var pRad = comp.CreateVector2KeyFrameAnimation();
+                pRad.InsertKeyFrame(0.0f, new Vector2((float)orbR, (float)orbR));
+                pRad.InsertKeyFrame(0.36f, new Vector2((float)orbR, (float)orbR));
+                pRad.InsertKeyFrame(0.68f, new Vector2((float)(orbR + 23.0), (float)(orbR + 23.0)), easeOut);
+                pRad.InsertKeyFrame(1.0f, new Vector2((float)(orbR + 23.0), (float)(orbR + 23.0)));
+                pRad.Duration = totalDur;
+                pulseGeo.StartAnimation("Radius", pRad);
 
-            // Expanding center pulse ring (0.36..0.68)
-            var pRad = comp.CreateVector2KeyFrameAnimation();
-            pRad.InsertKeyFrame(0.0f, new Vector2((float)orbR, (float)orbR));
-            pRad.InsertKeyFrame(0.36f, new Vector2((float)orbR, (float)orbR));
-            pRad.InsertKeyFrame(0.68f, new Vector2((float)(orbR + 23.0), (float)(orbR + 23.0)), easeOut);
-            pRad.InsertKeyFrame(1.0f, new Vector2((float)(orbR + 23.0), (float)(orbR + 23.0)));
-            pRad.Duration = totalDur;
-            pulseGeo.StartAnimation("Radius", pRad);
+                var pCol = comp.CreateColorKeyFrameAnimation();
+                pCol.InsertKeyFrame(0.0f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+                pCol.InsertKeyFrame(0.36f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+                pCol.InsertKeyFrame(0.40f, Color.FromArgb(145, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+                pCol.InsertKeyFrame(0.68f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B), easeOut);
+                pCol.InsertKeyFrame(1.0f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
+                pCol.Duration = totalDur;
+                pulseBrush.StartAnimation("Color", pCol);
 
-            var pCol = comp.CreateColorKeyFrameAnimation();
-            pCol.InsertKeyFrame(0.0f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
-            pCol.InsertKeyFrame(0.36f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
-            pCol.InsertKeyFrame(0.40f, Color.FromArgb(145, fusionBlue.R, fusionBlue.G, fusionBlue.B));
-            pCol.InsertKeyFrame(0.68f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B), easeOut);
-            pCol.InsertKeyFrame(1.0f, Color.FromArgb(0, fusionBlue.R, fusionBlue.G, fusionBlue.B));
-            pCol.Duration = totalDur;
-            pulseBrush.StartAnimation("Color", pCol);
+                // Crossfade intro rings -> live orbs
+                var rootOp = comp.CreateScalarKeyFrameAnimation();
+                rootOp.InsertKeyFrame(0.0f, 0.0f);
+                rootOp.InsertKeyFrame(0.10f, 1.0f, easeOut);
+                rootOp.InsertKeyFrame(0.71f, 1.0f);
+                rootOp.InsertKeyFrame(1.0f, 0.0f, easeOut);
+                rootOp.Duration = totalDur;
+                rootVisual.StartAnimation("Opacity", rootOp);
 
-            // Crossfade intro rings -> live orbs
-            var rootOp = comp.CreateScalarKeyFrameAnimation();
-            rootOp.InsertKeyFrame(0.0f, 0.0f);
-            rootOp.InsertKeyFrame(0.10f, 1.0f, easeOut);
-            rootOp.InsertKeyFrame(0.71f, 1.0f);
-            rootOp.InsertKeyFrame(1.0f, 0.0f, easeOut);
-            rootOp.Duration = totalDur;
-            rootVisual.StartAnimation("Opacity", rootOp);
-
-            var liveOp = comp.CreateScalarKeyFrameAnimation();
-            liveOp.InsertKeyFrame(0.0f, 0.0f);
-            liveOp.InsertKeyFrame(0.68f, 0.0f);
-            liveOp.InsertKeyFrame(1.0f, 1.0f, easeOut);
-            liveOp.Duration = totalDur;
-            vIn.StartAnimation("Opacity", liveOp);
-            vOut.StartAnimation("Opacity", liveOp);
-
-            batch.End();
-            batch.Completed += (_, _) =>
+                var liveOp = comp.CreateScalarKeyFrameAnimation();
+                liveOp.InsertKeyFrame(0.0f, 0.0f);
+                liveOp.InsertKeyFrame(0.68f, 0.0f);
+                liveOp.InsertKeyFrame(1.0f, 1.0f, easeOut);
+                liveOp.Duration = totalDur;
+                vIn.StartAnimation("Opacity", liveOp);
+                vOut.StartAnimation("Opacity", liveOp);
+            }, () =>
             {
                 if (introGeneration != myGen) return;
                 CancelFusionIntro();
-            };
+            });
         }
         catch
         {
@@ -1642,138 +1640,136 @@ internal sealed class DualCircleOrb : Grid
             if (outScrollHintPath != null) outScrollHintPath.Stroke = new SolidColorBrush(toTop);
             if (rumbleRippleEllipse != null) rumbleRippleEllipse.Stroke = new SolidColorBrush(toTop);
 
-            var batch = comp.CreateScopedBatch(CompositionBatchTypes.Animation);
-
-            if (!fromDirect && !toDirect)
+            CompositionMotion.RunAnimationBatch(comp, () =>
             {
-                // Case 1: Solid -> Solid GPU Iris Bloom clipped cleanly to output circle
-                outBodyPath.Visibility = Visibility.Visible;
-                outBodyPath.Data = outSolidGeo;
-                outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, fromTop, fromBot);
-                SetCoaxialDirectVisuals(show: false, opacity: 0.0, hc: false);
-                if (outRimPath != null) outRimPath.Visibility = Visibility.Visible;
+                if (!fromDirect && !toDirect)
+                {
+                    // Case 1: Solid -> Solid GPU Iris Bloom clipped cleanly to output circle
+                    outBodyPath.Visibility = Visibility.Visible;
+                    outBodyPath.Data = outSolidGeo;
+                    outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, fromTop, fromBot);
+                    SetCoaxialDirectVisuals(show: false, opacity: 0.0, hc: false);
+                    if (outRimPath != null) outRimPath.Visibility = Visibility.Visible;
 
-                var clipGeo = comp.CreateEllipseGeometry();
-                clipGeo.Center = new Vector2((float)ox, (float)oy);
-                clipGeo.Radius = new Vector2((float)orbR, (float)orbR);
+                    var clipGeo = comp.CreateEllipseGeometry();
+                    clipGeo.Center = new Vector2((float)ox, (float)oy);
+                    clipGeo.Radius = new Vector2((float)orbR, (float)orbR);
 
-                var container = comp.CreateContainerVisual();
-                container.Size = new Vector2((float)canvasW, (float)canvasH);
-                container.Clip = comp.CreateGeometricClip(clipGeo);
+                    var container = comp.CreateContainerVisual();
+                    container.Size = new Vector2((float)canvasW, (float)canvasH);
+                    container.Clip = comp.CreateGeometricClip(clipGeo);
 
-                var shapeVis = comp.CreateShapeVisual();
-                shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
-                var irisGeo = comp.CreateEllipseGeometry();
-                irisGeo.Center = new Vector2((float)ox, (float)(oy - dir * orbR * 0.48));
-                irisGeo.Radius = Vector2.Zero;
-                var irisShape = comp.CreateSpriteShape(irisGeo);
-                irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
-                shapeVis.Shapes.Add(irisShape);
-                container.Children.InsertAtTop(shapeVis);
-                CompositionMotion.TrySetElementChildVisual(gpuIrisHost, container);
+                    var shapeVis = comp.CreateShapeVisual();
+                    shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
+                    var irisGeo = comp.CreateEllipseGeometry();
+                    irisGeo.Center = new Vector2((float)ox, (float)(oy - dir * orbR * 0.48));
+                    irisGeo.Radius = Vector2.Zero;
+                    var irisShape = comp.CreateSpriteShape(irisGeo);
+                    irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
+                    shapeVis.Shapes.Add(irisShape);
+                    container.Children.InsertAtTop(shapeVis);
+                    CompositionMotion.TrySetElementChildVisual(gpuIrisHost, container);
 
-                float maxR = (float)(orbR * 1.50);
-                var radAnim = comp.CreateVector2KeyFrameAnimation();
-                radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
-                radAnim.InsertKeyFrame(1.0f, new Vector2(maxR, maxR), ease);
-                radAnim.Duration = dur;
-                irisGeo.StartAnimation("Radius", radAnim);
-            }
-            else if (fromDirect && !toDirect)
-            {
-                // Case 2: Direct -> Solid GPU Center Iris Bloom
-                outBodyPath.Visibility = Visibility.Visible;
-                outBodyPath.Data = outDirectGeo;
-                outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, fromTop, fromBot);
-                SetCoaxialDirectVisuals(show: true, opacity: 1.0, hc: false);
-                AnimateDirectVisualsOpacity(comp, 1.0f, 0.0f, delayMs: 0, durMs: 135, ease);
-                if (outRimPath != null) outRimPath.Visibility = Visibility.Visible;
+                    float maxR = (float)(orbR * 1.50);
+                    var radAnim = comp.CreateVector2KeyFrameAnimation();
+                    radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
+                    radAnim.InsertKeyFrame(1.0f, new Vector2(maxR, maxR), ease);
+                    radAnim.Duration = dur;
+                    irisGeo.StartAnimation("Radius", radAnim);
+                }
+                else if (fromDirect && !toDirect)
+                {
+                    // Case 2: Direct -> Solid GPU Center Iris Bloom
+                    outBodyPath.Visibility = Visibility.Visible;
+                    outBodyPath.Data = outDirectGeo;
+                    outBodyPath.Fill = CreateOrbCeramicBrush(oy, orbR, fromTop, fromBot);
+                    SetCoaxialDirectVisuals(show: true, opacity: 1.0, hc: false);
+                    AnimateDirectVisualsOpacity(comp, 1.0f, 0.0f, delayMs: 0, durMs: 135, ease);
+                    if (outRimPath != null) outRimPath.Visibility = Visibility.Visible;
 
-                var shapeVis = comp.CreateShapeVisual();
-                shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
-                var irisGeo = comp.CreateEllipseGeometry();
-                irisGeo.Center = new Vector2((float)ox, (float)oy);
-                irisGeo.Radius = Vector2.Zero;
-                var irisShape = comp.CreateSpriteShape(irisGeo);
-                irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
-                shapeVis.Shapes.Add(irisShape);
-                CompositionMotion.TrySetElementChildVisual(gpuIrisHost, shapeVis);
+                    var shapeVis = comp.CreateShapeVisual();
+                    shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
+                    var irisGeo = comp.CreateEllipseGeometry();
+                    irisGeo.Center = new Vector2((float)ox, (float)oy);
+                    irisGeo.Radius = Vector2.Zero;
+                    var irisShape = comp.CreateSpriteShape(irisGeo);
+                    irisShape.FillBrush = CreateCompositionCeramicBrush(comp, oy, orbR, toTop, toBot, out _, out _);
+                    shapeVis.Shapes.Add(irisShape);
+                    CompositionMotion.TrySetElementChildVisual(gpuIrisHost, shapeVis);
 
-                var radAnim = comp.CreateVector2KeyFrameAnimation();
-                radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
-                radAnim.InsertKeyFrame(1.0f, new Vector2((float)orbR, (float)orbR), ease);
-                radAnim.Duration = dur;
-                irisGeo.StartAnimation("Radius", radAnim);
-            }
-            else
-            {
-                // Case 3: Solid -> Direct GPU Camera Aperture (StrokeThickness orbR -> directBandW, Radius orbR/2 -> orbR - directBandW/2)
-                // Keeps exact outer radius = orbR on every frame while opening a true Acrylic-transparent hole!
-                outBodyPath.Visibility = Visibility.Collapsed;
-                if (outRimPath != null) outRimPath.Visibility = Visibility.Collapsed;
-                SetCoaxialDirectVisuals(show: true, opacity: 1.0, hc: false);
-                AnimateDirectVisualsOpacity(comp, 0.0f, 1.0f, delayMs: 75, durMs: 165, ease);
+                    var radAnim = comp.CreateVector2KeyFrameAnimation();
+                    radAnim.InsertKeyFrame(0.0f, Vector2.Zero);
+                    radAnim.InsertKeyFrame(1.0f, new Vector2((float)orbR, (float)orbR), ease);
+                    radAnim.Duration = dur;
+                    irisGeo.StartAnimation("Radius", radAnim);
+                }
+                else
+                {
+                    // Case 3: Solid -> Direct GPU Camera Aperture (StrokeThickness orbR -> directBandW, Radius orbR/2 -> orbR - directBandW/2)
+                    // Keeps exact outer radius = orbR on every frame while opening a true Acrylic-transparent hole!
+                    outBodyPath.Visibility = Visibility.Collapsed;
+                    if (outRimPath != null) outRimPath.Visibility = Visibility.Collapsed;
+                    SetCoaxialDirectVisuals(show: true, opacity: 1.0, hc: false);
+                    AnimateDirectVisualsOpacity(comp, 0.0f, 1.0f, delayMs: 75, durMs: 165, ease);
 
-                var shapeVis = comp.CreateShapeVisual();
-                shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
-                var ringGeo = comp.CreateEllipseGeometry();
-                ringGeo.Center = new Vector2((float)ox, (float)oy);
-                float r0 = (float)(orbR * 0.5);
-                float r1 = (float)(orbR - directBandW * 0.5);
-                ringGeo.Radius = new Vector2(r0, r0);
+                    var shapeVis = comp.CreateShapeVisual();
+                    shapeVis.Size = new Vector2((float)canvasW, (float)canvasH);
+                    var ringGeo = comp.CreateEllipseGeometry();
+                    ringGeo.Center = new Vector2((float)ox, (float)oy);
+                    float r0 = (float)(orbR * 0.5);
+                    float r1 = (float)(orbR - directBandW * 0.5);
+                    ringGeo.Radius = new Vector2(r0, r0);
 
-                var ringShape = comp.CreateSpriteShape(ringGeo);
-                ringShape.StrokeBrush = CreateCompositionCeramicBrush(comp, oy, orbR, fromTop, fromBot, out var stopTop, out var stopBot);
-                ringShape.StrokeThickness = (float)orbR;
-                shapeVis.Shapes.Add(ringShape);
-                CompositionMotion.TrySetElementChildVisual(gpuIrisHost, shapeVis);
+                    var ringShape = comp.CreateSpriteShape(ringGeo);
+                    ringShape.StrokeBrush = CreateCompositionCeramicBrush(comp, oy, orbR, fromTop, fromBot, out var stopTop, out var stopBot);
+                    ringShape.StrokeThickness = (float)orbR;
+                    shapeVis.Shapes.Add(ringShape);
+                    CompositionMotion.TrySetElementChildVisual(gpuIrisHost, shapeVis);
 
-                var radAnim = comp.CreateVector2KeyFrameAnimation();
-                radAnim.InsertKeyFrame(0.0f, new Vector2(r0, r0));
-                radAnim.InsertKeyFrame(1.0f, new Vector2(r1, r1), ease);
-                radAnim.Duration = dur;
-                ringGeo.StartAnimation("Radius", radAnim);
+                    var radAnim = comp.CreateVector2KeyFrameAnimation();
+                    radAnim.InsertKeyFrame(0.0f, new Vector2(r0, r0));
+                    radAnim.InsertKeyFrame(1.0f, new Vector2(r1, r1), ease);
+                    radAnim.Duration = dur;
+                    ringGeo.StartAnimation("Radius", radAnim);
 
-                var thickAnim = comp.CreateScalarKeyFrameAnimation();
-                thickAnim.InsertKeyFrame(0.0f, (float)orbR);
-                thickAnim.InsertKeyFrame(1.0f, (float)directBandW, ease);
-                thickAnim.Duration = dur;
-                ringShape.StartAnimation("StrokeThickness", thickAnim);
+                    var thickAnim = comp.CreateScalarKeyFrameAnimation();
+                    thickAnim.InsertKeyFrame(0.0f, (float)orbR);
+                    thickAnim.InsertKeyFrame(1.0f, (float)directBandW, ease);
+                    thickAnim.Duration = dur;
+                    ringShape.StartAnimation("StrokeThickness", thickAnim);
 
-                var cTopAnim = comp.CreateColorKeyFrameAnimation();
-                cTopAnim.InsertKeyFrame(0.0f, fromTop);
-                cTopAnim.InsertKeyFrame(1.0f, toTop, ease);
-                cTopAnim.Duration = dur;
-                stopTop.StartAnimation("Color", cTopAnim);
+                    var cTopAnim = comp.CreateColorKeyFrameAnimation();
+                    cTopAnim.InsertKeyFrame(0.0f, fromTop);
+                    cTopAnim.InsertKeyFrame(1.0f, toTop, ease);
+                    cTopAnim.Duration = dur;
+                    stopTop.StartAnimation("Color", cTopAnim);
 
-                var cBotAnim = comp.CreateColorKeyFrameAnimation();
-                cBotAnim.InsertKeyFrame(0.0f, fromBot);
-                cBotAnim.InsertKeyFrame(1.0f, toBot, ease);
-                cBotAnim.Duration = dur;
-                stopBot.StartAnimation("Color", cBotAnim);
-            }
+                    var cBotAnim = comp.CreateColorKeyFrameAnimation();
+                    cBotAnim.InsertKeyFrame(0.0f, fromBot);
+                    cBotAnim.InsertKeyFrame(1.0f, toBot, ease);
+                    cBotAnim.Duration = dur;
+                    stopBot.StartAnimation("Color", cBotAnim);
+                }
 
-            // GPU Dual-Glyph Synchronous Vertical Roll (runs in the same GPU batch!)
-            StartGpuDualGlyphRoll(comp, startMode, targetMode, dir, dur, ease);
+                // GPU Dual-Glyph Synchronous Vertical Roll (runs in the same GPU batch!)
+                StartGpuDualGlyphRoll(comp, startMode, targetMode, dir, dur, ease);
 
-            // Tactile micro-breath synchronized with iris bloom (1.0 -> 0.96 -> 1.0)
-            if (CompositionMotion.TryGetVisual(outOrbGroup, out var vOut))
-            {
-                vOut.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
-                var scaleAnim = comp.CreateVector3KeyFrameAnimation();
-                scaleAnim.InsertKeyFrame(0.0f, Vector3.One);
-                scaleAnim.InsertKeyFrame(0.38f, new Vector3(0.96f, 0.96f, 1f), ease);
-                scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
-                scaleAnim.Duration = TimeSpan.FromMilliseconds(220);
-                vOut.StartAnimation("Scale", scaleAnim);
-            }
-
-            batch.End();
-            batch.Completed += (_, _) =>
+                // Tactile micro-breath synchronized with iris bloom (1.0 -> 0.96 -> 1.0)
+                if (CompositionMotion.TryGetVisual(outOrbGroup, out var vOut))
+                {
+                    vOut.CenterPoint = new Vector3((float)ox, (float)oy, 0f);
+                    var scaleAnim = comp.CreateVector3KeyFrameAnimation();
+                    scaleAnim.InsertKeyFrame(0.0f, Vector3.One);
+                    scaleAnim.InsertKeyFrame(0.38f, new Vector3(0.96f, 0.96f, 1f), ease);
+                    scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
+                    scaleAnim.Duration = TimeSpan.FromMilliseconds(220);
+                    vOut.StartAnimation("Scale", scaleAnim);
+                }
+            }, () =>
             {
                 if (gpuSweepGen != myGen) return;
                 FinishGpuSweep();
-            };
+            });
         }
         catch
         {

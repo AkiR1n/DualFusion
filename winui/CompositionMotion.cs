@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Hosting;
+using Windows.Foundation;
 
 namespace DualFusion;
 
@@ -70,6 +71,55 @@ internal static class CompositionMotion
         {
             LogOnce("SetElementChildVisual", element, ex);
             return false;
+        }
+    }
+
+    internal static void RunAnimationBatch(Compositor compositor, Action startAnimations, Action onCompleted)
+    {
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        TypedEventHandler<object, CompositionBatchCompletedEventArgs>? handler = null;
+        bool endAttempted = false;
+        bool ended = false;
+        bool completedFired = false;
+        bool attached = false;
+        try
+        {
+            startAnimations();
+            handler = (_, _) =>
+            {
+                completedFired = true;
+                try
+                {
+                    if (handler != null) batch.Completed -= handler;
+                }
+                catch { }
+                try
+                {
+                    batch.Dispose();
+                }
+                catch { }
+                onCompleted();
+            };
+            batch.Completed += handler;
+            attached = true;
+            endAttempted = true;
+            batch.End();
+            ended = true;
+        }
+        finally
+        {
+            if (!endAttempted)
+            {
+                try { batch.End(); } catch { }
+            }
+            if (!ended && !completedFired)
+            {
+                if (attached && handler != null)
+                {
+                    try { batch.Completed -= handler; } catch { }
+                }
+                try { batch.Dispose(); } catch { }
+            }
         }
     }
 

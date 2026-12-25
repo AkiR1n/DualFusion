@@ -1546,13 +1546,42 @@ static class Tests
                               AudioGuard.NormalizedModelLabel(@"USB\VID_054C&PID_0CE6\1", "Aki Personal Speaker") == "DualSense",
                               "AudioGuard validates container GUIDs strictly and normalizes model labels without leaking friendly names");
 
-                        // ElevatedStartupTask HRESULT / exception classification (H5)
+                        // ElevatedStartupTask HRESULT / exception classification (H5) & enabled/disabled/folder cleanup state model
                         Check(ElevatedStartupTask.ClassifyException(new FileNotFoundException()) == TaskQueryOutcome.Absent &&
                               ElevatedStartupTask.ClassifyException(new DirectoryNotFoundException()) == TaskQueryOutcome.Absent &&
                               ElevatedStartupTask.ClassifyException(new UnauthorizedAccessException()) == TaskQueryOutcome.AccessDenied &&
                               ElevatedStartupTask.ClassifyException(new System.Runtime.InteropServices.COMException("denied", unchecked((int)0x80070005))) == TaskQueryOutcome.AccessDenied &&
                               ElevatedStartupTask.ClassifyException(new System.Runtime.InteropServices.COMException("missing", unchecked((int)0x80070002))) == TaskQueryOutcome.Absent,
                               "ElevatedStartupTask.ClassifyException cleanly separates confirmed absence from access denied");
+                        Check(ElevatedStartupTask.ClassifyRegisteredTask(false, true) == TaskQueryOutcome.Absent &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, true) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, (short)-1) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, 1) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, false) == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, (short)0) == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, 0) == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, null) == TaskQueryOutcome.Error &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, "unexpected") == TaskQueryOutcome.Error,
+                              "ElevatedStartupTask.ClassifyRegisteredTask distinguishes enabled, disabled, absent, and invalid task states");
+                        Check(ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Present, TaskQueryOutcome.Disabled) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.Present) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.AccessDenied, TaskQueryOutcome.Disabled) == TaskQueryOutcome.AccessDenied &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.AccessDenied) == TaskQueryOutcome.AccessDenied &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Error, TaskQueryOutcome.Disabled) == TaskQueryOutcome.Error &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.Absent) == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Absent, TaskQueryOutcome.Disabled) == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.Disabled) == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Absent, TaskQueryOutcome.Absent) == TaskQueryOutcome.Absent &&
+                              ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Present) == true &&
+                              ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Absent) == false &&
+                              ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Disabled) == false &&
+                              ElevatedStartupTask.ToActiveState(TaskQueryOutcome.AccessDenied) == null &&
+                              ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Error) == null &&
+                              ElevatedStartupTask.ShouldDeleteFolder(0, 0) &&
+                              !ElevatedStartupTask.ShouldDeleteFolder(1, 0) &&
+                              !ElevatedStartupTask.ShouldDeleteFolder(0, 1) &&
+                              !ElevatedStartupTask.ShouldDeleteFolder(2, 1),
+                              "ElevatedStartupTask outcome combination, active-state mapping, and empty-folder guard preserve other users' tasks and AccessDenied semantics");
 
                         // AudioGuard hardware VID/PID matching & DevNode extraction (independent of user-renamed speaker names)
                         Check(AudioGuard.IsDualSenseHardwareId(AudioGuard.ExtractDevNodeId(@"{1}.USB\VID_054C&PID_0CE6&MI_00\7&123456&0&0000")) &&
@@ -3575,6 +3604,121 @@ static class Tests
                                               !Reports.IsAudioHapticsRestore(f0108) && Reports.IsClassicRumbleCommand(f0108);
                                 Check(vcOk && classicToRestore && restoreToClassic && failedClassicUnderRestore && fd04Ok,
                                       "Actuator ownership state machine: 0xF1 voice-coil restore + FD/04 precedence + replacement merge + failed-state requeue safety");
+                            }
+
+                            // InputStream async lifecycle hardening: retiring drain merge, deferred CTS disposal,
+                            // unobserved fault prevention, and concurrent Read() + Dispose() race safety on async OVERLAPPED FileStream.
+                            {
+                                int unobservedCount = 0;
+                                EventHandler<System.Threading.Tasks.UnobservedTaskExceptionEventArgs> onUnobserved = (_, e) =>
+                                {
+                                    Interlocked.Increment(ref unobservedCount);
+                                    e.SetObserved();
+                                };
+                                System.Threading.Tasks.TaskScheduler.UnobservedTaskException += onUnobserved;
+                                try
+                                {
+                                    static bool IsCtsDisposed(CancellationTokenSource cts)
+                                    {
+                                        try { _ = cts.Token; return false; }
+                                        catch (ObjectDisposedException) { return true; }
+                                    }
+
+                                    // 1) CombineRetiringDrain preserves earlier pending drain alongside new pending tasks.
+                                    var drain1 = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                    var drain2 = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                    var merged = InputStream.CombineRetiringDrain(drain1.Task, drain2.Task);
+                                    var retainExisting = InputStream.CombineRetiringDrain(drain2.Task, null);
+                                    drain1.SetException(new IOException("retiring drain 1 fault"));
+                                    bool stillPendingAfterFirst = merged != null && !merged.IsCompleted;
+                                    drain2.SetException(new IOException("retiring drain 2 fault"));
+                                    bool mergedWaitThrew = false;
+                                    try { merged?.Wait(1000); }
+                                    catch (AggregateException) { mergedWaitThrew = true; }
+                                    bool completedAfterSecond = merged != null && merged.IsCompleted && mergedWaitThrew;
+                                    InputStream.ObserveTask(merged);
+
+                                    var doneFaulted = System.Threading.Tasks.Task.FromException(new IOException("old done fault"));
+                                    var nextPending = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                    var replaced = InputStream.CombineRetiringDrain(doneFaulted, nextPending.Task);
+                                    nextPending.SetResult();
+                                    Check(stillPendingAfterFirst && completedAfterSecond &&
+                                          ReferenceEquals(retainExisting, drain2.Task) &&
+                                          ReferenceEquals(replaced, nextPending.Task),
+                                          "InputStream.CombineRetiringDrain merges concurrent retiring drains without dropping older pending tasks");
+
+                                    // 2) ObserveAndDisposeCts defers CTS disposal until in-flight task finishes and observes faults.
+                                    var ioTcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                    var deferredCts = new CancellationTokenSource();
+                                    InputStream.ObserveAndDisposeCts(ioTcs.Task, deferredCts);
+                                    bool liveWhilePending = !IsCtsDisposed(deferredCts);
+                                    ioTcs.SetException(new IOException("in-flight async fault"));
+                                    bool disposedAfterComplete = SpinWait.SpinUntil(() => IsCtsDisposed(deferredCts), 1500);
+                                    var immediateCts = new CancellationTokenSource();
+                                    InputStream.ObserveAndDisposeCts(System.Threading.Tasks.Task.FromException(new IOException("done fault")), immediateCts);
+                                    bool disposedImmediately = IsCtsDisposed(immediateCts);
+                                    Check(liveWhilePending && disposedAfterComplete && disposedImmediately,
+                                          "InputStream.ObserveAndDisposeCts defers CTS disposal until task completion and observes faulted tasks");
+
+                                    // 3) Real concurrent Read() + Dispose() stress across async OVERLAPPED FileStream (named pipe, no hardware required).
+                                    bool concurrentOk = true;
+                                    string concurrentErr = "";
+                                    for (int iter = 0; iter < 12 && concurrentOk; iter++)
+                                    {
+                                        string pipeName = "DualFusion-IS-Test-" + Guid.NewGuid().ToString("N");
+                                        using var server = new System.IO.Pipes.NamedPipeServerStream(
+                                            pipeName,
+                                            System.IO.Pipes.PipeDirection.InOut,
+                                            1,
+                                            System.IO.Pipes.PipeTransmissionMode.Byte,
+                                            System.IO.Pipes.PipeOptions.Asynchronous);
+                                        var waitConn = server.WaitForConnectionAsync();
+                                        var clientFs = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                                        if (!waitConn.Wait(1000)) { clientFs.Dispose(); concurrentOk = false; concurrentErr = "pipe connect timeout"; break; }
+                                        var stream = new InputStream(clientFs);
+                                        using var readEntered = new ManualResetEventSlim(false);
+                                        Exception? readEx = null;
+                                        var reader = new Thread(() =>
+                                        {
+                                            var buf = new byte[64];
+                                            readEntered.Set();
+                                            try { stream.Read(buf, wait: iter % 3 == 0 ? 25 : 1500); }
+                                            catch (Exception ex) { readEx = ex; }
+                                        }) { IsBackground = true };
+                                        reader.Start();
+                                        readEntered.Wait(1000);
+                                        if (iter % 4 != 0) Thread.Sleep(iter % 4);
+                                        var disposeSw = Stopwatch.StartNew();
+                                        stream.Dispose();
+                                        disposeSw.Stop();
+                                        bool readerExited = reader.Join(1500);
+                                        if (disposeSw.ElapsedMilliseconds >= 500 || !readerExited)
+                                        {
+                                            concurrentOk = false;
+                                            concurrentErr = $"iter={iter} disposeMs={disposeSw.ElapsedMilliseconds} joined={readerExited}";
+                                        }
+                                        else if (readEx is ObjectDisposedException ode &&
+                                                 (ode.ObjectName?.Contains("CancellationTokenSource", StringComparison.OrdinalIgnoreCase) == true))
+                                        {
+                                            concurrentOk = false;
+                                            concurrentErr = $"iter={iter} CTS ObjectDisposedException race: {ode}";
+                                        }
+                                        else if (readEx != null && readEx is not (ObjectDisposedException or TimeoutException or IOException or OperationCanceledException))
+                                        {
+                                            concurrentOk = false;
+                                            concurrentErr = $"iter={iter} unexpected ex: {readEx.GetType().Name}: {readEx.Message}";
+                                        }
+                                    }
+                                    GC.Collect();
+                                    GC.WaitForPendingFinalizers();
+                                    GC.Collect();
+                                    Check(concurrentOk && Volatile.Read(ref unobservedCount) == 0,
+                                          $"InputStream concurrent Read() + Dispose() stays deadlock-free with zero CTS races or UnobservedTaskException ({concurrentErr}, unobserved={Volatile.Read(ref unobservedCount)})");
+                                }
+                                finally
+                                {
+                                    System.Threading.Tasks.TaskScheduler.UnobservedTaskException -= onUnobserved;
+                                }
                             }
                         }
                     }

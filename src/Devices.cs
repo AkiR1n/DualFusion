@@ -644,6 +644,7 @@ sealed class InputStream : IDisposable
 {
     readonly HidStream? shared;
     readonly FileStream? exclusive;
+    readonly object readGate = new();
     readonly object writeGate = new();
     internal enum BtStreamWriteResult { Queued, PoolFull, FallbackSync, Failed }
     const int BtAsyncPoolSlots = 4;
@@ -654,7 +655,7 @@ sealed class InputStream : IDisposable
     readonly System.Threading.Tasks.Task?[] btAsyncSlots = new System.Threading.Tasks.Task?[BtAsyncPoolSlots];
     readonly long[] btAsyncSubmitTicks = new long[BtAsyncPoolSlots];
     byte[][]? btAsyncBufs;
-    System.Threading.CancellationTokenSource btAsyncCts = new();
+    System.Threading.CancellationTokenSource? btAsyncCts = new();
     bool btAsyncCancelling;
     long btAsyncCancelSinceTick;
     System.Threading.Tasks.Task? btRetiringDrain;
@@ -662,6 +663,8 @@ sealed class InputStream : IDisposable
     volatile bool btWriteTransportFaulted;
     const long BtWriteTerminalStuckMs = 1500;
     int disposedFlag;
+    bool readActive;
+    bool readDisposed;
     internal const int WriteGateTimeoutMs = 250;
     public bool Locked=>exclusive!=null;
     public bool IsDisposed => System.Threading.Volatile.Read(ref disposedFlag) != 0;
@@ -673,6 +676,13 @@ sealed class InputStream : IDisposable
     public bool UseVibrationV2 { get; private set; }
     public bool UseLegacyHalfRumble => !UseVibrationV2 && FirmwareUpdateVersion > 0 && FirmwareUpdateVersion < Reports.VibrationV2MinVersion;
     readonly bool isBtTransport;
+    internal InputStream(FileStream exclusiveStream, bool isBt = false, int maxOutputReportLength = 64)
+    {
+        devicePath = "";
+        exclusive = exclusiveStream;
+        isBtTransport = isBt;
+        MaxOutputReportLength = maxOutputReportLength;
+    }
     public InputStream(HidDevice device,bool request,bool enhanced){
         devicePath = device.DevicePath;
         int maxOut = 0;
@@ -725,11 +735,67 @@ sealed class InputStream : IDisposable
             if (cal.Valid) Calibration = cal;
         }
     }
-    System.Threading.CancellationTokenSource readTimeout = new();
-    System.Threading.CancellationTokenSource writeTimeout = new();
+    System.Threading.CancellationTokenSource? readTimeout = new();
+    System.Threading.CancellationTokenSource? writeTimeout = new();
     System.Threading.Tasks.Task<int>? pendingExclusiveRead;
     System.Threading.Tasks.Task? pendingExclusiveWrite;
     long pendingExclusiveWriteTick;
+
+    internal static void ObserveTask(System.Threading.Tasks.Task? task)
+    {
+        if (task == null) return;
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted) _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(
+            static t => { _ = t.Exception; },
+            System.Threading.CancellationToken.None,
+            System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted | System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+            System.Threading.Tasks.TaskScheduler.Default);
+    }
+
+    internal static void ObserveAndDisposeCts(System.Threading.Tasks.Task? task, System.Threading.CancellationTokenSource? cts)
+    {
+        if (task == null || task.IsCompleted)
+        {
+            if (task is { IsFaulted: true }) _ = task.Exception;
+            if (cts != null) { try { cts.Dispose(); } catch { } }
+            return;
+        }
+        _ = task.ContinueWith(
+            static (t, state) =>
+            {
+                if (t.IsFaulted) _ = t.Exception;
+                if (state is System.Threading.CancellationTokenSource c)
+                {
+                    try { c.Dispose(); } catch { }
+                }
+            },
+            cts,
+            System.Threading.CancellationToken.None,
+            System.Threading.Tasks.TaskContinuationOptions.None,
+            System.Threading.Tasks.TaskScheduler.Default);
+    }
+
+    internal static System.Threading.Tasks.Task? CombineRetiringDrain(System.Threading.Tasks.Task? existing, System.Threading.Tasks.Task? added)
+    {
+        if (existing != null && existing.IsCompleted)
+        {
+            if (existing.IsFaulted) _ = existing.Exception;
+            existing = null;
+        }
+        if (added != null && added.IsCompleted)
+        {
+            if (added.IsFaulted) _ = added.Exception;
+            added = null;
+        }
+        if (existing == null) return added;
+        if (added == null) return existing;
+        return System.Threading.Tasks.Task.WhenAll(existing, added);
+    }
+
     public int Read(byte[] data,int wait=450){
         if (IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
         if(shared!=null){
@@ -738,30 +804,57 @@ sealed class InputStream : IDisposable
         }
         // Never overlap a second ReadAsync while an earlier timed-out exclusive read is still stuck in the kernel;
         // wait up to min(wait, 50ms) so callers never hot-spin when Raw Input registration fails.
-        if (pendingExclusiveRead != null)
+        System.Threading.Tasks.Task<int>? prevPending;
+        lock (readGate)
         {
-            if (!pendingExclusiveRead.IsCompleted)
-            {
-                try { pendingExclusiveRead.Wait(Math.Clamp(wait, 10, 50)); } catch { }
-            }
-            if (!pendingExclusiveRead.IsCompleted)
-                throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
-            var finished = pendingExclusiveRead;
-            pendingExclusiveRead = null;
-            // Discard stale bytes from the previously timed-out read and issue a fresh read below.
-            if (finished.IsFaulted) _ = finished.Exception;
+            if (readDisposed || IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
+            prevPending = pendingExclusiveRead;
         }
-        var localCts = readTimeout;
-        localCts.CancelAfter(wait);
+        if (prevPending != null)
+        {
+            if (!prevPending.IsCompleted)
+            {
+                try { prevPending.Wait(Math.Clamp(wait, 10, 50)); } catch { }
+            }
+            if (!prevPending.IsCompleted)
+                throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
+            // Discard stale bytes from the previously timed-out read and issue a fresh read below.
+            if (prevPending.IsFaulted) _ = prevPending.Exception;
+            lock (readGate)
+            {
+                if (ReferenceEquals(pendingExclusiveRead, prevPending))
+                    pendingExclusiveRead = null;
+            }
+        }
+        System.Threading.CancellationTokenSource localCts;
+        bool ownsSharedReadCts;
+        lock (readGate)
+        {
+            if (readDisposed || IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
+            if (!readActive)
+            {
+                localCts = readTimeout ?? (readTimeout = new());
+                readActive = true;
+                ownsSharedReadCts = true;
+            }
+            else
+            {
+                localCts = new();
+                ownsSharedReadCts = false;
+            }
+        }
         var opBuf = new byte[data.Length];
-        var readTask = exclusive!.ReadAsync(opBuf, 0, opBuf.Length, localCts.Token);
+        System.Threading.Tasks.Task<int>? readTask = null;
         bool detached = false;
         try
         {
+            localCts.CancelAfter(wait);
+            readTask = exclusive!.ReadAsync(opBuf, 0, opBuf.Length, localCts.Token);
             bool completed;
             try { completed = readTask.Wait(wait + 30); }
             catch (AggregateException ae) when (ae.InnerException is OperationCanceledException)
             {
+                if (IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
                 throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
             }
             catch (AggregateException ae) when (ae.InnerException != null)
@@ -772,10 +865,32 @@ sealed class InputStream : IDisposable
             if (!completed)
             {
                 detached = true;
-                pendingExclusiveRead = readTask;
                 try { localCts.Cancel(); } catch { }
-                readTimeout = new();
-                _ = readTask.ContinueWith(_ => { try { localCts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
+                lock (readGate)
+                {
+                    if (ownsSharedReadCts)
+                    {
+                        readActive = false;
+                        if (readDisposed)
+                        {
+                            if (ReferenceEquals(readTimeout, localCts))
+                                readTimeout = null;
+                        }
+                        else
+                        {
+                            ObserveTask(pendingExclusiveRead);
+                            pendingExclusiveRead = readTask;
+                            readTimeout = new();
+                        }
+                    }
+                    else if (!readDisposed)
+                    {
+                        ObserveTask(pendingExclusiveRead);
+                        pendingExclusiveRead = readTask;
+                    }
+                }
+                ObserveAndDisposeCts(readTask, localCts);
+                if (IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
                 throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
             }
             int got = readTask.Result;
@@ -784,10 +899,29 @@ sealed class InputStream : IDisposable
         }
         finally
         {
-            if (!detached && !IsDisposed && !localCts.TryReset())
+            if (!detached)
             {
-                try { localCts.Dispose(); } catch { }
-                readTimeout = new();
+                bool shouldDisposeLocal = !ownsSharedReadCts;
+                if (ownsSharedReadCts)
+                {
+                    lock (readGate)
+                    {
+                        readActive = false;
+                        if (readDisposed || IsDisposed)
+                        {
+                            if (ReferenceEquals(readTimeout, localCts))
+                                readTimeout = null;
+                            shouldDisposeLocal = true;
+                        }
+                        else if (!localCts.TryReset())
+                        {
+                            readTimeout = new();
+                            shouldDisposeLocal = true;
+                        }
+                    }
+                }
+                if (shouldDisposeLocal)
+                    ObserveAndDisposeCts(readTask, localCts);
             }
         }
     }
@@ -822,7 +956,7 @@ sealed class InputStream : IDisposable
     {
         var oldCts = btAsyncCts;
         btAsyncBufs = null;
-        try { oldCts.Cancel(); } catch { }
+        try { oldCts?.Cancel(); } catch { }
         if (exclusive != null)
         {
             if (!btAsyncCancelling)
@@ -844,27 +978,20 @@ sealed class InputStream : IDisposable
         }
         btAsyncStream = null;
         btAsyncInitAttempted = false;
-        btAsyncCts = new();
-        if (pending.Count > 0)
-        {
-            btRetiringDrain = System.Threading.Tasks.Task.WhenAll(pending);
+        btAsyncCts = IsDisposed ? null : new();
+        var newPendingDrain = pending.Count > 0 ? System.Threading.Tasks.Task.WhenAll(pending) : null;
+        var previousDrain = btRetiringDrain;
+        bool hadActivePrevious = previousDrain != null && !previousDrain.IsCompleted;
+        btRetiringDrain = CombineRetiringDrain(previousDrain, newPendingDrain);
+        if (btRetiringDrain == null)
+            btRetiringSinceTick = 0;
+        else if (!hadActivePrevious || btRetiringSinceTick == 0)
             btRetiringSinceTick = Environment.TickCount64;
-        }
-        var drainTask = btRetiringDrain;
         _ = System.Threading.Tasks.Task.Run(() =>
         {
             if (oldStream != null && !ReferenceEquals(oldStream, exclusive))
                 try { oldStream.Dispose(); } catch { }
-            if (drainTask == null)
-            {
-                try { oldCts.Dispose(); } catch { }
-            }
-            else
-            {
-                _ = drainTask.ContinueWith(
-                    _ => { try { oldCts.Dispose(); } catch { } },
-                    System.Threading.Tasks.TaskScheduler.Default);
-            }
+            ObserveAndDisposeCts(newPendingDrain, oldCts);
         });
     }
 
@@ -876,10 +1003,10 @@ sealed class InputStream : IDisposable
         for (int i = 0; i < BtAsyncPoolSlots; i++)
             if (btAsyncSlots[i] != null) return;
         var doneCts = btAsyncCts;
-        btAsyncCts = new();
+        btAsyncCts = IsDisposed ? null : new();
         btAsyncCancelling = false;
         btAsyncCancelSinceTick = 0;
-        try { doneCts.Dispose(); } catch { }
+        try { doneCts?.Dispose(); } catch { }
     }
 
     // Must be called while holding writeGate. Drains any in-flight overlapped streaming slots (and any retiring shared drain)
@@ -1147,7 +1274,8 @@ sealed class InputStream : IDisposable
             if (writeLen > count)
                 Array.Clear(btAsyncBufs[freeSlot], count, writeLen - count);
             btAsyncSubmitTicks[freeSlot] = nowTick;
-            btAsyncSlots[freeSlot] = targetStream.WriteAsync(btAsyncBufs[freeSlot], 0, writeLen, btAsyncCts.Token);
+            var activeBtCts = btAsyncCts ?? (btAsyncCts = new());
+            btAsyncSlots[freeSlot] = targetStream.WriteAsync(btAsyncBufs[freeSlot], 0, writeLen, activeBtCts.Token);
             return BtStreamWriteResult.Queued;
         }
         catch (Exception ex)
@@ -1179,7 +1307,8 @@ sealed class InputStream : IDisposable
                     int rawLen = Math.Max(effLen, MaxOutputReportLength);
                     var syncBuf = new byte[rawLen];
                     Buffer.BlockCopy(data, 0, syncBuf, 0, count);
-                    var syncTask = unifiedBt.WriteAsync(syncBuf, 0, rawLen, btAsyncCts.Token);
+                    var activeBtCts = btAsyncCts ?? (btAsyncCts = new());
+                    var syncTask = unifiedBt.WriteAsync(syncBuf, 0, rawLen, activeBtCts.Token);
                     bool syncOk;
                     try { syncOk = syncTask.Wait(180); }
                     catch (AggregateException ae) when (ae.InnerException != null)
@@ -1236,21 +1365,23 @@ sealed class InputStream : IDisposable
                 pendingExclusiveWriteTick = 0;
                 if (finishedWrite.IsFaulted) _ = finishedWrite.Exception;
             }
-            var localCts = writeTimeout;
-            localCts.CancelAfter(150);
+            var localCts = writeTimeout ?? (writeTimeout = new());
             // Copy into an operation-owned buffer (padded to MaxOutputReportLength on BT or Edge 64B USB 0x02)
             // so caller buffer reuse can never mutate in-flight I/O and raw Win32 HID WriteFile always sees full report length.
             int exclLen = isBtTransport ? Math.Max(effLen, MaxOutputReportLength) : effLen;
             var opBuf = new byte[exclLen];
             Buffer.BlockCopy(data, 0, opBuf, 0, count);
-            var writeTask = exclusive!.WriteAsync(opBuf, 0, exclLen, localCts.Token);
+            System.Threading.Tasks.Task? writeTask = null;
             bool detached = false;
             try
             {
+                localCts.CancelAfter(150);
+                writeTask = exclusive!.WriteAsync(opBuf, 0, exclLen, localCts.Token);
                 bool completed;
                 try { completed = writeTask.Wait(180); }
                 catch (AggregateException ae) when (ae.InnerException is OperationCanceledException)
                 {
+                    if (IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
                     throw new TimeoutException(L.T("手柄写入超时","Controller write timed out"));
                 }
                 catch (AggregateException ae) when (ae.InnerException != null)
@@ -1261,117 +1392,175 @@ sealed class InputStream : IDisposable
                 if (!completed)
                 {
                     detached = true;
-                    pendingExclusiveWrite = writeTask;
-                    pendingExclusiveWriteTick = Environment.TickCount64;
                     try { localCts.Cancel(); } catch { }
                     // Detach timed-out CTS so Reset/Dispose never races with the still-running async I/O.
-                    writeTimeout = new();
-                    _ = writeTask.ContinueWith(_ => { try { localCts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
+                    if (!IsDisposed)
+                    {
+                        pendingExclusiveWrite = writeTask;
+                        pendingExclusiveWriteTick = Environment.TickCount64;
+                        writeTimeout = new();
+                    }
+                    else
+                    {
+                        writeTimeout = null;
+                    }
+                    ObserveAndDisposeCts(writeTask, localCts);
+                    if (IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
                     throw new TimeoutException(L.T("手柄写入超时","Controller write timed out"));
                 }
             }
             finally
             {
-                if (!detached && !IsDisposed && !localCts.TryReset())
+                if (!detached)
                 {
-                    try { localCts.Dispose(); } catch { }
-                    writeTimeout = new();
+                    if (IsDisposed)
+                    {
+                        if (ReferenceEquals(writeTimeout, localCts))
+                            writeTimeout = null;
+                        ObserveAndDisposeCts(writeTask, localCts);
+                    }
+                    else if (!localCts.TryReset())
+                    {
+                        writeTimeout = new();
+                        ObserveAndDisposeCts(writeTask, localCts);
+                    }
                 }
             }
         });
         if (!entered)
             throw new WriteBusyException();
     }
+
+    void CleanupWriteStateLocked(
+        FileStream? alreadyDisposedAsync,
+        System.Threading.CancellationTokenSource? alreadyCancelledBtCts,
+        out System.Collections.Generic.List<System.Threading.Tasks.Task> pendingBtTasks,
+        out System.Threading.CancellationTokenSource? btCtsToDispose,
+        out System.Threading.Tasks.Task? pendingExclWrite,
+        out System.Threading.CancellationTokenSource? writeCtsToDispose,
+        out System.Threading.Tasks.Task? retiringDrain)
+    {
+        pendingBtTasks = new System.Collections.Generic.List<System.Threading.Tasks.Task>(BtAsyncPoolSlots);
+        for (int i = 0; i < BtAsyncPoolSlots; i++)
+        {
+            var t = btAsyncSlots[i];
+            btAsyncSlots[i] = null;
+            btAsyncSubmitTicks[i] = 0;
+            if (t != null && !t.IsCompleted) pendingBtTasks.Add(t);
+            else if (t != null && t.IsFaulted) _ = t.Exception;
+        }
+        var lateAsync = btAsyncStream;
+        btAsyncStream = null;
+        if (lateAsync != null && !ReferenceEquals(lateAsync, alreadyDisposedAsync) && !ReferenceEquals(lateAsync, exclusive))
+        {
+            try { lateAsync.Dispose(); } catch { }
+        }
+        btCtsToDispose = btAsyncCts;
+        btAsyncCts = null;
+        if (btCtsToDispose != null && !ReferenceEquals(btCtsToDispose, alreadyCancelledBtCts))
+        {
+            try { btCtsToDispose.Cancel(); } catch { }
+        }
+        retiringDrain = btRetiringDrain;
+        btRetiringDrain = null;
+        btRetiringSinceTick = 0;
+        pendingExclWrite = pendingExclusiveWrite;
+        pendingExclusiveWrite = null;
+        pendingExclusiveWriteTick = 0;
+        writeCtsToDispose = writeTimeout;
+        writeTimeout = null;
+        if (writeCtsToDispose != null)
+        {
+            try { writeCtsToDispose.Cancel(); } catch { }
+        }
+    }
+
+    static void FinalizeWriteCleanup(
+        System.Collections.Generic.List<System.Threading.Tasks.Task> pendingBtTasks,
+        System.Threading.CancellationTokenSource? btCtsToDispose,
+        System.Threading.Tasks.Task? pendingExclWrite,
+        System.Threading.CancellationTokenSource? writeCtsToDispose,
+        System.Threading.Tasks.Task? retiringDrain)
+    {
+        ObserveTask(retiringDrain);
+        ObserveTask(pendingExclWrite);
+        try { writeCtsToDispose?.Dispose(); } catch { }
+        if (pendingBtTasks.Count == 0)
+        {
+            try { btCtsToDispose?.Dispose(); } catch { }
+        }
+        else
+        {
+            ObserveAndDisposeCts(System.Threading.Tasks.Task.WhenAll(pendingBtTasks), btCtsToDispose);
+        }
+    }
+
     public void Dispose(){
         if (System.Threading.Interlocked.Exchange(ref disposedFlag, 1) != 0) return;
-        // Cancel pending async tokens and close underlying HID handles FIRST so any stalled BT/USB
+
+        // Snapshot and cancel read CTS under short non-blocking readGate so Dispose() never disposes
+        // a CTS still owned by an active Read() thread (which defers disposal via ObserveAndDisposeCts).
+        System.Threading.CancellationTokenSource? readCtsToCancel;
+        System.Threading.CancellationTokenSource? readCtsToDisposeNow = null;
+        System.Threading.Tasks.Task? pendingReadToObserve;
+        lock (readGate)
+        {
+            readDisposed = true;
+            readCtsToCancel = readTimeout;
+            if (!readActive)
+            {
+                readCtsToDisposeNow = readTimeout;
+                readTimeout = null;
+            }
+            pendingReadToObserve = pendingExclusiveRead;
+            pendingExclusiveRead = null;
+        }
+        try { readCtsToCancel?.Cancel(); } catch { }
+
+        // Cancel pending async write tokens and close underlying HID handles FIRST so any stalled BT/USB
         // HidStream.Write or overlapped BT streaming IRP unwinds immediately instead of deadlocking Dispose() on writeGate.
-        try{readTimeout.Cancel();}catch{}
-        try{writeTimeout.Cancel();}catch{}
-        var ctsCopy = btAsyncCts;
-        try{ctsCopy.Cancel();}catch{}
+        var writeCtsCopy = System.Threading.Volatile.Read(ref writeTimeout);
+        try { writeCtsCopy?.Cancel(); } catch { }
+        var ctsCopy = System.Threading.Volatile.Read(ref btAsyncCts);
+        try { ctsCopy?.Cancel(); } catch { }
         var asyncCopy = btAsyncStream;
         if (asyncCopy != null && !ReferenceEquals(asyncCopy, exclusive)) { try{asyncCopy.Dispose();}catch{} }
         try{shared?.Dispose();}catch{}
         try{exclusive?.Dispose();}catch{}
-        try{readTimeout.Dispose();}catch{}
-        var pendingAsync = new System.Collections.Generic.List<System.Threading.Tasks.Task>();
-        System.Threading.CancellationTokenSource? activeCts = ctsCopy;
+        try{readCtsToDisposeNow?.Dispose();}catch{}
+        ObserveTask(pendingReadToObserve);
+
         bool enteredGate = System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs);
         if (enteredGate)
         {
+            System.Collections.Generic.List<System.Threading.Tasks.Task> pendingBtTasks;
+            System.Threading.CancellationTokenSource? btCtsToDispose;
+            System.Threading.Tasks.Task? pendingExclWrite;
+            System.Threading.CancellationTokenSource? writeCtsToDispose;
+            System.Threading.Tasks.Task? retiringDrain;
             try
             {
-                for (int i = 0; i < BtAsyncPoolSlots; i++)
-                {
-                    var t = btAsyncSlots[i];
-                    btAsyncSlots[i] = null;
-                    btAsyncSubmitTicks[i] = 0;
-                    if (t != null && !t.IsCompleted) pendingAsync.Add(t);
-                    else if (t != null && t.IsFaulted) _ = t.Exception;
-                }
-                var lateAsync = btAsyncStream;
-                btAsyncStream = null;
-                if (lateAsync != null && !ReferenceEquals(lateAsync, asyncCopy) && !ReferenceEquals(lateAsync, exclusive))
-                {
-                    try { lateAsync.Dispose(); } catch { }
-                }
-                activeCts = btAsyncCts;
-                if (!ReferenceEquals(activeCts, ctsCopy))
-                {
-                    try { activeCts.Cancel(); } catch { }
-                }
-                try{writeTimeout.Dispose();}catch{}
+                CleanupWriteStateLocked(asyncCopy, ctsCopy, out pendingBtTasks, out btCtsToDispose, out pendingExclWrite, out writeCtsToDispose, out retiringDrain);
             }
-            finally{System.Threading.Monitor.Exit(writeGate);}
-        }
-        if (enteredGate && pendingAsync.Count == 0)
-        {
-            try{activeCts?.Dispose();}catch{}
-        }
-        else if (pendingAsync.Count > 0)
-        {
-            var ctsToFinish = activeCts;
-            _ = System.Threading.Tasks.Task.WhenAll(pendingAsync).ContinueWith(
-                _ => { try { ctsToFinish?.Dispose(); } catch { } },
-                System.Threading.Tasks.TaskScheduler.Default);
+            finally { System.Threading.Monitor.Exit(writeGate); }
+            FinalizeWriteCleanup(pendingBtTasks, btCtsToDispose, pendingExclWrite, writeCtsToDispose, retiringDrain);
         }
         else
         {
             // Dispose() timed out acquiring writeGate: handles & CTSs are already cancelled/closed above so the gate
-            // holder will unwind; acquire writeGate off-thread to deterministically finish handle/CTS cleanup.
+            // holder will unwind; acquire writeGate off-thread to deterministically finish handle/CTS/task cleanup.
             _ = System.Threading.Tasks.Task.Run(() =>
             {
-                var deferred = new System.Collections.Generic.List<System.Threading.Tasks.Task>();
-                System.Threading.CancellationTokenSource? lateCtsToDispose = null;
+                System.Collections.Generic.List<System.Threading.Tasks.Task> pendingBtTasks;
+                System.Threading.CancellationTokenSource? btCtsToDispose;
+                System.Threading.Tasks.Task? pendingExclWrite;
+                System.Threading.CancellationTokenSource? writeCtsToDispose;
+                System.Threading.Tasks.Task? retiringDrain;
                 lock (writeGate)
                 {
-                    for (int i = 0; i < BtAsyncPoolSlots; i++)
-                    {
-                        var t = btAsyncSlots[i];
-                        btAsyncSlots[i] = null;
-                        btAsyncSubmitTicks[i] = 0;
-                        if (t != null && !t.IsCompleted) deferred.Add(t);
-                        else if (t != null && t.IsFaulted) _ = t.Exception;
-                    }
-                    var lateStream = btAsyncStream;
-                    btAsyncStream = null;
-                    if (lateStream != null && !ReferenceEquals(lateStream, exclusive))
-                        try { lateStream.Dispose(); } catch { }
-                    lateCtsToDispose = btAsyncCts;
-                    try { lateCtsToDispose.Cancel(); } catch { }
-                    try { writeTimeout.Dispose(); } catch { }
+                    CleanupWriteStateLocked(asyncCopy, ctsCopy, out pendingBtTasks, out btCtsToDispose, out pendingExclWrite, out writeCtsToDispose, out retiringDrain);
                 }
-                if (deferred.Count == 0)
-                {
-                    try { lateCtsToDispose?.Dispose(); } catch { }
-                }
-                else
-                {
-                    _ = System.Threading.Tasks.Task.WhenAll(deferred).ContinueWith(
-                        _ => { try { lateCtsToDispose?.Dispose(); } catch { } },
-                        System.Threading.Tasks.TaskScheduler.Default);
-                }
+                FinalizeWriteCleanup(pendingBtTasks, btCtsToDispose, pendingExclWrite, writeCtsToDispose, retiringDrain);
             });
         }
     }

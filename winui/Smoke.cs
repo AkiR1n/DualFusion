@@ -934,6 +934,41 @@ public partial class App
         Coordinator.CloseCompanion();
         SaveGeneral(General with { Language = AppLanguage.System });
 
+        // Verify CompositionMotion.RunAnimationBatch closes/disposes batches safely on both exception and normal completion.
+        if (CompositionMotion.TryGetVisual(quickView, out var batchProbeVisual))
+        {
+            var probeComp = batchProbeVisual.Compositor;
+            using var tempVisual = probeComp.CreateContainerVisual();
+            bool threwAsExpected = false;
+            bool faultCompletedCalled = false;
+            try
+            {
+                CompositionMotion.RunAnimationBatch(
+                    probeComp,
+                    () => throw new InvalidOperationException("synthetic batch setup fault"),
+                    () => faultCompletedCalled = true);
+            }
+            catch (InvalidOperationException)
+            {
+                threwAsExpected = true;
+            }
+            var batchDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            CompositionMotion.RunAnimationBatch(
+                probeComp,
+                () =>
+                {
+                    var anim = probeComp.CreateScalarKeyFrameAnimation();
+                    anim.InsertKeyFrame(0f, 0f);
+                    anim.InsertKeyFrame(1f, 1f);
+                    anim.Duration = TimeSpan.FromMilliseconds(25);
+                    tempVisual.StartAnimation("Opacity", anim);
+                },
+                () => batchDone.TrySetResult());
+            bool batchCompleted = await Task.WhenAny(batchDone.Task, Task.Delay(2000)) == batchDone.Task;
+            Check(threwAsExpected && !faultCompletedCalled && batchCompleted,
+                  "CompositionMotion.RunAnimationBatch ends/disposes cleanly on setup fault and completes subsequent batches");
+        }
+
         await stalledBar.Completion.WaitAsync(TimeSpan.FromSeconds(7));
         Check(barFailure?.Contains("超时") == true, "Game Bar activation timeout falls back without blocking WinUI");
         log.WriteLine("PASS smoke complete");
