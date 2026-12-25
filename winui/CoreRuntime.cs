@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -16,6 +17,20 @@ internal static class CoreRuntime
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     static extern int GetCurrentPackageFullName(ref int packageFullNameLength, char[]? packageFullName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetProcessWorkingSetSizeEx(nint hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize, uint flags);
+
+    internal static bool TryTrimWorkingSet()
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            return SetProcessWorkingSetSizeEx(proc.Handle, new nint(-1), new nint(-1), 0);
+        }
+        catch { return false; }
+    }
 
     static readonly Lazy<bool> PackagedLazy = new(() =>
     {
@@ -69,6 +84,104 @@ internal static class CoreRuntime
             or "--oobe-done" or "--hud-bt-ready");
 
     internal static string ReadyName(Guid ticket) => @"Local\DualFusion.Relaunch." + ticket.ToString("N");
+
+    internal const string ReclaimHeadlessFlag = "--reclaim-headless";
+    internal static string ReclaimReadyName(Guid ticket) => @"Local\DualFusion.ReclaimReady." + ticket.ToString("N");
+    internal static string ReclaimCommitName(Guid ticket) => @"Local\DualFusion.ReclaimCommit." + ticket.ToString("N");
+    internal static string ReclaimAbortName(Guid ticket) => @"Local\DualFusion.ReclaimAbort." + ticket.ToString("N");
+
+    internal static string FormatReclaimArgs(Guid ticket, int parentPid, string userSid, bool paused) =>
+        $"{ReclaimHeadlessFlag} {ticket:N} {parentPid} {userSid}" + (paused ? " --paused" : "");
+
+    internal static bool TryParseReclaimArgs(string[] args, out Guid ticket, out int parentPid, out string userSid, out bool paused)
+    {
+        ticket = Guid.Empty;
+        parentPid = 0;
+        userSid = "";
+        paused = false;
+        if (args.Length < 4 || args[0] != ReclaimHeadlessFlag) return false;
+        if (!Guid.TryParseExact(args[1], "N", out ticket) || ticket == Guid.Empty) return false;
+        if (!int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out parentPid) || parentPid <= 0) return false;
+        if (string.IsNullOrWhiteSpace(args[3])) return false;
+        userSid = args[3];
+        for (int i = 4; i < args.Length; i++)
+        {
+            if (args[i] == "--paused" && !paused) paused = true;
+            else return false;
+        }
+        return true;
+    }
+
+    internal static bool VerifyReclaimPeer(
+        int parentPid,
+        int currentPid,
+        string expectedUserSid,
+        string actualUserSid,
+        int parentSessionId,
+        int currentSessionId,
+        string? parentImagePath,
+        string? currentImagePath) =>
+        parentPid > 0 &&
+        parentPid != currentPid &&
+        !string.IsNullOrWhiteSpace(expectedUserSid) &&
+        string.Equals(expectedUserSid, actualUserSid, StringComparison.Ordinal) &&
+        parentSessionId == currentSessionId &&
+        !string.IsNullOrWhiteSpace(parentImagePath) &&
+        !string.IsNullOrWhiteSpace(currentImagePath) &&
+        string.Equals(parentImagePath, currentImagePath, StringComparison.OrdinalIgnoreCase);
+
+    internal enum ReclaimChildWaitOutcome
+    {
+        Committed = 0,
+        Aborted = 1,
+        TimedOut = 2
+    }
+
+    internal static ReclaimChildWaitOutcome RunReclaimChildHandshake(
+        EventWaitHandle ready,
+        EventWaitHandle commit,
+        EventWaitHandle abort,
+        int commitWaitMs = 8000)
+    {
+        ready.Set();
+        int idx = WaitHandle.WaitAny([commit, abort], Math.Clamp(commitWaitMs, 50, 30_000));
+        return idx switch
+        {
+            0 => ReclaimChildWaitOutcome.Committed,
+            1 => ReclaimChildWaitOutcome.Aborted,
+            _ => ReclaimChildWaitOutcome.TimedOut
+        };
+    }
+
+    internal static bool AwaitReclaimPrevious(string[] args, out bool paused)
+    {
+        if (!TryParseReclaimArgs(args, out var ticket, out int parentPid, out string expectedUserSid, out paused))
+            throw new InvalidOperationException(L.T("空闲回收参数无效。", "Invalid headless reclaim parameters."));
+        using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
+        string actualUserSid = user.User?.Value ?? "";
+        using var previous = Process.GetProcessById(parentPid);
+        using var current = Process.GetCurrentProcess();
+        string? parentImage = Native.ImagePath(parentPid);
+        if (string.IsNullOrEmpty(parentImage))
+        {
+            try { parentImage = previous.MainModule?.FileName; } catch { }
+        }
+        if (!VerifyReclaimPeer(parentPid, current.Id, expectedUserSid, actualUserSid,
+            previous.SessionId, current.SessionId, parentImage, Environment.ProcessPath))
+            throw new InvalidOperationException(L.T("无法验证原实例身份，已取消交接。", "Could not verify parent instance; reclaim canceled."));
+
+        using var ready = EventWaitHandle.OpenExisting(ReclaimReadyName(ticket));
+        using var commit = EventWaitHandle.OpenExisting(ReclaimCommitName(ticket));
+        using var abort = EventWaitHandle.OpenExisting(ReclaimAbortName(ticket));
+
+        var outcome = RunReclaimChildHandshake(ready, commit, abort, commitWaitMs: 8000);
+        if (outcome != ReclaimChildWaitOutcome.Committed)
+            return false;
+
+        if (!previous.WaitForExit(15000))
+            throw new TimeoutException(L.T("原界面进程尚未退出，已取消静默接管。", "Previous UI instance did not exit in time; reclaim canceled."));
+        return true;
+    }
 
     internal static GeneralOptions LoadGeneralOptions()
     {
@@ -337,5 +450,174 @@ internal sealed class UiExceptionGuard
             }
             return true;
         }
+    }
+}
+
+internal enum IdleReclaimAction
+{
+    None = 0,
+    TrimInProcess = 1,
+    ReclaimToHeadless = 2
+}
+
+internal readonly record struct IdleReclaimInput(
+    bool Testing,
+    bool Quitting,
+    bool ReclaimInProgress,
+    bool TakeoverReserved,
+    bool AnyWindowVisible,
+    bool WindowPinned,
+    bool Busy,
+    bool HardwareOpBusy,
+    bool ConfigDirty,
+    bool DraftDirty,
+    bool AppearanceSavePending,
+    bool ModeCandidateActive,
+    bool PermissionPending,
+    bool Updating,
+    bool UpdateInstalling,
+    bool PendingAutoUpdate,
+    bool LoggingActive,
+    bool HasTray,
+    bool NeedsOnboarding,
+    bool IsPackagedOrStore,
+    bool Connected,
+    bool Paused,
+    bool Released,
+    OutputMode LiveMode,
+    bool VirtualOutputActive,
+    bool HidHideActive,
+    bool UsbAudioBridgeActive,
+    bool BtAudioActive,
+    bool KeyboardSessionActive,
+    bool RadialActiveOrOpening,
+    bool HasDanglingInputs,
+    bool GyroCalibrating,
+    bool ImpulseOrLoadTestActive,
+    bool GuideOpening,
+    bool HasGameBoundProfileActive);
+
+// Pure-C# two-tier idle memory reclaim policy (zero WinUI dependency for direct --test verification):
+// - Tier 2 (In-process trim): tears down idle secondary windows/caches & trims working set even during active gaming or Store MSIX.
+// - Tier 1 (Reclaim to HeadlessHost): hands off seamlessly to zero-WinUI HeadlessHost ONLY when guaranteed zero controller disconnect.
+internal static class IdleReclaimPolicy
+{
+    internal const long DefaultTrimDelayMs = 15_000;
+    internal const long DefaultReclaimDelayMs = 45_000;
+
+    internal static bool IsUiInteractive(in IdleReclaimInput x) =>
+        x.AnyWindowVisible || x.ModeCandidateActive || x.RadialActiveOrOpening || x.LoggingActive || x.Busy;
+
+    internal static bool CanTrimInProcess(in IdleReclaimInput x)
+    {
+        if (x.Testing || x.Quitting || x.ReclaimInProgress || x.TakeoverReserved) return false;
+        if (IsUiInteractive(in x) || x.UpdateInstalling) return false;
+        return true;
+    }
+
+    internal static bool CanReclaimToHeadless(in IdleReclaimInput x)
+    {
+        if (x.Testing || x.Quitting || x.ReclaimInProgress || x.TakeoverReserved) return false;
+        if (IsUiInteractive(in x) || x.WindowPinned || x.HardwareOpBusy) return false;
+        if (x.ConfigDirty || x.DraftDirty || x.AppearanceSavePending || x.PermissionPending) return false;
+        if (x.Updating || x.UpdateInstalling || x.PendingAutoUpdate) return false;
+        if (!x.HasTray || x.NeedsOnboarding || x.IsPackagedOrStore) return false;
+
+        // Zero-disconnect hardware & engine invariants: never restart while any virtual device, HidHide cloak,
+        // audio bridge, keyboard session, calibration, or input recovery is live.
+        if (x.VirtualOutputActive || x.HidHideActive || x.UsbAudioBridgeActive || x.BtAudioActive) return false;
+        if (x.KeyboardSessionActive || x.HasDanglingInputs || x.GyroCalibrating || x.ImpulseOrLoadTestActive || x.GuideOpening) return false;
+
+        if (x.LiveMode is not (OutputMode.Direct or OutputMode.Keyboard)) return false;
+        if (x.Connected)
+        {
+            if (x.HasGameBoundProfileActive) return false;
+            if (!x.Paused && !(x.Released && x.LiveMode == OutputMode.Direct)) return false;
+        }
+        return true;
+    }
+}
+
+internal sealed class IdleReclaimController
+{
+    internal static readonly long[] FailureBackoffScheduleMs = [60_000L, 300_000L, 900_000L, 3_600_000L];
+
+    readonly long trimDelayMs;
+    readonly long reclaimDelayMs;
+    long hiddenSinceMs;
+    long reclaimEligibleSinceMs;
+    long nextAllowedReclaimMs;
+    int consecutiveFailures;
+    bool trimDone;
+
+    internal int ConsecutiveFailures => consecutiveFailures;
+    internal long NextAllowedReclaimMs => nextAllowedReclaimMs;
+    internal bool TrimDone => trimDone;
+
+    internal IdleReclaimController(
+        long trimDelayMs = IdleReclaimPolicy.DefaultTrimDelayMs,
+        long reclaimDelayMs = IdleReclaimPolicy.DefaultReclaimDelayMs)
+    {
+        this.trimDelayMs = Math.Max(1_000, trimDelayMs);
+        this.reclaimDelayMs = Math.Max(this.trimDelayMs, reclaimDelayMs);
+    }
+
+    internal void ResetOnActivity()
+    {
+        hiddenSinceMs = 0;
+        reclaimEligibleSinceMs = 0;
+        trimDone = false;
+    }
+
+    internal void RecordReclaimAborted()
+    {
+        ResetOnActivity();
+    }
+
+    internal long RecordReclaimFailure(long nowMs)
+    {
+        int idx = Math.Min(consecutiveFailures, FailureBackoffScheduleMs.Length - 1);
+        long delay = FailureBackoffScheduleMs[idx];
+        consecutiveFailures++;
+        nextAllowedReclaimMs = nowMs + delay;
+        reclaimEligibleSinceMs = 0;
+        return delay;
+    }
+
+    internal IdleReclaimAction Evaluate(long nowMs, in IdleReclaimInput input)
+    {
+        if (input.Testing || input.Quitting || input.ReclaimInProgress || input.TakeoverReserved)
+            return IdleReclaimAction.None;
+
+        if (IdleReclaimPolicy.IsUiInteractive(in input))
+        {
+            ResetOnActivity();
+            return IdleReclaimAction.None;
+        }
+
+        if (hiddenSinceMs == 0 || nowMs < hiddenSinceMs)
+            hiddenSinceMs = nowMs;
+
+        bool canReclaim = IdleReclaimPolicy.CanReclaimToHeadless(in input);
+        if (canReclaim)
+        {
+            if (reclaimEligibleSinceMs == 0 || nowMs < reclaimEligibleSinceMs)
+                reclaimEligibleSinceMs = nowMs;
+
+            if (nowMs >= nextAllowedReclaimMs && nowMs - reclaimEligibleSinceMs >= reclaimDelayMs)
+                return IdleReclaimAction.ReclaimToHeadless;
+        }
+        else
+        {
+            reclaimEligibleSinceMs = 0;
+        }
+
+        if (!trimDone && nowMs - hiddenSinceMs >= trimDelayMs && IdleReclaimPolicy.CanTrimInProcess(in input))
+        {
+            trimDone = true;
+            return IdleReclaimAction.TrimInProcess;
+        }
+
+        return IdleReclaimAction.None;
     }
 }

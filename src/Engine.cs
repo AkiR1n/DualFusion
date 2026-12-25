@@ -349,7 +349,18 @@ sealed class Engine : IDisposable
     }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
     volatile bool activeUsbBridge;
+    volatile bool activeVirtualSession;
+    volatile bool activeKeyboardSession;
     public bool IsUsbAudioBridgeActive => activeUsbBridge;
+    public bool IsVirtualSessionActive => activeVirtualSession;
+    public bool IsKeyboardSessionActive => activeKeyboardSession;
+    public bool IsHidHideActive => filter.Active;
+    public bool IsBtPacerActive => activeBtPacer != null;
+    public bool RadialOpening => radialOpening;
+    public bool HasActiveImpulseOrLoadTest => pendingImpulseTest != null
+        || Interlocked.Read(ref PulseUntil) > Environment.TickCount64
+        || Interlocked.Read(ref TriggerLoadTestUntil) > Environment.TickCount64;
+    public bool IsGuideOpening => Interlocked.Read(ref GuideUntil) > Environment.TickCount64;
     public void InjectBtHapticsTest(int durationMs = 800) => activeBtPacer?.InjectHapticsTest(durationMs);
     public void InjectBtSpeakerTest(int durationMs = 800) => activeBtPacer?.InjectSpeakerTest(durationMs);
     public void InjectBtTriggerTest(int durationMs = 2500) => activeBtPacer?.InjectTriggerTest(durationMs);
@@ -1616,8 +1627,18 @@ sealed class Engine : IDisposable
                 bool request=initial.Virtual && initial.Exclusive && !ReferenceEquals(rawInitial, failedExclusive);
                 using var s=new InputStream(d,request,true);
                 try{
-                    if(initial.Mode==OutputMode.Keyboard)KeyboardSession(d,s,rawInitial,initial,rawReceiver);
-                    else Session(d,s,request,rawReceiver,preFilterWarning);
+                    if(initial.Mode==OutputMode.Keyboard)
+                    {
+                        activeKeyboardSession = true;
+                        try { KeyboardSession(d,s,rawInitial,initial,rawReceiver); }
+                        finally { activeKeyboardSession = false; }
+                    }
+                    else
+                    {
+                        activeVirtualSession = true;
+                        try { Session(d,s,request,rawReceiver,preFilterWarning); }
+                        finally { activeVirtualSession = false; }
+                    }
                 }finally{
                     rawReceiver.Stop();
                     passiveHid.Stop();

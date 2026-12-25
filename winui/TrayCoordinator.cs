@@ -102,6 +102,7 @@ internal sealed class TrayCoordinator : IDisposable
     internal bool IsPrimaryVisible => primary.AppWindow.IsVisible;
     internal bool IsCompanionVisible => companion?.AppWindow.IsVisible == true;
     internal bool IsAnyVisible => IsPrimaryVisible || IsCompanionVisible;
+    internal bool HasOpenPopupAny => HasOpenPopup(primary.Content?.XamlRoot) || HasOpenPopup(companion?.Content?.XamlRoot);
     internal bool HasCompanion => companion != null;
     internal CompanionRoute CurrentRoute => currentRoute;
     internal bool CanGoBack => backRoute.HasValue;
@@ -149,12 +150,33 @@ internal sealed class TrayCoordinator : IDisposable
         companion = companionFactory();
         companionHwnd = WinRT.Interop.WindowNative.GetWindowHandle(companion);
         if (pinned && companion.AppWindow.Presenter is OverlappedPresenter p2) p2.IsAlwaysOnTop = true;
-        companion.Activated += (_, e) =>
-        {
-            if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
-            else CancelDismissCheck();
-        };
+        companion.Activated += OnCompanionActivated;
         return companion;
+    }
+
+    void OnCompanionActivated(object sender, WindowActivatedEventArgs e)
+    {
+        if (!ReferenceEquals(sender, companion)) return;
+        if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
+        else CancelDismissCheck();
+    }
+
+    internal void ReleaseCompanion()
+    {
+        if (companion != null)
+        {
+            try { companion.Activated -= OnCompanionActivated; } catch { }
+        }
+        if (companionOwned && companionHwnd != 0)
+        {
+            try { SetWindowLongPtrW(companionHwnd, GwlpHwndParent, 0); } catch { }
+        }
+        companion = null;
+        companionHwnd = 0;
+        companionOwned = false;
+        companionWarmed = false;
+        backRoute = null;
+        currentRoute = CompanionRoute.None;
     }
 
     internal void EnsureOwnerLink()

@@ -930,6 +930,111 @@ public partial class App
             SaveGeneral(General with { Language = AppLanguage.System, OnboardingVersion = 0 });
         }
 
+        // ---- Tier 2 In-Process Idle Shedding, Wallpaper Zero-Flicker Prewarm, BlurPicture Race & Glass Restoration ----
+        {
+            string tempWall = Path.Combine(Path.GetTempPath(), $"dualfusion-smoke-wall-{Guid.NewGuid():N}.png");
+            var savedGlass = Look.Glass;
+            var savedFrost = Look.Frost;
+            var savedLayout = Look.Layout;
+            try
+            {
+                // Generate a real 64x64 RGBA PNG wallpaper on disk for authentic Wallpaper.Read + Blur testing.
+                byte[] wallPixels = new byte[64 * 64 * 4];
+                for (int y = 0; y < 64; y++)
+                {
+                    for (int x = 0; x < 64; x++)
+                    {
+                        int off = (y * 64 + x) * 4;
+                        wallPixels[off] = (byte)(80 + x * 2);     // B
+                        wallPixels[off + 1] = (byte)(40 + y * 3); // G
+                        wallPixels[off + 2] = 190;                // R
+                        wallPixels[off + 3] = 255;                // A
+                    }
+                }
+                using (var ms = new InMemoryRandomAccessStream())
+                {
+                    var enc = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, ms);
+                    enc.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, 64, 64, 96, 96, wallPixels);
+                    await enc.FlushAsync();
+                    ms.Seek(0);
+                    using var rd = new DataReader(ms.GetInputStreamAt(0));
+                    await rd.LoadAsync((uint)ms.Size);
+                    var pngBytes = new byte[(int)ms.Size];
+                    rd.ReadBytes(pngBytes);
+                    File.WriteAllBytes(tempWall, pngBytes);
+                }
+
+                // Verify wallpaper + all 3 GlassLevels (Solid / High / Ultra) survive Tier 2 trim and BlurPicture race cleanly.
+                foreach (var level in new[] { GlassLevel.Solid, GlassLevel.High, GlassLevel.Ultra })
+                {
+                    Look.Glass = level;
+                    ApplyAppearance(save: false);
+                    Check(Look.Glass == level, $"GlassLevel {level} applies cleanly");
+                }
+                Look.Glass = GlassLevel.High;
+                Look.Frost = 35;
+                await LoadPicture(tempWall, save: false);
+                OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
+                await Task.Delay(80);
+                EnsureHud();
+                EnsureRadial();
+                Check(companion != null && companionWindow != null && Coordinator.HasCompanion && hud != null && radial != null &&
+                      BackgroundPhoto != null && BackgroundPhoto.PixelWidth == 64 && BackgroundPhoto.PixelHeight == 64 &&
+                      companion.WallpaperSource != null,
+                      "Tier 2 trim precondition: companion, HUD, radial, and custom wallpaper exist");
+
+                HideQuick();
+                await Task.Delay(60);
+                TrimInProcessMemoryForIdle(allowBlockingCompact: true);
+                await Task.Delay(80);
+                Check(companion == null && companionWindow == null && !Coordinator.HasCompanion &&
+                      hud == null && radial == null && BackgroundPhoto == null && Look.Picture == tempWall,
+                      "Tier 2 idle trim releases companion, HUD, radial, and wallpaper bitmap while preserving Look.Picture path");
+
+                // Race test: dragging Frost slider (BlurPicture) while original == null after Tier 2 trim must reload instead of clearing BackgroundPhoto.
+                Look.Frost = 50;
+                await BlurPicture(delay: false);
+                Check(BackgroundPhoto != null && BackgroundPhoto.PixelWidth == 64 && BackgroundPhoto.PixelHeight == 64 &&
+                      string.IsNullOrEmpty(PictureError),
+                      "BlurPicture reloads cached wallpaper safely when original was shed by Tier 2 trim");
+
+                // Prewarm test: after Tier 2 trim, ShowQuick() prewarms wallpaper asynchronously before Companion opens (zero-flicker restore).
+                TrimInProcessMemoryForIdle(allowBlockingCompact: true);
+                await Task.Delay(60);
+                Check(BackgroundPhoto == null, "Second Tier 2 trim sheds wallpaper cache again cleanly");
+                ShowQuick();
+                for (int wait = 0; wait < 30 && BackgroundPhoto == null; wait++)
+                    await Task.Delay(25);
+                Check(BackgroundPhoto != null && BackgroundPhoto.PixelWidth == 64,
+                      "ShowQuick prewarms wallpaper bitmap before user opens Companion Settings");
+
+                OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
+                await Task.Delay(100);
+                var recreatedHud = EnsureHud();
+                recreatedHud.Show("DualFusion", "Trim Re-open Check", "DualSense", OutputMode.Direct, durationMs: 500);
+                await Task.Delay(40);
+                recreatedHud.Hide();
+                var recreatedRadial = EnsureRadial();
+                recreatedRadial.Open("DualSense", OutputMode.XInput, "Aurora", false, false, true, 80, fromGamepad: false, epoch: 42);
+                await Task.Delay(60);
+                recreatedRadial.Close();
+                Check(Coordinator.IsPrimaryVisible && Coordinator.IsCompanionVisible && companion != null &&
+                      companion.Route == CompanionRoute.SettingsAppearance && hud != null && radial != null &&
+                      BackgroundPhoto != null && ReferenceEquals(companion.WallpaperSource, BackgroundPhoto) &&
+                      Look.Glass == GlassLevel.High && Look.Frost == 50 && Look.Layout == savedLayout &&
+                      companion.RequestedTheme == ElementTheme.Dark && companion.backdrop.Level == GlassLevel.High,
+                      "Re-opening primary, companion, HUD, and radial after Tier 2 trim restores wallpaper, frost, glass level, theme, and layout identically");
+            }
+            finally
+            {
+                Look.Glass = savedGlass;
+                Look.Frost = savedFrost;
+                Look.Layout = savedLayout;
+                await LoadPicture("", save: false);
+                try { if (File.Exists(tempWall)) File.Delete(tempWall); } catch { }
+            }
+        }
+
         Coordinator.CloseCompanion();
         SaveGeneral(General with { Language = AppLanguage.System });
 

@@ -116,8 +116,9 @@ public partial class App : Application
     Shell? shell;
     DispatcherQueueTimer? timer;
     bool timerFast = true;
-    long hiddenSinceTick;
-    bool idleGcDone;
+    readonly IdleReclaimController idleReclaim = new();
+    volatile bool reclaimInProgress;
+    bool releasingCompanionWindow;
     volatile bool quitting;
     internal bool IsQuitting => quitting;
     bool dirty, dark;
@@ -562,8 +563,7 @@ public partial class App : Application
                     if (visible)
                     {
                         EnsureFastTimer();
-                        hiddenSinceTick = 0;
-                        idleGcDone = false;
+                        idleReclaim.ResetOnActivity();
                         quickView.OnPrimaryOpened();
                         if (General.LaunchAnimation)
                             quickView.Orb.PlayFusionIntro();
@@ -835,6 +835,7 @@ public partial class App : Application
             companion.ApplyLook(Look, dark, BackgroundPhoto, family, brush);
             companion.Sync();
         }
+        EnsureWallpaperPrewarmed();
         return companionWindow;
     }
 
@@ -852,7 +853,7 @@ public partial class App : Application
         GlassBackdrop.ApplyChrome(Handle(window), dark, GlassBackdrop.IsHighContrast());
         appWin.Closing += (_, e) =>
         {
-            if (quitting) return;
+            if (quitting || releasingCompanionWindow) return;
             e.Cancel = true;
             if (!Busy) Coordinator.CloseCompanion();
         };
@@ -1205,6 +1206,7 @@ public partial class App : Application
         }
         EnsureFastTimer();
         nextInfo = 0;
+        EnsureWallpaperPrewarmed();
         if (!Testing && engine != null && CurrentWarningText != "")
             engine.RecheckCompositeAudio();
         Coordinator.ShowPrimary(activate: true);
@@ -2314,6 +2316,7 @@ public partial class App : Application
         radial?.Dispose();
         onboarding?.HideAndClose();
         onboarding = null;
+        Coordinator?.ReleaseCompanion();
         Coordinator?.Dispose();
         quickView?.Dispose();
         companion?.Dispose();
@@ -2852,19 +2855,24 @@ public partial class App : Application
             timer.Interval = TimeSpan.FromMilliseconds(needFast ? 40 : 250);
         }
 
-        // Phase 2: Gentle non-blocking GC once hidden continuously for 3 minutes (never interrupts open responsiveness).
-        if (visible || ModeCandidate.Active)
+        // Two-tier idle memory reclaim:
+        // - Tier 2 (15 s hidden): release idle secondary WinUI windows/caches & trim working set even while gaming or on Store MSIX.
+        // - Tier 1 (45 s continuously eligible & zero virtual output / HidHide): seamlessly hand off back to zero-WinUI HeadlessHost.
+        if (!Testing)
         {
-            hiddenSinceTick = 0;
-            idleGcDone = false;
-        }
-        else if (!Testing)
-        {
-            if (hiddenSinceTick == 0) hiddenSinceTick = now;
-            else if (!idleGcDone && now - hiddenSinceTick >= 180_000)
+            var reclaimInput = CaptureIdleReclaimInput();
+            var action = idleReclaim.Evaluate(now, in reclaimInput);
+            if (action == IdleReclaimAction.ReclaimToHeadless)
             {
-                idleGcDone = true;
-                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                TryReclaimToHeadlessAsync();
+            }
+            else if (action == IdleReclaimAction.TrimInProcess)
+            {
+                bool allowBlockingCompact = !reclaimInput.VirtualOutputActive
+                    && !reclaimInput.KeyboardSessionActive
+                    && !reclaimInput.UsbAudioBridgeActive
+                    && !reclaimInput.BtAudioActive;
+                TrimInProcessMemoryForIdle(allowBlockingCompact);
             }
         }
 
@@ -2946,6 +2954,231 @@ public partial class App : Application
             int intensity = targetMode == OutputMode.Direct ? target.Speaker : target.Rumble;
             radial.SyncState(s.Model, targetMode, target.Title, Paused, waiting, s.Managed, intensity,
                 s.EffectiveBattery, s.EffectiveCharging, isBt);
+        }
+    }
+
+    IdleReclaimInput CaptureIdleReclaimInput()
+    {
+        var s = CurrentStatusSnapshot;
+        var eng = engine;
+        bool anyVisible = Coordinator.IsPrimaryVisible
+            || Coordinator.IsCompanionVisible
+            || Coordinator.HasOpenPopupAny
+            || radial?.IsOpen == true
+            || hud?.IsVisible == true
+            || onboarding?.IsVisible == true
+            || activeStoreGuideDialog != null;
+        bool needsOnboarding = General.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion
+            || (!File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile));
+        bool hasGameBoundActive = active != null && !string.IsNullOrEmpty(active.Exe);
+        return new IdleReclaimInput(
+            Testing: Testing,
+            Quitting: quitting,
+            ReclaimInProgress: reclaimInProgress,
+            TakeoverReserved: takeoverReserved,
+            AnyWindowVisible: anyVisible,
+            WindowPinned: Coordinator.IsPinned,
+            Busy: Busy,
+            HardwareOpBusy: headphoneCapBusy || physicalMicBusy,
+            ConfigDirty: dirty,
+            DraftDirty: Draft.IsDirty,
+            AppearanceSavePending: themeDue != 0,
+            ModeCandidateActive: ModeCandidate.Active,
+            PermissionPending: permissionPending,
+            Updating: Updating,
+            UpdateInstalling: UpdateInstalling,
+            PendingAutoUpdate: pendingAuto,
+            LoggingActive: logging,
+            HasTray: shell?.HasTray == true,
+            NeedsOnboarding: needsOnboarding,
+            IsPackagedOrStore: StoreEnv.IsPackaged || StoreEnv.IsStoreBuild,
+            Connected: s.Connected,
+            Paused: Paused,
+            Released: s.Released,
+            LiveMode: s.Mode,
+            VirtualOutputActive: s.Virtual || s.Xbox || s.XboxOneGipActive || eng?.IsVirtualSessionActive == true,
+            HidHideActive: s.Managed || eng?.IsHidHideActive == true,
+            UsbAudioBridgeActive: eng?.IsUsbAudioBridgeActive == true,
+            BtAudioActive: eng?.IsBtPacerActive == true,
+            KeyboardSessionActive: eng?.IsKeyboardSessionActive == true,
+            RadialActiveOrOpening: radial?.IsOpen == true || eng?.RadialOpen == true || eng?.RadialOpening == true,
+            HasDanglingInputs: eng?.HasDanglingInputs == true,
+            GyroCalibrating: eng?.GyroCalibrating == true,
+            ImpulseOrLoadTestActive: eng?.HasActiveImpulseOrLoadTest == true,
+            GuideOpening: eng?.IsGuideOpening == true,
+            HasGameBoundProfileActive: hasGameBoundActive);
+    }
+
+    internal void TrimInProcessMemoryForIdle(bool allowBlockingCompact)
+    {
+        if (quitting) return;
+        bool shedAnyWindow = false;
+
+        if (hud != null && !hud.IsVisible)
+        {
+            try { hud.Dispose(); } catch { }
+            hud = null;
+            shedAnyWindow = true;
+        }
+
+        if (radial != null && !radial.IsOpen && engine?.RadialOpen != true && engine?.RadialOpening != true)
+        {
+            try { radial.Dispose(); } catch { }
+            radial = null;
+            shedAnyWindow = true;
+        }
+
+        if (companionWindow != null && !Coordinator.IsCompanionVisible && !Coordinator.IsPrimaryVisible
+            && !Draft.IsDirty && !dirty && !Busy && !logging)
+        {
+            var oldComp = companion;
+            var oldWin = companionWindow;
+            companion = null;
+            companionWindow = null;
+            Coordinator.ReleaseCompanion();
+            try { oldComp?.Dispose(); } catch { }
+            releasingCompanionWindow = true;
+            try { oldWin.Close(); } catch { }
+            finally { releasingCompanionWindow = false; }
+            shedAnyWindow = true;
+        }
+
+        if (!Coordinator.IsCompanionVisible && !Coordinator.IsPrimaryVisible && themeDue == 0 && HasWallpaperCache)
+        {
+            ReleaseWallpaperCache();
+            shedAnyWindow = true;
+        }
+
+        ExeIcon.ClearCache();
+
+        if (!Testing)
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    if (quitting) return;
+                    if (allowBlockingCompact)
+                    {
+                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    }
+                    else
+                    {
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                    }
+                    if (!quitting) CoreRuntime.TryTrimWorkingSet();
+                }
+                catch { }
+            });
+        }
+
+        if (!Testing && shedAnyWindow)
+            Log.Write($"空闲内存预回收已完成（释放次级窗口与缓存，compacting={allowBlockingCompact}）");
+    }
+
+    async void TryReclaimToHeadlessAsync()
+    {
+        if (reclaimInProgress || quitting || Testing) return;
+        var initial = CaptureIdleReclaimInput();
+        if (!IdleReclaimPolicy.CanReclaimToHeadless(in initial)) return;
+
+        string? exePath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+        {
+            idleReclaim.RecordReclaimFailure(Environment.TickCount64);
+            return;
+        }
+
+        bool capturedPaused = Paused;
+        reclaimInProgress = true;
+        EventWaitHandle? ready = null;
+        EventWaitHandle? commit = null;
+        EventWaitHandle? abort = null;
+        Process? child = null;
+        bool committed = false;
+        try
+        {
+            var ticket = Guid.NewGuid();
+            ready = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(ticket));
+            commit = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitName(ticket));
+            abort = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimAbortName(ticket));
+
+            string userSid;
+            using (var user = System.Security.Principal.WindowsIdentity.GetCurrent())
+                userSid = user.User?.Value ?? "";
+            if (string.IsNullOrEmpty(userSid))
+                throw new InvalidOperationException("Missing current Windows user SID.");
+
+            string launchArgs = CoreRuntime.FormatReclaimArgs(ticket, Environment.ProcessId, userSid, capturedPaused);
+            var readyHandle = ready;
+
+            var (spawned, childReady) = await Task.Run(() =>
+            {
+                var psi = new ProcessStartInfo(exePath, launchArgs)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = AppContext.BaseDirectory
+                };
+                var proc = Process.Start(psi);
+                if (proc == null) return ((Process?)null, false);
+                long deadline = Environment.TickCount64 + 8_000;
+                while (Environment.TickCount64 < deadline)
+                {
+                    if (readyHandle.WaitOne(50))
+                        return (proc, !proc.HasExited);
+                    if (proc.HasExited)
+                        return (proc, false);
+                }
+                return (proc, readyHandle.WaitOne(0) && !proc.HasExited);
+            });
+            child = spawned;
+
+            if (!childReady || child == null || child.HasExited)
+            {
+                try { abort.Set(); } catch { }
+                long backoffMs = idleReclaim.RecordReclaimFailure(Environment.TickCount64);
+                Log.Write($"空闲内存回收未能启动静默宿主，已退避 {backoffMs / 1000}s 后再试");
+                return;
+            }
+
+            // Final atomic UI-thread gate before commit: abort cleanly if user interacted, Paused changed,
+            // controller entered virtual mode, config dirtied, or an elevated takeover was reserved.
+            var finalCheck = CaptureIdleReclaimInput() with { ReclaimInProgress = false };
+            if (Paused != capturedPaused || !IdleReclaimPolicy.CanReclaimToHeadless(in finalCheck))
+            {
+                try { abort.Set(); } catch { }
+                idleReclaim.RecordReclaimAborted();
+                Log.Write("空闲内存回收交接前状态已变化，已无感取消并保持当前实例");
+                return;
+            }
+
+            if (child.HasExited)
+            {
+                long backoffMs = idleReclaim.RecordReclaimFailure(Environment.TickCount64);
+                Log.Write($"空闲内存回收子进程提前退出，已退避 {backoffMs / 1000}s 后再试");
+                return;
+            }
+
+            committed = true;
+            Log.Write("全部窗口空闲且无活跃虚拟输出，正在无感交接回零 WinUI 静默宿主以释放 WinUI/GPU 内存");
+            commit.Set();
+            Quit();
+        }
+        catch (Exception ex)
+        {
+            try { abort?.Set(); } catch { }
+            long backoffMs = idleReclaim.RecordReclaimFailure(Environment.TickCount64);
+            Log.Write($"空闲内存回收异常（退避 {backoffMs / 1000}s）：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            try { child?.Dispose(); } catch { }
+            try { ready?.Dispose(); } catch { }
+            try { commit?.Dispose(); } catch { }
+            try { abort?.Dispose(); } catch { }
+            if (!committed) reclaimInProgress = false;
         }
     }
 }

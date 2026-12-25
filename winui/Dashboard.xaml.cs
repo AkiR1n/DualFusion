@@ -976,6 +976,12 @@ public sealed partial class Dashboard : UserControl
     internal void Dispose()
     {
         disposed = true;
+        FlushPendingTriggerCommit();
+        triggerDebounce?.Stop();
+        triggerDebounce = null;
+        Telemetry = null;
+        BtDebug = null;
+        embeddedLog = null;
         backdrop.Dispose();
     }
 }

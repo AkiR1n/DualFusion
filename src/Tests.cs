@@ -4155,6 +4155,176 @@ static class Tests
                           !opLine.Contains("\\u53C9", StringComparison.OrdinalIgnoreCase),
                           "SourceGen DebugOperationRow writes single-line JSONL with exact key order, string enum, and unescaped CJK");
                 }
+
+                // Two-tier idle memory reclaim policy, exponential backoff controller, --reclaim-headless argument & peer security verification, and 3-event handshake
+                {
+                    var idleBase = new IdleReclaimInput(
+                        Testing: false, Quitting: false, ReclaimInProgress: false, TakeoverReserved: false,
+                        AnyWindowVisible: false, WindowPinned: false, Busy: false, HardwareOpBusy: false,
+                        ConfigDirty: false, DraftDirty: false, AppearanceSavePending: false,
+                        ModeCandidateActive: false, PermissionPending: false,
+                        Updating: false, UpdateInstalling: false, PendingAutoUpdate: false, LoggingActive: false,
+                        HasTray: true, NeedsOnboarding: false, IsPackagedOrStore: false,
+                        Connected: false, Paused: false, Released: false, LiveMode: OutputMode.Direct,
+                        VirtualOutputActive: false, HidHideActive: false, UsbAudioBridgeActive: false,
+                        BtAudioActive: false, KeyboardSessionActive: false, RadialActiveOrOpening: false,
+                        HasDanglingInputs: false, GyroCalibrating: false, ImpulseOrLoadTestActive: false,
+                        GuideOpening: false, HasGameBoundProfileActive: false);
+
+                    Check(IdleReclaimPolicy.CanReclaimToHeadless(in idleBase) &&
+                          IdleReclaimPolicy.CanTrimInProcess(in idleBase) &&
+                          IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Connected = true, Released = true, LiveMode = OutputMode.Direct }) &&
+                          IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Connected = true, Paused = true, Released = false }),
+                          "IdleReclaimPolicy permits headless reclaim when idle disconnected, Direct released, or Paused");
+
+                    bool blockedHardware =
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { VirtualOutputActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { HidHideActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { UsbAudioBridgeActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { BtAudioActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { KeyboardSessionActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { LiveMode = OutputMode.XInput }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { LiveMode = OutputMode.DS5 }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { LiveMode = OutputMode.DS4 }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { LiveMode = OutputMode.DSE }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Connected = true, Paused = false, Released = false }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Connected = true, Released = true, HasGameBoundProfileActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { HasDanglingInputs = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { GyroCalibrating = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { ImpulseOrLoadTestActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { GuideOpening = true });
+                    Check(blockedHardware &&
+                          IdleReclaimPolicy.CanTrimInProcess(idleBase with { VirtualOutputActive = true, HidHideActive = true }),
+                          "IdleReclaimPolicy strictly blocks headless reclaim during active virtual/HidHide/audio/keyboard/game sessions while still permitting Tier 2 in-process trim");
+
+                    bool blockedUiAndEnv =
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { AnyWindowVisible = true }) &&
+                        !IdleReclaimPolicy.CanTrimInProcess(idleBase with { AnyWindowVisible = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { WindowPinned = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Busy = true }) &&
+                        !IdleReclaimPolicy.CanTrimInProcess(idleBase with { Busy = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { HardwareOpBusy = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { ConfigDirty = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { DraftDirty = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { AppearanceSavePending = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { ModeCandidateActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { RadialActiveOrOpening = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { LoggingActive = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { PermissionPending = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Updating = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { UpdateInstalling = true }) &&
+                        !IdleReclaimPolicy.CanTrimInProcess(idleBase with { UpdateInstalling = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { PendingAutoUpdate = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { HasTray = false }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { NeedsOnboarding = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { IsPackagedOrStore = true }) &&
+                        IdleReclaimPolicy.CanTrimInProcess(idleBase with { IsPackagedOrStore = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Testing = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Quitting = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { ReclaimInProgress = true }) &&
+                        !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { TakeoverReserved = true });
+                    Check(blockedUiAndEnv,
+                          "IdleReclaimPolicy strictly guards dirty drafts, Busy, visible UI, updates, missing tray, onboarding, Testing, and Store MSIX");
+
+                    var ctrl = new IdleReclaimController(trimDelayMs: 15_000, reclaimDelayMs: 45_000);
+                    var a0 = ctrl.Evaluate(1_000, in idleBase);
+                    var a14 = ctrl.Evaluate(15_999, in idleBase);
+                    var a15 = ctrl.Evaluate(16_000, in idleBase);
+                    var a20 = ctrl.Evaluate(21_000, in idleBase);
+                    var a44 = ctrl.Evaluate(45_999, in idleBase);
+                    var a45 = ctrl.Evaluate(46_000, in idleBase);
+                    Check(a0 == IdleReclaimAction.None && a14 == IdleReclaimAction.None &&
+                          a15 == IdleReclaimAction.TrimInProcess && a20 == IdleReclaimAction.None &&
+                          a44 == IdleReclaimAction.None && a45 == IdleReclaimAction.ReclaimToHeadless,
+                          "IdleReclaimController fires Tier 2 trim once at 15s and Tier 1 headless reclaim at 45s");
+
+                    var gameCtrl = new IdleReclaimController(trimDelayMs: 15_000, reclaimDelayMs: 45_000);
+                    var gaming = idleBase with { Connected = true, VirtualOutputActive = true, HidHideActive = true, LiveMode = OutputMode.XInput };
+                    gameCtrl.Evaluate(1_000, in gaming);
+                    var gTrim = gameCtrl.Evaluate(16_000, in gaming);
+                    var gNoReclaim = gameCtrl.Evaluate(120_000, in gaming);
+                    var gJustDisconnected = gameCtrl.Evaluate(121_000, in idleBase);
+                    var gCableSwap = gameCtrl.Evaluate(150_000, in idleBase);
+                    var gAfterFresh45s = gameCtrl.Evaluate(166_000, in idleBase);
+                    Check(gTrim == IdleReclaimAction.TrimInProcess && gNoReclaim == IdleReclaimAction.None &&
+                          gJustDisconnected == IdleReclaimAction.None && gCableSwap == IdleReclaimAction.None &&
+                          gAfterFresh45s == IdleReclaimAction.ReclaimToHeadless,
+                          "IdleReclaimController requires a fresh continuous 45s idle window after virtual gaming ends");
+
+                    var bk = new IdleReclaimController(trimDelayMs: 15_000, reclaimDelayMs: 45_000);
+                    bk.RecordReclaimAborted();
+                    long b1 = bk.RecordReclaimFailure(100_000);
+                    var blockedDuringBackoff = bk.Evaluate(150_000, in idleBase);
+                    long b2 = bk.RecordReclaimFailure(200_000);
+                    long b3 = bk.RecordReclaimFailure(600_000);
+                    long b4 = bk.RecordReclaimFailure(2_000_000);
+                    long b5 = bk.RecordReclaimFailure(6_000_000);
+                    var bkRetry = new IdleReclaimController(trimDelayMs: 15_000, reclaimDelayMs: 45_000);
+                    bkRetry.RecordReclaimFailure(10_000); // next allowed at 70_000
+                    bkRetry.Evaluate(20_000, in idleBase);
+                    var trimDuringBackoff = bkRetry.Evaluate(35_000, in idleBase);
+                    var stillCooling = bkRetry.Evaluate(69_999, in idleBase);
+                    var readyAfterCooldown = bkRetry.Evaluate(70_000, in idleBase);
+                    Check(b1 == 60_000 && b2 == 300_000 && b3 == 900_000 && b4 == 3_600_000 && b5 == 3_600_000 &&
+                          bk.ConsecutiveFailures == 5 && blockedDuringBackoff == IdleReclaimAction.None &&
+                          trimDuringBackoff == IdleReclaimAction.TrimInProcess &&
+                          stillCooling == IdleReclaimAction.None && readyAfterCooldown == IdleReclaimAction.ReclaimToHeadless,
+                          "IdleReclaimController enforces exponential failure backoff (60s->5m->15m->60m cap) while still allowing Tier 2 trim");
+
+                    var tk = Guid.NewGuid();
+                    string sid = "S-1-5-21-1000-2000-3000-1001";
+                    string[] validNormal = CoreRuntime.FormatReclaimArgs(tk, 4242, sid, paused: false).Split(' ');
+                    string[] validPaused = CoreRuntime.FormatReclaimArgs(tk, 4242, sid, paused: true).Split(' ');
+                    bool pNorm = CoreRuntime.TryParseReclaimArgs(validNormal, out var tk1, out int pid1, out string sid1, out bool paused1);
+                    bool pPaus = CoreRuntime.TryParseReclaimArgs(validPaused, out var tk2, out int pid2, out string sid2, out bool paused2);
+                    bool rejectBad =
+                        !CoreRuntime.TryParseReclaimArgs(["--restart-admin", tk.ToString("N"), "4242", sid], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, Guid.Empty.ToString("N"), "4242", sid], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "0", sid], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "-5", sid], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", ""], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--paused", "--paused"], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--setup-usbip"], out _, out _, out _, out _);
+                    Check(pNorm && tk1 == tk && pid1 == 4242 && sid1 == sid && !paused1 &&
+                          pPaus && tk2 == tk && pid2 == 4242 && sid2 == sid && paused2 &&
+                          rejectBad,
+                          "CoreRuntime.TryParseReclaimArgs validates --reclaim-headless ticket, PID, SID, and strict flag allowlist");
+
+                    bool peerOk =
+                        CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"c:\app\dualfusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(200, 200, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, "S-1-5-21-other", 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, 1, 2, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, 1, 1, @"C:\Evil\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(0, 200, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe");
+                    Check(peerOk,
+                          "CoreRuntime.VerifyReclaimPeer enforces same-account, same-session, same-binary, non-self parent contract");
+
+                    var hTicket = Guid.NewGuid();
+                    using (var hReady = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(hTicket)))
+                    using (var hCommit = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitName(hTicket)))
+                    using (var hAbort = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimAbortName(hTicket)))
+                    {
+                        var commitTask = System.Threading.Tasks.Task.Run(() => CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, 2000));
+                        bool readySeen = hReady.WaitOne(1000);
+                        hCommit.Set();
+                        var commitRes = commitTask.GetAwaiter().GetResult();
+
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset();
+                        var abortTask = System.Threading.Tasks.Task.Run(() => CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, 2000));
+                        bool readySeen2 = hReady.WaitOne(1000);
+                        hAbort.Set();
+                        var abortRes = abortTask.GetAwaiter().GetResult();
+
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset();
+                        var timeoutRes = CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, 80);
+
+                        Check(readySeen && commitRes == CoreRuntime.ReclaimChildWaitOutcome.Committed &&
+                              readySeen2 && abortRes == CoreRuntime.ReclaimChildWaitOutcome.Aborted &&
+                              timeoutRes == CoreRuntime.ReclaimChildWaitOutcome.TimedOut,
+                              "3-event --reclaim-headless handshake distinguishes Committed, Aborted, and TimedOut deterministically");
+                    }
+                }
             }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
