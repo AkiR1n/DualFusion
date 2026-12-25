@@ -3714,6 +3714,49 @@ static class Tests
                                     GC.Collect();
                                     Check(concurrentOk && Volatile.Read(ref unobservedCount) == 0,
                                           $"InputStream concurrent Read() + Dispose() stays deadlock-free with zero CTS races or UnobservedTaskException ({concurrentErr}, unobserved={Volatile.Read(ref unobservedCount)})");
+
+                                    // 4) Two concurrent Read() callers + Dispose(): second reader rejects with TimeoutException immediately while first reader unwinds cleanly.
+                                    {
+                                        string pipeName = "DualFusion-IS-2R-" + Guid.NewGuid().ToString("N");
+                                        using var server = new System.IO.Pipes.NamedPipeServerStream(
+                                            pipeName,
+                                            System.IO.Pipes.PipeDirection.InOut,
+                                            1,
+                                            System.IO.Pipes.PipeTransmissionMode.Byte,
+                                            System.IO.Pipes.PipeOptions.Asynchronous);
+                                        var waitConn = server.WaitForConnectionAsync();
+                                        var clientFs = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                                        Check(waitConn.Wait(1000), "InputStream two-reader pipe connected");
+                                        var stream = new InputStream(clientFs);
+                                        using var r1Entered = new ManualResetEventSlim(false);
+                                        Exception? r1Ex = null;
+                                        var r1 = new Thread(() =>
+                                        {
+                                            var buf = new byte[64];
+                                            r1Entered.Set();
+                                            try { stream.Read(buf, wait: 1500); }
+                                            catch (Exception ex) { r1Ex = ex; }
+                                        }) { IsBackground = true };
+                                        r1.Start();
+                                        r1Entered.Wait(1000);
+                                        Thread.Sleep(20);
+                                        bool secondRejected = false;
+                                        var r2Sw = Stopwatch.StartNew();
+                                        try { stream.Read(new byte[64], wait: 500); }
+                                        catch (TimeoutException) { secondRejected = true; }
+                                        r2Sw.Stop();
+                                        var dSw = Stopwatch.StartNew();
+                                        stream.Dispose();
+                                        dSw.Stop();
+                                        bool r1Joined = r1.Join(1500);
+                                        GC.Collect();
+                                        GC.WaitForPendingFinalizers();
+                                        GC.Collect();
+                                        Check(secondRejected && r2Sw.ElapsedMilliseconds < 200 && dSw.ElapsedMilliseconds < 500 && r1Joined &&
+                                              r1Ex is ObjectDisposedException or TimeoutException or IOException or OperationCanceledException &&
+                                              Volatile.Read(ref unobservedCount) == 0,
+                                              $"InputStream enforces single active reader without CTS leak or Dispose deadlock (rejected={secondRejected}, r2Ms={r2Sw.ElapsedMilliseconds}, disposeMs={dSw.ElapsedMilliseconds}, joined={r1Joined}, unobserved={Volatile.Read(ref unobservedCount)})");
+                                    }
                                 }
                                 finally
                                 {

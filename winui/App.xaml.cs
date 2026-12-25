@@ -423,6 +423,7 @@ public partial class App : Application
                 startupWarning = h.StartupWarning;
                 lowBatteryNotified = h.LowBatteryNotified;
                 lastTransportBt = h.LastTransportBt;
+                btDisconnectGraceUntilMs = h.BtDisconnectGraceUntilMs;
                 trayLaunch = true;
                 LoadLoginState();
                 StartUpdates();
@@ -2315,8 +2316,9 @@ public partial class App : Application
         EnsureFastTimer();
         long now = Environment.TickCount64;
         ReconcileTransportState(CurrentStatusSnapshot, now);
+        bool isBt = lastTransportBt == true;
         var targetProfile = fromTray ? (active ?? Edited) : Edited;
-        var currentMode = ModeOf(targetProfile);
+        var currentMode = targetProfile.ModeFor(isBt);
         string key = ModeCandidateController.KeyFor(targetProfile);
         var kind = ModeCandidate.StartOrStep(key, currentMode, nextMode, now, ModeCandidateController.HoverDelayMs, fromTray, dir);
 
@@ -2371,20 +2373,22 @@ public partial class App : Application
     internal void ConfirmModeCandidateNow()
     {
         ReconcileTransportState(CurrentStatusSnapshot, Environment.TickCount64);
+        bool isBt = lastTransportBt == true;
         if (!ModeCandidate.TryConsumeConfirm(ModeCandidate.Generation, out var targetMode, out var profileKey))
             return;
-        CommitModeCandidate(targetMode, profileKey);
+        CommitModeCandidate(targetMode, profileKey, isBt);
     }
 
     internal bool TryCommitDueModeCandidateFromUi()
     {
         long now = Environment.TickCount64;
         ReconcileTransportState(CurrentStatusSnapshot, now);
+        bool isBt = lastTransportBt == true;
         if (!ModeCandidate.Active || ModeCandidate.FromTray || Paused)
             return false;
         if (!ModeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
             return false;
-        CommitModeCandidate(targetMode, profileKey);
+        CommitModeCandidate(targetMode, profileKey, isBt);
         return true;
     }
 
@@ -2400,7 +2404,7 @@ public partial class App : Application
         var s = CurrentStatusSnapshot;
         ReconcileTransportState(s, Environment.TickCount64);
         var targetProfile = active ?? Edited;
-        bool isBt = CurrentTransportIsBt;
+        bool isBt = lastTransportBt == true;
         var baseMode = ModeCandidate.Active ? ModeCandidate.TargetMode : targetProfile.ModeFor(isBt);
         var modes = ProtocolTheme.ModesFor(s.Model, baseMode, isBt);
         if (modes.Length == 0) return;
@@ -2411,7 +2415,7 @@ public partial class App : Application
         StepModeCandidate(modes[nextIdx], steps > 0 ? 1 : -1, fromTray: true);
     }
 
-    void CommitModeCandidate(OutputMode chosen, string profileKey)
+    void CommitModeCandidate(OutputMode chosen, string profileKey, bool? bluetoothOverride = null)
     {
         if (takeoverReserved || quitting) return;
         var target = Config.Profiles.FirstOrDefault(p => ModeCandidateController.KeyFor(p).Equals(profileKey, StringComparison.OrdinalIgnoreCase));
@@ -2422,11 +2426,11 @@ public partial class App : Application
         }
         if (target == Edited)
         {
-            Mode(chosen);
+            Mode(chosen, bluetoothOverride);
         }
         else
         {
-            target.SetModeFor(CurrentTransportIsBt, chosen);
+            target.SetModeFor(bluetoothOverride ?? CurrentTransportIsBt, chosen);
             Change();
         }
         quickView?.RefreshCandidateVisuals();
@@ -2710,7 +2714,7 @@ public partial class App : Application
             }
             else if (ModeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
             {
-                CommitModeCandidate(targetMode, profileKey);
+                CommitModeCandidate(targetMode, profileKey, effBt == true);
             }
             else if (!ModeCandidate.FromTray && Coordinator.IsPrimaryVisible)
             {

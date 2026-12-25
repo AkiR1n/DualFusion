@@ -831,17 +831,11 @@ sealed class InputStream : IDisposable
         lock (readGate)
         {
             if (readDisposed || IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
-            if (!readActive)
-            {
-                localCts = readTimeout ?? (readTimeout = new());
-                readActive = true;
-                ownsSharedReadCts = true;
-            }
-            else
-            {
-                localCts = new();
-                ownsSharedReadCts = false;
-            }
+            if (readActive)
+                throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
+            localCts = readTimeout ?? (readTimeout = new());
+            readActive = true;
+            ownsSharedReadCts = true;
         }
         var opBuf = new byte[data.Length];
         System.Threading.Tasks.Task<int>? readTask = null;
@@ -1218,8 +1212,12 @@ sealed class InputStream : IDisposable
                 {
                     btAsyncSlots[i] = null;
                     btAsyncSubmitTicks[i] = 0;
-                    if (t.IsFaulted && slotError == null)
-                        slotError = (t.Exception?.InnerException ?? t.Exception)?.Message ?? "BT async write faulted";
+                    if (t.IsFaulted)
+                    {
+                        var ex = t.Exception;
+                        if (slotError == null)
+                            slotError = (ex?.InnerException ?? ex)?.Message ?? "BT async write faulted";
+                    }
                     else if (t.IsCanceled && !IsDisposed && !btAsyncCancelling && slotError == null)
                         slotError = "BT async write canceled";
                     if (freeSlot < 0) freeSlot = i;

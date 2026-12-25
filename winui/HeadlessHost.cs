@@ -40,6 +40,7 @@ internal sealed class HandoffState
     internal string StartupWarning = "";
     internal bool LowBatteryNotified;
     internal bool? LastTransportBt;
+    internal long BtDisconnectGraceUntilMs;
     internal long StartupElapsedMs;
     internal bool EngineStarted;
 
@@ -596,8 +597,7 @@ internal static class HeadlessHost
                 // Headless tray scroll when HUD is disabled (commits cleanly after 1s without loading WinUI!).
                 var s = engine.Current;
                 var target = active ?? config.Profiles[0];
-                ReconcileTransportState(s, Environment.TickCount64);
-                bool isBt = CurrentTransportIsBt();
+                bool isBt = ReconcileTransportState(s, Environment.TickCount64) == true;
                 var baseMode = modeCandidate.Active ? modeCandidate.TargetMode : target.ModeFor(isBt);
                 var modes = CoreRuntime.ModesFor(s.Model, baseMode, isBt);
                 if (modes.Length == 0) return;
@@ -771,13 +771,13 @@ internal static class HeadlessHost
                 if (Interlocked.Exchange(ref pendingResync, 0) != 0)
                     ResyncAfterTakeoverRollback();
                 long now = Environment.TickCount64;
-                ReconcileTransportState(engine.Current, now);
+                bool tickIsBt = ReconcileTransportState(engine.Current, now) == true;
                 if (modeCandidate.Active && modeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
                 {
                     var target = config.Profiles.FirstOrDefault(p => ModeCandidateController.KeyFor(p).Equals(profileKey, StringComparison.OrdinalIgnoreCase));
                     if (target != null)
                     {
-                        target.SetModeFor(CurrentTransportIsBt(), targetMode);
+                        target.SetModeFor(tickIsBt, targetMode);
                         try { config.Save(Settings.FileName); } catch { }
                         ApplyProfile(true);
                     }
@@ -837,6 +837,7 @@ internal static class HeadlessHost
             state.Recent = recent;
             state.LowBatteryNotified = lowBatteryNotified;
             state.LastTransportBt = lastTransportBt;
+            state.BtDisconnectGraceUntilMs = btDisconnectGraceUntilMs;
             state.StartupElapsedMs = startupSw.ElapsedMilliseconds;
             // Detach headless-only delegates before App rebinds them.
             shell.TrayScrolled -= onTrayScroll;
