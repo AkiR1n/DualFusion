@@ -220,10 +220,46 @@ internal static class CoreRuntime
         return suffix.Length == 0 ? "Waiting" : (IsEdge(s.Model) ? "DSE-" : "DS5-") + suffix;
     }
 
+    internal readonly record struct TrayTipKey(
+        bool Connected,
+        string Model,
+        bool? LinkBt,
+        int Battery,
+        bool Charging,
+        bool Released,
+        OutputMode Mode,
+        bool Managed,
+        bool Paused,
+        string ProfileTitle,
+        string Note,
+        bool IsEnglish)
+    {
+        internal static TrayTipKey From(Status s, Profile targetProfile, bool paused)
+        {
+            bool? linkBt = s.Connected ? (s.Raw is Frame tf ? tf.BT : s.ProbedBluetooth) : null;
+            return new(
+                s.Connected,
+                s.Model,
+                linkBt,
+                s.EffectiveBattery,
+                s.EffectiveCharging,
+                s.Released,
+                s.Mode,
+                s.Managed,
+                paused,
+                targetProfile.Title,
+                s.Connected ? "" : s.DisplayNote,
+                L.IsEnglish);
+        }
+    }
+
     internal static string FormatTrayTooltip(Status s, Profile targetProfile, bool paused)
     {
+        string batteryInfo = s.EffectiveBattery >= 0
+            ? L.F(" · 约 {0}%{1}", " · ~{0}%{1}", s.EffectiveBattery, s.EffectiveCharging ? L.T(" · 充电中", " · Charging") : "")
+            : "";
         string linkInfo = s.Connected
-            ? $"{(s.Raw is Frame tf ? (tf.BT ? L.T("蓝牙", "BT") : "USB") : s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB")}{(s.EffectiveBattery >= 0 ? L.F(" · 约 {0}%", " · ~{0}%", s.EffectiveBattery) : "")}"
+            ? $"{(s.Raw is Frame tf ? (tf.BT ? L.T("蓝牙", "BT") : "USB") : s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB")}{batteryInfo}"
             : L.T("等待连接", "Waiting");
         string topTip = !s.Connected
             ? $"DualFusion · {(paused ? L.T("已暂停", "Paused") : s.DisplayNote)}"

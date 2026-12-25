@@ -3686,6 +3686,85 @@ static class Tests
                                               !Reports.IsAudioHapticsRestore(f0108) && Reports.IsClassicRumbleCommand(f0108);
                                 Check(vcOk && classicToRestore && restoreToClassic && failedClassicUnderRestore && fd04Ok,
                                       "Actuator ownership state machine: 0xF1 voice-coil restore + FD/04 precedence + replacement merge + failed-state requeue safety");
+
+                                // BatteryStabilizer + TrayTipSyncState + FormatTrayTooltip consistency tests
+                                {
+                                    var stab = new BatteryStabilizer();
+                                    // First valid reading locks in immediately (zero startup delay)
+                                    var r0 = stab.Observe(deviceGeneration: 1, fullReport: true, rawBattery: 65, rawCharging: true, nowMs: 1000);
+                                    // Adjacent 65% <-> 75% flicker (<4s) must NOT oscillate output
+                                    var r1 = stab.Observe(1, true, 75, true, 2000);
+                                    var r2 = stab.Observe(1, true, 75, true, 4500);
+                                    var r3 = stab.Observe(1, true, 65, true, 4600); // dipped back -> resets debounce window
+                                    var r4 = stab.Observe(1, true, 75, true, 5000);
+                                    var r5 = stab.Observe(1, true, 75, true, 8999); // 3999ms < 4000ms -> still 65
+                                    var r6 = stab.Observe(1, true, 75, true, 9000); // sustained 4000ms -> commits 75
+                                    // Brief charging glitch (<1.5s) is rejected; sustained charging change (>=1.5s) commits
+                                    var chg1 = stab.Observe(1, true, 75, false, 9500);
+                                    var chg2 = stab.Observe(1, true, 75, false, 10999);
+                                    var chg3 = stab.Observe(1, true, 75, false, 11000);
+                                    // Reaching 100% Full commits immediately (battery=100, charging=false)
+                                    var chgFull = stab.Observe(1, true, 100, false, 11200);
+                                    // Basic non-full BT report & DeviceGeneration swap reset cleanly
+                                    var chgBasic = stab.Observe(1, false, -1, false, 11500);
+                                    var chgNewGen = stab.Observe(2, true, 45, false, 11600);
+                                    // Clock jump / wake (>30s gap) re-anchors immediately to post-wake level
+                                    var chgWake = stab.Observe(2, true, 85, true, 60_000);
+                                    Check(r0 == (65, true) && r1 == (65, true) && r2 == (65, true) &&
+                                          r3 == (65, true) && r4 == (65, true) && r5 == (65, true) &&
+                                          r6 == (75, true) &&
+                                          chg1 == (75, true) && chg2 == (75, true) && chg3 == (75, false) &&
+                                          chgFull == (100, false) &&
+                                          chgBasic == (-1, false) && chgNewGen == (45, false) &&
+                                          chgWake == (85, true),
+                                          "BatteryStabilizer debounces 10%-bucket oscillation (65%<->75%) & charging glitches, commits Full/wake/gen-change immediately");
+
+                                    // TrayTipSyncState never latches AppliedTip when Shell_NotifyIcon fails transiently, and self-heals on retry/TaskbarCreated
+                                    var tipSync = new TrayTipSyncState();
+                                    tipSync.OnIconCreated(hasTray: true, "DualFusion");
+                                    int ipcCalls = 0;
+                                    bool ok75 = tipSync.Apply("DualSense (蓝牙 · 约 75%) → DS5", hasTray: true, _ => { ipcCalls++; return true; });
+                                    bool ok75Dup = tipSync.Apply("DualSense (蓝牙 · 约 75%) → DS5", hasTray: true, _ => { ipcCalls++; return true; });
+                                    bool fail65 = tipSync.Apply("DualSense (蓝牙 · 约 65% · 充电中) → DS5", hasTray: true, _ => { ipcCalls++; return false; });
+                                    bool needsRetry = tipSync.NeedsApply && tipSync.AppliedTip!.Contains("75%") && tipSync.PendingTip.Contains("65%");
+                                    bool retry65 = tipSync.RetryPending(hasTray: true, _ => { ipcCalls++; return true; });
+                                    bool synced65 = !tipSync.NeedsApply && tipSync.AppliedTip!.Contains("65%");
+                                    tipSync.OnTaskbarRecreated(hasTray: false);
+                                    bool afterLostTray = tipSync.NeedsApply && tipSync.AppliedTip == null;
+                                    tipSync.OnTaskbarRecreated(hasTray: true);
+                                    bool afterRecreated = !tipSync.NeedsApply && tipSync.AppliedTip!.Contains("65%");
+                                    Check(ok75 && ok75Dup && !fail65 && needsRetry && retry65 && synced65 && afterLostTray && afterRecreated && ipcCalls == 3,
+                                          $"TrayTipSyncState retries failed NIF_TIP without latching stale state and preserves latest tip across TaskbarCreated (ipc={ipcCalls})");
+
+                                    // CoreRuntime.FormatTrayTooltip & TrayTipKey include stabilized battery, charging state, and language consistently within 120 chars
+                                    var savedLang = L.Current;
+                                    try
+                                    {
+                                        var profTip = new Profile { Name = "全局默认" };
+                                        var btFrame = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 75, true, true, true);
+                                        var stStab = new Status("DualSense", "DS5", btFrame, Mode: OutputMode.DS5, Managed: true)
+                                        {
+                                            StabilizedBattery = 65,
+                                            StabilizedCharging = true
+                                        };
+                                        L.Set(AppLanguage.ZhCn);
+                                        string zhTip = CoreRuntime.FormatTrayTooltip(stStab, profTip, paused: false);
+                                        var kZh = CoreRuntime.TrayTipKey.From(stStab, profTip, paused: false);
+                                        var kDis = CoreRuntime.TrayTipKey.From(stStab with { StabilizedCharging = false }, profTip, paused: false);
+                                        L.Set(AppLanguage.EnUs);
+                                        string enTip = CoreRuntime.FormatTrayTooltip(stStab, profTip, paused: false);
+                                        var kEn = CoreRuntime.TrayTipKey.From(stStab, profTip, paused: false);
+                                        Check(stStab.EffectiveBattery == 65 && stStab.EffectiveCharging &&
+                                              zhTip.Contains("65%") && zhTip.Contains("充电中") && zhTip.Length <= 120 &&
+                                              enTip.Contains("65%") && enTip.Contains("Charging") && enTip.Length <= 120 &&
+                                              kZh != kDis && kZh != kEn,
+                                              "FormatTrayTooltip & TrayTipKey reflect stabilized battery, charging state, and language within 120 chars");
+                                    }
+                                    finally
+                                    {
+                                        L.Set(savedLang);
+                                    }
+                                }
                             }
 
                             // InputStream async lifecycle hardening: retiring drain merge, deferred CTS disposal,

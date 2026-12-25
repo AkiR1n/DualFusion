@@ -130,7 +130,9 @@ public partial class App : Application
     bool? lastTransportBt;
     long btDisconnectGraceUntilMs;
     Profile? lastHudActive;
-    (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTrayTipKey;
+    CoreRuntime.TrayTipKey? lastTrayTipKey;
+    CoreRuntime.TrayTipKey? lastFailedTrayTipKey;
+    long nextTrayTipRetryMs;
 
     internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? Demo : new Status());
     internal bool CurrentTransportIsBt
@@ -1208,6 +1210,7 @@ public partial class App : Application
         if (!Testing && engine != null && CurrentWarningText != "")
             engine.RecheckCompositeAudio();
         Coordinator.ShowPrimary(activate: true);
+        SyncTrayTooltip(CurrentStatusSnapshot, Environment.TickCount64, forceRetry: true);
         Dashboard.Rise(quickView);
         OfferPermission(quickView, quickWindow);
     }
@@ -2759,6 +2762,26 @@ public partial class App : Application
         if (visible) Events.Drain();
     }
 
+    void SyncTrayTooltip(Status s, long now, bool forceRetry = false)
+    {
+        if (shell == null) return;
+        var tipProf = active ?? Edited;
+        var tipKey = CoreRuntime.TrayTipKey.From(s, tipProf, Paused);
+        if (!forceRetry && tipKey == lastTrayTipKey) return;
+        if (!forceRetry && tipKey == lastFailedTrayTipKey && now < nextTrayTipRetryMs) return;
+        if (shell.Tip(CoreRuntime.FormatTrayTooltip(s, tipProf, Paused)))
+        {
+            lastTrayTipKey = tipKey;
+            lastFailedTrayTipKey = null;
+            nextTrayTipRetryMs = 0;
+        }
+        else
+        {
+            lastFailedTrayTipKey = tipKey;
+            nextTrayTipRetryMs = now + 500;
+        }
+    }
+
     internal void Tick()
     {
         if (quitting) return;
@@ -2921,14 +2944,8 @@ public partial class App : Application
         string trayState = CoreRuntime.TrayIconName(s, Paused);
         shell?.SetTrayIcon(trayState);
 
-        // Dirty-gated tray tooltip: 0 string allocations and 0 Shell_NotifyIcon IPC calls when state is unchanged!
-        var tipProf = active ?? Edited;
-        var tipKey = (s.Connected, s.Model, effBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, Paused, tipProf.Title, s.Connected ? "" : s.DisplayNote);
-        if (tipKey != lastTrayTipKey)
-        {
-            lastTrayTipKey = tipKey;
-            shell?.Tip(CoreRuntime.FormatTrayTooltip(s, tipProf, Paused));
-        }
+        // Dirty-gated tray tooltip with retry-on-failure: never latches stale state if Explorer misses NIF_TIP.
+        SyncTrayTooltip(s, now);
 
         UpdateLog(comp && companion?.Route is CompanionRoute.Log or CompanionRoute.SettingsDebug);
         if (!Testing) ScheduleUpdates(now);
