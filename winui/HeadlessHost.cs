@@ -242,6 +242,7 @@ internal static class HeadlessHost
     internal const int WakeAdminTakeover = 4;
     const int WakeResyncAfterRollback = 5;
     const int WakeHeadphonePlug = 6;
+    const int WakeBtIdleHud = 7;
 
     internal static void RunMessagePump(Func<bool> exited)
     {
@@ -417,6 +418,7 @@ internal static class HeadlessHost
             int headphoneCapBusy = 0;
             int pendingResync = 0;
             Tuple<string, string, int>? pendingMicHud = null;
+            Tuple<string, int>? pendingBtIdleHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
             bool wantQuit = false;
             (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTipKey = null;
@@ -427,7 +429,7 @@ internal static class HeadlessHost
                 Mutex = ownedMutex,
                 ElevatedMutex = elevatedMutex,
                 UpdateRequest = updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId),
-                Engine = engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, IsPaused = paused },
+                Engine = engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, BtIdleDisconnectMinutes = general.BtIdleDisconnectMinutes, IsPaused = paused },
                 Shell = null!,
                 Foreground = fgMon = new ForegroundMonitor(),
                 Config = config,
@@ -665,6 +667,12 @@ internal static class HeadlessHost
             };
             engine.PhysicalMicTapRequested = () => shell.PostAppWake(WakeMicTap);
             engine.PhysicalHeadphonePluggedRequested = () => shell.PostAppWake(WakeHeadphonePlug);
+            engine.BtIdleDisconnected = (model, minutes) =>
+            {
+                if (!general.HudEnabled || !takeoverGate.CanRunHeadlessAction) return;
+                Interlocked.Exchange(ref pendingBtIdleHud, Tuple.Create(model, minutes));
+                shell.PostAppWake(WakeBtIdleHud);
+            };
 
             void ResyncAfterTakeoverRollback()
             {
@@ -798,6 +806,17 @@ internal static class HeadlessHost
                     var hud = Interlocked.Exchange(ref pendingMicHud, null);
                     if (hud != null)
                         RequestUiHandoff(HandoffActionKind.NotifyHud, hudTitle: hud.Item1, hudSub: hud.Item2, hudMs: hud.Item3);
+                }
+                else if (code == WakeBtIdleHud)
+                {
+                    var btHud = Interlocked.Exchange(ref pendingBtIdleHud, null);
+                    if (btHud != null)
+                        RequestUiHandoff(
+                            HandoffActionKind.NotifyHud,
+                            hudTitle: L.T("蓝牙手柄已自动关机", "BT Controller Powered Off"),
+                            hudSub: L.F("空闲 {0} 分钟 · 已断开蓝牙", "Idle {0} min · Bluetooth disconnected", btHud.Item2),
+                            hudMs: 2400,
+                            hudMode: OutputMode.Direct);
                 }
             };
             shell.AppWake += onAppWake;

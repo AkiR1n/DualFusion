@@ -3686,6 +3686,160 @@ static class Tests
                                               !Reports.IsAudioHapticsRestore(f0108) && Reports.IsClassicRumbleCommand(f0108);
                                 Check(vcOk && classicToRestore && restoreToClassic && failedClassicUnderRestore && fd04Ok,
                                       "Actuator ownership state machine: 0xF1 voice-coil restore + FD/04 precedence + replacement merge + failed-state requeue safety");
+
+                                // Bluetooth idle auto-disconnect: MAC parsers (BTHENUM DEV_, service instance, Feature 0x09 LE + BT 0xA3 CRC),
+                                // invalid MAC safety guard, anti-drift BtIdleTracker state machine, and GeneralOptions backward compatibility.
+                                {
+                                    // 1. MAC extraction from PnP instance IDs / HID paths (and rejection of Base UUID / malformed strings)
+                                    Check(BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\DEV_AABBCCDDEEFF\8&12345678&0&BLUETOOTHDEVICE_AABBCCDDEEFF", out ulong mac1) &&
+                                          mac1 == 0x0000AABBCCDDEEFFUL &&
+                                          BluetoothDisconnect.TryParseMacFromInstanceId(@"\\?\bthenum#dev_a0ab51123456#8&1234&0&0000#{00001124-0000-1000-8000-00805f9b34fb}", out ulong mac2) &&
+                                          mac2 == 0x0000A0AB51123456UL &&
+                                          BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6\8&27996B2B&0&A0AB51123456_C00000000", out ulong mac3) &&
+                                          mac3 == 0x0000A0AB51123456UL &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&2c3d4e5f&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"USB\VID_054C&PID_0CE6\6&1A2B3C4D&0&1", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\DEV_000000000000\0", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\DEV_FFFFFFFFFFFF\0", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\DEV_AABBCCDDEEF\0", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\DEV_AABBCCDDEEFF0\0", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(@"BTHENUM\DEV_AABBCCDDEEZZ\0", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId("", out _) &&
+                                          !BluetoothDisconnect.TryParseMacFromInstanceId(null, out _),
+                                          "BluetoothDisconnect.TryParseMacFromInstanceId parses DEV_ & BTHENUM service MACs while rejecting Base UUID and malformed IDs");
+
+                                    // 2. DualSense Feature Report 0x09 little-endian MAC + Bluetooth 0xA3 CRC32 validation
+                                    var feat09 = new byte[20];
+                                    feat09[0] = 0x09;
+                                    feat09[1] = 0xFF; feat09[2] = 0xEE; feat09[3] = 0xDD; feat09[4] = 0xCC; feat09[5] = 0xBB; feat09[6] = 0xAA;
+                                    BinaryPrimitives.WriteUInt32LittleEndian(feat09.AsSpan(16, 4), Reports.Crc(0xa3, feat09.AsSpan(0, 16)));
+                                    var feat09BadCrc = (byte[])feat09.Clone(); feat09BadCrc[16] ^= 0x01;
+                                    var feat09WrongId = (byte[])feat09.Clone(); feat09WrongId[0] = 0x05;
+                                    var feat09Zero = new byte[20]; feat09Zero[0] = 0x09;
+                                    BinaryPrimitives.WriteUInt32LittleEndian(feat09Zero.AsSpan(16, 4), Reports.Crc(0xa3, feat09Zero.AsSpan(0, 16)));
+                                    var feat09AllFF = new byte[20]; feat09AllFF[0] = 0x09;
+                                    Array.Fill(feat09AllFF, (byte)0xFF, 1, 6);
+                                    BinaryPrimitives.WriteUInt32LittleEndian(feat09AllFF.AsSpan(16, 4), Reports.Crc(0xa3, feat09AllFF.AsSpan(0, 16)));
+                                    Check(BluetoothDisconnect.TryParseMacFromFeature09(feat09, out ulong mac09Bt, isBluetooth: true) &&
+                                          mac09Bt == 0x0000AABBCCDDEEFFUL &&
+                                          BluetoothDisconnect.TryParseMacFromFeature09(feat09.AsSpan(0, 7), out ulong mac09Usb, isBluetooth: false) &&
+                                          mac09Usb == 0x0000AABBCCDDEEFFUL &&
+                                          !BluetoothDisconnect.TryParseMacFromFeature09(feat09.AsSpan(0, 19), out _, isBluetooth: true) &&
+                                          !BluetoothDisconnect.TryParseMacFromFeature09(feat09BadCrc, out _, isBluetooth: true) &&
+                                          !BluetoothDisconnect.TryParseMacFromFeature09(feat09WrongId, out _, isBluetooth: false) &&
+                                          !BluetoothDisconnect.TryParseMacFromFeature09(feat09Zero, out _, isBluetooth: true) &&
+                                          !BluetoothDisconnect.TryParseMacFromFeature09(feat09AllFF, out _, isBluetooth: true),
+                                          "BluetoothDisconnect.TryParseMacFromFeature09 decodes LE MAC bytes 1..6, verifies BT 0xA3 CRC, and rejects invalid frames");
+
+                                    // Invalid MACs must short-circuit DisconnectByAddress with ERROR_INVALID_PARAMETER without touching any radio
+                                    Check(!BluetoothDisconnect.DisconnectByAddress(0, out int invErr1) && invErr1 == 87 &&
+                                          !BluetoothDisconnect.DisconnectByAddress(0xFFFFFFFFFFFFUL, out int invErr2) && invErr2 == 87 &&
+                                          !BluetoothDisconnect.DisconnectByAddress(0x0100AABBCCDDEEFFUL, out int invErr3) && invErr3 == 87 &&
+                                          BluetoothDisconnect.FormatMacMasked(0x0000AABBCCDDEEFFUL) == "**:**:**:DD:EE:FF",
+                                          "BluetoothDisconnect.DisconnectByAddress rejects invalid addresses safely without touching radios");
+
+                                    // 3. BtIdleTracker anti-drift activity classifier
+                                    var btNeutral = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, true);
+                                    var btDriftAndGyro = btNeutral with
+                                    {
+                                        LX = (byte)(128 + BtIdleTracker.StickDeltaThreshold),
+                                        LY = (byte)(128 - BtIdleTracker.StickDeltaThreshold),
+                                        RX = (byte)(128 + BtIdleTracker.StickDeltaThreshold),
+                                        RY = (byte)(128 - BtIdleTracker.StickDeltaThreshold),
+                                        LT = (byte)BtIdleTracker.TriggerThreshold,
+                                        RT = (byte)BtIdleTracker.TriggerThreshold,
+                                        Bits = (1 << 14) | (1 << 15), // trigger-derived bits from Frame.Parse must NOT bypass TriggerThreshold!
+                                        Pitch = 450, Yaw = -380, Roll = 220, AccelX = 320, AccelY = -280, AccelZ = 8240
+                                    };
+                                    Check(!BtIdleTracker.HasUserActivity(btNeutral) &&
+                                          !BtIdleTracker.HasUserActivity(btDriftAndGyro) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { Bits = 1 << 1 }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { Bits = 1 << 16 }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { Bits = 1 << 21 }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { LT = (byte)(BtIdleTracker.TriggerThreshold + 1) }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { RT = (byte)(BtIdleTracker.TriggerThreshold + 1) }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { LX = (byte)(128 + BtIdleTracker.StickDeltaThreshold + 1) }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { RY = (byte)(128 - BtIdleTracker.StickDeltaThreshold - 1) }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { Finger = 5, TouchX = 500, TouchY = 400 }) &&
+                                          BtIdleTracker.HasUserActivity(btNeutral with { Finger2 = 9, TouchX2 = 900, TouchY2 = 500 }),
+                                          "BtIdleTracker.HasUserActivity ignores minor stick drift/trigger noise/gyro noise and detects real inputs");
+
+                                    // 4. BtIdleTracker state machine lifecycle (timeout, activity reset, USB guard, observation gap guard, debounce, disable, live shorten)
+                                    const string btPathA = @"\\?\hid#bt_a#0#{guid}";
+                                    const string btPathB = @"\\?\hid#bt_b#0#{guid}";
+                                    var tracker = new BtIdleTracker();
+                                    // 5 min idle with continuous drift+gyro noise frames every 1s -> fires once at exactly 300,000ms
+                                    bool firedEarly = false;
+                                    for (long ts = 0; ts < 300_000; ts += 1_000)
+                                        if (tracker.OnFrameObserved(btDriftAndGyro, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts))
+                                            firedEarly = true;
+                                    bool firedAtExact = tracker.OnFrameObserved(btDriftAndGyro, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                    bool firedDuringCooldown = tracker.OnFrameObserved(btDriftAndGyro, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 301_000);
+                                    Check(!firedEarly && firedAtExact && !firedDuringCooldown && tracker.CooldownUntilMs == 300_000 + BtIdleTracker.CooldownAfterTriggerMs,
+                                          "BtIdleTracker triggers exactly once at configured timeout with drift/gyro noise and enforces cooldown");
+
+                                    // Activity at t=250s resets timer so t=300s does NOT fire and t=550s fires
+                                    var trAct = new BtIdleTracker();
+                                    bool actPreFire = false;
+                                    for (long ts = 0; ts <= 549_000; ts += 1_000)
+                                    {
+                                        var fr = ts == 250_000 ? (btNeutral with { Bits = 1 << 1 }) : btDriftAndGyro;
+                                        if (trAct.OnFrameObserved(fr, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts))
+                                            actPreFire = true;
+                                    }
+                                    bool actFireAt550 = trAct.OnFrameObserved(btDriftAndGyro, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 550_000);
+                                    Check(!actPreFire && actFireAt550, "BtIdleTracker resets idle countdown on real user button press");
+
+                                    // USB wired never tracks or triggers
+                                    var trUsb = new BtIdleTracker();
+                                    bool usbFired = false;
+                                    for (long ts = 0; ts <= 600_000; ts += 1_000)
+                                        if (trUsb.OnFrameObserved(btNeutral, btPathA, isBluetooth: false, timeoutMinutes: 5, nowMs: ts))
+                                            usbFired = true;
+                                    Check(!usbFired && !trUsb.IsTracking, "BtIdleTracker never tracks or triggers on USB wired controllers");
+
+                                    // Unobservable input (Direct UIPI gap >2s or canObserveInput=false) resets cleanly and never false-disconnects
+                                    var trGap = new BtIdleTracker();
+                                    for (long ts = 0; ts <= 298_000; ts += 1_000)
+                                        trGap.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                    bool gapTickBlocked = trGap.OnTick(true, true, btPathA, canObserveInput: false, timeoutMinutes: 5, nowMs: 300_000);
+                                    Check(!gapTickBlocked && !trGap.IsTracking, "BtIdleTracker resets immediately when input cannot be observed");
+
+                                    for (long ts = 0; ts <= 298_000; ts += 1_000)
+                                        trGap.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                    bool gapStaleTick = trGap.OnTick(true, true, btPathA, canObserveInput: true, timeoutMinutes: 5, nowMs: 300_500);
+                                    Check(!gapStaleTick && !trGap.IsTracking, "BtIdleTracker resets on >2s observation gap instead of falsely disconnecting");
+
+                                    // Setting timeout back to 0 stops timer immediately; shortening 30 -> 5 restarts countdown instead of instant kill; switching device resets
+                                    var trCfg = new BtIdleTracker();
+                                    for (long ts = 0; ts <= 600_000; ts += 1_000)
+                                        trCfg.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 30, nowMs: ts);
+                                    bool shortenInstant = trCfg.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 601_000);
+                                    bool switchPathInstant = trCfg.OnFrameObserved(btNeutral, btPathB, isBluetooth: true, timeoutMinutes: 5, nowMs: 602_000);
+                                    bool disableResets = !trCfg.OnFrameObserved(btNeutral, btPathB, isBluetooth: true, timeoutMinutes: 0, nowMs: 603_000) && !trCfg.IsTracking;
+                                    trCfg.NoteDisconnectFailed(700_000);
+                                    Check(!shortenInstant && !switchPathInstant && disableResets && trCfg.CooldownUntilMs >= 700_000 + BtIdleTracker.FailureBackoffMs,
+                                          "BtIdleTracker handles live timeout changes, device swaps, disable=0 reset, and failure backoff cleanly");
+
+                                    // 5. GeneralOptions BtIdleDisconnectMinutes legacy compatibility & validation (Source Generator)
+                                    var legacyGen = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
+                                    bool allAllowedOk = true;
+                                    foreach (int mins in BtIdleTracker.AllowedMinutes)
+                                    {
+                                        var rt = GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(new GeneralOptions { BtIdleDisconnectMinutes = mins }, AppJsonContext.Default.GeneralOptions));
+                                        if (rt.BtIdleDisconnectMinutes != mins) allAllowedOk = false;
+                                    }
+                                    bool invalidRejected = true;
+                                    foreach (int bad in new[] { -5, 1, 12, 60 })
+                                    {
+                                        bool threw = false;
+                                        try { GeneralOptions.Parse(System.Text.Json.JsonSerializer.Serialize(new GeneralOptions { BtIdleDisconnectMinutes = bad }, AppJsonContext.Default.GeneralOptions)); }
+                                        catch (InvalidDataException) { threw = true; }
+                                        if (!threw) invalidRejected = false;
+                                    }
+                                    Check(legacyGen.BtIdleDisconnectMinutes == 0 && allAllowedOk && invalidRejected,
+                                          "GeneralOptions defaults missing BtIdleDisconnectMinutes to 0 and validates allowed timeout presets");
+                                }
                             }
 
                             // InputStream async lifecycle hardening: retiring drain merge, deferred CTS disposal,
