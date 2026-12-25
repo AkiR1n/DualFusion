@@ -2611,10 +2611,14 @@ static class Tests
                             byte[] brief10 = new byte[10]; brief10[0] = 0x01;
                             byte[] btHpOn = new byte[78]; btHpOn[0] = 0x31; btHpOn[1] = 0x01; btHpOn[55] = 0x03;
                             BinaryPrimitives.WriteUInt32LittleEndian(btHpOn.AsSpan(74, 4), Reports.Crc(0xa1, btHpOn.AsSpan(0, 74)));
-                            Check(Frame.Parse(usbHpOn, out var fUsbOn) && fUsbOn.HeadphonePlugged &&
-                                  Frame.Parse(usbHpOff, out var fUsbOff) && !fUsbOff.HeadphonePlugged &&
-                                  Frame.Parse(brief10, out var fBrief) && !fBrief.HeadphonePlugged &&
-                                  Frame.Parse(btHpOn, out var fBtOn) && fBtOn.HeadphonePlugged,
+                            bool okUsbOn = Frame.Parse(usbHpOn, out var fUsbOn);
+                            bool okUsbOff = Frame.Parse(usbHpOff, out var fUsbOff);
+                            bool okBrief = Frame.Parse(brief10, out var fBrief);
+                            bool okBtOn = Frame.Parse(btHpOn, out var fBtOn);
+                            Check(okUsbOn && fUsbOn.HeadphonePlugged &&
+                                  okUsbOff && !fUsbOff.HeadphonePlugged &&
+                                  okBrief && !fBrief.HeadphonePlugged &&
+                                  okBtOn && fBtOn.HeadphonePlugged,
                                   "Frame.Parse decodes DualSense 3.5mm headphone jack bit (0x01) across USB 0x01, BT 0x31, and brief reports");
 
                             var det = new HeadphonePlugDetector();
@@ -2642,8 +2646,10 @@ static class Tests
                             Check(AudioGuard.ComputeDirectSetupTargetVolume(100, headphonePlugged: false) == AudioGuard.OptimalDirectSpeakerPercent &&
                                   AudioGuard.ComputeDirectSetupTargetVolume(100, headphonePlugged: true) == AudioGuard.SafeHeadphoneMaxPercent &&
                                   AudioGuard.ComputeDirectSetupTargetVolume(0, headphonePlugged: true) == AudioGuard.SafeHeadphoneMaxPercent &&
-                                  AudioGuard.ComputeDirectSetupTargetVolume(20, headphonePlugged: true) == 20,
-                                  "AudioGuard.ComputeDirectSetupTargetVolume picks 80% for speaker, caps >35%/0% to 35% for headset, and preserves quiet headset volume");
+                                  AudioGuard.ComputeDirectSetupTargetVolume(20, headphonePlugged: true) == 20 &&
+                                  AudioGuard.ComputeDirectSetupTargetVolume(100, headphonePlugged: null) == AudioGuard.SafeHeadphoneMaxPercent &&
+                                  AudioGuard.ComputeDirectSetupTargetVolume(20, headphonePlugged: null) == 20,
+                                  "AudioGuard.ComputeDirectSetupTargetVolume picks 80% only when confirmed speaker, caps >35%/0% to 35% for headset or unknown jack state, and preserves quiet volume");
 
                             var agTest = new AudioGuard();
                             agTest.SeedOwnedRenderBaselineForTest(1.0f);
@@ -2653,10 +2659,14 @@ static class Tests
                             float afterClampHigh = agTest.SavedRenderBaselineForTest;
                             agTest.AdoptSavedRenderBaseline(80, clampOnly: false); // explicit set updates baseline
                             float afterSet = agTest.SavedRenderBaselineForTest;
+                            float safeReleaseHp = AudioGuard.ComputeSafeReleaseRestoreScalar(1.0f, headphoneSafetyActive: true);
+                            float safeReleaseSpk = AudioGuard.ComputeSafeReleaseRestoreScalar(1.0f, headphoneSafetyActive: false);
                             Check(Math.Abs(afterClamp - 0.35f) < 0.001f &&
                                   Math.Abs(afterClampHigh - 0.35f) < 0.001f &&
-                                  Math.Abs(afterSet - 0.80f) < 0.001f,
-                                  "AudioGuard.AdoptSavedRenderBaseline clamps or updates saved baseline safely");
+                                  Math.Abs(afterSet - 0.80f) < 0.001f &&
+                                  Math.Abs(safeReleaseHp - 0.35f) < 0.001f &&
+                                  Math.Abs(safeReleaseSpk - 1.0f) < 0.001f,
+                                  "AudioGuard.AdoptSavedRenderBaseline & ComputeSafeReleaseRestoreScalar prevent 100% restore into connected headphones");
                         }
 
                         // Exact 40-byte native WAVEFORMATEXTENSIBLE golden ABI buffers (48 kHz 4ch Quadraphonic 0x33, PCM16 & IEEE float32)

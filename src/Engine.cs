@@ -25,7 +25,7 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
     public bool PassiveFresh {get;init;}
     public bool PassiveMeasuring {get;init;}
     public bool PassiveUnavailable {get;init;}
-    public bool PassiveHeadphonePlugged {get;init;}
+    public bool? PassiveHeadphoneState {get;init;}
     public long DeviceGeneration {get;init;}
     public string DevicePath {get;init;} = "";
     public bool XboxOneGipActive {get;init;}
@@ -37,7 +37,8 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
     public bool Connected => Raw != null || ProbedConnected;
     public int EffectiveBattery => Raw is Frame rf ? rf.Battery : (PassiveFresh && PassiveFull ? PassiveBattery : -1);
     public bool EffectiveCharging => Raw is Frame rf ? rf.Charging : (PassiveFresh && PassiveFull && PassiveCharging);
-    public bool EffectiveHeadphonePlugged => Raw is Frame rf ? rf.HeadphonePlugged : PassiveHeadphonePlugged;
+    public bool? EffectiveHeadphoneState => Raw is Frame rf ? (rf.Full ? rf.HeadphonePlugged : (bool?)null) : PassiveHeadphoneState;
+    public bool EffectiveHeadphonePlugged => EffectiveHeadphoneState == true;
 }
 
 // Debounced live 3.5mm headset insertion detector (0 -> 1 edge per DeviceGeneration).
@@ -268,6 +269,14 @@ sealed class Engine : IDisposable
     public volatile Action? RadialWakeUi;
     public volatile Action? PhysicalMicTapRequested;
     public volatile Action? PhysicalHeadphonePluggedRequested;
+    int pendingHeadphonePlug;
+    public bool ConsumePendingHeadphonePlug() => Interlocked.Exchange(ref pendingHeadphonePlug, 0) != 0;
+    void RaisePhysicalHeadphonePlugged()
+    {
+        AudioGuard.SetPhysicalHeadphoneSafetyActive(true);
+        Interlocked.Exchange(ref pendingHeadphonePlug, 1);
+        PhysicalHeadphonePluggedRequested?.Invoke();
+    }
     public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,IsPaused;
     volatile bool diagnosticsRequested;
     public bool DiagnosticsRequested
@@ -432,8 +441,10 @@ sealed class Engine : IDisposable
     long radialOpeningAtMs;
     long deviceGenCounter;
     long manualMicGen;
+    readonly object renderBaselineGate = new();
     long renderBaselineGen;
-    int renderBaselinePacked;
+    int pendingBaselineSetPct = -1;
+    int pendingBaselineClampPct = int.MaxValue;
     long micLedGen;
     long directMicLedGen;
     int desiredMicLed = -1; // -1 = unset, 0 = LED off (unmuted), 1 = solid orange (muted)
@@ -447,18 +458,39 @@ sealed class Engine : IDisposable
     public void NotifyManualMicToggle() => Interlocked.Increment(ref manualMicGen);
     public void NotifyPersistentRenderBaseline(int percent, bool clampOnly)
     {
-        int packed = Math.Clamp(percent, 0, 100) | (clampOnly ? 0x100 : 0);
-        Volatile.Write(ref renderBaselinePacked, packed);
-        Interlocked.Increment(ref renderBaselineGen);
+        int clamped = Math.Clamp(percent, 0, 100);
+        lock (renderBaselineGate)
+        {
+            if (clampOnly)
+            {
+                pendingBaselineClampPct = Math.Min(pendingBaselineClampPct, clamped);
+                if (pendingBaselineSetPct > clamped) pendingBaselineSetPct = clamped;
+            }
+            else
+            {
+                pendingBaselineSetPct = AudioGuard.IsPhysicalHeadphoneSafetyActive
+                    ? Math.Min(clamped, AudioGuard.SafeHeadphoneMaxPercent)
+                    : clamped;
+            }
+            renderBaselineGen++;
+        }
         Wake();
     }
     void SyncRenderBaseline(AudioGuard guard, ref long seenGen)
     {
-        long cur = Interlocked.Read(ref renderBaselineGen);
-        if (cur == seenGen) return;
-        seenGen = cur;
-        int packed = Volatile.Read(ref renderBaselinePacked);
-        guard.AdoptSavedRenderBaseline(packed & 0xFF, clampOnly: (packed & 0x100) != 0);
+        int setPct;
+        int clampPct;
+        lock (renderBaselineGate)
+        {
+            if (renderBaselineGen == seenGen) return;
+            seenGen = renderBaselineGen;
+            setPct = pendingBaselineSetPct;
+            clampPct = pendingBaselineClampPct;
+            pendingBaselineSetPct = -1;
+            pendingBaselineClampPct = int.MaxValue;
+        }
+        if (setPct >= 0) guard.AdoptSavedRenderBaseline(setPct, clampOnly: false);
+        if (clampPct <= 100) guard.AdoptSavedRenderBaseline(clampPct, clampOnly: true);
     }
     public void SetMicLed(bool muted, bool alreadyWritten = false, bool force = false, bool directWrite = false)
     {
@@ -922,7 +954,8 @@ sealed class Engine : IDisposable
                         }
                     }
                     long seenMicGen = Interlocked.Read(ref manualMicGen);
-                    long seenBaselineGen = Interlocked.Read(ref renderBaselineGen);
+                    long seenBaselineGen;
+                    lock (renderBaselineGate) seenBaselineGen = renderBaselineGen;
                     long seenDirectLedGen = Interlocked.Read(ref directMicLedGen);
                     int lastSpeaker = initial.Speaker;
                     bool lastMuteMic = initial.MuteMic;
@@ -967,7 +1000,8 @@ sealed class Engine : IDisposable
 
                     rateMeter.Reset();
                     int passiveBat = -1;
-                    bool passiveChg = false, passiveFull = false, passiveHeadphone = false;
+                    bool passiveChg = false, passiveFull = false;
+                    bool? passiveHeadphone = null;
                     int retryStep = 0;
                     int probeBurstStep = 0;
                     long nextRetryAt = 0;
@@ -1022,7 +1056,7 @@ sealed class Engine : IDisposable
                             passiveBat = -1;
                             passiveChg = false;
                             passiveFull = false;
-                            passiveHeadphone = false;
+                            passiveHeadphone = null;
                             passiveUnavailable = false;
                             retryStep = 0;
                             nextRetryAt = 0;
@@ -1075,6 +1109,7 @@ sealed class Engine : IDisposable
                                 PhysicalMicTapRequested?.Invoke();
                             if (item.Frame.Full)
                             {
+                                if (!probe.Bluetooth) AudioGuard.SetPhysicalHeadphoneSafetyActive(item.Frame.HeadphonePlugged);
                                 if (passiveHeadphone != item.Frame.HeadphonePlugged)
                                 {
                                     passiveHeadphone = item.Frame.HeadphonePlugged;
@@ -1083,9 +1118,9 @@ sealed class Engine : IDisposable
                                 if (!probe.Bluetooth && !IsPaused && headphoneDetector.Update(item.Frame, devGen))
                                     headphonePlugEdge = true;
                             }
-                            else if (passiveHeadphone)
+                            else if (passiveHeadphone != null)
                             {
-                                passiveHeadphone = false;
+                                passiveHeadphone = null;
                                 headphoneChanged = true;
                             }
                             if (wantShortcuts)
@@ -1177,7 +1212,7 @@ sealed class Engine : IDisposable
                         PassiveFresh = rateMeter.Fresh || radialOpen || radialOpening,
                         PassiveMeasuring = probe.Connected && (rawReceiver.IsActive || passiveHid.IsActive) && rateMeter.Measuring,
                         PassiveUnavailable = probe.Connected && passiveUnavailable && !passiveHid.IsActive,
-                        PassiveHeadphonePlugged = probe.Connected && passiveHeadphone,
+                        PassiveHeadphoneState = probe.Connected ? passiveHeadphone : null,
                         DeviceGeneration = devGen,
                         DevicePath = probe.Path
                     };
@@ -1342,7 +1377,7 @@ sealed class Engine : IDisposable
                         {
                             Current = BuildDirectStatus(currentProfile);
                             nextUiPublish = Environment.TickCount64 + (TelemetryRequested || DiagnosticsRequested ? 64 : 250);
-                            if (hpPlugEdge) PhysicalHeadphonePluggedRequested?.Invoke();
+                            if (hpPlugEdge) RaisePhysicalHeadphonePlugged();
                         }
 
                         tick = Environment.TickCount64;
@@ -1396,7 +1431,8 @@ sealed class Engine : IDisposable
                                 passiveBat = -1;
                                 passiveChg = false;
                                 passiveFull = false;
-                                passiveHeadphone = false;
+                                passiveHeadphone = null;
+                                if (!updated.Connected || updated.Bluetooth) AudioGuard.SetPhysicalHeadphoneSafetyActive(false);
                                 lastRawFrameTick = tick;
                                 lastSelectedPath = updated.Path;
                                 devGen = Interlocked.Increment(ref deviceGenCounter);
@@ -1620,7 +1656,8 @@ sealed class Engine : IDisposable
         int kbPreemptBurst = 0;
         int kbSeenDevEpoch = Volatile.Read(ref deviceChangeEpoch);
         long seenMicGen = Interlocked.Read(ref manualMicGen);
-        long seenBaselineGen = Interlocked.Read(ref renderBaselineGen);
+        long seenBaselineGen;
+        lock (renderBaselineGate) seenBaselineGen = renderBaselineGen;
         long seenLedGen = -1;
         long devGen = Interlocked.Read(ref deviceGenCounter);
         string devPath = Reports.NormalizeDevicePath(d.DevicePath);
@@ -1704,8 +1741,9 @@ sealed class Engine : IDisposable
             HandleRadialFrame(frame,now,out bool radialSuppressed,out var guarded,out _,out _);
             if(!radialSuppressed && !bt && muteTap.Update(frame,RadialMode,!IsPaused && p.KeyboardKeys[18]==0,now))
                 PhysicalMicTapRequested?.Invoke();
+            if(!bt && frame.Full) AudioGuard.SetPhysicalHeadphoneSafetyActive(frame.HeadphonePlugged);
             if(!bt && !IsPaused && headphoneDetector.Update(frame,devGen))
-                PhysicalHeadphonePluggedRequested?.Invoke();
+                RaisePhysicalHeadphonePlugged();
             if(radialSuppressed){
                 if(!wasRadialSuppressed){
                     wasRadialSuppressed=true;
@@ -2044,7 +2082,8 @@ sealed class Engine : IDisposable
         using var mouse=new MouseOutput();
         using var hybridKeys=new KeyboardOutput();
         long seenMicGen = Interlocked.Read(ref manualMicGen);
-        long seenBaselineGen = Interlocked.Read(ref renderBaselineGen);
+        long seenBaselineGen;
+        lock (renderBaselineGate) seenBaselineGen = renderBaselineGen;
         long seenLedGen = -1;
         bool pendingMicLed = Volatile.Read(ref desiredMicLed) >= 0;
         long devGen = Interlocked.Read(ref deviceGenCounter);
@@ -3246,8 +3285,9 @@ sealed class Engine : IDisposable
                 HandleRadialFrame(f,wallNow,out bool radialSuppressed,out var guarded,out bool psSuppressed,out bool touchSuppressed);
                 if(!radialSuppressed && (!bt || btPacer!=null) && muteTap.Update(f,RadialMode,!IsPaused && p.Keys[18]==0,wallNow))
                     PhysicalMicTapRequested?.Invoke();
+                if(!bt && f.Full) AudioGuard.SetPhysicalHeadphoneSafetyActive(f.HeadphonePlugged);
                 if(!bt && !IsPaused && headphoneDetector.Update(f,devGen))
-                    PhysicalHeadphonePluggedRequested?.Invoke();
+                    RaisePhysicalHeadphonePlugged();
                 if(radialSuppressed){
                     if(change)pendingFeedback=true;
                     if(!wasRadialSuppressed){

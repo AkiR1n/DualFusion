@@ -739,6 +739,7 @@ internal static class HeadlessHost
                 else if (code == WakeHeadphonePlug)
                 {
                     if (paused || Interlocked.CompareExchange(ref headphoneCapBusy, 1, 0) != 0) return;
+                    engine.ConsumePendingHeadphonePlug();
                     var curProf = active ?? config.Profiles[0];
                     bool wiredDirect = !CurrentTransportIsBt() && curProf.ModeFor(false) == OutputMode.Direct;
                     bool clampedProfile = false;
@@ -755,13 +756,17 @@ internal static class HeadlessHost
                         {
                             var cap = AudioGuard.CapPhysicalRenderVolumeIfAbove(AudioGuard.SafeHeadphoneMaxPercent);
                             engine.NotifyPersistentRenderBaseline(AudioGuard.SafeHeadphoneMaxPercent, clampOnly: true);
-                            if ((cap.Capped || clampedProfile) && general.HudEnabled && takeoverGate.CanRunHeadlessAction)
+                            if (cap.Ok && (cap.Capped || clampedProfile) && general.HudEnabled && takeoverGate.CanRunHeadlessAction)
                             {
                                 Interlocked.Exchange(ref pendingMicHud, Tuple.Create(
                                     L.T("检测到 3.5mm 耳机插入", "3.5mm Headset Connected"),
-                                    L.F("手柄音量已自动限幅至 {0}% 保护听力", "Controller volume capped at {0}% for hearing safety", AudioGuard.SafeHeadphoneMaxPercent),
+                                    L.F("手柄音量已自动限幅至 {0}% 保护听力", "Controller volume capped at {0}% for hearing safety", cap.FinalPercent),
                                     2400));
                                 shell.PostAppWake(WakeMicHud);
+                            }
+                            else if (!cap.Ok)
+                            {
+                                Log.Write("3.5mm 耳机插入音量限幅未完成：" + cap.Message);
                             }
                         }
                         finally { Volatile.Write(ref headphoneCapBusy, 0); }

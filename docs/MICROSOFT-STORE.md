@@ -31,8 +31,8 @@
 
 | Microsoft Store 政策项 | DualFusion Store MSIX 处理方式 |
 |---|---|
-| **Policy 10.2.2（禁止外部自更新）** | `StorePackage=true` 编译定义 `DUALFUSION_STORE`，彻底关闭 GitHub 检查/下载更新，关于页展示「由 Microsoft Store 自动更新」与隐私政策链接。 |
-| **Policy 10.2.4（内核驱动与依赖）** | 构建脚本强制校验 MSIX 内 **零 `.sys` 文件**（排除 `hidusbf.sys`），禁用 `--install-sony`（避免写入本机根证书）与 `--install-usbip`；「设置 → 驱动」提供微软签名可选驱动（ViGEmBus / HidHide / USB-IP / HIDUSBF）官方外链引导，并在商店简介开头透明披露。 |
+| **Policy 10.2.2（更新与外部代码合规）** | `StorePackage=true` 编译定义 `DUALFUSION_STORE`，彻底关闭应用内检查/下载/执行外部更新，由 Microsoft Store 统一分发更新；关于页展示「由 Microsoft Store 自动更新」、隐私政策与开源项目页外链。 |
+| **Policy 10.2.4（内核驱动与依赖）** | 构建脚本强制校验 MSIX 内 **零 `.sys` 文件**（排除 `hidusbf.sys`），禁用 `--install-sony`（避免写入本机根证书）与 `--install-usbip`；「设置 → 驱动」提供外部可选驱动（ViGEmBus / HidHide / usbip-win2 / HIDUSBF）官方项目页外链引导，并在商店简介与审核备注中逐项透明披露。 |
 | **开机自启动规范** | 使用标准 `<desktop:StartupTask TaskId="DualFusionStartup" Enabled="false" />` 与 `StartupTask.RequestEnableAsync()`，默认关闭，用户主动开启后原生接入 Windows 11「设置 → 应用 → 启动」。 |
 | **默认标准权限运行** | `app.manifest` 为 `asInvoker`，无需 UAC 即可直接启动使用全部原生直连、键鼠映射、硬件测试与外观功能。 |
 | **隐私政策链接** | `https://github.com/AkiR1n/DualFusion/blob/main/PRIVACY.md`（零遥测、零上传）。 |
@@ -123,12 +123,16 @@
 Thank you for reviewing DualFusion!
 
 1. Why `runFullTrust` is required:
-DualFusion is a Windows 11 desktop companion for Sony DualSense and DualSense Edge game controllers. It uses Win32 HID APIs (HidSharp) for low-latency controller I/O, WASAPI (NAudio) to manage DualSense speaker/headset audio levels, Win32 global hotkeys and foreground window title/path checks for per-game auto-profiles, and a system tray icon with floating overlay windows. It runs at standard user privilege (`asInvoker`) and does not require elevation to launch or operate.
+DualFusion is a Windows 10/11 desktop companion for Sony DualSense and DualSense Edge game controllers. It uses Win32 HID APIs (HidSharp) for low-latency controller I/O, documented WASAPI (`IAudioEndpointVolume`) to manage DualSense speaker/headset audio levels and 3.5mm headset volume safety, Win32 global hotkeys and foreground window path checks for per-game auto-profiles, and a system tray icon with floating overlay windows. It launches and runs at standard user privilege (`asInvoker`) for all core features (Native Direct, Keyboard/Mouse mapping, Profiles, Radial Wheel, Hardware Test, and Xbox 360 / DS4 emulation when ViGEmBus is installed).
 
-2. Optional third-party driver dependencies (Policy 10.2.4 disclosure):
+2. Optional third-party driver dependencies & elevation disclosure (Policy 10.2.4):
 - No kernel-mode drivers (.sys) or certificate installers are bundled inside this MSIX package.
-- Core features (Native Direct audio/haptics control, Keyboard/Mouse mapping, Profiles, Radial Overlay, Appearance, and Hardware Test UI) work completely standalone with no third-party drivers.
-- Optional features (virtual Xbox 360 / DS4 controller output via ViGEmBus, physical controller cloaking via HidHide, Bluetooth composite audio/haptics via usbip-win2, and 1000Hz USB polling inspection via HIDUSBF) rely on external, official Microsoft-signed / WHCP-signed drivers that users may optionally download from their official project pages linked in Settings -> Drivers. This is transparently disclosed at the top of both the English and Chinese Store descriptions.
+- Core features (Native Direct audio/haptics control & 3.5mm headset safety cap, Keyboard/Mouse mapping, Profiles, Radial Overlay, Appearance, and Hardware Test UI) work completely standalone at standard privilege with no third-party drivers.
+- Optional external drivers (linked via external browser URLs in Settings -> Drivers and transparently disclosed at the top of both English and Chinese Store descriptions):
+  * ViGEmBus (optional, standard privilege): virtual Xbox 360 & DualShock 4 emulation.
+  * HidHide (optional, standard privilege): hides physical controller in virtual modes to prevent double input.
+  * usbip-win2 (optional, requires user to manually launch DualFusion as Administrator): powers Wired Virtual DS5, Bluetooth Composite DS5 (wireless audio/haptics/triggers), and Experimental Xbox One GIP impulse triggers.
+  * HIDUSBF (optional, read-only status inspection in Store build; uses Microsoft attestation signing per upstream notice): 1000Hz USB polling on standard DualSense.
 
 3. How to test without a physical DualSense controller:
 - Launch DualFusion from the Start menu; the compact tray flyout opens cleanly in "Waiting for controller" state (no crash, no UAC prompt, no driver prerequisite popup).

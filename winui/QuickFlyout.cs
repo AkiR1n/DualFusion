@@ -2050,22 +2050,33 @@ internal sealed class QuickFlyout : UserControl
         audioTestBusy = true;
         directPrimaryActionBtn.IsEnabled = false;
         directFullModeBtn.IsEnabled = false;
-        bool hpPlugged = app.CurrentStatusSnapshot.EffectiveHeadphonePlugged;
+        var targetProfile = Edited;
+        long startGen = app.CurrentStatusSnapshot.DeviceGeneration;
         var savedDefaults = app.engine?.LastNonDualSenseAudioDefaults ?? default;
         try
         {
-            var res = await Task.Run(() => AudioGuard.ConfigurePhysicalDirectAudio(hpPlugged, savedDefaults));
+            var res = await Task.Run(() => AudioGuard.ConfigurePhysicalDirectAudio(
+                () => app.CurrentStatusSnapshot.EffectiveHeadphoneState,
+                savedDefaults,
+                expectedDeviceGen: startGen,
+                getDeviceGen: () => app.CurrentStatusSnapshot.DeviceGeneration));
             if (IsClosed) return;
             if (!res.Ok)
             {
                 SetDirectTempStatus(res.Message, 4200);
                 return;
             }
-            app.engine?.NotifyPersistentRenderBaseline(res.FinalVolume, clampOnly: false);
-            if (Edited.Speaker >= 0 && Edited.Speaker != res.FinalVolume)
+            bool stillSameDevice = startGen == 0 || app.CurrentStatusSnapshot.DeviceGeneration == startGen;
+            bool safeToRaise = res.FinalVolume <= AudioGuard.SafeHeadphoneMaxPercent ||
+                (app.CurrentStatusSnapshot.EffectiveHeadphoneState == false && !AudioGuard.IsPhysicalHeadphoneSafetyActive);
+            if (stillSameDevice)
             {
-                Edited.Speaker = res.FinalVolume;
-                app.ChangeLive();
+                app.engine?.NotifyPersistentRenderBaseline(res.FinalVolume, clampOnly: !safeToRaise);
+                if (Edited == targetProfile && targetProfile.Speaker >= 0 && targetProfile.Speaker != res.FinalVolume && safeToRaise)
+                {
+                    targetProfile.Speaker = res.FinalVolume;
+                    app.ChangeLive();
+                }
             }
             nextAudioCheckTick = 0;
             RefreshAudioHealthAsync(force: true);

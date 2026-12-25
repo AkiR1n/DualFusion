@@ -583,6 +583,8 @@ public partial class App : Application
                 engine.RadialWakeUi = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.WakeFromReducer(), "RadialWake");
                 engine.PhysicalMicTapRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalMicButtonTappedAsync(), "MicTap");
                 engine.PhysicalHeadphonePluggedRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalHeadphonePluggedAsync(), "HeadphonePlug");
+                if (engine.ConsumePendingHeadphonePlug())
+                    TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalHeadphonePluggedAsync(), "HeadphonePlugHandoff");
                 if (initialHandoff == null || !initialHandoff.EngineStarted)
                 {
                     engine.Start();
@@ -907,6 +909,7 @@ public partial class App : Application
         headphoneCapBusy = true;
         try
         {
+            engine?.ConsumePendingHeadphonePlug();
             var curProf = active ?? Edited;
             bool wiredDirect = !CurrentTransportIsBt && curProf.ModeFor(false) == OutputMode.Direct;
             bool clampedProfile = false;
@@ -923,12 +926,16 @@ public partial class App : Application
             engine?.NotifyPersistentRenderBaseline(AudioGuard.SafeHeadphoneMaxPercent, clampOnly: true);
             if (quitting) return;
             quickView?.RefreshAudioNow();
-            if (cap.Capped || clampedProfile)
+            if (cap.Ok && (cap.Capped || clampedProfile))
             {
                 NotifyHud(
                     L.T("检测到 3.5mm 耳机插入", "3.5mm Headset Connected"),
-                    L.F("手柄音量已自动限幅至 {0}% 保护听力", "Controller volume capped at {0}% for hearing safety", AudioGuard.SafeHeadphoneMaxPercent),
+                    L.F("手柄音量已自动限幅至 {0}% 保护听力", "Controller volume capped at {0}% for hearing safety", cap.FinalPercent),
                     2400);
+            }
+            else if (!cap.Ok)
+            {
+                Log.Write("3.5mm 耳机插入音量限幅未完成：" + cap.Message);
             }
         }
         finally

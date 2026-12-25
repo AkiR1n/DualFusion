@@ -281,6 +281,12 @@ internal sealed class AudioGuard : IDisposable
     public const int OptimalDirectSpeakerPercent = 80;
     public const int SafeHeadphoneMaxPercent = 35;
 
+    static readonly object physicalVolumeGate = new();
+    static volatile int physicalHeadphoneSafetyActive;
+
+    public static bool IsPhysicalHeadphoneSafetyActive => Volatile.Read(ref physicalHeadphoneSafetyActive) != 0;
+    public static void SetPhysicalHeadphoneSafetyActive(bool active) => Volatile.Write(ref physicalHeadphoneSafetyActive, active ? 1 : 0);
+
     static readonly AudioHealth Empty = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "");
     static readonly AudioHealth Failed = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "",
         EndpointState.Error, EndpointState.Error, false, false, true);
@@ -1002,40 +1008,47 @@ internal sealed class AudioGuard : IDisposable
     public static (bool Ok, bool Capped, int PreviousPercent, int FinalPercent, string Message) CapPhysicalRenderVolumeIfAbove(int maxPercent = SafeHeadphoneMaxPercent)
     {
         int cap = Math.Clamp(maxPercent, 0, 100);
-        MMDevice? speaker = null;
-        try
+        lock (physicalVolumeGate)
         {
-            (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
-            if (speaker == null) return (false, false, 0, 0, err ?? L.T("未找到 DualSense USB 播放设备。", "Physical DualSense playback device not found."));
-            var vol = speaker.AudioEndpointVolume;
-            int prev = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
-            if (prev <= cap)
-                return (true, false, prev, prev, "");
-            vol.MasterVolumeLevelScalar = cap / 100f;
-            int actual = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
-            return (true, true, prev, actual, L.F("已自动限幅至 {0}%", "Capped to {0}%", actual));
-        }
-        catch (Exception ex)
-        {
-            return (false, false, 0, 0, ex.Message);
-        }
-        finally
-        {
-            speaker?.Dispose();
+            MMDevice? speaker = null;
+            try
+            {
+                (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+                if (speaker == null) return (false, false, 0, 0, err ?? L.T("未找到 DualSense USB 播放设备。", "Physical DualSense playback device not found."));
+                var vol = speaker.AudioEndpointVolume;
+                int prev = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+                if (prev <= cap)
+                    return (true, false, prev, prev, "");
+                vol.MasterVolumeLevelScalar = cap / 100f;
+                int actual = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+                if (actual > cap)
+                    return (false, false, prev, actual, L.F("音量限幅未生效（当前 {0}%）", "Volume cap did not apply (currently {0}%)", actual));
+                return (true, true, prev, actual, L.F("已自动限幅至 {0}%", "Capped to {0}%", actual));
+            }
+            catch (Exception ex)
+            {
+                return (false, false, 0, 0, ex.Message);
+            }
+            finally
+            {
+                speaker?.Dispose();
+            }
         }
     }
 
     // Compute target volume for 1-click Wired Direct setup:
-    // - Speaker only: OptimalDirectSpeakerPercent (80%) for crisp ch3/ch4 haptics & non-clipping internal speaker.
-    // - 3.5mm headset plugged in: cap >35% or muted/0% to SafeHeadphoneMaxPercent (35%), preserving quiet 1..35% levels.
-    internal static int ComputeDirectSetupTargetVolume(int currentPercent, bool headphonePlugged) =>
-        headphonePlugged
-            ? (currentPercent <= 0 || currentPercent > SafeHeadphoneMaxPercent ? SafeHeadphoneMaxPercent : currentPercent)
-            : OptimalDirectSpeakerPercent;
+    // - Confirmed speaker only (false): OptimalDirectSpeakerPercent (80%) for crisp ch3/ch4 haptics & non-clipping internal speaker.
+    // - 3.5mm headset plugged in (true) OR jack state unknown (null): cap >35% or 0% to SafeHeadphoneMaxPercent (35%), preserving quiet 1..35% levels.
+    internal static int ComputeDirectSetupTargetVolume(int currentPercent, bool? headphonePlugged) =>
+        headphonePlugged == false
+            ? OptimalDirectSpeakerPercent
+            : (currentPercent <= 0 || currentPercent > SafeHeadphoneMaxPercent ? SafeHeadphoneMaxPercent : currentPercent);
 
     public static (bool Ok, bool IsQuad, bool ChangedQuad, int FinalVolume, bool RestoredDefaults, string Message) ConfigurePhysicalDirectAudio(
-        bool headphonePlugged,
-        DefaultAudioSnapshot savedDefaults)
+        Func<bool?> getHeadphoneState,
+        DefaultAudioSnapshot savedDefaults,
+        long expectedDeviceGen = 0,
+        Func<long>? getDeviceGen = null)
     {
         InvalidateCache();
         var before = Inspect(preferVirtual: false, strictScope: true);
@@ -1055,39 +1068,59 @@ internal sealed class AudioGuard : IDisposable
             if (!changed) quadErr = qMsg;
         }
 
-        int finalVol = before.VolumeValid ? before.VolumePercent : (headphonePlugged ? SafeHeadphoneMaxPercent : OptimalDirectSpeakerPercent);
-        MMDevice? speaker = null;
-        try
+        int finalVol = before.VolumeValid ? before.VolumePercent : SafeHeadphoneMaxPercent;
+        bool? liveHp;
+        lock (physicalVolumeGate)
         {
-            (speaker, string? findErr) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
-            if (speaker == null)
-                return (false, before.Quadraphonic, changedQuad, finalVol, false, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
-            var vol = speaker.AudioEndpointVolume;
-            if (vol.Mute) vol.Mute = false;
-            int curPct = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
-            int targetPct = ComputeDirectSetupTargetVolume(curPct, headphonePlugged);
-            if (Math.Abs(curPct - targetPct) > 0)
-                vol.MasterVolumeLevelScalar = targetPct / 100f;
-            finalVol = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
-        }
-        catch (Exception ex)
-        {
-            return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
-        }
-        finally
-        {
-            speaker?.Dispose();
+            if (expectedDeviceGen != 0 && getDeviceGen != null && getDeviceGen() != expectedDeviceGen)
+                return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("手柄连接状态已变化，已取消音量写入。", "Controller connection changed; volume update canceled."));
+
+            liveHp = IsPhysicalHeadphoneSafetyActive ? true : getHeadphoneState();
+            MMDevice? speaker = null;
+            try
+            {
+                (speaker, string? findErr) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+                if (speaker == null)
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
+                if (!string.Equals(speaker.ID, before.RenderId, StringComparison.OrdinalIgnoreCase))
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("手柄音频端点已切换，请重试。", "Controller audio endpoint changed; please retry."));
+
+                var vol = speaker.AudioEndpointVolume;
+                int curPct = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+                int targetPct = ComputeDirectSetupTargetVolume(curPct, liveHp);
+                // ALWAYS apply & verify the safe volume BEFORE unmuting so muted 100% headphones are never blasted!
+                if (curPct != targetPct)
+                    vol.MasterVolumeLevelScalar = targetPct / 100f;
+                finalVol = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+                if (liveHp != false && finalVol > SafeHeadphoneMaxPercent)
+                    return (false, before.Quadraphonic, changedQuad, finalVol, false, L.F("未能确认安全耳机音量（当前 {0}%），已保持静音。", "Could not verify safe headset volume ({0}%); kept muted.", finalVol));
+                if (vol.Mute) vol.Mute = false;
+            }
+            catch (Exception ex)
+            {
+                return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
+            }
+            finally
+            {
+                speaker?.Dispose();
+            }
         }
 
         bool restoredDefaults = false;
-        if (!headphonePlugged && !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged)
+        if (liveHp == false && !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged)
         {
-            var (rr, rc) = RestoreHijackedDefaults(
-                savedDefaults,
+            // Restore playback defaults ONLY (never touch user's microphone default during 4ch playback calibration).
+            var playbackOnlySnap = new DefaultAudioSnapshot(
+                savedDefaults.RenderConsole,
+                savedDefaults.RenderMultimedia,
+                savedDefaults.RenderCommunications,
+                "", "", "");
+            var (rr, _) = RestoreHijackedDefaults(
+                playbackOnlySnap,
                 virtualOnly: false,
                 expectedRenderId: before.RenderId,
-                expectedCaptureId: string.IsNullOrEmpty(before.CaptureId) ? null : before.CaptureId);
-            restoredDefaults = rr || rc;
+                expectedCaptureId: null);
+            restoredDefaults = rr;
         }
 
         InvalidateCache();
@@ -1099,11 +1132,13 @@ internal sealed class AudioGuard : IDisposable
         string msg;
         if (isQuad)
         {
-            msg = headphonePlugged
+            msg = liveHp == true
                 ? L.F("四声道已就绪 · 耳机安全音量 {0}%", "Quad 4ch ready · Headset safe {0}%", finalVol)
-                : restoredDefaults
-                    ? L.F("四声道已就绪 · {0}% · 已还原系统默认声卡", "Quad 4ch ready · {0}% · Default audio restored", finalVol)
-                    : L.F("四声道已就绪 · 音量 {0}%", "Quad 4ch ready · Volume {0}%", finalVol);
+                : liveHp == null
+                    ? L.F("四声道已就绪 · 保守安全音量 {0}%", "Quad 4ch ready · Safe volume {0}%", finalVol)
+                    : restoredDefaults
+                        ? L.F("四声道已就绪 · {0}% · 已还原系统默认声卡", "Quad 4ch ready · {0}% · Default playback restored", finalVol)
+                        : L.F("四声道已就绪 · 音量 {0}%", "Quad 4ch ready · Volume {0}%", finalVol);
         }
         else if (StoreEnv.IsStoreBuild || StoreEnv.IsPackaged)
         {
@@ -1394,10 +1429,16 @@ internal sealed class AudioGuard : IDisposable
 
     public void AdoptSavedRenderBaseline(int percent, bool clampOnly)
     {
-        if (!renderOwned) return;
-        float scalar = Math.Clamp(percent, 0, 100) / 100f;
-        renderSavedVol = clampOnly ? Math.Min(renderSavedVol, scalar) : scalar;
+        lock (physicalVolumeGate)
+        {
+            if (!renderOwned) return;
+            float scalar = Math.Clamp(percent, 0, 100) / 100f;
+            renderSavedVol = clampOnly ? Math.Min(renderSavedVol, scalar) : scalar;
+        }
     }
+
+    internal static float ComputeSafeReleaseRestoreScalar(float savedBaseline, bool headphoneSafetyActive) =>
+        headphoneSafetyActive ? Math.Min(savedBaseline, SafeHeadphoneMaxPercent / 100f) : savedBaseline;
 
     internal float SavedRenderBaselineForTest => renderSavedVol;
     internal void SeedOwnedRenderBaselineForTest(float baseline) { renderOwned = true; renderSavedVol = baseline; }
@@ -1429,15 +1470,18 @@ internal sealed class AudioGuard : IDisposable
         {
             try
             {
-                var vol = renderDevice.AudioEndpointVolume;
-                float target = Math.Clamp(speaker, 0, 100) / 100f;
-                if (!renderOwned)
+                lock (physicalVolumeGate)
                 {
-                    renderSavedVol = vol.MasterVolumeLevelScalar;
-                    renderOwned = true;
+                    var vol = renderDevice.AudioEndpointVolume;
+                    float target = Math.Clamp(speaker, 0, 100) / 100f;
+                    if (!renderOwned)
+                    {
+                        renderSavedVol = vol.MasterVolumeLevelScalar;
+                        renderOwned = true;
+                    }
+                    vol.MasterVolumeLevelScalar = target;
+                    renderLastWritten = vol.MasterVolumeLevelScalar;
                 }
-                vol.MasterVolumeLevelScalar = target;
-                renderLastWritten = vol.MasterVolumeLevelScalar;
             }
             catch
             {
@@ -1552,25 +1596,28 @@ internal sealed class AudioGuard : IDisposable
 
     void ReleaseRender(bool restoreBaseline = true)
     {
-        if (renderDevice != null)
+        lock (physicalVolumeGate)
         {
-            if (restoreBaseline && renderOwned)
+            if (renderDevice != null)
             {
-                try
+                if (restoreBaseline && renderOwned)
                 {
-                    var vol = renderDevice.AudioEndpointVolume;
-                    if (Math.Abs(vol.MasterVolumeLevelScalar - renderLastWritten) < 0.005f)
-                        vol.MasterVolumeLevelScalar = renderSavedVol;
+                    try
+                    {
+                        var vol = renderDevice.AudioEndpointVolume;
+                        if (Math.Abs(vol.MasterVolumeLevelScalar - renderLastWritten) < 0.005f)
+                            vol.MasterVolumeLevelScalar = ComputeSafeReleaseRestoreScalar(renderSavedVol, IsPhysicalHeadphoneSafetyActive);
+                    }
+                    catch (Exception e) { Log.Write(e.Message); }
                 }
-                catch (Exception e) { Log.Write(e.Message); }
+                try { renderDevice.Dispose(); } catch { }
+                renderDevice = null;
             }
-            try { renderDevice.Dispose(); } catch { }
-            renderDevice = null;
+            renderId = "";
+            renderOwned = false;
+            renderSavedVol = 0f;
+            renderLastWritten = 0f;
         }
-        renderId = "";
-        renderOwned = false;
-        renderSavedVol = 0f;
-        renderLastWritten = 0f;
     }
 
     void ReleaseCapture(bool restoreBaseline = true)

@@ -215,7 +215,7 @@ internal sealed class BtDebugView
             if (App.Testing) return;
             _ = Task.Run(() =>
             {
-                try { AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true); } catch { }
+                try { AudioGuard.SetRenderVolumePersistent(100, unmute: true, preferVirtual: true, strictScope: true); } catch { }
             });
             nextAudioPollTick = 0;
         });
