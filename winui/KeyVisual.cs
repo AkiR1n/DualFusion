@@ -9,7 +9,7 @@ namespace DualFusion;
 
 // Let unhandled wheel input bubble to the surrounding ScrollViewer. The open
 // popup owns its own ScrollViewer, so long lists can still scroll.
-public sealed class PageComboBox : ComboBox
+public sealed partial class PageComboBox : ComboBox
 {
     public PageComboBox(){
         DefaultStyleKey=typeof(ComboBox);
@@ -30,7 +30,7 @@ public sealed class PageComboBox : ComboBox
     }
     protected override void OnPointerWheelChanged(PointerRoutedEventArgs e) { }
 }
-public sealed class PageSlider : Slider
+public sealed partial class PageSlider : Slider
 {
     public PageSlider(){DefaultStyleKey=typeof(Slider);}
     protected override void OnPointerWheelChanged(PointerRoutedEventArgs e) { }

@@ -23,7 +23,7 @@ using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
 
 namespace DualFusion;
 
-internal sealed class RadialOverlay : IDisposable
+internal sealed partial class RadialOverlay : IDisposable
 {
     const int WindowWidthDip = 528;
     const int WindowHeightDip = 364;
@@ -113,7 +113,7 @@ internal sealed class RadialOverlay : IDisposable
 
     enum PsSymbol { Triangle, Square, Circle, Cross }
 
-    sealed class WheelHitOverlay : Grid
+    sealed partial class WheelHitOverlay : Grid
     {
         internal WheelHitOverlay(double size)
         {

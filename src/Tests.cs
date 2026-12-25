@@ -4156,6 +4156,49 @@ static class Tests
                           "SourceGen DebugOperationRow writes single-line JSONL with exact key order, string enum, and unescaped CJK");
                 }
             }
+            {
+                // Framework-dependent Slim build: missing Windows App Runtime prompt & WinUI version detection helpers
+                string zhTitle = WindowsAppRuntimeGuard.FormatMissingRuntimeTitle(isEnglish: false, "1.8");
+                string enTitle = WindowsAppRuntimeGuard.FormatMissingRuntimeTitle(isEnglish: true, "1.8");
+                string zhMsg = WindowsAppRuntimeGuard.FormatMissingRuntimeMessage(isEnglish: false, "1.8", "8000.994.2142.0", unchecked((int)0x80040010));
+                string enMsg = WindowsAppRuntimeGuard.FormatMissingRuntimeMessage(isEnglish: true, "1.8", "8000.994.2142.0", unchecked((int)0x80070490));
+                Check(zhTitle.Contains("Windows App Runtime 1.8") && enTitle.Contains("Windows App Runtime 1.8"),
+                      "WindowsAppRuntimeGuard missing-runtime titles include channel 1.8 in zh-CN and en-US");
+                Check(zhMsg.Contains("0x80040010") && zhMsg.Contains("8000.994.2142.0") && zhMsg.Contains(WindowsAppRuntimeGuard.WingetInstallCommand) &&
+                      enMsg.Contains("0x80070490") && enMsg.Contains("8000.994.2142.0") && enMsg.Contains(WindowsAppRuntimeGuard.WingetInstallCommand),
+                      "WindowsAppRuntimeGuard missing-runtime messages include hex HRESULT, min version, and winget command");
+
+                // WinUI 3 version display: framework-dependent strips verbose build metadata, prefers loaded system runtime, and never shows Missing/缺失
+                Check(WindowsAppRuntimeGuard.FormatWinUiVersion("3.0.0.2608", "3.1.8.2503 (C42BDAF2A0A4(ContainerAdministrator).260803-1700)", "3.0.0.0", isFrameworkDependent: true, isEnglish: false) == "3.1.8.2503 (系统)" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion("3.0.0.2608", "3.1.8.2503 (C42BDAF2A0A4(ContainerAdministrator).260803-1700)", "3.0.0.0", isFrameworkDependent: true, isEnglish: true) == "3.1.8.2503 (System)" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion(null, null, "3.0.0.2608+b497e5", isFrameworkDependent: true, isEnglish: false) == "3.0.0.2608 (系统)" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion(null, null, null, isFrameworkDependent: true, isEnglish: false) == "系统运行时" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion(null, null, null, isFrameworkDependent: true, isEnglish: true) == "System runtime",
+                      "WindowsAppRuntimeGuard.FormatWinUiVersion strips build suffixes, prefers loaded system runtime, and never shows Missing in framework-dependent builds");
+
+                // Self-contained mode preserves existing local-first behavior with clean fallback
+                Check(WindowsAppRuntimeGuard.FormatWinUiVersion("3.0.0.2608", "3.1.8.0", "3.0.0.0", isFrameworkDependent: false, isEnglish: false) == "3.0.0.2608" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion(null, "3.1.8.0", "3.0.0.0", isFrameworkDependent: false, isEnglish: true) == "3.1.8.0" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion(null, null, null, isFrameworkDependent: false, isEnglish: false) == "缺失" &&
+                      WindowsAppRuntimeGuard.FormatWinUiVersion(null, null, null, isFrameworkDependent: false, isEnglish: true) == "Missing",
+                      "WindowsAppRuntimeGuard.FormatWinUiVersion preserves self-contained local file priority and fallback");
+
+                // Loaded Win32 module probe (never calls LoadLibrary)
+                string? k32Ver = WindowsAppRuntimeGuard.TryGetLoadedModuleFileVersion("kernel32.dll");
+                string? bogusVer = WindowsAppRuntimeGuard.TryGetLoadedModuleFileVersion("__dualfusion_nonexistent_module__.dll");
+                Check(!string.IsNullOrWhiteSpace(k32Ver) && bogusVer == null,
+                      $"WindowsAppRuntimeGuard.TryGetLoadedModuleFileVersion reads loaded module ({k32Ver}) and returns null for absent modules");
+
+#if DUALFUSION_FRAMEWORK_DEPENDENT
+                Check(WindowsAppRuntimeGuard.IsFrameworkDependentBuild, "DUALFUSION_FRAMEWORK_DEPENDENT flag matches IsFrameworkDependentBuild");
+                bool impossibleOk = WindowsAppRuntimeGuard.TryInitializeBootstrap(0x00010008, "", ulong.MaxValue, out int impossibleHr);
+                Check(!impossibleOk && impossibleHr != 0,
+                      $"Framework-dependent Bootstrap.TryInitialize cleanly reports missing runtime without UI popup (hr=0x{unchecked((uint)impossibleHr):X8})");
+#else
+                Check(!WindowsAppRuntimeGuard.IsFrameworkDependentBuild && WindowsAppRuntimeGuard.EnsureInitialized(testing: true),
+                      "Self-contained build keeps WindowsAppRuntimeGuard.EnsureInitialized as a zero-overhead no-op");
+#endif
+            }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
                 int before = Native.Count();

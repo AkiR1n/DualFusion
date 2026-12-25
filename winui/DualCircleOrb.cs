@@ -483,7 +483,7 @@ internal static class OrbGeometry
 }
 
 // Unified Tactile Jewel protocol swatch used in the curved arc rail (12), header (11), and profile rows (11/14).
-internal sealed class ProtocolSwatch : Canvas
+internal sealed partial class ProtocolSwatch : Canvas
 {
     readonly double diameter;
     readonly double directBandWidth;
@@ -564,9 +564,9 @@ internal sealed class ProtocolSwatch : Canvas
 }
 
 // Scheme 1: Tactile Jewel Ceramic Dual-Orb + Iris Bloom & Dual-Glyph Vertical Roll + Smooth Pause Crescent Healing + Rumble Ripple
-internal sealed class DualCircleOrb : Grid
+internal sealed partial class DualCircleOrb : Grid
 {
-    sealed class StageHitOverlay : Grid
+    sealed partial class StageHitOverlay : Grid
     {
         internal StageHitOverlay(double width, double height)
         {

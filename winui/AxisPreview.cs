@@ -18,7 +18,7 @@ public sealed partial class Dashboard
 
 // Display the profile's transfer function, stick swap, right-Y flip, and trigger resistance.
 // Only the live markers move when a report arrives. Rebuild curves on edits.
-internal sealed class AxisPreview : StackPanel
+internal sealed partial class AxisPreview : StackPanel
 {
     readonly Profile profile;
     readonly Func<TriggerPair?>? triggerSource;

@@ -15,6 +15,8 @@
     <Title>DualFusion</Title>
     <Version>0.5.0</Version>
     <StorePackage Condition="'$(StorePackage)' == ''">false</StorePackage>
+    <FrameworkDependent Condition="'$(FrameworkDependent)' == ''">false</FrameworkDependent>
+    <SlimTrimProjections Condition="'$(SlimTrimProjections)' == ''">true</SlimTrimProjections>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <DefineConstants Condition="'$(StorePackage)' == 'true'">$(DefineConstants);DUALFUSION_STORE</DefineConstants>
     <DisableWindowsAppSDKMLAutoInitialize>true</DisableWindowsAppSDKMLAutoInitialize>
@@ -26,6 +28,20 @@
     <Nullable>enable</Nullable>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
+  <!-- Opt-in ultra-slim framework-dependent Desktop build (-p:FrameworkDependent=true).
+       Default Desktop and Microsoft Store MSIX builds remain 100% self-contained with packages.lock.json untouched. -->
+  <PropertyGroup Condition="'$(FrameworkDependent)' == 'true' And '$(StorePackage)' != 'true'">
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <SelfContained>false</SelfContained>
+    <WindowsAppSdkBootstrapInitialize>false</WindowsAppSdkBootstrapInitialize>
+    <WindowsAppSdkIncludeVersionInfo>true</WindowsAppSdkIncludeVersionInfo>
+    <NuGetLockFilePath>$(BaseIntermediateOutputPath)packages.slim.lock.json</NuGetLockFilePath>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <DefineConstants>$(DefineConstants);DUALFUSION_FRAMEWORK_DEPENDENT</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(FrameworkDependent)' == 'true' And '$(StorePackage)' != 'true' And '$(SlimTrimProjections)' == 'true'">
+    <PackageDownload Include="Microsoft.NET.ILLink.Tasks" Version="[$(BundledNETCoreAppPackageVersion)]" />
+  </ItemGroup>
   <ItemGroup>
     <Reference Include="HIDMaestro.Core" HintPath="../vendor/HIDMaestro/HIDMaestro.Core.dll" Private="true"/>
     <Compile Include="../src/L10n.cs;../src/AudioGuard.cs;../src/UsbAudioBridge.cs;../src/Overclock.cs;../src/KeyboardOutput.cs;../src/VirtualOutputs.cs;../src/Devices.cs;../src/GameBarInput.cs;../src/ForegroundMonitor.cs;../src/RadialSession.cs;../src/CommitModel.cs;../src/Telemetry.cs;../src/OpusEncoder.cs;../src/BluetoothPacer.cs;../src/BluetoothProbe.cs;../src/Engine.cs;../src/HidHide.cs;../src/Profiles.cs;../src/CoreJsonContext.cs;../src/Mapping.cs;../src/Tests.cs" LinkBase="Core" />
@@ -85,5 +101,59 @@
       <WinUIResource Include="$(TargetDir)$(AssemblyName).pri;$(TargetDir)App.xbf;$(TargetDir)Dashboard.xbf;$(TargetDir)OperationLog.xbf;$(TargetDir)InputPreview.xbf;$(TargetDir)controller.png;$(TargetDir)controller.ico"/>
     </ItemGroup>
     <Copy SourceFiles="@(WinUIResource)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true"/>
+  </Target>
+  <!-- In FrameworkDependent mode, trim only app-local CsWinRT projection assemblies (e.g. 25 MB Microsoft.Windows.SDK.NET.dll
+       and 7 MB Microsoft.WinUI.dll) via ILLink while keeping DualFusion and all business libraries 100% untrimmed (copy). -->
+  <Target Name="TrimFrameworkDependentProjections" AfterTargets="PublishWinUIResources"
+          Condition="'$(FrameworkDependent)' == 'true' And '$(StorePackage)' != 'true' And '$(SlimTrimProjections)' == 'true'">
+    <PropertyGroup>
+      <_SlimPublishDir>$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::GetFullPath('$(PublishDir)'))))</_SlimPublishDir>
+      <_SlimNuGetRoot>$(NuGetPackageRoot)</_SlimNuGetRoot>
+      <_SlimNuGetRoot Condition="'$(_SlimNuGetRoot)' == ''">$(USERPROFILE)\.nuget\packages\</_SlimNuGetRoot>
+      <_SlimILLinkDll>$(_SlimNuGetRoot)microsoft.net.illink.tasks\$(BundledNETCoreAppPackageVersion)\tools\net\illink.dll</_SlimILLinkDll>
+      <_SlimDotnetExe>$(DOTNET_HOST_PATH)</_SlimDotnetExe>
+      <_SlimDotnetExe Condition="'$(_SlimDotnetExe)' == ''">dotnet</_SlimDotnetExe>
+      <_SlimLinkedDir>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)slim-linked'))</_SlimLinkedDir>
+      <_SlimRspFile>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)slim-illink.rsp'))</_SlimRspFile>
+      <_SlimNetCoreShared>$(NetCoreRoot)shared\Microsoft.NETCore.App\$(BundledNETCoreAppPackageVersion)</_SlimNetCoreShared>
+      <_SlimDesktopShared>$(NetCoreRoot)shared\Microsoft.WindowsDesktop.App\$(BundledNETCoreAppPackageVersion)</_SlimDesktopShared>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_SlimILLinkDll)')"
+           Text="Microsoft.NET.ILLink.Tasks ($(BundledNETCoreAppPackageVersion)) not found at '$(_SlimILLinkDll)'. Run 'dotnet publish winui -c Release -p:FrameworkDependent=true -o release-slim' without '--no-restore' (or pass '-p:SlimTrimProjections=false' to skip projection trimming)." />
+    <ItemGroup>
+      <_SlimRootAssembly Include="DualFusion;HIDMaestro.Core;HidSharp;NAudio.Core;NAudio.Wasapi;Nefarius.ViGEm.Client;Microsoft.WindowsAppRuntime.Bootstrap.Net" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.Windows.SDK.NET.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.Windows.SDK.NET.dll')" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.WinUI.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.WinUI.dll')" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)WinRT.Runtime.dll" Condition="Exists('$(_SlimPublishDir)WinRT.Runtime.dll')" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.InteractiveExperiences.Projection.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.InteractiveExperiences.Projection.dll')" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.Windows.ApplicationModel.Background.UniversalBGTask.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.Windows.ApplicationModel.Background.UniversalBGTask.dll')" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)System.Numerics.Tensors.dll" Condition="Exists('$(_SlimPublishDir)System.Numerics.Tensors.dll')" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.Windows.*.Projection.dll" />
+      <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.Graphics.*.Projection.dll" />
+      <_SlimSearchDir Include="$(_SlimPublishDir.TrimEnd('\'))" />
+      <_SlimSearchDir Include="$(_SlimNetCoreShared)" Condition="Exists('$(_SlimNetCoreShared)')" />
+      <_SlimSearchDir Include="$(_SlimDesktopShared)" Condition="Exists('$(_SlimDesktopShared)')" />
+      <_SlimSearchDir Include="%(ResolvedTargetingPack.Path)\ref\net10.0" Condition="!Exists('$(_SlimNetCoreShared)') And Exists('%(ResolvedTargetingPack.Path)\ref\net10.0')" />
+      <_SlimRspLine Include="-a &quot;$(_SlimPublishDir)%(_SlimRootAssembly.Identity).dll&quot; all" Condition="Exists('$(_SlimPublishDir)%(_SlimRootAssembly.Identity).dll')" />
+      <_SlimRspLine Include="-d &quot;%(_SlimSearchDir.Identity)&quot;" />
+      <_SlimRspLine Include="--action skip" />
+      <_SlimRspLine Include="--trim-mode copy" />
+      <_SlimRspLine Include="--action copy %(_SlimRootAssembly.Identity)" Condition="Exists('$(_SlimPublishDir)%(_SlimRootAssembly.Identity).dll')" />
+      <_SlimRspLine Include="--action link %(_SlimProjectionDll.Filename)" />
+      <_SlimRspLine Include="-out &quot;$(_SlimLinkedDir)&quot;" />
+      <_SlimRspLine Include="--skip-unresolved true" />
+      <_SlimRspLine Include="--warn 0" />
+    </ItemGroup>
+    <RemoveDir Directories="$(_SlimLinkedDir)" />
+    <MakeDir Directories="$(_SlimLinkedDir)" />
+    <WriteLinesToFile File="$(_SlimRspFile)" Lines="@(_SlimRspLine)" Overwrite="true" Encoding="UTF-8" />
+    <Exec Command="&quot;$(_SlimDotnetExe)&quot; exec &quot;$(_SlimILLinkDll)&quot; &quot;@$(_SlimRspFile)&quot;" StandardOutputImportance="Low" />
+    <ItemGroup>
+      <_SlimTrimmedOutput Include="$(_SlimLinkedDir)\%(_SlimProjectionDll.Filename)%(_SlimProjectionDll.Extension)"
+                          Condition="Exists('$(_SlimLinkedDir)\%(_SlimProjectionDll.Filename)%(_SlimProjectionDll.Extension)')" />
+    </ItemGroup>
+    <Delete Files="@(_SlimProjectionDll)" />
+    <Copy SourceFiles="@(_SlimTrimmedOutput)" DestinationFolder="$(_SlimPublishDir)" OverwriteReadOnlyFiles="true" />
+    <RemoveDir Directories="$(_SlimLinkedDir)" />
   </Target>
 </Project>

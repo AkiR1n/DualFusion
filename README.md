@@ -121,11 +121,14 @@ DualFusion 同一套代码同时提供两个官方分发版本，按需任选其
 # 1. 还原依赖（锁定模式）
 dotnet restore winui --locked-mode
 
-# 2. 构建 GitHub 独立版（完整含内置驱动）
+# 2. 构建 GitHub 独立版（全自包含，完整含内置驱动）
 dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
 
-# 3. 构建 Microsoft Store 版（MSIX + .msixupload，零 .sys 断言校验）
+# 3. 可选：构建框架依赖极轻版（~10.8 MB，需系统已装 .NET 10 Desktop Runtime + Windows App Runtime 1.8）
+dotnet publish winui -c Release -p:FrameworkDependent=true -o release-slim
+
+# 4. 构建 Microsoft Store 版（MSIX + .msixupload，零 .sys 断言校验）
 .\store\Build-Msix.ps1 -SkipRestore -SelfSign
 ```
 
