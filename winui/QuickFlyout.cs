@@ -2768,7 +2768,7 @@ internal sealed class QuickFlyout : UserControl
             if (warning != "")
             {
                 bool isSaveMsg = warning.Contains("保存") || warning.Contains("save", StringComparison.OrdinalIgnoreCase);
-                bool isAudioMsg = warning.Contains("声音") || warning.Contains("声卡") || warning.Contains("默认音频")
+                bool isAudioMsg = warning.Contains("音频") || warning.Contains("声音") || warning.Contains("声卡") || warning.Contains("默认音频")
                     || warning.Contains("扬声器")
                     || warning.Contains("Sound", StringComparison.OrdinalIgnoreCase)
                     || warning.Contains("audio", StringComparison.OrdinalIgnoreCase)
@@ -2855,7 +2855,7 @@ internal sealed class QuickFlyout : UserControl
                 if (noticeKind == FooterNoticeKind.StoreDs5Admin)
                 {
                     var capturedMode = committed;
-                    bool capturedBt = isBt;
+                    bool capturedBt = isBtEarly;
                     noticeActionBtn.Content = L.T("如何开启", "How to enable");
                     noticeActionHandler = () =>
                     {

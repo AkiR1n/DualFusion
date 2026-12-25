@@ -409,6 +409,7 @@ internal static class HeadlessHost
             string recent = "";
             bool lowBatteryNotified = false;
             bool? lastTransportBt = null;
+            long btDisconnectGraceUntilMs = 0;
             long pendingRadialEpoch = 0;
             int micBusy = 0;
             int pendingResync = 0;
@@ -460,8 +461,30 @@ internal static class HeadlessHost
             bool CurrentTransportIsBt()
             {
                 var s = engine.Current;
-                if (!s.Connected) return false;
-                return s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+                if (s.Connected) return s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth;
+                long now = Environment.TickCount64;
+                if (lastTransportBt == true && btDisconnectGraceUntilMs == 0)
+                    btDisconnectGraceUntilMs = now + 3500;
+                return now < btDisconnectGraceUntilMs;
+            }
+
+            bool? ReconcileTransportState(Status s, long now)
+            {
+                bool? rawBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+                if (rawBt.HasValue)
+                    btDisconnectGraceUntilMs = 0;
+                else if (lastTransportBt == true && btDisconnectGraceUntilMs == 0)
+                    btDisconnectGraceUntilMs = now + 3500;
+                bool? effBt = rawBt ?? (now < btDisconnectGraceUntilMs ? true : (bool?)null);
+                if (effBt != lastTransportBt)
+                {
+                    bool prevBt = lastTransportBt == true;
+                    bool curBt = effBt == true;
+                    lastTransportBt = effBt;
+                    if (prevBt != curBt)
+                        modeCandidate.Cancel();
+                }
+                return effBt;
             }
 
             void ObservePath(string path)
@@ -573,7 +596,8 @@ internal static class HeadlessHost
                 // Headless tray scroll when HUD is disabled (commits cleanly after 1s without loading WinUI!).
                 var s = engine.Current;
                 var target = active ?? config.Profiles[0];
-                bool isBt = s.Connected && (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth);
+                ReconcileTransportState(s, Environment.TickCount64);
+                bool isBt = CurrentTransportIsBt();
                 var baseMode = modeCandidate.Active ? modeCandidate.TargetMode : target.ModeFor(isBt);
                 var modes = CoreRuntime.ModesFor(s.Model, baseMode, isBt);
                 if (modes.Length == 0) return;
@@ -590,21 +614,21 @@ internal static class HeadlessHost
             {
                 if (shell == null) return;
                 var s = engine.Current;
-                bool? effBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
-                lastTransportBt = effBt;
+                bool? rawBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
+                bool? effBt = ReconcileTransportState(s, Environment.TickCount64);
 
                 var reqMode = active?.ModeFor(effBt == true);
-                var reportKey = (s.Model, effBt, s.Released, s.Mode, s.Managed, paused, reqMode, s.Warning.Length > 0);
+                var reportKey = (s.Model, rawBt, s.Released, s.Mode, s.Managed, paused, reqMode, s.Warning.Length > 0);
                 if (reportKey != lastReport)
                 {
                     lastReport = reportKey;
-                    string link = effBt == null ? "无" : effBt.Value ? "蓝牙" : "USB";
+                    string link = rawBt == null ? "无" : rawBt.Value ? "蓝牙" : "USB";
                     Log.Write($"设备={s.Model} 连接={link} 方案={reqMode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={paused} {s.Warning}");
                 }
 
                 shell.SetTrayIcon(CoreRuntime.TrayIconName(s, paused));
                 var prof = active ?? config.Profiles[0];
-                var tipKey = (s.Connected, s.Model, effBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, paused, prof.Title, s.Connected ? "" : s.DisplayNote);
+                var tipKey = (s.Connected, s.Model, rawBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, paused, prof.Title, s.Connected ? "" : s.DisplayNote);
                 if (tipKey != lastTipKey)
                 {
                     lastTipKey = tipKey;
@@ -747,6 +771,7 @@ internal static class HeadlessHost
                 if (Interlocked.Exchange(ref pendingResync, 0) != 0)
                     ResyncAfterTakeoverRollback();
                 long now = Environment.TickCount64;
+                ReconcileTransportState(engine.Current, now);
                 if (modeCandidate.Active && modeCandidate.TryConsumeDue(now, out var targetMode, out var profileKey, out _))
                 {
                     var target = config.Profiles.FirstOrDefault(p => ModeCandidateController.KeyFor(p).Equals(profileKey, StringComparison.OrdinalIgnoreCase));
