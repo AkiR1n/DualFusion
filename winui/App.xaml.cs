@@ -2310,13 +2310,24 @@ public partial class App : Application
 
     // ---- A-Tier Smart Hover (1.0s) / Leave (0.2s) Delayed Mode Switch Coordinator ----
 
-    internal void StepModeCandidate(OutputMode nextMode, int dir, bool fromTray)
+    internal void StepModeCandidate(OutputMode nextMode, int dir, bool fromTray) =>
+        StepModeCandidateCore(nextMode, dir, fromTray, reconciledBt: null, reconciledNow: null, snapshotOverride: null);
+
+    void StepModeCandidateCore(OutputMode nextMode, int dir, bool fromTray, bool? reconciledBt, long? reconciledNow, Status? snapshotOverride)
     {
         if (Paused) return;
         EnsureFastTimer();
-        long now = Environment.TickCount64;
-        ReconcileTransportState(CurrentStatusSnapshot, now);
-        bool isBt = lastTransportBt == true;
+        long now = reconciledNow ?? Environment.TickCount64;
+        bool isBt;
+        if (reconciledBt.HasValue)
+        {
+            isBt = reconciledBt.Value;
+        }
+        else
+        {
+            ReconcileTransportState(CurrentStatusSnapshot, now);
+            isBt = lastTransportBt == true;
+        }
         var targetProfile = fromTray ? (active ?? Edited) : Edited;
         var currentMode = targetProfile.ModeFor(isBt);
         string key = ModeCandidateController.KeyFor(targetProfile);
@@ -2334,7 +2345,7 @@ public partial class App : Application
         {
             if (fromTray)
             {
-                var s = CurrentStatusSnapshot;
+                var s = snapshotOverride ?? CurrentStatusSnapshot;
                 if (General.HudEnabled)
                 {
                     EnsureHud().Show(
@@ -2402,7 +2413,8 @@ public partial class App : Application
     {
         if (steps == 0 || Busy || Paused || !General.TrayScroll) return;
         var s = CurrentStatusSnapshot;
-        ReconcileTransportState(s, Environment.TickCount64);
+        long now = Environment.TickCount64;
+        ReconcileTransportState(s, now);
         var targetProfile = active ?? Edited;
         bool isBt = lastTransportBt == true;
         var baseMode = ModeCandidate.Active ? ModeCandidate.TargetMode : targetProfile.ModeFor(isBt);
@@ -2412,7 +2424,7 @@ public partial class App : Application
         int nextIdx = cur < 0
             ? (steps > 0 ? 0 : modes.Length - 1)
             : ((cur + steps) % modes.Length + modes.Length) % modes.Length;
-        StepModeCandidate(modes[nextIdx], steps > 0 ? 1 : -1, fromTray: true);
+        StepModeCandidateCore(modes[nextIdx], steps > 0 ? 1 : -1, fromTray: true, reconciledBt: isBt, reconciledNow: now, snapshotOverride: s);
     }
 
     void CommitModeCandidate(OutputMode chosen, string profileKey, bool? bluetoothOverride = null)

@@ -831,8 +831,13 @@ sealed class InputStream : IDisposable
         lock (readGate)
         {
             if (readDisposed || IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
-            if (readActive)
+            if (readActive || pendingExclusiveRead is { IsCompleted: false })
                 throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
+            if (pendingExclusiveRead != null)
+            {
+                if (pendingExclusiveRead.IsFaulted) _ = pendingExclusiveRead.Exception;
+                pendingExclusiveRead = null;
+            }
             localCts = readTimeout ?? (readTimeout = new());
             readActive = true;
             ownsSharedReadCts = true;
