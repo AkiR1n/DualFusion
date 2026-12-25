@@ -220,16 +220,48 @@ internal static class CoreRuntime
         return suffix.Length == 0 ? "Waiting" : (IsEdge(s.Model) ? "DSE-" : "DS5-") + suffix;
     }
 
+    internal const int MaxTrayTooltipLength = 120;
+
     internal static string FormatTrayTooltip(Status s, Profile targetProfile, bool paused)
     {
-        string linkInfo = s.Connected
-            ? $"{(s.Raw is Frame tf ? (tf.BT ? L.T("蓝牙", "BT") : "USB") : s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB")}{(s.EffectiveBattery >= 0 ? L.F(" · 约 {0}%", " · ~{0}%", s.EffectiveBattery) : "")}"
-            : L.T("等待连接", "Waiting");
-        string topTip = !s.Connected
-            ? $"DualFusion · {(paused ? L.T("已暂停", "Paused") : s.DisplayNote)}"
-            : $"{s.Model} ({linkInfo}) → {(paused ? L.T("已暂停", "Paused") : OutputShortName(s.Released ? OutputMode.Direct : s.Mode))}";
+        var eta = s.EffectiveChargeEta;
+        string linkLabel = s.Raw is Frame tf
+            ? (tf.BT ? L.T("蓝牙", "BT") : "USB")
+            : (s.ProbedBluetooth ? L.T("蓝牙", "BT") : "USB");
+
+        string BuildTop(bool compactEta)
+        {
+            if (!s.Connected)
+                return $"DualFusion · {(paused ? L.T("已暂停", "Paused") : s.DisplayNote)}";
+            string batPart;
+            if (eta.IsCharged)
+                batPart = L.T(" · 已充满", " · Charged");
+            else if (eta.HasEta && s.EffectiveBattery >= 0)
+                batPart = L.F(" · 约 {0}% · {1}", " · ~{0}% · {1}", s.EffectiveBattery, ChargeEtaFormatter.FormatTrayPhrase(eta, compact: compactEta));
+            else if (s.EffectiveBattery >= 0)
+                batPart = L.F(" · 约 {0}%", " · ~{0}%", s.EffectiveBattery);
+            else
+                batPart = "";
+            string linkInfo = linkLabel + batPart;
+            return $"{s.Model} ({linkInfo}) → {(paused ? L.T("已暂停", "Paused") : OutputShortName(s.Released ? OutputMode.Direct : s.Mode))}";
+        }
+
+        string topTip = BuildTop(compactEta: false);
         string botTip = L.F("方案：{0}{1}", "Profile: {0}{1}", targetProfile.Title, s.Managed ? L.T(" · 实体手柄已隐藏", " · Physical hidden") : "");
-        return topTip + "\n" + botTip;
+        string combined = topTip + "\n" + botTip;
+        if (combined.Length <= MaxTrayTooltipLength) return combined;
+
+        if (eta.HasEta)
+        {
+            topTip = BuildTop(compactEta: true);
+            combined = topTip + "\n" + botTip;
+            if (combined.Length <= MaxTrayTooltipLength) return combined;
+        }
+
+        int botBudget = MaxTrayTooltipLength - topTip.Length - 1;
+        if (botBudget >= 4)
+            return topTip + "\n" + botTip[..(botBudget - 1)].TrimEnd() + "…";
+        return topTip.Length <= MaxTrayTooltipLength ? topTip : topTip[..(MaxTrayTooltipLength - 1)].TrimEnd() + "…";
     }
 
     internal static bool IsShellOrSelfExe(string path)

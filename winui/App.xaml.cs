@@ -130,7 +130,7 @@ public partial class App : Application
     bool? lastTransportBt;
     long btDisconnectGraceUntilMs;
     Profile? lastHudActive;
-    (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTrayTipKey;
+    (bool Connected, string Model, bool? Bt, int Bat, bool Chg, ChargeEtaState EtaState, int EtaMin, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note, bool IsEnglish)? lastTrayTipKey;
 
     internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? Demo : new Status());
     internal bool CurrentTransportIsBt
@@ -2923,7 +2923,8 @@ public partial class App : Application
 
         // Dirty-gated tray tooltip: 0 string allocations and 0 Shell_NotifyIcon IPC calls when state is unchanged!
         var tipProf = active ?? Edited;
-        var tipKey = (s.Connected, s.Model, effBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, Paused, tipProf.Title, s.Connected ? "" : s.DisplayNote);
+        var tipEta = s.EffectiveChargeEta;
+        var tipKey = (s.Connected, s.Model, effBt, s.EffectiveBattery, s.EffectiveCharging, tipEta.State, tipEta.RemainingMinutes, s.Released, s.Mode, s.Managed, Paused, tipProf.Title, s.Connected ? "" : s.DisplayNote, L.IsEnglish);
         if (tipKey != lastTrayTipKey)
         {
             lastTrayTipKey = tipKey;

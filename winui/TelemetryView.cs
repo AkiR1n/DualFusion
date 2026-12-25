@@ -51,7 +51,7 @@ internal sealed class TelemetryView
     TextBlock? hzValueText, jitterValueText, lossValueText, lossSubText;
     readonly Border[] histBars = new Border[4];
     readonly TextBlock[] histPctText = new TextBlock[4];
-    TextBlock? intervalRangeText, linkTransportText, pipelineText;
+    TextBlock? intervalRangeText, linkTransportText, pipelineText, batteryStatusText, chargeEtaText;
     Polyline? sparkline;
     Button? usbOcBtn;
 
@@ -375,16 +375,25 @@ internal sealed class TelemetryView
 
         page.Children.Add(Card(histStack, new Thickness(11, 8, 11, 8)));
 
-        // Row 3: Transport & Honest Pipeline Conversion Latency Strip
-        var linkGrid = new Grid { ColumnSpacing = 10 };
+        // Row 3: Transport, Pipeline Conversion Latency, and Battery / Charge ETA Strip
+        var linkGrid = new Grid { ColumnSpacing = 10, RowSpacing = 4 };
         linkGrid.ColumnDefinitions.Add(new());
         linkGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        linkGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        linkGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
         linkTransportText = new TextBlock { Text = L.T("等待手柄帧…", "Waiting for frames…"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         pipelineText = new TextBlock { Text = L.T("转换耗时 --", "Pipeline --"), FontSize = 12, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center };
+        batteryStatusText = new TextBlock { Text = L.T("电池 · 需完整报告", "Battery · Full report required"), FontSize = 11.5, Opacity = 0.82, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        chargeEtaText = new TextBlock { Text = L.T("未在充电", "Not charging"), FontSize = 11.5, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center };
         linkGrid.Children.Add(linkTransportText);
         Grid.SetColumn(pipelineText, 1);
         linkGrid.Children.Add(pipelineText);
-        page.Children.Add(Card(linkGrid, new Thickness(11, 8, 11, 8)));
+        Grid.SetRow(batteryStatusText, 1);
+        linkGrid.Children.Add(batteryStatusText);
+        Grid.SetRow(chargeEtaText, 1);
+        Grid.SetColumn(chargeEtaText, 1);
+        linkGrid.Children.Add(chargeEtaText);
+        page.Children.Add(Card(linkGrid, new Thickness(11, 7, 11, 7)));
 
         footerText.Text = L.T("已采 0 帧 · 板载 3MHz 时钟校验", "0 frames · 3MHz clock sync");
         usbOcBtn = FooterButton(L.T("1000Hz 驱动页", "1000Hz Setup"), () => app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false));
@@ -784,6 +793,16 @@ internal sealed class TelemetryView
         pipelineText.Text = snap.HasPipelineTiming
             ? L.F("转换耗时 {0:F0} µs（峰 {1:F0}）", "Pipeline {0:F0} µs (pk {1:F0})", snap.PipelineAvgUs, snap.PipelineMaxUs)
             : (s.Released ? L.T("直连模式 · 零转换", "Direct · Zero translation") : L.T("转换耗时 --", "Pipeline --"));
+
+        if (batteryStatusText != null && chargeEtaText != null)
+        {
+            var eta = s.EffectiveChargeEta;
+            batteryStatusText.Text = ChargeEtaFormatter.FormatTelemetrySummary(s.EffectiveBattery, eta);
+            chargeEtaText.Text = ChargeEtaFormatter.FormatTelemetryEta(eta);
+            bool activeCharge = eta.IsCharging || eta.IsCharged;
+            chargeEtaText.Foreground = activeCharge ? greenBrush : inkBrush;
+            chargeEtaText.Opacity = activeCharge ? 0.96 : 0.72;
+        }
 
         footerText.Text = snap.HasSensorClock
             ? L.F("已采 {0} 帧 · 丢帧 {1}/{2}", "{0} frames · Lost {1}/{2}", snap.TotalSamples, snap.DroppedFrames, snap.ExpectedFrames)

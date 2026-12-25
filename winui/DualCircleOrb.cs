@@ -629,6 +629,7 @@ internal sealed class DualCircleOrb : Grid
     readonly StackPanel? batteryBadgePanel;
     readonly FontIcon? batteryChargeIcon;
     readonly TextBlock? batteryPercentText;
+    readonly TextBlock? batteryEtaText;
     readonly TextBlock? batteryAlertText;
     readonly XamlPath inBodyPath;
     readonly XamlPath? inFullCirclePath;
@@ -688,12 +689,13 @@ internal sealed class DualCircleOrb : Grid
     bool direct;
     int battery = -1;
     bool charging;
+    ChargeEtaEstimate chargeEta = ChargeEtaEstimate.None;
     bool managed;
     bool dark = true;
     bool stateApplied;
 
     (bool IsEdge, OutputMode Mode, OrbState State, bool Dark, bool HighContrast, double Scale)? lastPaletteKey;
-    (int Battery, bool Charging, bool ShowBattery, bool IsEdge, bool Dark, bool HighContrast)? lastBatteryKey;
+    (int Battery, bool Charging, ChargeEtaState EtaState, int EtaMin, bool EtaCal, bool ShowBattery, bool IsEdge, bool Dark, bool HighContrast, bool IsEnglish)? lastBatteryKey;
 
     HitZone hoveredZone = HitZone.None;
     HitZone pressedZone = HitZone.None;
@@ -706,9 +708,12 @@ internal sealed class DualCircleOrb : Grid
     internal event Action<int>? ModeScrolled;
     internal event Action<bool>? OutputHoverChanged;
     internal bool ShowTooltips { get; set; }
+    internal bool ShowInputTooltip { get; set; }
     internal string? InputTooltip { get; set; }
     internal string? OutputTooltip { get; set; }
     internal bool IsOutputHovered => hoveredZone == HitZone.Output;
+    internal string InputTooltipTextForTesting => BuildInputTooltip();
+    internal string BatteryEtaTextForTesting => batteryEtaText?.Text ?? "";
 
     internal DualCircleOrb(OrbSize size = OrbSize.Hero)
     {
@@ -799,6 +804,18 @@ internal sealed class DualCircleOrb : Grid
                 Visibility = Visibility.Collapsed,
                 Children = { batteryBadgePanel }
             };
+            batteryEtaText = new TextBlock
+            {
+                Text = "",
+                Width = 62,
+                FontSize = 9.5,
+                FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                Opacity = 0.82,
+                TextAlignment = TextAlignment.Right,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed
+            };
             batteryAlertText = new TextBlock
             {
                 Text = "!",
@@ -810,6 +827,7 @@ internal sealed class DualCircleOrb : Grid
             inOrbGroup.Children.Add(batteryTrackPath);
             inOrbGroup.Children.Add(batteryValuePath);
             inOrbGroup.Children.Add(batteryBadgeHost);
+            inOrbGroup.Children.Add(batteryEtaText);
             inOrbGroup.Children.Add(batteryAlertText);
         }
 
@@ -1171,6 +1189,11 @@ internal sealed class DualCircleOrb : Grid
                 Canvas.SetLeft(batteryBadgeHost, 22.0);
                 Canvas.SetTop(batteryBadgeHost, 101.0);
             }
+            if (batteryEtaText != null)
+            {
+                Canvas.SetLeft(batteryEtaText, 4.0);
+                Canvas.SetTop(batteryEtaText, 117.0);
+            }
             double badgeRad = (phiDeg + 180.0) * Math.PI / 180.0;
             double bx = ix + 48.0 * Math.Cos(badgeRad);
             double by = iy + 48.0 * Math.Sin(badgeRad);
@@ -1215,6 +1238,7 @@ internal sealed class DualCircleOrb : Grid
         bool isDirect = !paused && connected && s.Released;
         int bat = !paused && connected ? s.EffectiveBattery : -1;
         bool isCharging = !paused && connected && s.EffectiveCharging;
+        var eta = !paused && connected ? s.EffectiveChargeEta : ChargeEtaEstimate.None;
         Update(
             s.Model,
             s.Released ? OutputMode.Direct : s.Mode,
@@ -1224,7 +1248,8 @@ internal sealed class DualCircleOrb : Grid
             bat,
             isCharging,
             !paused && s.Managed,
-            dark);
+            dark,
+            eta);
     }
 
     internal void Update(
@@ -1236,9 +1261,11 @@ internal sealed class DualCircleOrb : Grid
         int battery = -1,
         bool charging = false,
         bool managed = false,
-        bool dark = true)
+        bool dark = true,
+        ChargeEtaEstimate? chargeEta = null)
     {
         string nextModel = model ?? "";
+        var nextEta = chargeEta ?? ChargeEtaEstimate.None;
         if (stateApplied &&
             this.model == nextModel &&
             this.mode == mode &&
@@ -1247,6 +1274,7 @@ internal sealed class DualCircleOrb : Grid
             this.direct == direct &&
             this.battery == battery &&
             this.charging == charging &&
+            this.chargeEta == nextEta &&
             this.managed == managed &&
             this.dark == dark)
         {
@@ -1263,6 +1291,7 @@ internal sealed class DualCircleOrb : Grid
         this.direct = direct;
         this.battery = battery;
         this.charging = charging;
+        this.chargeEta = nextEta;
         this.managed = managed;
         this.dark = dark;
 
@@ -2223,7 +2252,7 @@ internal sealed class DualCircleOrb : Grid
         bool hc = AccessSettings.HighContrast;
 
         bool showBat = state is OrbState.Connected or OrbState.Direct && battery >= 0;
-        var batKey = (battery, charging, showBat, isEdge, dark, hc);
+        var batKey = (battery, charging, chargeEta.State, chargeEta.RemainingMinutes, chargeEta.IsCalibrated, showBat, isEdge, dark, hc, L.IsEnglish);
         if (lastBatteryKey != batKey)
         {
             lastBatteryKey = batKey;
@@ -2249,11 +2278,12 @@ internal sealed class DualCircleOrb : Grid
         if (size == OrbSize.Hero)
         {
             bool showBat = state is OrbState.Connected or OrbState.Direct && battery >= 0;
-            var batKey = (battery, charging, showBat, isEdge, dark, hc);
+            var batKey = (battery, charging, chargeEta.State, chargeEta.RemainingMinutes, chargeEta.IsCalibrated, showBat, isEdge, dark, hc, L.IsEnglish);
             if (force || lastBatteryKey != batKey)
             {
                 lastBatteryKey = batKey;
                 ApplyBatteryTelemetry(showBat, hc);
+                UpdateAccessibilityLabel(state);
             }
         }
     }
@@ -2409,13 +2439,16 @@ internal sealed class DualCircleOrb : Grid
             batteryValuePath.Visibility = Visibility.Collapsed;
             if (batteryBadgeHost != null) batteryBadgeHost.Visibility = Visibility.Collapsed;
             if (batteryChargeIcon != null) batteryChargeIcon.Visibility = Visibility.Collapsed;
+            if (batteryEtaText != null) batteryEtaText.Visibility = Visibility.Collapsed;
             if (batteryAlertText != null) batteryAlertText.Visibility = Visibility.Collapsed;
             return;
         }
 
         batteryTrackPath.Visibility = Visibility.Visible;
-        bool criticalLow = battery <= 10 && !charging;
-        bool low = battery <= 20 && !charging;
+        bool isCharged = chargeEta.IsCharged;
+        bool isPowerActive = charging || isCharged;
+        bool criticalLow = battery <= 10 && !isPowerActive;
+        bool low = battery <= 20 && !isPowerActive;
         Color criticalColor = dark ? Color.FromArgb(255, 0xF0, 0x62, 0x68) : Color.FromArgb(255, 0xC4, 0x2B, 0x1C);
 
         if (hc)
@@ -2426,6 +2459,7 @@ internal sealed class DualCircleOrb : Grid
             batteryValuePath.Stroke = fg;
             if (batteryChargeIcon != null) batteryChargeIcon.Foreground = fg;
             if (batteryPercentText != null) batteryPercentText.Foreground = fg;
+            if (batteryEtaText != null) batteryEtaText.Foreground = fg;
             if (batteryAlertText != null) batteryAlertText.Foreground = fg;
         }
         else
@@ -2440,7 +2474,7 @@ internal sealed class DualCircleOrb : Grid
                 valColor = criticalColor;
             else if (low)
                 valColor = dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText;
-            else if (charging)
+            else if (isPowerActive)
                 valColor = dark ? ProtocolTheme.ChargeGreen : ProtocolTheme.ChargeGreenLight;
             else
                 valColor = ProtocolTheme.InputTextColor(model, false, false, dark);
@@ -2449,6 +2483,7 @@ internal sealed class DualCircleOrb : Grid
             batteryValuePath.Stroke = valBrush;
             if (batteryChargeIcon != null) batteryChargeIcon.Foreground = valBrush;
             if (batteryPercentText != null) batteryPercentText.Foreground = valBrush;
+            if (batteryEtaText != null) batteryEtaText.Foreground = valBrush;
             if (batteryAlertText != null) batteryAlertText.Foreground = new SolidColorBrush(criticalColor);
         }
 
@@ -2459,9 +2494,18 @@ internal sealed class DualCircleOrb : Grid
             batteryBadgeHost.Visibility = Visibility.Visible;
         }
         if (batteryChargeIcon != null)
-            batteryChargeIcon.Visibility = charging ? Visibility.Visible : Visibility.Collapsed;
+            batteryChargeIcon.Visibility = isPowerActive ? Visibility.Visible : Visibility.Collapsed;
+        if (batteryEtaText != null)
+        {
+            string etaLabel = ChargeEtaFormatter.FormatOrbSubLabel(chargeEta);
+            batteryEtaText.Text = etaLabel;
+            batteryEtaText.Visibility = etaLabel.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
         if (batteryAlertText != null)
             batteryAlertText.Visibility = criticalLow ? Visibility.Visible : Visibility.Collapsed;
+
+        if (hitOverlay != null && hoveredZone == HitZone.Input && (ShowTooltips || ShowInputTooltip))
+            ToolTipService.SetToolTip(hitOverlay, BuildInputTooltip());
 
         if (pct <= 0)
         {
@@ -2491,9 +2535,16 @@ internal sealed class DualCircleOrb : Grid
             OrbState.Direct => L.T("原生直连", "Direct"),
             _ => ProtocolTheme.OutputFullName(mode)
         };
-        string extra = state is OrbState.Connected or OrbState.Direct && battery >= 0
-            ? L.F(" · 约 {0}%{1}", " · ~{0}%{1}", battery, charging ? L.T(" 正在充电", " charging") : "")
-            : "";
+        string extra = "";
+        if (state is OrbState.Connected or OrbState.Direct && battery >= 0)
+        {
+            if (chargeEta.IsCharged)
+                extra = L.T(" · 已充满", " · Charged");
+            else if (chargeEta.HasEta)
+                extra = L.F(" · 约 {0}% · {1}", " · ~{0}% · {1}", battery, ChargeEtaFormatter.FormatTrayPhrase(chargeEta));
+            else
+                extra = L.F(" · 约 {0}%{1}", " · ~{0}%{1}", battery, charging ? L.T(" 正在充电", " charging") : "");
+        }
         if (state == OrbState.Connected && managed) extra += L.T(" · 实体手柄已隐藏", " · Physical hidden");
         AutomationProperties.SetName(this, $"{inName} → {outName}{extra}");
     }
@@ -2634,7 +2685,7 @@ internal sealed class DualCircleOrb : Grid
         double inHitR = battery >= 0 ? 45.0 : orbR;
         if (idx * idx + idy * idy <= inHitR * inHitR && odx * odx + ody * ody >= cutR * cutR)
             return HitZone.Input;
-        if (battery >= 0 && pos.X is >= 20 and <= 68 && pos.Y is >= 96 and <= 122)
+        if (battery >= 0 && pos.X is >= 4 and <= 68 && pos.Y is >= 96 and <= 134)
             return HitZone.Input;
 
         return HitZone.None;
@@ -2642,10 +2693,25 @@ internal sealed class DualCircleOrb : Grid
 
     string BuildInputTooltip()
     {
-        string head = string.IsNullOrEmpty(model)
-            ? L.T("等待手柄接入", "Waiting for controller")
-            : $"{model}{(battery >= 0 ? L.F(" · 电量 {0}%{1}", " · Battery {0}%{1}", battery, charging ? L.T("（充电中）", " (Charging)") : "") : "")}";
-        return string.IsNullOrEmpty(InputTooltip) ? head : $"{head}\n{InputTooltip}";
+        string head;
+        if (string.IsNullOrEmpty(model))
+        {
+            head = L.T("等待手柄接入", "Waiting for controller");
+        }
+        else if (battery >= 0)
+        {
+            if (chargeEta.IsCharged)
+                head = $"{model}{L.T(" · 电量 100%（已充满）", " · Battery 100% (Charged)")}";
+            else
+                head = $"{model}{L.F(" · 电量约 {0}%{1}", " · Battery ~{0}%{1}", battery, charging ? L.T("（充电中）", " (Charging)") : "")}";
+        }
+        else
+        {
+            head = model;
+        }
+        string etaLine = battery >= 0 ? ChargeEtaFormatter.FormatInputTooltipDetail(chargeEta) : "";
+        string combined = string.IsNullOrEmpty(etaLine) ? head : $"{head}\n{etaLine}";
+        return string.IsNullOrEmpty(InputTooltip) ? combined : $"{combined}\n{InputTooltip}";
     }
 
     void OnStagePointerMoved(object sender, PointerRoutedEventArgs e)
@@ -2659,10 +2725,10 @@ internal sealed class DualCircleOrb : Grid
         if (zone != HitZone.Output) wheelRemainder = 0;
         hitOverlay.SetHandCursor(zone != HitZone.None);
 
-        ToolTipService.SetToolTip(hitOverlay, !ShowTooltips ? null : zone switch
+        ToolTipService.SetToolTip(hitOverlay, zone switch
         {
-            HitZone.Output => OutputTooltip,
-            HitZone.Input => BuildInputTooltip(),
+            HitZone.Output when ShowTooltips => OutputTooltip,
+            HitZone.Input when ShowTooltips || ShowInputTooltip => BuildInputTooltip(),
             _ => null
         });
 

@@ -91,8 +91,9 @@ readonly record struct ImuCalibration(
     }
 }
 
-readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int Bits,short Pitch,short Yaw,int Battery,bool Charging,bool Full,bool BT,int TouchX=-1,int TouchY=-1,int Finger=-1,int TouchX2=-1,int TouchY2=-1,int Finger2=-1,uint SensorTimestamp=0,short Roll=0,short AccelX=0,short AccelY=0,short AccelZ=0,bool HeadphonePlugged=false)
+readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int Bits,short Pitch,short Yaw,int Battery,bool Charging,bool Full,bool BT,int TouchX=-1,int TouchY=-1,int Finger=-1,int TouchX2=-1,int TouchY2=-1,int Finger2=-1,uint SensorTimestamp=0,short Roll=0,short AccelX=0,short AccelY=0,short AccelZ=0,bool HeadphonePlugged=false,byte BatteryStatus=0xFF)
 {
+    public bool BatteryFull => BatteryStatus == 2;
     public int Contacts=>(Finger>=0?1:0)+(Finger2>=0?1:0);
     static (int id,int x,int y) Contact(ReadOnlySpan<byte> data){
         if((data[0]&128)!=0)return (-1,-1,-1);
@@ -131,6 +132,7 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         }
         int power=full?b[52]:255;
         bool hpPlugged=full && b.Length>53 && (b[53]&0x01)!=0;
+        byte batteryStatus=full?(byte)((power>>4)&0x0F):(byte)0xFF;
         frame=new(b[0],b[1],b[2],b[3],l,r,bits,
             full?BinaryPrimitives.ReadInt16LittleEndian(b[15..]):(short)0,
             full?BinaryPrimitives.ReadInt16LittleEndian(b[17..]):(short)0,
@@ -140,7 +142,8 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
             full?BinaryPrimitives.ReadInt16LittleEndian(b[21..]):(short)0,
             full?BinaryPrimitives.ReadInt16LittleEndian(b[23..]):(short)0,
             full?BinaryPrimitives.ReadInt16LittleEndian(b[25..]):(short)0,
-            hpPlugged);
+            hpPlugged,
+            batteryStatus);
         return true;
     }
 }

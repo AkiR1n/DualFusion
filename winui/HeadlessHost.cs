@@ -419,7 +419,7 @@ internal static class HeadlessHost
             Tuple<string, string, int>? pendingMicHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
             bool wantQuit = false;
-            (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTipKey = null;
+            (bool Connected, string Model, bool? Bt, int Bat, bool Chg, ChargeEtaState EtaState, int EtaMin, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note, bool IsEnglish)? lastTipKey = null;
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
 
             var state = new HandoffState
@@ -630,7 +630,8 @@ internal static class HeadlessHost
 
                 shell.SetTrayIcon(CoreRuntime.TrayIconName(s, paused));
                 var prof = active ?? config.Profiles[0];
-                var tipKey = (s.Connected, s.Model, rawBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, paused, prof.Title, s.Connected ? "" : s.DisplayNote);
+                var tipEta = s.EffectiveChargeEta;
+                var tipKey = (s.Connected, s.Model, rawBt, s.EffectiveBattery, s.EffectiveCharging, tipEta.State, tipEta.RemainingMinutes, s.Released, s.Mode, s.Managed, paused, prof.Title, s.Connected ? "" : s.DisplayNote, L.IsEnglish);
                 if (tipKey != lastTipKey)
                 {
                     lastTipKey = tipKey;

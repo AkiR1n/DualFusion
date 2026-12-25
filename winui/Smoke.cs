@@ -930,6 +930,74 @@ public partial class App
             SaveGeneral(General with { Language = AppLanguage.System, OnboardingVersion = 0 });
         }
 
+        // ---- Charge ETA: Low (CC), High (CV), Full (Charged) across zh-CN / en-US & Dark / Light + Telemetry zero-scroll ----
+        {
+            Coordinator.CloseCompanion();
+            ShowQuick();
+            Mode(OutputMode.XInput);
+            Save();
+
+            var stLow = new Status("DualSense", "XInput · 已连接",
+                Demo.Raw!.Value with { Battery = 25, Charging = true, BT = false, BatteryStatus = 1 },
+                Rate: 250, Xbox: true, Managed: true, Mode: OutputMode.XInput);
+            var stHigh = new Status("DualSense Edge", "XInput · 已连接",
+                Demo.Raw!.Value with { Battery = 85, Charging = true, BT = false, BatteryStatus = 1 },
+                Rate: 1000, Xbox: true, Managed: true, Mode: OutputMode.XInput)
+            {
+                ChargeEta = new ChargeEtaEstimate(ChargeEtaState.Estimating, 27, ChargePhase.ConstantVoltage, IsCalibrated: true, RateScale: 0.96, BatteryPercent: 85)
+            };
+            var stFull = new Status("DualSense", "XInput · 已连接",
+                Demo.Raw!.Value with { Battery = 100, Charging = false, BT = false, BatteryStatus = 2 },
+                Rate: 250, Xbox: true, Managed: true, Mode: OutputMode.XInput);
+
+            foreach (var (lang, tag) in new[] { (AppLanguage.ZhCn, "zh"), (AppLanguage.EnUs, "en") })
+            {
+                SaveGeneral(General with { Language = lang });
+                foreach (bool isDark in new[] { true, false })
+                {
+                    SetTheme(isDark, save: false);
+                    string themeTag = isDark ? "dark" : "light";
+
+                    quickView.Render(stLow, "");
+                    await Task.Delay(80);
+                    Check(quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                          quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5 &&
+                          quickView.Orb.BatteryEtaTextForTesting.StartsWith("~") &&
+                          quickView.Orb.InputTooltipTextForTesting.Contains(lang == AppLanguage.ZhCn ? "恒流快充" : "CC fast charge"),
+                          $"Charge ETA low-battery ({tag}-{themeTag}) preserves 392x496 DIP ({quickView.ActualWidth:F0}x{quickView.ActualHeight:F0}) & CC tooltip");
+                    await Capture(quickView, $"charge-eta-low-{tag}-{themeTag}");
+
+                    quickView.Render(stHigh, "");
+                    await Task.Delay(80);
+                    Check(quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5 &&
+                          quickView.Orb.BatteryEtaTextForTesting == "~27m" &&
+                          quickView.Orb.InputTooltipTextForTesting.Contains(lang == AppLanguage.ZhCn ? "实测校准" : "calibrated"),
+                          $"Charge ETA high-battery CV ({tag}-{themeTag}) displays calibrated ~27m without height growth");
+                    if (isDark) await Capture(quickView, $"charge-eta-high-{tag}-{themeTag}");
+
+                    quickView.Render(stFull, "");
+                    await Task.Delay(80);
+                    Check(quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5 &&
+                          quickView.Orb.BatteryEtaTextForTesting == (lang == AppLanguage.ZhCn ? "已充满" : "Charged") &&
+                          quickView.Orb.InputTooltipTextForTesting.Contains(lang == AppLanguage.ZhCn ? "已充满" : "Charged"),
+                          $"Charge ETA full state ({tag}-{themeTag}) switches cleanly to Charged without height growth");
+                    await Capture(quickView, $"charge-eta-full-{tag}-{themeTag}");
+                }
+
+                // Telemetry Tab 1 (Polling & Link) zero-scroll verification under charging & charged states
+                SetTheme(true, save: false);
+                OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
+                companion.SelectTelemetryTab(1);
+                companion.Render(stHigh, "");
+                await Task.Delay(90);
+                Check(companion.SettingsScrollableHeight <= 0.5, $"Telemetry Link tab Charge ETA ({tag}) zero-scroll (overflow={companion.SettingsScrollableHeight:F1})");
+                await Capture(companion, $"charge-eta-telemetry-{tag}-dark");
+                Coordinator.CloseCompanion();
+            }
+
+            SetTheme(true, save: false);
+        }
+
         Coordinator.CloseCompanion();
         SaveGeneral(General with { Language = AppLanguage.System });
 

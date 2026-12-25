@@ -3686,6 +3686,193 @@ static class Tests
                                               !Reports.IsAudioHapticsRestore(f0108) && Reports.IsClassicRumbleCommand(f0108);
                                 Check(vcOk && classicToRestore && restoreToClassic && failedClassicUnderRestore && fd04Ok,
                                       "Actuator ownership state machine: 0xF1 voice-coil restore + FD/04 precedence + replacement merge + failed-state requeue safety");
+
+                                // ChargeEtaEstimator: segmented CC/CV prior curves, EMA calibration, anomaly guards, & bilingual tray formatting
+                                {
+                                    // 1. Segmented CC/CV monotonicity, CV slower than CC (1.8-2.2x), & DualSense vs Edge prior curves
+                                    double ds5Total = ChargeEtaEstimator.PriorRemainingMinutes(isEdge: false, 0);
+                                    double edgeTotal = ChargeEtaEstimator.PriorRemainingMinutes(isEdge: true, 0);
+                                    bool monoOk = true;
+                                    bool edgeFasterOk = true;
+                                    for (int pct = 5; pct < 100; pct += 5)
+                                    {
+                                        double ds5Cur = ChargeEtaEstimator.PriorRemainingMinutes(false, pct);
+                                        double ds5Next = ChargeEtaEstimator.PriorRemainingMinutes(false, Math.Min(100, pct + 5));
+                                        double edgeCur = ChargeEtaEstimator.PriorRemainingMinutes(true, pct);
+                                        double edgeNext = ChargeEtaEstimator.PriorRemainingMinutes(true, Math.Min(100, pct + 5));
+                                        if (!(ds5Cur > ds5Next && edgeCur > edgeNext)) monoOk = false;
+                                        if (!(edgeCur < ds5Cur)) edgeFasterOk = false;
+                                    }
+                                    double ds5CcPerPct = ChargeEtaEstimator.PriorMinutesBetween(false, 20, 70) / 50.0;
+                                    double ds5CvPerPct = ChargeEtaEstimator.PriorMinutesBetween(false, 80, 100) / 20.0;
+                                    double cvCcRatio = ds5CvPerPct / ds5CcPerPct;
+                                    double edgeCcPerPct = ChargeEtaEstimator.PriorMinutesBetween(true, 20, 70) / 50.0;
+                                    double edgeCvPerPct = ChargeEtaEstimator.PriorMinutesBetween(true, 80, 100) / 20.0;
+                                    double edgeCvCcRatio = edgeCvPerPct / edgeCcPerPct;
+                                    Check(ds5Total is >= 120.0 and <= 160.0 &&
+                                          edgeTotal is >= 90.0 and <= 120.0 &&
+                                          monoOk && edgeFasterOk &&
+                                          cvCcRatio is >= 1.8 and <= 2.2 &&
+                                          edgeCvCcRatio is >= 1.8 and <= 2.2,
+                                          $"ChargeEtaEstimator prior CC/CV curves valid (DS5={ds5Total:F1}m, Edge={edgeTotal:F1}m, CV/CC={cvCcRatio:F2}x)");
+
+                                    // Helper to feed regular 10s samples so debounce & sleep-gap logic reflect real streaming
+                                    static ChargeEtaEstimate StreamUntil(ChargeEtaEstimator est, long gen, bool isEdge, int bat, bool chg, bool full, ref long clockMs, long durationMs)
+                                    {
+                                        long target = clockMs + durationMs;
+                                        ChargeEtaEstimate lastRes = est.Observe(gen, isEdge, true, true, bat, chg, full, clockMs);
+                                        while (clockMs < target)
+                                        {
+                                            clockMs = Math.Min(target, clockMs + 10_000);
+                                            lastRes = est.Observe(gen, isEdge, true, true, bat, chg, full, clockMs);
+                                        }
+                                        return lastRes;
+                                    }
+
+                                    // 2. Immediate prior on plug-in + ignore <1 min boundary jitter + fast USB-C PD convergence
+                                    var fastEst = new ChargeEtaEstimator();
+                                    long tFast = 10_000;
+                                    var ePlug = fastEst.Observe(1, false, true, true, 25, true, false, tFast);
+                                    bool initPriorOk = ePlug.IsCharging && !ePlug.IsCalibrated && Math.Abs(ePlug.RateScale - 1.0) < 1e-6 &&
+                                                       ePlug.Phase == ChargePhase.ConstantCurrent && ePlug.RemainingMinutes > 90;
+                                    // Boundary rise 25% -> 35% at +25s (< 60s ignore window) must anchor cleanly without calibrating RateScale
+                                    tFast += 25_000;
+                                    fastEst.Observe(1, false, true, true, 35, true, false, tFast);
+                                    tFast += 4_000;
+                                    var eBound = fastEst.Observe(1, false, true, true, 35, true, false, tFast);
+                                    bool boundaryIgnored = !eBound.IsCalibrated && Math.Abs(eBound.RateScale - 1.0) < 1e-6 && eBound.BatteryPercent == 35;
+                                    // Smooth minute countdown inside 35% bucket before step transition (at +3m, RemainingMinutes drops by ~3m)
+                                    int remAt35Start = eBound.RemainingMinutes;
+                                    var eMid35 = StreamUntil(fastEst, 1, false, 35, true, false, ref tFast, 3 * 60_000);
+                                    bool smoothCountdown = eMid35.RemainingMinutes < remAt35Start && eMid35.RemainingMinutes >= remAt35Start - 4;
+                                    // Fast USB-C PD: 35% -> 45% in ~5.75 min total (~0.5x nominal 11.5m), then 45% -> 55% in ~5.75 min
+                                    StreamUntil(fastEst, 1, false, 35, true, false, ref tFast, 2 * 60_000 + 45_000);
+                                    fastEst.Observe(1, false, true, true, 45, true, false, tFast);
+                                    tFast += 4_000;
+                                    var eFastStep1 = fastEst.Observe(1, false, true, true, 45, true, false, tFast);
+                                    StreamUntil(fastEst, 1, false, 45, true, false, ref tFast, 5 * 60_000 + 45_000);
+                                    fastEst.Observe(1, false, true, true, 55, true, false, tFast);
+                                    tFast += 4_000;
+                                    var eFastStep2 = fastEst.Observe(1, false, true, true, 55, true, false, tFast);
+                                    Check(initPriorOk && boundaryIgnored && smoothCountdown &&
+                                          eFastStep1.IsCalibrated && eFastStep1.RateScale < 0.85 &&
+                                          eFastStep2.RateScale < 0.65 && eFastStep2.RateScale >= ChargeEtaEstimator.MinRateScale,
+                                          $"ChargeEtaEstimator prior, <1m boundary guard, countdown, & fast USB-C EMA converge (scale={eFastStep2.RateScale:F2}x)");
+
+                                    // 3. Slow USB 2.0 (500mA) convergence (~2.2x nominal) + brief loose-cable grace + full/unplug/gen reset
+                                    var slowEst = new ChargeEtaEstimator();
+                                    long tSlow = 50_000;
+                                    slowEst.Observe(10, false, true, true, 35, true, false, tSlow);
+                                    StreamUntil(slowEst, 10, false, 35, true, false, ref tSlow, 25 * 60_000);
+                                    slowEst.Observe(10, false, true, true, 45, true, false, tSlow);
+                                    tSlow += 4_000;
+                                    var eSlow1 = slowEst.Observe(10, false, true, true, 45, true, false, tSlow);
+                                    StreamUntil(slowEst, 10, false, 45, true, false, ref tSlow, 25 * 60_000);
+                                    slowEst.Observe(10, false, true, true, 55, true, false, tSlow);
+                                    tSlow += 4_000;
+                                    var eSlow2 = slowEst.Observe(10, false, true, true, 55, true, false, tSlow);
+                                    // Brief 3s loose-cable unplug immediately displays NotCharging, then preserves calibration upon reconnect
+                                    tSlow += 1_000;
+                                    var eWiggleOff = slowEst.Observe(10, false, true, true, 55, false, false, tSlow);
+                                    tSlow += 3_000;
+                                    var eWiggleBack = slowEst.Observe(10, false, true, true, 55, true, false, tSlow);
+                                    // Sustained unplug (> 8s) resets calibration cleanly
+                                    tSlow += 1_000;
+                                    slowEst.Observe(10, false, true, true, 55, false, false, tSlow);
+                                    tSlow += 9_000;
+                                    slowEst.Observe(10, false, true, true, 55, false, false, tSlow);
+                                    tSlow += 1_000;
+                                    var eAfterUnplug = slowEst.Observe(10, false, true, true, 55, true, false, tSlow);
+                                    // Entering status == 0x2 (Full) OR battery == 100 while charging immediately enters Charged
+                                    tSlow += 2_000;
+                                    var eFullFlag = slowEst.Observe(10, false, true, true, 100, false, true, tSlow);
+                                    var eBat100Chg = slowEst.Observe(10, false, true, true, 100, true, false, tSlow + 2_000);
+                                    // DeviceGeneration or model switch resets cleanly
+                                    var eGenSwap = slowEst.Observe(11, true, true, true, 85, true, false, tSlow + 4_000);
+                                    Check(eSlow1.RateScale > 1.4 && eSlow2.RateScale > 1.75 && eSlow2.RateScale <= ChargeEtaEstimator.MaxRateScale &&
+                                          eWiggleOff.State == ChargeEtaState.NotCharging && eWiggleBack.IsCalibrated && Math.Abs(eWiggleBack.RateScale - eSlow2.RateScale) < 1e-6 &&
+                                          !eAfterUnplug.IsCalibrated && Math.Abs(eAfterUnplug.RateScale - 1.0) < 1e-6 &&
+                                          eFullFlag.IsCharged && eFullFlag.RemainingMinutes == 0 && eFullFlag.Phase == ChargePhase.Full &&
+                                          eBat100Chg.IsCharged && eBat100Chg.RemainingMinutes == 0 &&
+                                          eGenSwap.IsCharging && !eGenSwap.IsCalibrated && eGenSwap.Phase == ChargePhase.ConstantVoltage,
+                                          $"ChargeEtaEstimator slow USB 2.0 EMA ({eSlow2.RateScale:F2}x), cable-wiggle grace, unplug/gen reset & Full/100% transition");
+
+                                    // 4. Extreme clamping (0.35x .. 3.5x), sleep gap & backward clock jump protection, & Frame.Parse BatteryStatus
+                                    var guardEst = new ChargeEtaEstimator();
+                                    long tGuard = 100_000;
+                                    guardEst.Observe(20, false, true, true, 35, true, false, tGuard);
+                                    // Sleep jump (+3 hours in a single tick) must NOT blow up RateScale
+                                    tGuard += 3 * 3600_000L;
+                                    var eWake = guardEst.Observe(20, false, true, true, 45, true, false, tGuard);
+                                    // Continuous 85-min stall for 10% step clamps safely <= MaxRateScale (3.5x)
+                                    StreamUntil(guardEst, 20, false, 45, true, false, ref tGuard, 85 * 60_000);
+                                    guardEst.Observe(20, false, true, true, 55, true, false, tGuard);
+                                    tGuard += 4_000;
+                                    var eClampHi = guardEst.Observe(20, false, true, true, 55, true, false, tGuard);
+                                    // Ultra-fast 70s jump for 10% step clamps safely >= MinRateScale (0.35x)
+                                    StreamUntil(guardEst, 20, false, 55, true, false, ref tGuard, 70_000);
+                                    guardEst.Observe(20, false, true, true, 65, true, false, tGuard);
+                                    tGuard += 4_000;
+                                    var eClampLo = guardEst.Observe(20, false, true, true, 65, true, false, tGuard);
+                                    // Backward clock jump resets session cleanly
+                                    var eBackClock = guardEst.Observe(20, false, true, true, 65, true, false, 500);
+                                    // Frame.Parse extracts BatteryStatus (0=discharging, 1=charging, 2=full, 0xA=fault)
+                                    var pktChg = new byte[64]; pktChg[0] = 1; pktChg[8] = 8; pktChg[53] = 0x16; // charging 65%
+                                    var pktFull = new byte[64]; pktFull[0] = 1; pktFull[8] = 8; pktFull[53] = 0x2A; // full 100%
+                                    var pktErr = new byte[64]; pktErr[0] = 1; pktErr[8] = 8; pktErr[53] = 0xA0; // fault
+                                    Check(!eWake.IsCalibrated && Math.Abs(eWake.RateScale - 1.0) < 1e-6 &&
+                                          eClampHi.RateScale <= ChargeEtaEstimator.MaxRateScale && eClampHi.RateScale > 1.5 &&
+                                          eClampLo.RateScale >= ChargeEtaEstimator.MinRateScale && eClampLo.RateScale < eClampHi.RateScale &&
+                                          !eBackClock.IsCalibrated && Math.Abs(eBackClock.RateScale - 1.0) < 1e-6 &&
+                                          Frame.Parse(pktChg, out var fChg) && fChg.Battery == 65 && fChg.Charging && fChg.BatteryStatus == 1 && !fChg.BatteryFull &&
+                                          Frame.Parse(pktFull, out var fFull) && fFull.Battery == 100 && !fFull.Charging && fFull.BatteryStatus == 2 && fFull.BatteryFull &&
+                                          Frame.Parse(pktErr, out var fErr) && fErr.Battery == -1 && !fErr.Charging && !fErr.BatteryFull,
+                                          "ChargeEtaEstimator sleep/clock-jump/clamp guards & Frame.Parse BatteryStatus (charging/full/fault)");
+
+                                    // 5. Bilingual formatting & 120-char tray tooltip truncation safety
+                                    var etaSavedLang = L.Current;
+                                    try
+                                    {
+                                        var longProf = new Profile { Name = "SuperLongProfileTitleFor120CharacterTrayTooltipSafetyCheck" };
+                                        var stdProf = new Profile { Name = "全局默认" };
+                                        var eta45 = new ChargeEtaEstimate(ChargeEtaState.Estimating, 45, ChargePhase.ConstantCurrent, IsCalibrated: true, RateScale: 0.72, BatteryPercent: 65);
+                                        var eta85 = new ChargeEtaEstimate(ChargeEtaState.Estimating, 85, ChargePhase.ConstantCurrent, IsCalibrated: false, RateScale: 1.0, BatteryPercent: 35);
+                                        var etaFull = new ChargeEtaEstimate(ChargeEtaState.Charged, 0, ChargePhase.Full, IsCalibrated: true, RateScale: 0.9, BatteryPercent: 100);
+                                        var stChg45 = new Status("DualSense", "DS5", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 65, true, true, false, BatteryStatus: 1), Mode: OutputMode.DS5, Managed: true) { ChargeEta = eta45 };
+                                        var stChg85 = new Status("DualSense Edge", "DS5", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 35, true, true, false, BatteryStatus: 1), Mode: OutputMode.Keyboard, Managed: true) { ChargeEta = eta85 };
+                                        var stFull = new Status("DualSense", "DS5", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 100, false, true, false, BatteryStatus: 2), Mode: OutputMode.DS5, Managed: true) { ChargeEta = etaFull };
+
+                                        L.Set(AppLanguage.ZhCn);
+                                        string zhTip45 = CoreRuntime.FormatTrayTooltip(stChg45, stdProf, paused: false);
+                                        string zhTipFull = CoreRuntime.FormatTrayTooltip(stFull, stdProf, paused: false);
+                                        string zhTipLong = CoreRuntime.FormatTrayTooltip(stChg85, longProf, paused: false);
+                                        string zhOrb45 = ChargeEtaFormatter.FormatOrbSubLabel(eta45);
+                                        string zhOrbFull = ChargeEtaFormatter.FormatOrbSubLabel(etaFull);
+                                        string zhDet45 = ChargeEtaFormatter.FormatInputTooltipDetail(eta45);
+
+                                        L.Set(AppLanguage.EnUs);
+                                        string enTip45 = CoreRuntime.FormatTrayTooltip(stChg45, stdProf, paused: false);
+                                        string enTipFull = CoreRuntime.FormatTrayTooltip(stFull, stdProf, paused: false);
+                                        string enTipLong = CoreRuntime.FormatTrayTooltip(stChg85, longProf, paused: false);
+                                        string enOrb85 = ChargeEtaFormatter.FormatOrbSubLabel(eta85);
+                                        string enOrbFull = ChargeEtaFormatter.FormatOrbSubLabel(etaFull);
+                                        string enDet45 = ChargeEtaFormatter.FormatInputTooltipDetail(eta45);
+
+                                        Check(zhTip45.Contains("约 65%") && zhTip45.Contains("约 45 分钟充满") && zhTip45.Length <= 120 &&
+                                              zhTipFull.Contains("已充满") && zhTipFull.Length <= 120 &&
+                                              zhTipLong.Length <= 120 && zhTipLong.Contains("35%") &&
+                                              zhOrb45 == "~45m" && zhOrbFull == "已充满" && zhDet45.Contains("实测校准") &&
+                                              enTip45.Contains("~65%") && enTip45.Contains("~45m to full") && enTip45.Length <= 120 &&
+                                              enTipFull.Contains("Charged") && enTipFull.Length <= 120 &&
+                                              enTipLong.Length <= 120 && enTipLong.Contains("35%") &&
+                                              enOrb85 == "~1h25m" && enOrbFull == "Charged" && enDet45.Contains("calibrated"),
+                                              $"ChargeEta bilingual formatting & 120-char tray tooltip cap verified (zhLong={zhTipLong.Length}, enLong={enTipLong.Length})");
+                                    }
+                                    finally
+                                    {
+                                        L.Set(etaSavedLang);
+                                    }
+                                }
                             }
 
                             // InputStream async lifecycle hardening: retiring drain merge, deferred CTS disposal,

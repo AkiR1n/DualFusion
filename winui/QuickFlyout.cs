@@ -378,7 +378,7 @@ internal sealed class QuickFlyout : UserControl
         AttachWindowDrag(dragHeader);
 
         // ---- Hero Living Dual-Orb + Auto-Reveal Labeled Vertical Protocol Rail ----
-        Orb = new DualCircleOrb(OrbSize.Hero) { ShowTooltips = false };
+        Orb = new DualCircleOrb(OrbSize.Hero) { ShowTooltips = false, ShowInputTooltip = true };
         Orb.OutputClicked += OnOutputOrbClicked;
         Orb.InputClicked += OnInputOrbClicked;
         Orb.ModeScrolled += OnOrbModeScrolled;
@@ -2800,7 +2800,8 @@ internal sealed class QuickFlyout : UserControl
 
         int bat = !paused && connected ? s.EffectiveBattery : -1;
         bool chg = !paused && connected && s.EffectiveCharging;
-        Orb.Update(model, orbMode, paused, waiting, isDirectOrb, bat, chg, !paused && committed is not (OutputMode.Direct or OutputMode.Keyboard) && s.Managed, dark);
+        var eta = !paused && connected ? s.EffectiveChargeEta : ChargeEtaEstimate.None;
+        Orb.Update(model, orbMode, paused, waiting, isDirectOrb, bat, chg, !paused && committed is not (OutputMode.Direct or OutputMode.Keyboard) && s.Managed, dark, eta);
 
         bool isBtEarly = connected ? (s.Raw is Frame rf0 ? rf0.BT : s.ProbedBluetooth) : app.CurrentTransportIsBt;
         var modes = ProtocolTheme.ModesFor(model, orbMode, isBtEarly);
