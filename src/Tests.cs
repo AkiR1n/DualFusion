@@ -2604,6 +2604,61 @@ static class Tests
                         Check(!emptyRest.RestoredRender && !emptyRest.RestoredCapture && snapDef.RenderConsole != null,
                               "AudioGuard default-audio snapshot & restore handle default/empty snapshots safely");
 
+                        // 3.5mm jack status parsing (b[53] & 0x01 after report ID), HeadphonePlugDetector debounce, & baseline clamp
+                        {
+                            byte[] usbHpOn = new byte[64]; usbHpOn[0] = 0x01; usbHpOn[54] = 0x01;
+                            byte[] usbHpOff = new byte[64]; usbHpOff[0] = 0x01; usbHpOff[54] = 0x08;
+                            byte[] brief10 = new byte[10]; brief10[0] = 0x01;
+                            byte[] btHpOn = new byte[78]; btHpOn[0] = 0x31; btHpOn[1] = 0x01; btHpOn[55] = 0x03;
+                            BinaryPrimitives.WriteUInt32LittleEndian(btHpOn.AsSpan(74, 4), Reports.Crc(0xa1, btHpOn.AsSpan(0, 74)));
+                            Check(Frame.Parse(usbHpOn, out var fUsbOn) && fUsbOn.HeadphonePlugged &&
+                                  Frame.Parse(usbHpOff, out var fUsbOff) && !fUsbOff.HeadphonePlugged &&
+                                  Frame.Parse(brief10, out var fBrief) && !fBrief.HeadphonePlugged &&
+                                  Frame.Parse(btHpOn, out var fBtOn) && fBtOn.HeadphonePlugged,
+                                  "Frame.Parse decodes DualSense 3.5mm headphone jack bit (0x01) across USB 0x01, BT 0x31, and brief reports");
+
+                            var det = new HeadphonePlugDetector();
+                            bool initFire = det.Update(fUsbOn, 1); // Already plugged on connect -> must NOT fire
+                            bool gen2Init = det.Update(fUsbOff, 2); // Unplugged baseline on gen 2
+                            bool g1 = det.Update(fUsbOn, 2);
+                            bool g2 = det.Update(fUsbOn, 2);
+                            bool resetBounce = det.Update(fUsbOff, 2); // Bounce back cancels debounce
+                            bool p1 = det.Update(fUsbOn, 2);
+                            bool p2 = det.Update(fUsbOn, 2);
+                            bool p3 = det.Update(fUsbOn, 2); // 3rd consecutive true -> FIRES!
+                            bool p4 = det.Update(fUsbOn, 2); // Stays plugged -> no duplicate fire
+                            bool u1 = det.Update(fUsbOff, 2);
+                            bool u2 = det.Update(fUsbOff, 2);
+                            bool u3 = det.Update(fUsbOff, 2); // Unplugged settled
+                            bool r1 = det.Update(fUsbOn, 2);
+                            bool r2 = det.Update(fUsbOn, 2);
+                            bool r3 = det.Update(fUsbOn, 2); // Second plug-in fires cleanly
+                            bool gen3Plugged = det.Update(fUsbOn, 3); // New generation already plugged -> must NOT fire
+                            Check(!initFire && !gen2Init && !g1 && !g2 && !resetBounce &&
+                                  !p1 && !p2 && p3 && !p4 && !u1 && !u2 && !u3 &&
+                                  !r1 && !r2 && r3 && !gen3Plugged,
+                                  "HeadphonePlugDetector debounces live 3.5mm 0->1 insertions without false triggers on connect or bounce");
+
+                            Check(AudioGuard.ComputeDirectSetupTargetVolume(100, headphonePlugged: false) == AudioGuard.OptimalDirectSpeakerPercent &&
+                                  AudioGuard.ComputeDirectSetupTargetVolume(100, headphonePlugged: true) == AudioGuard.SafeHeadphoneMaxPercent &&
+                                  AudioGuard.ComputeDirectSetupTargetVolume(0, headphonePlugged: true) == AudioGuard.SafeHeadphoneMaxPercent &&
+                                  AudioGuard.ComputeDirectSetupTargetVolume(20, headphonePlugged: true) == 20,
+                                  "AudioGuard.ComputeDirectSetupTargetVolume picks 80% for speaker, caps >35%/0% to 35% for headset, and preserves quiet headset volume");
+
+                            var agTest = new AudioGuard();
+                            agTest.SeedOwnedRenderBaselineForTest(1.0f);
+                            agTest.AdoptSavedRenderBaseline(35, clampOnly: true);
+                            float afterClamp = agTest.SavedRenderBaselineForTest;
+                            agTest.AdoptSavedRenderBaseline(80, clampOnly: true); // clampOnly must not raise baseline
+                            float afterClampHigh = agTest.SavedRenderBaselineForTest;
+                            agTest.AdoptSavedRenderBaseline(80, clampOnly: false); // explicit set updates baseline
+                            float afterSet = agTest.SavedRenderBaselineForTest;
+                            Check(Math.Abs(afterClamp - 0.35f) < 0.001f &&
+                                  Math.Abs(afterClampHigh - 0.35f) < 0.001f &&
+                                  Math.Abs(afterSet - 0.80f) < 0.001f,
+                                  "AudioGuard.AdoptSavedRenderBaseline clamps or updates saved baseline safely");
+                        }
+
                         // Exact 40-byte native WAVEFORMATEXTENSIBLE golden ABI buffers (48 kHz 4ch Quadraphonic 0x33, PCM16 & IEEE float32)
                         byte[] expectedQuadPcm =
                         [

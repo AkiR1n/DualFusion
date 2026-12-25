@@ -522,11 +522,15 @@ public sealed partial class Dashboard
                 L.T("Microsoft Store 自动更新","Managed by Microsoft Store"),
                 L.T("新版本将通过微软商店自动静默推送与校验","Updates are verified and delivered automatically via Microsoft Store"),
                 storeBtn,compact:true);
+            var standaloneRow=MakeInlineRow("\uE774",
+                L.T("开源仓库与独立版","Open Source & Standalone"),
+                L.T("GitHub 独立版含驱动一键部署、自动四声道与免弹窗自启","GitHub edition adds 1-click driver setup, auto 4ch & UAC-free autostart"),
+                ProjectLink(L.T("GitHub ↗","GitHub ↗"),StoreEnv.GitHubReleasesUrl),compact:true);
             var privacyRow=MakeInlineRow("\uE72E",
                 L.T("隐私政策","Privacy Policy"),
                 L.T("零遥测、零云端上传，所有配置与音频流仅在本机处理","Zero telemetry or cloud uploads; all data stays on your PC"),
                 ProjectLink(L.T("查看","View"),StoreEnv.PrivacyPolicyUrl),compact:true);
-            Page.Children.Add(SettingsGroupCardCompact(storeRow,privacyRow));
+            Page.Children.Add(SettingsGroupCardCompact(storeRow,standaloneRow,privacyRow));
             return;
         }
 

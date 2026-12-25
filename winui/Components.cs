@@ -52,7 +52,7 @@ internal static class Components
                     ? L.T("未安装（见下方 USB/IP ↗）", "Not installed (see USB/IP ↗)")
                     : !VirtualSense.Elevated
                         ? L.T("已安装 · 需管理员运行", "Installed · Run as admin")
-                        : L.T("已安装 · 无线触觉就绪", "Installed · BT Haptics Ready");
+                        : L.T("已安装 · 全功能就绪", "Installed · Full Mode Ready");
                 cachedSony = storeStatus;
                 cachedSonyEn = L.IsEnglish;
                 return storeStatus;
@@ -84,7 +84,7 @@ internal static class Components
     }
     internal static (string Name,string Feature)[] Names=>[
         ("ViGEmBus","Xbox / DS4"),("HidHide",L.T("隐藏实体手柄","Hide physical")),("HIDUSBF","USB 1000Hz"),
-        (StoreEnv.IsStoreBuild?"USB/IP":"HIDMaestro",StoreEnv.IsStoreBuild?L.T("蓝牙全功能","Wireless Full"):L.T("虚拟 DS5","Virtual DS5")),
+        (StoreEnv.IsStoreBuild?"USB/IP":"HIDMaestro",StoreEnv.IsStoreBuild?L.T("虚拟 DS5 / 全功能","Virtual DS5 & BT"):L.T("虚拟 DS5","Virtual DS5")),
         ("HIDMaestro.Core",L.T("虚拟手柄组件","Virtual controller")),("ViGEm Client",L.T("Xbox / DS4 组件","Xbox / DS4 client")),
         ("HidSharp",L.T("手柄读取","HID transport")),("NAudio",L.T("音频控制","Audio control")),(".NET",L.T("运行时","Runtime")),("WinUI 3",L.T("界面运行库","UI framework"))];
     static volatile string[]? cachedSnapshot;

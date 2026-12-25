@@ -278,6 +278,9 @@ internal sealed class AudioGuard : IDisposable
         }
     }
 
+    public const int OptimalDirectSpeakerPercent = 80;
+    public const int SafeHeadphoneMaxPercent = 35;
+
     static readonly AudioHealth Empty = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "");
     static readonly AudioHealth Failed = new(false, false, false, 0, 0u, false, 0, false, false, false, false, "",
         EndpointState.Error, EndpointState.Error, false, false, true);
@@ -994,6 +997,127 @@ internal sealed class AudioGuard : IDisposable
         }
     }
 
+    // Documented public CoreAudio IAudioEndpointVolume cap for 3.5mm headset insertion hearing safety.
+    // Works identically on both Desktop and Microsoft Store builds without calling undocumented COM APIs.
+    public static (bool Ok, bool Capped, int PreviousPercent, int FinalPercent, string Message) CapPhysicalRenderVolumeIfAbove(int maxPercent = SafeHeadphoneMaxPercent)
+    {
+        int cap = Math.Clamp(maxPercent, 0, 100);
+        MMDevice? speaker = null;
+        try
+        {
+            (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+            if (speaker == null) return (false, false, 0, 0, err ?? L.T("未找到 DualSense USB 播放设备。", "Physical DualSense playback device not found."));
+            var vol = speaker.AudioEndpointVolume;
+            int prev = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+            if (prev <= cap)
+                return (true, false, prev, prev, "");
+            vol.MasterVolumeLevelScalar = cap / 100f;
+            int actual = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+            return (true, true, prev, actual, L.F("已自动限幅至 {0}%", "Capped to {0}%", actual));
+        }
+        catch (Exception ex)
+        {
+            return (false, false, 0, 0, ex.Message);
+        }
+        finally
+        {
+            speaker?.Dispose();
+        }
+    }
+
+    // Compute target volume for 1-click Wired Direct setup:
+    // - Speaker only: OptimalDirectSpeakerPercent (80%) for crisp ch3/ch4 haptics & non-clipping internal speaker.
+    // - 3.5mm headset plugged in: cap >35% or muted/0% to SafeHeadphoneMaxPercent (35%), preserving quiet 1..35% levels.
+    internal static int ComputeDirectSetupTargetVolume(int currentPercent, bool headphonePlugged) =>
+        headphonePlugged
+            ? (currentPercent <= 0 || currentPercent > SafeHeadphoneMaxPercent ? SafeHeadphoneMaxPercent : currentPercent)
+            : OptimalDirectSpeakerPercent;
+
+    public static (bool Ok, bool IsQuad, bool ChangedQuad, int FinalVolume, bool RestoredDefaults, string Message) ConfigurePhysicalDirectAudio(
+        bool headphonePlugged,
+        DefaultAudioSnapshot savedDefaults)
+    {
+        InvalidateCache();
+        var before = Inspect(preferVirtual: false, strictScope: true);
+        if (before.RenderState == EndpointState.Disabled)
+            return (false, false, false, 0, false, L.T("DualSense 扬声器已在 Windows 声音设置中被禁用，请先启用。", "DualSense speaker is disabled in Windows Sound settings. Enable it first."));
+        if (before.RenderState == EndpointState.Ambiguous)
+            return (false, false, false, 0, false, L.T("检测到多个 DualSense 播放设备，请只连接一只手柄。", "Multiple DualSense playback devices detected. Connect only one controller."));
+        if (before.RenderState != EndpointState.Unique || string.IsNullOrEmpty(before.RenderId))
+            return (false, false, false, 0, false, L.T("未找到 DualSense USB 播放设备，请检查 USB 连接。", "Physical DualSense playback device not found. Check USB connection."));
+
+        bool changedQuad = false;
+        string quadErr = "";
+        if (!before.Quadraphonic && !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged)
+        {
+            var (_, changed, qMsg) = TryEnsureQuadraphonicById(before.RenderId, allowSystemFormatChange: true);
+            changedQuad = changed;
+            if (!changed) quadErr = qMsg;
+        }
+
+        int finalVol = before.VolumeValid ? before.VolumePercent : (headphonePlugged ? SafeHeadphoneMaxPercent : OptimalDirectSpeakerPercent);
+        MMDevice? speaker = null;
+        try
+        {
+            (speaker, string? findErr) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+            if (speaker == null)
+                return (false, before.Quadraphonic, changedQuad, finalVol, false, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
+            var vol = speaker.AudioEndpointVolume;
+            if (vol.Mute) vol.Mute = false;
+            int curPct = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+            int targetPct = ComputeDirectSetupTargetVolume(curPct, headphonePlugged);
+            if (Math.Abs(curPct - targetPct) > 0)
+                vol.MasterVolumeLevelScalar = targetPct / 100f;
+            finalVol = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
+        }
+        catch (Exception ex)
+        {
+            return (false, before.Quadraphonic, changedQuad, finalVol, false, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
+        }
+        finally
+        {
+            speaker?.Dispose();
+        }
+
+        bool restoredDefaults = false;
+        if (!headphonePlugged && !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged)
+        {
+            var (rr, rc) = RestoreHijackedDefaults(
+                savedDefaults,
+                virtualOnly: false,
+                expectedRenderId: before.RenderId,
+                expectedCaptureId: string.IsNullOrEmpty(before.CaptureId) ? null : before.CaptureId);
+            restoredDefaults = rr || rc;
+        }
+
+        InvalidateCache();
+        var after = Inspect(preferVirtual: false, strictScope: true);
+        bool isQuad = after.RenderState == EndpointState.Unique && after.Quadraphonic;
+        if (after.RenderState == EndpointState.Unique && after.VolumeValid)
+            finalVol = after.VolumePercent;
+
+        string msg;
+        if (isQuad)
+        {
+            msg = headphonePlugged
+                ? L.F("四声道已就绪 · 耳机安全音量 {0}%", "Quad 4ch ready · Headset safe {0}%", finalVol)
+                : restoredDefaults
+                    ? L.F("四声道已就绪 · {0}% · 已还原系统默认声卡", "Quad 4ch ready · {0}% · Default audio restored", finalVol)
+                    : L.F("四声道已就绪 · 音量 {0}%", "Quad 4ch ready · Volume {0}%", finalVol);
+        }
+        else if (StoreEnv.IsStoreBuild || StoreEnv.IsPackaged)
+        {
+            msg = L.F("音量已调至 {0}% · 请在声音设置中选「四声道」", "Volume set to {0}% · Select Quadraphonic in Sound settings", finalVol);
+        }
+        else
+        {
+            msg = string.IsNullOrEmpty(quadErr)
+                ? L.F("音量已调至 {0}% · 请在声音设置中确认四声道", "Volume set to {0}% · Confirm Quadraphonic in Sound settings", finalVol)
+                : L.F("自动切四声道未生效（{0}），请在声音设置手动选择", "Auto 4ch did not apply ({0}); select Quadraphonic in Sound settings", quadErr);
+        }
+        return (true, isQuad, changedQuad, finalVol, restoredDefaults, msg);
+    }
+
     static Exception? PlayWasapiLowLatency(MMDevice speaker, IWaveProvider provider, int timeoutMs)
     {
         WasapiOut? output = null;
@@ -1267,6 +1391,16 @@ internal sealed class AudioGuard : IDisposable
     public void NoteManualMicOverride() => manualMicOverride = true;
 
     public void ClearManualMicOverride() => manualMicOverride = false;
+
+    public void AdoptSavedRenderBaseline(int percent, bool clampOnly)
+    {
+        if (!renderOwned) return;
+        float scalar = Math.Clamp(percent, 0, 100) / 100f;
+        renderSavedVol = clampOnly ? Math.Min(renderSavedVol, scalar) : scalar;
+    }
+
+    internal float SavedRenderBaselineForTest => renderSavedVol;
+    internal void SeedOwnedRenderBaselineForTest(float baseline) { renderOwned = true; renderSavedVol = baseline; }
 
     public void Apply(Profile p) => Apply(p.Speaker, p.MuteMic);
 

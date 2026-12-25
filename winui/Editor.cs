@@ -2266,18 +2266,19 @@ public sealed partial class Dashboard
                 FontSize = 12
             };
             usbipBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.UsbipDriverUrl);
-            var guideDocBtn = new Button
+            var standaloneBtn = new Button
             {
-                Content = L.T("指南 ↗", "Guide ↗"),
+                Content = L.T("独立版 ↗", "GitHub ↗"),
                 Height = 28,
                 Padding = new(8, 0, 8, 0),
                 CornerRadius = new(4),
                 FontSize = 12
             };
-            guideDocBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.GuideUrl);
+            Describe(standaloneBtn, L.T("前往 GitHub 发布页获取内置一键驱动与自动四声道的开源独立版", "Open GitHub Releases for the standalone edition with 1-click driver setup"));
+            standaloneBtn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.GitHubReleasesUrl);
             SettingsRow(Page, "\uE7FC", L.T("虚拟手柄可选驱动", "Optional Virtual Drivers"),
                 L.T("安装官方 .msi/.exe，装完自动变绿", "Run .msi/.exe (auto-detects)"),
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, Children = { vigemBtn, usbipBtn, guideDocBtn } }, minHeight: 46);
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, Children = { vigemBtn, usbipBtn, standaloneBtn } }, minHeight: 46);
         }
         else
         {

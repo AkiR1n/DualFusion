@@ -582,6 +582,7 @@ public partial class App : Application
                 engine.RadialCloseRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.Close(epoch), "RadialClose");
                 engine.RadialWakeUi = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.WakeFromReducer(), "RadialWake");
                 engine.PhysicalMicTapRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalMicButtonTappedAsync(), "MicTap");
+                engine.PhysicalHeadphonePluggedRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalHeadphonePluggedAsync(), "HeadphonePlug");
                 if (initialHandoff == null || !initialHandoff.EngineStarted)
                 {
                     engine.Start();
@@ -896,6 +897,43 @@ public partial class App : Application
         finally
         {
             physicalMicBusy = false;
+        }
+    }
+
+    bool headphoneCapBusy;
+    async void OnPhysicalHeadphonePluggedAsync()
+    {
+        if (headphoneCapBusy || quitting || Testing || Paused) return;
+        headphoneCapBusy = true;
+        try
+        {
+            var curProf = active ?? Edited;
+            bool wiredDirect = !CurrentTransportIsBt && curProf.ModeFor(false) == OutputMode.Direct;
+            bool clampedProfile = false;
+            if (wiredDirect && curProf.Speaker > AudioGuard.SafeHeadphoneMaxPercent)
+            {
+                curProf.Speaker = AudioGuard.SafeHeadphoneMaxPercent;
+                clampedProfile = true;
+                Draft.SyncLiveFieldsFrom(Edited);
+                QueueSave();
+                Apply(true);
+                RefreshViews();
+            }
+            var cap = await Task.Run(() => AudioGuard.CapPhysicalRenderVolumeIfAbove(AudioGuard.SafeHeadphoneMaxPercent));
+            engine?.NotifyPersistentRenderBaseline(AudioGuard.SafeHeadphoneMaxPercent, clampOnly: true);
+            if (quitting) return;
+            quickView?.RefreshAudioNow();
+            if (cap.Capped || clampedProfile)
+            {
+                NotifyHud(
+                    L.T("检测到 3.5mm 耳机插入", "3.5mm Headset Connected"),
+                    L.F("手柄音量已自动限幅至 {0}% 保护听力", "Controller volume capped at {0}% for hearing safety", AudioGuard.SafeHeadphoneMaxPercent),
+                    2400);
+            }
+        }
+        finally
+        {
+            headphoneCapBusy = false;
         }
     }
 
@@ -2113,12 +2151,35 @@ public partial class App : Application
             }
         };
 
+        var row3Btn = new Button
+        {
+            Content = L.T("GitHub 独立版 ↗", "GitHub Edition ↗"),
+            Height = 26,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 11.5
+        };
+        row3Btn.Click += (_, _) => StoreEnv.OpenUrl(StoreEnv.GitHubReleasesUrl);
+        var row3 = new Grid { ColumnSpacing = 8 };
+        row3.ColumnDefinitions.Add(new ColumnDefinition());
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row3.Children.Add(new TextBlock
+        {
+            Text = L.T("需要内置驱动一键部署与免弹窗自启？可前往开源发布页获取独立版。", "Prefer 1-click driver setup & UAC-free autostart? Get the open-source standalone edition on GitHub."),
+            FontSize = 11.5,
+            Opacity = 0.72,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        Grid.SetColumn(row3Btn, 1);
+        row3.Children.Add(row3Btn);
+
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             RequestedTheme = theme,
             Title = dialogTitle,
-            Content = new StackPanel { Spacing = 12, Children = { row1, row2 } },
+            Content = new StackPanel { Spacing = 12, Children = { row1, row2, row3 } },
             PrimaryButtonText = L.T("立即启用", "Enable Now"),
             SecondaryButtonText = elevated ? "" : L.T("退出 DualFusion", "Exit DualFusion"),
             CloseButtonText = L.T("稍后", "Later"),

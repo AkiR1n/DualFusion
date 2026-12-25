@@ -8,6 +8,9 @@
 - **蓝牙 3.5mm 耳机音频与高清声学触觉状态机**：
   - 蓝牙音频载波全面切换至索尼原生 547 字节双帧 `0x39` 包（46.875 包/秒），搭配 4 槽异步 `OVERLAPPED` 写入与 `OPUS_APPLICATION_RESTRICTED_LOWDELAY` 低延迟编码，显著降低蓝牙耳机游戏音频卡顿。
   - 引入高清音圈触觉（`0x11/0x12`）与传统马达震动归属状态机，并在蓝牙全功能模式主界面「音量 ▾」菜单中支持一键切换「扬声器 / 3.5mm 耳机 / 无线麦」，切通道不再丢失高级触觉。
+- **有线直连一键四声道配置 & 3.5mm 耳机防炸耳保护**：
+  - 有线直连主界面直接提供「一键四声道 / 四声道校准」按钮：桌面版免管理员一键将物理 DualSense USB 声卡设为 48kHz 四声道（Quadraphonic），自动取消静音并将音量设至 80%（若已插 3.5mm 耳机则安全限幅 ≤35%），同时顺手将误切到手柄的 Windows 默认播放设备还原回电脑音箱/耳机。
+  - 新增 DualSense 3.5mm 耳机孔实时插拔识别（`0 → 1` 防抖边沿触发）：有线连接时一旦检测到 3.5mm 耳机插入且手柄声卡音量高于 35%，自动一次性限幅至 35% 并弹出提示保护听力（不干涉后续手动调节）。
 - **有线虚拟 DS5 四声道音频桥接与声卡防劫持**：
   - 新增 `UsbAudioBridge` 将有线虚拟 DS5 的 4 声道声学触觉实时重采样桥接至物理 DualSense USB 声卡，并完成生命周期竞态加固、短脉冲冲刷与缓冲池复用（#10）。
   - 强化默认播放设备防劫持与立体声/四声道提醒；将中文「音频：…」类状态提示（如未找到 USB 音频设备）统一归入「音频提醒」徽章，支持一键打开 Windows 声音设置与重新检测。
@@ -17,8 +20,8 @@
   - 补齐工厂 IMU 陀螺仪校准（`0x05`）、固件信息透传（`0x20`）、增强模式马达透传（`0x04`）与蓝牙初次连接灯条初始化；修复有线/蓝牙热插拔切换与延迟挂载四声道声卡时的卡死问题。
 
 ### 界面体验、引导与操控升级
-- **直连「全功能模式」快捷栏与全局排版统一**：
-  - 有线及蓝牙直连主界面直接提供居中「全功能模式」一键切换入口（「硬件测试」收纳至调试窗口）；蓝牙直连状态栏精简为「蓝牙直连」，并通过 3.5 秒传输层断连宽限窗口修复蓝牙直连切全功能时输出圆偶发回跳的问题。
+- **直连快捷操作栏与全局排版统一**：
+  - 蓝牙直连保留居中「全功能模式」一键入口，有线直连替换为「一键四声道 / 四声道校准」（「硬件测试」统一收纳至调试窗口）；蓝牙直连状态栏精简为「蓝牙直连」，并通过 3.5 秒传输层断连宽限窗口修复蓝牙直连切全功能时输出圆偶发回跳的问题。
   - 统一全软件设置行 `18px + 10px` 图标文字标尺与中英文字体视觉基线，对齐 DS5 模式下的「触觉」与「音量 ▾」行；精简「高级手感」页并重排调试工具栏为单行「导出调试包 | ▾」+ 三列等宽实时遥测栏。
 - **三步式功能体检（OOBE 第 3 步轮盘实操）**：
   - 首次/升级引导升级为 3 步，新增与游戏内轮盘同源的 GPU 五扇区交互体验页，实时可视化并保存默认输出模式（#8, #9）。
@@ -39,11 +42,12 @@
 Major milestone release **DualFusion 0.5.0** focused on wireless audio/haptics stability, wired Virtual DS5 polish, unified UI typography & diagnostics, and `.NET 10` modernization:
 - **Audio, Haptics & Protocol Upgrades**:
   - **Bluetooth 3.5mm Headset `0x39` Audio & HD Haptics State Machine**: Switched Bluetooth audio transport to Sony's native 547-byte 2-frame `0x39` packets (46.875 pkt/s) with 4-slot async `OVERLAPPED` writes and `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, paired with an HD voice-coil (`0x11/0x12`) vs. classic rumble ownership state machine and a quick volume-menu switcher (`Speaker / 3.5mm Headset / Wireless Mic`).
+  - **Wired Direct 1-Click 4ch Setup & 3.5mm Hearing Safety Cap**: Replaced the Wired Direct secondary button with 1-click **Auto 4ch / Calibrate 4ch** (sets physical USB DualSense to 48kHz 4ch Quadraphonic without admin on Desktop, applies optimal 80% speaker / ≤35% headset volume, and restores hijacked default PC speakers); added real-time USB 3.5mm headset plug-in detection that automatically caps volume >35% down to 35% once on insertion to prevent ear blasts.
   - **Wired Virtual DS5 4ch Audio Bridge & Anti-Hijack**: Added `UsbAudioBridge` to resample and bridge 4-channel virtual DS5 haptics to the physical USB DualSense audio endpoint with lifecycle hardening, short-pulse flushing, and buffer pooling (#10), plus improved default-playback anti-hijack protection and unified 1-click Sound Settings footer notices for audio warnings.
   - **Experimental Xbox One GIP Impulse Triggers & In-App Test**: Optional native Xbox One GIP protocol maps game `0x09` impulse triggers to DualSense adaptive triggers, with independent Left/Right in-app rumble tests (strict single-pad WGI identity check with safe local fallback).
   - **Protocol Compliance & Hot-Swap Hardening**: Added factory IMU calibration (`0x05`), firmware info passthrough (`0x20`), enhanced rumble passthrough (`0x04`), initial BT lightbar setup, and wired/Bluetooth hot-swap deadlock fixes.
 - **UI, Onboarding & Input Upgrades**:
-  - **Direct-Mode Full Mode Bar & Unified Layout**: Added a centered 1-click **Full Mode** button directly on wired/Bluetooth Direct panels (moving Hardware Test to Debug), preserved a 3.5s Bluetooth disconnect grace window across UI & headless handoff to prevent orb snap-back, unified `18px + 10px` row rulers and optical CJK/Latin baseline alignment across all pages, streamlined Feel settings, and redesigned Debug into a single-row toolbar (`Export Debug Bundle | ▾`) plus a 3-column tabular monospace status bar.
+  - **Direct Action Bar & Unified Layout**: Kept 1-click **Full Mode** on Bluetooth Direct and dedicated Wired Direct to **Auto 4ch / Calibrate 4ch** (moving Hardware Test to Debug), preserved a 3.5s Bluetooth disconnect grace window across UI & headless handoff to prevent orb snap-back, unified `18px + 10px` row rulers and optical CJK/Latin baseline alignment across all pages, streamlined Feel settings, and redesigned Debug into a single-row toolbar (`Export Debug Bundle | ▾`) plus a 3-column tabular monospace status bar.
   - **3-Step Onboarding (OOBE Wheel)**: Upgraded onboarding to 3 steps with an interactive GPU 5-sector mode wheel shared with `RadialOverlay` (#8, #9).
   - **Chords, Combo Shortcuts & Touchpad Feel**: Added 2-button chords, modifier-combo keyboard recording, 4-way touchpad swipes consolidated in Mapping, physical touchpad click/lift-off drift suppression (default inertia `0`), 1000Hz multi-finger/double-tap tracking fixes, and a 64-bit Windows `KEYBDINPUT` layout fix preventing stuck `F12`/shortcut keys.
 - **Performance, Stability & Portable Edition**:

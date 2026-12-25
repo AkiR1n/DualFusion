@@ -115,7 +115,7 @@ public partial class App
 {
     internal GeneralOptions General {get;private set;}=new();
     internal bool StartAtLogin {get;private set;}
-    internal bool LoginAvailable=>StoreEnv.IsPackaged || CoreRuntime.CanConfigureStartup || Testing;
+    internal bool LoginAvailable=>StoreEnv.IsPackaged || (!StoreEnv.IsStoreBuild && CoreRuntime.CanConfigureStartup) || Testing;
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
     const string LoginName="DualFusion";
     internal static string LoginCommand(string path)=>"\""+path+"\" --login";
@@ -161,7 +161,7 @@ public partial class App
     internal void SetLogin(bool enable){
         System.Threading.Interlocked.Increment(ref loginMutationEpoch);
         if(!Testing){
-            if(StoreEnv.IsPackaged)throw new InvalidOperationException("Use SetLoginAsync for packaged apps.");
+            if(StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)throw new InvalidOperationException("Use SetLoginAsync for packaged apps.");
             if(!CoreRuntime.CanConfigureStartup)throw new InvalidOperationException(L.T("请先安装 DualFusion 或使用便携版。","Please install DualFusion or use the Portable edition."));
             ElevatedStartupTask.SyncStartup(enable,AlwaysAdmin==true,Environment.ProcessPath!);
         }

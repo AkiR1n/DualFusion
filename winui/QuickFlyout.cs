@@ -1042,7 +1042,17 @@ internal sealed class QuickFlyout : UserControl
             AutomationProperties.SetName(mb, L.T("打开按键与快捷键配置弹出菜单", "Open shortcuts and button mappings"));
             mb.Click += (_, _) => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Mapping); };
 
-            var ft = new TextBlock { Text = L.T("全功能模式", "Full Mode"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            var ft = new TextBlock
+            {
+                Text = isBtBar
+                    ? L.T("全功能模式", "Full Mode")
+                    : (StoreEnv.IsStoreBuild ? L.T("设四声道 ↗", "Set 4ch ↗") : L.T("一键四声道", "Auto 4ch")),
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
             var fb = new Button
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -1055,15 +1065,21 @@ internal sealed class QuickFlyout : UserControl
             };
             AutomationProperties.SetName(fb, isBtBar
                 ? L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)")
-                : L.T("切换至有线全功能模式（虚拟 DS5）", "Switch to Wired Full Mode (Virtual DS5)"));
+                : L.T("一键配置有线直连 Windows 四声道与安全音量", "Configure Windows Quadraphonic (4ch) and safe volume for wired Direct mode"));
             ToolTipService.SetToolTip(fb, isBtBar
                 ? L.T("切至蓝牙复合 DS5：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic")
-                : L.T("切至有线虚拟 DS5：启用完整按键映射、体感、触控板与 4ch 声学触觉", "Switch to Wired Virtual DS5 for full remaps, gyro, touchpad & 4ch haptics"));
+                : L.T("自动配置 Windows 四声道并设置合适音量（扬声器 80% / 3.5mm 耳机 ≤35%）", "Configure Windows Quadraphonic (4ch) and safe volume (80% speaker / ≤35% headset)"));
             fb.Click += async (_, _) =>
             {
-                if (app.CurrentTransportIsBt) await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
-                else await app.EnableWiredFullModeAsync(XamlRoot, RequestedTheme);
-                Sync();
+                if (isBtBar)
+                {
+                    await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
+                    Sync();
+                }
+                else
+                {
+                    await OnDirectQuadSetupClickedAsync();
+                }
             };
 
             var bar = new Grid { ColumnSpacing = 8 };
@@ -1405,11 +1421,10 @@ internal sealed class QuickFlyout : UserControl
         directAutoMuteLabel.Text = L.T("直连自动静音麦", "Auto-mute Mic");
         AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
         directBtOnlyText.Text = L.T("蓝牙直连", "Bluetooth Direct");
-        directFullModeBtnText.Text = directBtFullModeBtnText.Text = L.T("全功能模式", "Full Mode");
-        AutomationProperties.SetName(directFullModeBtn, L.T("切换至有线全功能模式（虚拟 DS5）", "Switch to Wired Full Mode (Virtual DS5)"));
-        ToolTipService.SetToolTip(directFullModeBtn, L.T("切至有线虚拟 DS5：启用完整按键映射、体感、触控板与 4ch 声学触觉", "Switch to Wired Virtual DS5 for full remaps, gyro, touchpad & 4ch haptics"));
+        directBtFullModeBtnText.Text = L.T("全功能模式", "Full Mode");
         AutomationProperties.SetName(directBtFullModeBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtFullModeBtn, L.T("切至蓝牙复合 DS5：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
+        UpdateDirectUsbSetupButton();
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
         btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
@@ -1995,10 +2010,104 @@ internal sealed class QuickFlyout : UserControl
         }
         if (!lastAudio.Quadraphonic)
         {
-            OpenWindowsSound();
+            if (StoreEnv.IsStoreBuild) OpenWindowsSound();
+            else await ConfigureDirectQuadAudioAsync(playTestPulse: false);
             return;
         }
         await RunQuadHapticTestAsync();
+    }
+
+    async Task OnDirectQuadSetupClickedAsync()
+    {
+        if (App.Testing || IsClosed) return;
+        if (audioPending)
+        {
+            RefreshAudioHealthAsync(force: true);
+            return;
+        }
+        if (lastAudio.RenderState == EndpointState.Disabled || lastAudio.RenderState == EndpointState.Missing || !lastAudio.Found)
+        {
+            OpenWindowsSound();
+            return;
+        }
+        if (lastAudio.RenderState == EndpointState.Ambiguous)
+        {
+            SetDirectTempStatus(L.T("请只连接一只 DualSense 手柄后再配置", "Connect only one DualSense controller first"), 4000);
+            return;
+        }
+        if (lastAudio.InspectFailed)
+        {
+            nextAudioCheckTick = 0;
+            RefreshAudioHealthAsync(force: true);
+            return;
+        }
+        await ConfigureDirectQuadAudioAsync(playTestPulse: lastAudio.Quadraphonic);
+    }
+
+    async Task ConfigureDirectQuadAudioAsync(bool playTestPulse)
+    {
+        if (App.Testing || audioTestBusy || IsClosed) return;
+        audioTestBusy = true;
+        directPrimaryActionBtn.IsEnabled = false;
+        directFullModeBtn.IsEnabled = false;
+        bool hpPlugged = app.CurrentStatusSnapshot.EffectiveHeadphonePlugged;
+        var savedDefaults = app.engine?.LastNonDualSenseAudioDefaults ?? default;
+        try
+        {
+            var res = await Task.Run(() => AudioGuard.ConfigurePhysicalDirectAudio(hpPlugged, savedDefaults));
+            if (IsClosed) return;
+            if (!res.Ok)
+            {
+                SetDirectTempStatus(res.Message, 4200);
+                return;
+            }
+            app.engine?.NotifyPersistentRenderBaseline(res.FinalVolume, clampOnly: false);
+            if (Edited.Speaker >= 0 && Edited.Speaker != res.FinalVolume)
+            {
+                Edited.Speaker = res.FinalVolume;
+                app.ChangeLive();
+            }
+            nextAudioCheckTick = 0;
+            RefreshAudioHealthAsync(force: true);
+
+            if (!res.IsQuad)
+            {
+                OpenWindowsSound();
+                SetDirectTempStatus(res.Message, 6500);
+                return;
+            }
+
+            SetDirectTempStatus(res.Message, 3200);
+            app.NotifyHud(L.T("四声道配置完成", "Quad 4ch Configured"), res.Message, 2200, OutputMode.Direct);
+            if (playTestPulse)
+            {
+                Orb.TriggerRumbleShake(240);
+                string testMsg = await Task.Run(AudioGuard.PlayQuadHapticsTest);
+                if (!IsClosed && (testMsg.Contains("出错") || testMsg.Contains("failed", StringComparison.OrdinalIgnoreCase)))
+                    SetDirectTempStatus(testMsg, 3600);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosed) SetDirectTempStatus(L.T("四声道配置失败：", "Quad 4ch setup failed: ") + ex.Message, 4200);
+        }
+        finally
+        {
+            audioTestBusy = false;
+            if (!IsClosed)
+            {
+                directPrimaryActionBtn.IsEnabled = true;
+                directFullModeBtn.IsEnabled = true;
+                Sync();
+            }
+        }
+    }
+
+    internal void RefreshAudioNow()
+    {
+        if (IsClosed || App.Testing) return;
+        nextAudioCheckTick = 0;
+        RefreshAudioHealthAsync(force: true);
     }
 
     void SetDirectTempStatus(string msg, int durationMs = 3600)
@@ -2326,7 +2435,10 @@ internal sealed class QuickFlyout : UserControl
         {
             ch4Dot.Background = new SolidColorBrush(ProtocolTheme.AmberWarn);
             ch4Text.Text = lastAudio.Channels == 2 ? L.T("当前为双声道", "Stereo (2ch)") : L.F("当前 {0} 声道（需设四声道）", "{0}ch (Set Quad 4ch)", lastAudio.Channels);
-            SetDirectActionMode(iconOnly: false, L.T("设四声道 ↗", "Set 4ch ↗"), L.T("设四声道", "Configure Quadraphonic"), accent: true);
+            SetDirectActionMode(iconOnly: false,
+                StoreEnv.IsStoreBuild ? L.T("设四声道 ↗", "Set 4ch ↗") : L.T("一键四声道", "Auto 4ch"),
+                StoreEnv.IsStoreBuild ? L.T("打开 Windows 声音设置配置四声道", "Open Sound Settings to configure Quadraphonic") : L.T("一键自动配置四声道与合适音量", "Auto-configure Quadraphonic (4ch) and safe volume"),
+                accent: true);
         }
         else if (lastAudio.RenderMuted || (lastAudio.VolumeValid && lastAudio.VolumePercent == 0))
         {
@@ -2340,6 +2452,63 @@ internal sealed class QuickFlyout : UserControl
             ch4Text.Text = lastAudio.ChannelMask == 0u ? L.T("检测到 4 声道", "4ch detected") : L.T("四声道已就绪", "Quad haptics ready");
             SetDirectActionMode(iconOnly: true, "\uE877", L.T("振动测试", "Rumble test"), accent: false);
         }
+        UpdateDirectUsbSetupButton();
+    }
+
+    void UpdateDirectUsbSetupButton()
+    {
+        bool hp = app.CurrentStatusSnapshot.EffectiveHeadphonePlugged;
+        bool missing = lastAudio.RenderState == EndpointState.Missing || (!lastAudio.Found && !App.Testing);
+        bool disabled = lastAudio.RenderState == EndpointState.Disabled;
+        bool needsSetup = !lastAudio.Quadraphonic || lastAudio.RenderMuted || (lastAudio.VolumeValid && lastAudio.VolumePercent == 0) || (!hp && lastAudio.DefaultRenderHijacked);
+
+        string label;
+        string tip;
+        bool accent;
+        if (disabled)
+        {
+            label = L.T("启用声卡 ↗", "Enable ↗");
+            tip = L.T("手柄扬声器已在 Windows 中禁用，点击打开声音控制面板启用", "Controller speaker is disabled in Windows; click to open Sound Control Panel");
+            accent = true;
+        }
+        else if (missing || lastAudio.RenderState == EndpointState.Ambiguous)
+        {
+            label = L.T("声音设置 ↗", "Sound ↗");
+            tip = L.T("打开 Windows 声音控制面板检查 DualSense USB 声卡", "Open Windows Sound Control Panel to check DualSense USB audio");
+            accent = false;
+        }
+        else if (StoreEnv.IsStoreBuild)
+        {
+            if (!lastAudio.Quadraphonic)
+            {
+                label = L.T("设四声道 ↗", "Set 4ch ↗");
+                tip = L.T("调节安全音量并打开 Windows 声音控制面板选择四声道", "Apply safe volume and open Sound Control Panel to choose Quadraphonic");
+                accent = true;
+            }
+            else
+            {
+                label = L.T("校准与测试", "Test 4ch");
+                tip = L.T("校准合适音量（扬声器 80% / 耳机 ≤35%）并测试四声道触觉", "Calibrate safe volume (80% speaker / ≤35% headset) and test 4ch haptics");
+                accent = needsSetup;
+            }
+        }
+        else if (needsSetup)
+        {
+            label = L.T("一键四声道", "Auto 4ch");
+            tip = L.T("免管理员一键设为 Windows 四声道、调节合适音量（扬声器 80% / 耳机 ≤35%）并还原被占用的系统默认声卡", "1-click Windows Quadraphonic (4ch), safe volume (80% speaker / ≤35% headset), and default-audio restore");
+            accent = true;
+        }
+        else
+        {
+            label = L.T("四声道校准", "Calibrate 4ch");
+            tip = L.T("重新校准四声道与合适音量（扬声器 80% / 耳机 ≤35%）并发送原生触觉测试脉冲", "Recalibrate Quad 4ch & safe volume (80% speaker / ≤35% headset) with haptic test pulse");
+            accent = false;
+        }
+
+        directFullModeBtnText.Text = label;
+        directFullModeBtn.Style = (Style)Application.Current.Resources[accent ? "AccentButtonStyle" : "DefaultButtonStyle"];
+        AutomationProperties.SetName(directFullModeBtn, label);
+        ToolTipService.SetToolTip(directFullModeBtn, tip);
     }
 
     void ApplyMicButtons()

@@ -82,10 +82,10 @@
   > • 深度映射与专业硬件测试：支持普通 / 组合 / 长按三层改键、混合键鼠、逐键连发（Turbo）、触控板鼠标与转盘滚轮、摇杆内外死区、扳机快速触发（Rapid Trigger）、自定义触发键陀螺仪、虚拟 DS4 双指触控板与六轴体感；点主界面左球即可测摇杆圆度、256 级扳机线性、回报率与触控板轨迹，关掉即停零后台开销。
   > • 开源纯净、零遥测：不收集任何用户数据，支持浅色 / 深色跟随系统与实底 / 亚克力外观自定义。
 - **What's new in this version**：
-  > • 架构大瘦身：新增零 WinUI 静默托盘启动（常驻内存约 14 MB，首次点开/呼出轮盘原地无缝接管不断连），引擎全面事件驱动化，待机 CPU 占用降 5–11 倍
-  > • 视觉与动效全面重构：全新 Tactile Jewel 烤漆双圆、纯 GPU 光圈切换动效、弧形 5 档高频排序轨道（Xbox / 直连 / DS5 / 键盘 / DS4）与全新五扇区游戏内轮盘
-  > • 协议与连接升级：新增有线 / 蓝牙独立模式记忆与插线自动切回、有线虚拟 DS5 完整 `0x02` 透传、虚拟 DS4 双指触控板与六轴陀螺仪
-  > • 兼容性与修复：正式适配 Windows 10（19041+），根治启动卡顿与直连扬声器识别问题，修复鼠标呼出轮盘时的悬停闪烁
+  > • 蓝牙音频与高清触觉重构：切换索尼原生双帧 `0x39` 蓝牙音频与 4 槽异步写入，大幅改善手柄 3.5mm 耳机播放流畅度，支持主界面「音量 ▾」一键切换扬声器 / 3.5mm 耳机 / 无线麦
+  > • 有线直连与 3.5mm 听力保护：有线直连新增四声道校准与触觉测试入口；实时识别手柄 3.5mm 耳机插入，音量高于 35% 时自动一次性限幅至 35% 防炸耳；新增有线虚拟 DS5 四声道音频桥接
+  > • 引导、操控与界面升级：新增三步式轮盘实操引导（OOBE）、双键弦按（Chord）、组合快捷键与四向触控板轻扫，优化触控板防漂移与全局排版对齐、单行调试工具栏
+  > • 实验性功能与底层稳定性：支持可选 Xbox One GIP 扳机震动与震动测试；全面迁移 `.NET 10` JSON 源生成，修复静默托盘接管、COM 资源释放与 64 位快捷键粘连问题
 - **Search terms（最多 7 个）**：
   `DualSense`, `DualSense Edge`, `PS5 手柄`, `手柄映射`, `Xbox 模拟`, `陀螺仪`, `手柄测试`
 
@@ -108,10 +108,10 @@
   > • Deep Mapping & On-Demand Hardware Test: 3-layer button remapping, hybrid key/mouse, per-key Turbo, touchpad mouse & rotary dial scroll, inner/outer stick deadzones, Rapid Trigger, customizable gyro activation, and virtual DS4 2-finger touchpad + 6-axis IMU. Click the left orb for stick circularity, 256-step trigger linearity, polling rate, and touchpad diagnostics with zero background overhead when closed.
   > • Open Source & Privacy-First: Zero telemetry, zero cloud sync, and full Light/Dark/Acrylic theming.
 - **What's new in this version**:
-  > • Zero-WinUI silent tray architecture (~14 MB idle RAM with seamless on-demand handoff and zero controller disconnect) and event-driven core reducing idle CPU by 5×–11×
-  > • Redesigned Tactile Jewel ceramic dual-orb, pure-GPU Iris Bloom transitions, frequency-ordered 5-mode arc rail (Xbox / Direct / DS5 / Keyboard / DS4), and 5-sector in-game radial wheel
-  > • Independent USB vs. Bluetooth mode memory with instant USB preemption, wired virtual DS5 passthrough, and virtual DS4 2-finger touchpad + 6-axis IMU
-  > • Added Windows 10 (19041+) support, hardened Direct-mode audio discovery & zero-freeze startup, and fixed mouse hover flicker on the radial wheel
+  > • Rebuilt Bluetooth 3.5mm headset audio & HD haptics on Sony's 2-frame `0x39` carrier with 4-slot async writes and quick Speaker / 3.5mm Headset / Wireless Mic switching
+  > • Wired Direct 4ch calibration & real-time 3.5mm headset insertion protection (automatically caps volume above 35% down to 35% on plug-in), plus wired Virtual DS5 4ch audio bridging
+  > • Added 3-step onboarding with interactive mode wheel, 2-button chords, combo shortcuts, 4-way touchpad swipes, drift-free touchpad feel, unified UI typography alignment, and compact diagnostics
+  > • Added experimental Xbox One GIP impulse triggers with in-app test, migrated JSON serialization to `.NET 10` source generation, and hardened silent-tray handoff, COM/HID lifetimes, and 64-bit shortcut release
 - **Search terms (up to 7)**:
   `DualSense`, `DualSense Edge`, `PS5 Controller`, `Controller Mapper`, `Gamepad`, `Gyro`, `Controller Test`
 

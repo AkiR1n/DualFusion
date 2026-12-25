@@ -23,6 +23,7 @@ internal static class StoreEnv
     internal const string HidUsbfUrl = "https://github.com/LordOfMice/hidusbf";
     internal const string PrivacyPolicyUrl = "https://github.com/AkiR1n/DualFusion/blob/main/PRIVACY.md";
     internal const string GuideUrl = "https://github.com/AkiR1n/DualFusion/blob/main/docs/GUIDE.zh-CN.md";
+    internal const string GitHubReleasesUrl = "https://github.com/AkiR1n/DualFusion/releases/latest";
     internal const string StoreProductId = "9N495BC83M6W";
     internal const string StoreUpdatesUri = "ms-windows-store://pdp/?ProductId=9N495BC83M6W";
 

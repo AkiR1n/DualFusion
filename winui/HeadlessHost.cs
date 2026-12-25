@@ -241,6 +241,7 @@ internal static class HeadlessHost
     const int WakeMicHud = 3;
     internal const int WakeAdminTakeover = 4;
     const int WakeResyncAfterRollback = 5;
+    const int WakeHeadphonePlug = 6;
 
     internal static void RunMessagePump(Func<bool> exited)
     {
@@ -413,6 +414,7 @@ internal static class HeadlessHost
             long btDisconnectGraceUntilMs = 0;
             long pendingRadialEpoch = 0;
             int micBusy = 0;
+            int headphoneCapBusy = 0;
             int pendingResync = 0;
             Tuple<string, string, int>? pendingMicHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
@@ -662,6 +664,7 @@ internal static class HeadlessHost
                 shell.PostAppWake(WakeRadialOpen);
             };
             engine.PhysicalMicTapRequested = () => shell.PostAppWake(WakeMicTap);
+            engine.PhysicalHeadphonePluggedRequested = () => shell.PostAppWake(WakeHeadphonePlug);
 
             void ResyncAfterTakeoverRollback()
             {
@@ -731,6 +734,37 @@ internal static class HeadlessHost
                             }
                         }
                         finally { Volatile.Write(ref micBusy, 0); }
+                    });
+                }
+                else if (code == WakeHeadphonePlug)
+                {
+                    if (paused || Interlocked.CompareExchange(ref headphoneCapBusy, 1, 0) != 0) return;
+                    var curProf = active ?? config.Profiles[0];
+                    bool wiredDirect = !CurrentTransportIsBt() && curProf.ModeFor(false) == OutputMode.Direct;
+                    bool clampedProfile = false;
+                    if (wiredDirect && curProf.Speaker > AudioGuard.SafeHeadphoneMaxPercent)
+                    {
+                        curProf.Speaker = AudioGuard.SafeHeadphoneMaxPercent;
+                        clampedProfile = true;
+                        try { config.Save(Settings.FileName); } catch { }
+                        ApplyProfile(true);
+                    }
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            var cap = AudioGuard.CapPhysicalRenderVolumeIfAbove(AudioGuard.SafeHeadphoneMaxPercent);
+                            engine.NotifyPersistentRenderBaseline(AudioGuard.SafeHeadphoneMaxPercent, clampOnly: true);
+                            if ((cap.Capped || clampedProfile) && general.HudEnabled && takeoverGate.CanRunHeadlessAction)
+                            {
+                                Interlocked.Exchange(ref pendingMicHud, Tuple.Create(
+                                    L.T("检测到 3.5mm 耳机插入", "3.5mm Headset Connected"),
+                                    L.F("手柄音量已自动限幅至 {0}% 保护听力", "Controller volume capped at {0}% for hearing safety", AudioGuard.SafeHeadphoneMaxPercent),
+                                    2400));
+                                shell.PostAppWake(WakeMicHud);
+                            }
+                        }
+                        finally { Volatile.Write(ref headphoneCapBusy, 0); }
                     });
                 }
                 else if (code == WakeMicHud)

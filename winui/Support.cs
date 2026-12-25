@@ -370,9 +370,11 @@ public sealed partial class Dashboard
 
         var titleCol=new StackPanel{Spacing=1,VerticalAlignment=VerticalAlignment.Center};
         titleCol.Children.Add(new TextBlock{Text=Settings.IsPortable?"DualFusion · "+L.T("便携版","Portable"):"DualFusion",FontSize=15.5,FontWeight=FontWeights.SemiBold});
-        string editionSub=Settings.IsPortable
-            ? $"v{DebugReport.Version} · {L.T("便携版 (./data)","Portable (./data)")}"
-            : $"v{DebugReport.Version} · {L.T("DualSense 助手","DualSense")}";
+        string editionSub=StoreEnv.IsStoreBuild
+            ? $"v{DebugReport.Version} · {L.T("Microsoft Store 版","Microsoft Store")}"
+            : Settings.IsPortable
+                ? $"v{DebugReport.Version} · {L.T("便携版 (./data)","Portable (./data)")}"
+                : $"v{DebugReport.Version} · {L.T("DualSense 助手","DualSense")}";
         titleCol.Children.Add(new TextBlock{Text=editionSub,FontSize=11.5,Opacity=.68,TextTrimming=TextTrimming.CharacterEllipsis});
         Grid.SetColumn(titleCol,1);
         brandGrid.Children.Add(titleCol);
