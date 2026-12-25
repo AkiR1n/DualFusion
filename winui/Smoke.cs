@@ -968,6 +968,101 @@ public partial class App
                   "CompositionMotion.RunAnimationBatch ends/disposes cleanly on setup fault and completes subsequent batches");
         }
 
+        // ---- High-Risk WinRT / CsWinRT Trimming Parity Checks (Wallpaper, Acrylic, ColorPicker, FileOpenPicker, MenuFlyout, ComboBox, XamlReader, DataPackage) ----
+        {
+            // 1) Wallpaper decoding (BitmapDecoder -> SoftwareBitmap -> CopyToBuffer -> Blur -> WriteableBitmap -> Extract)
+            string samplePng = FileInApp("controller.png");
+            var decodedWall = await Wallpaper.Read(samplePng);
+            Check(decodedWall.Width > 0 && decodedWall.Height > 0 && decodedWall.Pixels.Length == decodedWall.Width * decodedWall.Height * 4,
+                  $"Wallpaper.Read decodes PNG via BitmapDecoder/SoftwareBitmap ({decodedWall.Width}x{decodedWall.Height})");
+            int prevFrost = Look.Frost;
+            Look.Frost = 35;
+            await LoadPicture(samplePng, save: false);
+            Check(PictureError == "" && BackgroundPhoto is { PixelWidth: > 0, PixelHeight: > 0 },
+                  "LoadPicture + BlurPicture builds WriteableBitmap cleanly with zero error");
+            Look.Frost = prevFrost;
+            await LoadPicture("", save: false);
+            Check(BackgroundPhoto == null && PictureError == "", "Clearing background picture resets WriteableBitmap cleanly");
+
+            // 2) DesktopAcrylicController Solid -> High -> Ultra -> Solid in Dark & Light
+            OpenCompanion(CompanionRoute.SettingsAppearance, toggleIfSame: false);
+            await Task.Delay(80);
+            bool acrylicOk = true;
+            foreach (bool darkMode in new[] { true, false })
+            {
+                foreach (var lvl in new[] { GlassLevel.Solid, GlassLevel.High, GlassLevel.Ultra, GlassLevel.Solid })
+                {
+                    if (!companion!.backdrop.ApplyForSmoke(darkMode, lvl))
+                        acrylicOk = false;
+                }
+            }
+            Check(acrylicOk && !companion!.backdrop.Supported,
+                  $"DesktopAcrylicController Solid->High->Ultra->Solid passes in Dark & Light (supported={Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController.IsSupported()})");
+
+            // 3) ColorPicker inside ContentDialog
+            var colorPicker = new ColorPicker
+            {
+                Color = Accent,
+                IsAlphaEnabled = false,
+                IsAlphaSliderVisible = false,
+                IsAlphaTextInputVisible = false
+            };
+            var colorDialog = new ContentDialog
+            {
+                Title = "ColorPicker Smoke",
+                XamlRoot = companion.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+                Content = colorPicker,
+                CloseButtonText = "OK"
+            };
+            var dialogTask = colorDialog.ShowAsync();
+            await Task.Delay(180);
+            bool pickerLaidOut = colorPicker.ActualWidth > 0 && colorPicker.ActualHeight > 0;
+            colorPicker.Color = Windows.UI.Color.FromArgb(255, 0x33, 0x99, 0xFF);
+            bool pickerMutated = colorPicker.Color.R == 0x33 && colorPicker.Color.G == 0x99 && colorPicker.Color.B == 0xFF;
+            colorDialog.Hide();
+            await dialogTask;
+            Check(pickerLaidOut && pickerMutated, "ColorPicker inside ContentDialog renders and mutates Color cleanly");
+
+            // 4) Microsoft.Windows.Storage.Pickers.FileOpenPicker construction & FileTypeFilter WinRT IList<string>
+            var filePicker = companion.CreatePicker(".exe", ".png");
+            filePicker.SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.Desktop;
+            Check(filePicker.FileTypeFilter.Count == 2 &&
+                  filePicker.FileTypeFilter.Contains(".exe") &&
+                  filePicker.FileTypeFilter.Contains(".png") &&
+                  filePicker.SuggestedStartLocation == Microsoft.Windows.Storage.Pickers.PickerLocationId.Desktop,
+                  "FileOpenPicker constructs with AppWindowId and populates FileTypeFilter cleanly");
+
+            // 5) QuickFlyout MenuFlyouts, PageComboBox dropdown popup, KeyVisual XamlReader.Load, and DataPackage
+            Check(quickView.BtAudioMenuForSmoke.Items.Count >= 3 && quickView.DirectMoreMenuForSmoke.Items.Count >= 4,
+                  "QuickFlyout BT audio & Direct more MenuFlyout items constructed intact");
+            ShowQuick();
+            Mode(OutputMode.Direct);
+            await Task.Delay(80);
+            quickView.DirectMoreMenuForSmoke.ShowAt(quickView.DirectMoreButtonForSmoke);
+            await Task.Delay(80);
+            quickView.DirectMoreMenuForSmoke.Hide();
+
+            OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+            await Task.Delay(80);
+            companion.LanguageChoice!.IsDropDownOpen = true;
+            await Task.Delay(80);
+            bool comboOpened = companion.LanguageChoice.IsDropDownOpen;
+            companion.LanguageChoice.IsDropDownOpen = false;
+            Check(comboOpened && !companion.LanguageChoice.IsDropDownOpen,
+                  "PageComboBox opens and closes dropdown popup cleanly (DropDownOpened template styling intact)");
+
+            var parsedPath = (Microsoft.UI.Xaml.Shapes.Path)Microsoft.UI.Xaml.Markup.XamlReader.Load(
+                "<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Data='M3,3 H17 V17 H3 Z'/>");
+            Check(parsedPath.Data != null, "XamlReader.Load parses Path vector geometry cleanly");
+
+            var dataPkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            dataPkg.SetText("DualFusion-Parity-Check");
+            Check(dataPkg.GetView() != null, "Windows.ApplicationModel.DataTransfer.DataPackage constructs cleanly");
+
+            Coordinator.CloseCompanion();
+        }
+
         await stalledBar.Completion.WaitAsync(TimeSpan.FromSeconds(7));
         Check(barFailure?.Contains("超时") == true, "Game Bar activation timeout falls back without blocking WinUI");
         log.WriteLine("PASS smoke complete");

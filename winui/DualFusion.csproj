@@ -121,10 +121,9 @@
     <Error Condition="!Exists('$(_SlimILLinkDll)')"
            Text="Microsoft.NET.ILLink.Tasks ($(BundledNETCoreAppPackageVersion)) not found at '$(_SlimILLinkDll)'. Run 'dotnet publish winui -c Release -p:FrameworkDependent=true -o release-slim' without '--no-restore' (or pass '-p:SlimTrimProjections=false' to skip projection trimming)." />
     <ItemGroup>
-      <_SlimRootAssembly Include="DualFusion;HIDMaestro.Core;HidSharp;NAudio.Core;NAudio.Wasapi;Nefarius.ViGEm.Client;Microsoft.WindowsAppRuntime.Bootstrap.Net" />
+      <_SlimRootAssembly Include="DualFusion;HIDMaestro.Core;HidSharp;NAudio.Core;NAudio.Wasapi;Nefarius.ViGEm.Client;Microsoft.WindowsAppRuntime.Bootstrap.Net;WinRT.Runtime" />
       <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.Windows.SDK.NET.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.Windows.SDK.NET.dll')" />
       <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.WinUI.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.WinUI.dll')" />
-      <_SlimProjectionDll Include="$(_SlimPublishDir)WinRT.Runtime.dll" Condition="Exists('$(_SlimPublishDir)WinRT.Runtime.dll')" />
       <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.InteractiveExperiences.Projection.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.InteractiveExperiences.Projection.dll')" />
       <_SlimProjectionDll Include="$(_SlimPublishDir)Microsoft.Windows.ApplicationModel.Background.UniversalBGTask.dll" Condition="Exists('$(_SlimPublishDir)Microsoft.Windows.ApplicationModel.Background.UniversalBGTask.dll')" />
       <_SlimProjectionDll Include="$(_SlimPublishDir)System.Numerics.Tensors.dll" Condition="Exists('$(_SlimPublishDir)System.Numerics.Tensors.dll')" />

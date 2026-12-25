@@ -150,6 +150,9 @@ internal sealed partial class QuickFlyout : UserControl
     readonly FontIcon directMicIcon;
     readonly Button directMoreBtn;
     readonly MenuFlyout directMoreMenu;
+    internal MenuFlyout BtAudioMenuForSmoke => btAudioMenu;
+    internal MenuFlyout DirectMoreMenuForSmoke => directMoreMenu;
+    internal Button DirectMoreButtonForSmoke => directMoreBtn;
     readonly MenuFlyoutItem directChimeMenuItem;
     readonly MenuFlyoutItem directRefreshMenuItem;
     readonly MenuFlyoutItem directSoundMenuItem;
