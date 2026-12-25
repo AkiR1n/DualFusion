@@ -3,7 +3,6 @@ using System.IO;
 using System.Linq;
 using System.Collections.Generic;
 using System.Text.Json;
-using System.Text.Encodings.Web;
 
 namespace DualFusion;
 
@@ -156,7 +155,7 @@ sealed record TriggerPair(bool Enabled,TriggerSetting Left,TriggerSetting Right)
     public bool Synchronized {get;init;}
     public static readonly TriggerPair Default=new(false,new(),new());
     public bool Valid=>Left is {Valid:true} && Right is {Valid:true} && (!Synchronized || Left==Right);
-    public static TriggerPair Parse(string value)=>JsonSerializer.Deserialize<TriggerPair>(value) is {Valid:true} pair?
+    public static TriggerPair Parse(string value)=>JsonSerializer.Deserialize(value,CoreJsonContext.Default.TriggerPair) is {Valid:true} pair?
         pair:throw new InvalidDataException(L.T("扳机设置无效","Invalid trigger settings"));
 }
 
@@ -441,12 +440,12 @@ sealed record Profile
     }
 
     public Profile WithParametersFrom(Profile source) => source.Copy() with { RuntimeKey = RuntimeKey, Exe = Exe, Name = Name, WhileRunning = WhileRunning };
-    public string ToSingleJson() => JsonSerializer.Serialize(this with { Exe = "" }, Settings.Format);
+    public string ToSingleJson() => JsonSerializer.Serialize(this with { Exe = "" }, ProfilesJsonContext.Relaxed.Profile);
     public static Profile FromSingleJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json) || json.Length > 1_000_000)
             throw new InvalidDataException(L.T("方案内容无效","Invalid profile content"));
-        var p = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidDataException(L.T("方案内容无效","Invalid profile content"));
+        var p = JsonSerializer.Deserialize(json, CoreJsonContext.Default.Profile) ?? throw new InvalidDataException(L.T("方案内容无效","Invalid profile content"));
         p.Exe = "";
         p.Validate();
         return p.Copy();
@@ -500,7 +499,7 @@ sealed class Settings
         ? Path.Combine(AppContext.BaseDirectory, "data")
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DualFusion");
     public static readonly string FileName = Path.Combine(Folder,"profiles.json");
-    public static readonly JsonSerializerOptions Format = new() { WriteIndented=true, IgnoreReadOnlyProperties=true, Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    public static readonly JsonSerializerOptions Format = ProfilesJsonContext.Relaxed.Options;
     public bool KeepRunning { get; set; }
     public bool Auto { get; set; } = true;
     public List<Profile> Profiles { get; set; } = [new()];
@@ -543,7 +542,7 @@ sealed class Settings
         // A fresh installation defaults to Direct mode (native DualSense passthrough).
         if (!File.Exists(file)) return new(){Profiles=[new(){Mode=OutputMode.Direct}]};
         if (new FileInfo(file).Length > 4_000_000) throw new InvalidDataException(L.T("配置文件过大","Configuration file is too large"));
-        var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(file)) ?? throw new InvalidDataException();
+        var s = JsonSerializer.Deserialize(File.ReadAllText(file), CoreJsonContext.Default.Settings) ?? throw new InvalidDataException();
         if(s.Profiles is not { Count: >0 } || s.Profiles[0].Exe!="" ||
            s.Profiles.Select(p=>p.Exe).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=s.Profiles.Count)
             throw new InvalidDataException(L.T("缺少默认方案或重复绑定","Missing default profile or duplicate game binding"));
@@ -554,7 +553,7 @@ sealed class Settings
     {
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var tmp=file+".new";
-        File.WriteAllText(tmp,JsonSerializer.Serialize(this,Format));
+        File.WriteAllText(tmp,JsonSerializer.Serialize(this,ProfilesJsonContext.Relaxed.Settings));
         if(File.Exists(file)) File.Replace(tmp,file,file+".bak");
         else File.Move(tmp,file);
     }

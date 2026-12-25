@@ -34,7 +34,7 @@ internal sealed class Appearance
     public bool AutoDim{get;set;}=true;
     public int Dim{get;set;}=42;
     public static Appearance Parse(string json){
-        var a=JsonSerializer.Deserialize<Appearance>(json)??new();
+        var a=JsonSerializer.Deserialize(json,AppJsonContext.Default.Appearance)??new();
         a.Glass = Enum.IsDefined(a.Glass) ? a.Glass : GlassLevel.Solid;
         a.Layout = PanelLayout.Standard;
         a.Picture??="";a.Font??="";a.Palette=Math.Clamp(a.Palette,0,3);
@@ -169,7 +169,7 @@ public partial class App
         themeDue=0;
         try{
             Directory.CreateDirectory(Settings.Folder);
-            File.WriteAllText(LookFile+".tmp",JsonSerializer.Serialize(Look));
+            File.WriteAllText(LookFile+".tmp",JsonSerializer.Serialize(Look,AppJsonContext.Default.Appearance));
             File.Move(LookFile+".tmp",LookFile,true);
         }catch(Exception e){Log.Write("主题保存失败："+e.Message);}
     }

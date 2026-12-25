@@ -179,7 +179,7 @@ public partial class App
             RadialTrigger = RadialTrigger.TouchOptions,
             HudPosition = OverlayPosition.TopRight,
             RadialPosition = OverlayPosition.BottomRight
-        }));
+        }, AppJsonContext.Default.GeneralOptions));
         Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && !roundTrip.LaunchAnimation &&
               roundTrip.Language == AppLanguage.EnUs &&
               roundTrip.RadialTrigger == RadialTrigger.TouchOptions &&
@@ -515,11 +515,10 @@ public partial class App
         byte[] bytes = [12, 2, 34, 71, 90];
         string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
         string assetName = "DualFusion-0.2.0-Setup.exe";
-        string Remote(string hash, string repository) => System.Text.Json.JsonSerializer.Serialize(new
-        {
-            tag_name = "v0.2.0", draft = false, prerelease = false,
-            assets = new[] { new { name = assetName, size = bytes.Length, digest = "sha256:" + hash, browser_download_url = repository + "/releases/download/v0.2.0/" + assetName } }
-        });
+        string Remote(string hash, string repository) => System.Text.Json.JsonSerializer.Serialize(new SmokeReleasePayload(
+            tag_name: "v0.2.0", draft: false, prerelease: false,
+            assets: [new SmokeReleaseAsset(name: assetName, size: bytes.Length, digest: "sha256:" + hash, browser_download_url: repository + "/releases/download/v0.2.0/" + assetName)]),
+            AppJsonContext.Default.SmokeReleasePayload);
         var rel = Release.Parse(Remote(digest, Dashboard.Repository), new BuildId(new Version(0, 1, 0)))!;
         Check(rel.Version == new BuildId(new Version(0, 2, 0)), "update release parser");
         Check(Release.Client.Timeout == System.Threading.Timeout.InfiniteTimeSpan &&

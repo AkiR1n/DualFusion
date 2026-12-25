@@ -21,7 +21,7 @@ public partial class App
         if(!pair.Valid)throw new InvalidDataException(L.T("扳机设置无效","Invalid trigger settings"));
         if(!Testing){
             Directory.CreateDirectory(Settings.Folder);
-            File.WriteAllText(TriggerFile+".tmp",JsonSerializer.Serialize(pair));
+            File.WriteAllText(TriggerFile+".tmp",JsonSerializer.Serialize(pair,CoreJsonContext.Default.TriggerPair));
             File.Move(TriggerFile+".tmp",TriggerFile,true);
         }
         Triggers=pair;Apply(true);

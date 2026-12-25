@@ -235,7 +235,7 @@ internal sealed record Release(BuildId Version,Uri Url,long Size,string Hash,Uri
 internal sealed record UpdateOptions(bool Startup=true,bool Automatic=false,bool Preview=false,MirrorMode Mirror=MirrorMode.Default,string CustomMirror="")
 {
     internal static UpdateOptions Parse(string json){
-        var parsed=JsonSerializer.Deserialize<UpdateOptions>(json)??new();
+        var parsed=JsonSerializer.Deserialize(json,AppJsonContext.Default.UpdateOptions)??new();
         var mirror=Enum.IsDefined(parsed.Mirror)?parsed.Mirror:MirrorMode.Default;
         string custom=MirrorUrl.Normalize(parsed.CustomMirror)??"";
         return parsed with{Mirror=mirror,CustomMirror=custom};
@@ -279,7 +279,7 @@ public partial class App
         if(!Testing){
             if(!CanCheckUpdates)throw new InvalidOperationException();
             Directory.CreateDirectory(Settings.Folder);
-            File.WriteAllText(OptionsFile+".tmp",JsonSerializer.Serialize(value));
+            File.WriteAllText(OptionsFile+".tmp",JsonSerializer.Serialize(value,AppJsonContext.Default.UpdateOptions));
             File.Move(OptionsFile+".tmp",OptionsFile,true);
         }
         bool channel=value.Preview!=Updates.Preview;

@@ -271,7 +271,7 @@ sealed class Takeover : IDisposable
             try{
                 using var h=new HideDriver();
                 if(!File.Exists(Journal))return true;
-                var change=JsonSerializer.Deserialize<HideChange>(File.ReadAllText(Journal))??throw new InvalidDataException();
+                var change=JsonSerializer.Deserialize(File.ReadAllText(Journal),CoreJsonContext.Default.HideChange)??throw new InvalidDataException();
                 if(owner!=0 && change.Owner!=owner)return true;
                 change.Restore(h);
                 File.Delete(Journal);
@@ -301,7 +301,7 @@ sealed class Takeover : IDisposable
             var plan=HideChange.Plan(id,HideDriver.Image(),apps,devices,h.Active,h.Inverse);
             string tmp=Journal+".new";
             using(var file=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None)){
-                JsonSerializer.Serialize(file,plan);
+                JsonSerializer.Serialize(file,plan,CoreJsonContext.Default.HideChange);
                 file.Flush(true);
             }
             File.Move(tmp,Journal);
