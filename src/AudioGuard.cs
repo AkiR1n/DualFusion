@@ -1017,13 +1017,13 @@ internal sealed class AudioGuard : IDisposable
     public static (bool Ok, bool Capped, int PreviousPercent, int FinalPercent, string Message) CapPhysicalRenderVolumeIfAbove(int maxPercent = SafeHeadphoneMaxPercent)
     {
         int cap = Math.Clamp(maxPercent, 0, 100);
-        lock (physicalVolumeGate)
+        MMDevice? speaker = null;
+        try
         {
-            MMDevice? speaker = null;
-            try
+            (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+            if (speaker == null) return (false, false, 0, 0, err ?? L.T("未找到 DualSense USB 播放设备。", "Physical DualSense playback device not found."));
+            lock (physicalVolumeGate)
             {
-                (speaker, string? err) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
-                if (speaker == null) return (false, false, 0, 0, err ?? L.T("未找到 DualSense USB 播放设备。", "Physical DualSense playback device not found."));
                 var vol = speaker.AudioEndpointVolume;
                 int prev = Math.Clamp((int)Math.Round(vol.MasterVolumeLevelScalar * 100f), 0, 100);
                 if (prev <= cap)
@@ -1034,14 +1034,14 @@ internal sealed class AudioGuard : IDisposable
                     return (false, false, prev, actual, L.F("音量限幅未生效（当前 {0}%）", "Volume cap did not apply (currently {0}%)", actual));
                 return (true, true, prev, actual, L.F("已自动限幅至 {0}%", "Capped to {0}%", actual));
             }
-            catch (Exception ex)
-            {
-                return (false, false, 0, 0, ex.Message);
-            }
-            finally
-            {
-                speaker?.Dispose();
-            }
+        }
+        catch (Exception ex)
+        {
+            return (false, false, 0, 0, ex.Message);
+        }
+        finally
+        {
+            speaker?.Dispose();
         }
     }
 
@@ -1079,21 +1079,24 @@ internal sealed class AudioGuard : IDisposable
 
         int finalVol = before.VolumeValid ? before.VolumePercent : SafeHeadphoneMaxPercent;
         bool? liveHp;
-        lock (physicalVolumeGate)
+        MMDevice? speaker = null;
+        try
         {
-            MMDevice? speaker = null;
-            try
+            // Enumerate endpoint OUTSIDE physicalVolumeGate so Engine's SetPhysicalHeadphoneSafetyState
+            // is never blocked by COM enumeration latency.
+            (speaker, string? findErr) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
+            if (speaker == null)
+                return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
+            if (!string.Equals(speaker.ID, before.RenderId, StringComparison.OrdinalIgnoreCase))
+                return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("手柄音频端点已切换，请重试。", "Controller audio endpoint changed; please retry."));
+
+            lock (physicalVolumeGate)
             {
-                (speaker, string? findErr) = FindUniqueRenderEndpoint(allowCache: false, preferVirtual: false, strictScope: true);
-                if (speaker == null)
-                    return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, findErr ?? L.T("无法访问 DualSense 播放设备。", "Unable to access DualSense playback device."));
-                if (!string.Equals(speaker.ID, before.RenderId, StringComparison.OrdinalIgnoreCase))
-                    return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("手柄音频端点已切换，请重试。", "Controller audio endpoint changed; please retry."));
                 if (expectedDeviceGen != 0 && getDeviceGen != null && getDeviceGen() != expectedDeviceGen)
                     return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("手柄连接状态已变化，已取消音量写入。", "Controller connection changed; volume update canceled."));
 
-                // Re-sample jack state AFTER endpoint enumeration while holding physicalVolumeGate
-                // so SetPhysicalHeadphoneSafetyState cannot transition concurrently mid-write.
+                // Sample jack state inside the short physicalVolumeGate critical section
+                // AFTER endpoint enumeration so SetPhysicalHeadphoneSafetyState cannot race mid-write.
                 int safetyState = PhysicalHeadphoneSafetyState;
                 bool? cbHp = getHeadphoneState();
                 liveHp = (safetyState == 1 || cbHp == true) ? true
@@ -1111,14 +1114,14 @@ internal sealed class AudioGuard : IDisposable
                     return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.F("未能确认安全耳机音量（当前 {0}%），已保持静音。", "Could not verify safe headset volume ({0}%); kept muted.", finalVol));
                 if (vol.Mute) vol.Mute = false;
             }
-            catch (Exception ex)
-            {
-                return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
-            }
-            finally
-            {
-                speaker?.Dispose();
-            }
+        }
+        catch (Exception ex)
+        {
+            return (false, before.Quadraphonic, changedQuad, finalVol, false, before.RenderId, L.T("调节音量失败：", "Failed to adjust volume: ") + ex.Message);
+        }
+        finally
+        {
+            speaker?.Dispose();
         }
 
         bool restoredDefaults = false;

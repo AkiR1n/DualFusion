@@ -440,6 +440,11 @@ sealed class Engine : IDisposable
     long activeRadialEpoch;
     long radialOpeningAtMs;
     long deviceGenCounter;
+    long AdvanceDeviceGeneration()
+    {
+        AudioGuard.SetPhysicalHeadphoneSafetyState(-1);
+        return Interlocked.Increment(ref deviceGenCounter);
+    }
     long manualMicGen;
     readonly object renderBaselineGate = new();
     long renderBaselineGen;
@@ -991,7 +996,7 @@ sealed class Engine : IDisposable
                     if (probe.Path != lastSelectedPath)
                     {
                         lastSelectedPath = probe.Path;
-                        Interlocked.Increment(ref deviceGenCounter);
+                        AdvanceDeviceGeneration();
                     }
                     long devGen = Interlocked.Read(ref deviceGenCounter);
                     if(probe.Connected){
@@ -1435,7 +1440,7 @@ sealed class Engine : IDisposable
                                 AudioGuard.SetPhysicalHeadphoneSafetyState(-1);
                                 lastRawFrameTick = tick;
                                 lastSelectedPath = updated.Path;
-                                devGen = Interlocked.Increment(ref deviceGenCounter);
+                                devGen = AdvanceDeviceGeneration();
                                 forcePublish = true;
                             }
                             if (updated.Connected && (!prevProbe.Connected || pathSwapped || (prevProbe.Bluetooth && !updated.Bluetooth)))
@@ -1606,7 +1611,7 @@ sealed class Engine : IDisposable
                 if (!activePath.Equals(lastSelectedPath, StringComparison.OrdinalIgnoreCase))
                 {
                     lastSelectedPath = activePath;
-                    Interlocked.Increment(ref deviceGenCounter);
+                    AdvanceDeviceGeneration();
                 }
                 bool request=initial.Virtual && initial.Exclusive && !ReferenceEquals(rawInitial, failedExclusive);
                 using var s=new InputStream(d,request,true);
