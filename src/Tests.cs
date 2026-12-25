@@ -2674,25 +2674,25 @@ static class Tests
 
                         // HeadlessHost admin takeover: STA-serialized decision, immediate cross-thread wake/quit, rollback & UI handoff rebind
                         {
-                            // 1) Cross-thread takeover decision & PostDispatch(4) must marshal onto the STA pump, wake GetMessageW immediately (no timer), and never pollute the ThreadPool queue.
+                            // 1) Cross-thread takeover decision & PostDispatch(4) must marshal onto the STA pump, wake GetMessageW immediately (no timer), and never pollute STA or ThreadPool queues with WM_QUIT.
                             var gate = new HeadlessTakeoverGate();
                             using var staReady = new ManualResetEventSlim(false);
                             Shell? testShell = null;
                             int staThreadId = 0, decisionThreadId = 0, quitThreadId = 0;
-                            bool paused = true, wantQuit = false, handoffBlockedWhileReserved = false;
+                            bool paused = true, wantQuit = false, handoffBlockedWhileReserved = false, staQueuePolluted = false;
                             Exception? staErr = null;
                             var staThread = new Thread(() =>
                             {
                                 staThreadId = Environment.CurrentManagedThreadId;
                                 try
                                 {
-                                    using var s = new Shell(id =>
+                                    Shell? localShell = null;
+                                    using var s = localShell = new Shell(id =>
                                     {
-                                        if (id == 4 && gate.TryBeginQuitOnSta(paused))
+                                        if (id == 4 && HeadlessHost.BeginQuitAndWakePump(gate, localShell, paused))
                                         {
                                             quitThreadId = Environment.CurrentManagedThreadId;
                                             wantQuit = true;
-                                            HeadlessHost.PostStaQuit();
                                         }
                                     }, testing: true);
                                     s.AppWake += code =>
@@ -2708,6 +2708,7 @@ static class Tests
                                     testShell = s;
                                     staReady.Set();
                                     HeadlessHost.RunMessagePump(() => gate.IsExited);
+                                    staQueuePolluted = HeadlessHost.DrainThreadQueueForTest().SawQuit;
                                     gate.CompleteLoopExitOnSta(wantQuit, paused, () => s.BeginAdminTakeoverHandoff());
                                 }
                                 catch (Exception ex) { staErr = ex; staReady.Set(); }
@@ -2723,7 +2724,7 @@ static class Tests
                                 int dispatchCallerTid = Environment.CurrentManagedThreadId;
                                 var sw = Stopwatch.StartNew();
                                 bool posted = testShell.PostDispatch(4);
-                                bool workerQueuePolluted = HeadlessHost.TryConsumePendingQuit();
+                                bool workerQueuePolluted = HeadlessHost.DrainThreadQueueForTest().SawQuit;
                                 bool exited = staThread.Join(1500);
                                 long elapsedMs = sw.ElapsedMilliseconds;
                                 return (evalCallerTid, dispatchCallerTid, decision, posted, exited, elapsedMs, workerQueuePolluted);
@@ -2734,8 +2735,8 @@ static class Tests
                                   handoffBlockedWhileReserved &&
                                   workerResult.posted && workerResult.exited && workerResult.elapsedMs < 1000 &&
                                   quitThreadId == staThreadId && quitThreadId != workerResult.dispatchCallerTid &&
-                                  wantQuit && gate.IsExited && !workerResult.workerQueuePolluted,
-                                  $"HeadlessHost cross-thread takeover serializes decision & quit on STA ({workerResult.elapsedMs}ms) without polluting ThreadPool queue");
+                                  wantQuit && gate.IsExited && !staQueuePolluted && !workerResult.workerQueuePolluted,
+                                  $"HeadlessHost cross-thread takeover serializes decision & quit on STA ({workerResult.elapsedMs}ms) without polluting STA or ThreadPool queues");
 
                             // 2) Aborted takeover before ACK releases reservation cleanly and stale abort callbacks cannot cancel a newer reservation.
                             var abortGate = new HeadlessTakeoverGate();
@@ -2809,6 +2810,112 @@ static class Tests
                                       !fallbackShell.HasPendingCommittedTakeover &&
                                       !fallbackShell.TryConsumeCommittedTakeover(),
                                       "Shell committed takeover quit tracks consume-once state for STA/UI timer fallback");
+                            }
+
+                            // 5) Regression: UI handoff with another posted message already queued MUST NOT leak WM_QUIT (0x0012)
+                            //    into the STA queue handed to WinUI Application.Start (Win32 NtUserPeekMessage(WM_QUIT, WM_QUIT)
+                            //    does not synthesize/consume QS_QUIT while any posted message remains in the queue), AND out-of-band
+                            //    sent-message handoff inside blocked GetMessageW must still wake immediately via WM_NULL.
+                            {
+                                const uint wmUserPlus1 = 0x0401;
+                                var handoffGate = new HeadlessTakeoverGate();
+                                bool handoffSawQuit = true, handoffSawUserMsg = false;
+                                Exception? handoffErr = null;
+                                var handoffSta = new Thread(() =>
+                                {
+                                    try
+                                    {
+                                        Shell? localShell = null;
+                                        using var s = localShell = new Shell(_ => { }, testing: true);
+                                        s.AppWake += code =>
+                                        {
+                                            if (code == 100)
+                                            {
+                                                // Queue an ordinary message right as handoff exits RunMessagePump (mirrors WM_MOUSEMOVE/WM_TIMER/WM_DEVICECHANGE on tray click).
+                                                HeadlessHost.PostThreadMessageForTest(wmUserPlus1);
+                                                HeadlessHost.BeginUiHandoffAndWakePump(handoffGate, localShell);
+                                            }
+                                        };
+                                        s.TryPostAppWake(100);
+                                        HeadlessHost.RunMessagePump(() => handoffGate.IsExited);
+                                        (handoffSawQuit, handoffSawUserMsg) = HeadlessHost.DrainThreadQueueForTest(wmUserPlus1);
+                                        handoffGate.CompleteLoopExitOnSta(wantQuit: false, paused: false, () => s.BeginAdminTakeoverHandoff());
+                                    }
+                                    catch (Exception ex) { handoffErr = ex; }
+                                });
+                                handoffSta.SetApartmentState(ApartmentState.STA);
+                                handoffSta.IsBackground = true;
+                                handoffSta.Start();
+                                Check(handoffSta.Join(2000) && handoffErr == null &&
+                                      handoffGate.IsExited && handoffSawUserMsg && !handoffSawQuit,
+                                      "HeadlessHost UI handoff with non-empty STA queue leaves zero WM_QUIT (0x0012) and preserves unrelated queued messages");
+
+                                var wakeGate = new HeadlessTakeoverGate();
+                                using var wakeStaReady = new ManualResetEventSlim(false);
+                                nint wakeHwnd = 0;
+                                bool wakeSawQuit = true;
+                                Exception? wakeErr = null;
+                                var wakeSta = new Thread(() =>
+                                {
+                                    try
+                                    {
+                                        Shell? localShell = null;
+                                        using var s = localShell = new Shell(_ => { }, testing: true);
+                                        s.AppWake += code =>
+                                        {
+                                            if (code == 101)
+                                                HeadlessHost.BeginUiHandoffAndWakePump(wakeGate, localShell);
+                                        };
+                                        wakeHwnd = s.Hwnd;
+                                        wakeStaReady.Set();
+                                        HeadlessHost.RunMessagePump(() => wakeGate.IsExited);
+                                        wakeSawQuit = HeadlessHost.DrainThreadQueueForTest().SawQuit;
+                                        wakeGate.CompleteLoopExitOnSta(wantQuit: false, paused: false, () => s.BeginAdminTakeoverHandoff());
+                                    }
+                                    catch (Exception ex) { wakeErr = ex; wakeStaReady.Set(); }
+                                });
+                                wakeSta.SetApartmentState(ApartmentState.STA);
+                                wakeSta.IsBackground = true;
+                                wakeSta.Start();
+                                Check(wakeStaReady.Wait(2000) && wakeErr == null && wakeHwnd != 0, "HeadlessHost blocked-GetMessageW wake STA host started");
+                                var wakeSw = Stopwatch.StartNew();
+                                // Synchronous SendMessage executes WndProc inside GetMessageW (like SetWinEventHook); WM_NULL must wake GetMessageW immediately.
+                                Shell.SendMessage(wakeHwnd, Shell.WmAppWake, 101, 0);
+                                bool wakeExited = wakeSta.Join(1500);
+                                long wakeElapsedMs = wakeSw.ElapsedMilliseconds;
+                                Check(wakeExited && wakeErr == null && wakeGate.IsExited && wakeElapsedMs < 1000 && !wakeSawQuit,
+                                      $"HeadlessHost WM_NULL wake immediately unblocks GetMessageW from sent-message handoff ({wakeElapsedMs}ms) with zero WM_QUIT");
+
+                                // 6) External WM_QUIT exiting GetMessageW while !gate.IsExited must resolve to silent quit
+                                //    (never cold-launching WinUI) and accept any displaced pending takeover.
+                                const uint wmQuitMsg = 0x0012;
+                                var extGate = new HeadlessTakeoverGate();
+                                var extPendingTakeover = extGate.RequestTakeoverAsync(() => true);
+                                bool extShouldQuit = false, extSawLeftoverQuit = true, extWasExitedBeforeComplete = true;
+                                Exception? extErr = null;
+                                var extSta = new Thread(() =>
+                                {
+                                    try
+                                    {
+                                        using var s = new Shell(_ => { }, testing: true);
+                                        HeadlessHost.PostThreadMessageForTest(wmQuitMsg);
+                                        HeadlessHost.RunMessagePump(() => extGate.IsExited);
+                                        extWasExitedBeforeComplete = extGate.IsExited;
+                                        extShouldQuit = HeadlessHost.ShouldQuitAfterPumpExit(wantQuit: false, extGate);
+                                        extSawLeftoverQuit = HeadlessHost.DrainThreadQueueForTest().SawQuit;
+                                        extGate.CompleteLoopExitOnSta(extShouldQuit, paused: false, () => s.BeginAdminTakeoverHandoff());
+                                    }
+                                    catch (Exception ex) { extErr = ex; }
+                                });
+                                extSta.SetApartmentState(ApartmentState.STA);
+                                extSta.IsBackground = true;
+                                extSta.Start();
+                                Check(extSta.Join(2000) && extErr == null &&
+                                      !extWasExitedBeforeComplete && extShouldQuit &&
+                                      !HeadlessHost.ShouldQuitAfterPumpExit(wantQuit: false, handoffGate) &&
+                                      !extSawLeftoverQuit &&
+                                      extPendingTakeover.Wait(1000) && extPendingTakeover.Result.Accepted && !extPendingTakeover.Result.HandedOff,
+                                      "HeadlessHost external WM_QUIT exits silently instead of cold-launching WinUI and accepts pending takeover");
                             }
                         }
 

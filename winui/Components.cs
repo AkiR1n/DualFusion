@@ -224,7 +224,7 @@ public sealed partial class Dashboard
         RefreshComponents();
     }
     internal async void RefreshComponents(bool force=false){
-        if(componentRows==null)return;
+        if(componentRows==null || disposed || app.IsQuitting)return;
         if(querying){componentPending=true;return;}
         querying=true;
         try{
@@ -233,10 +233,11 @@ public sealed partial class Dashboard
                 bool refreshSony=force;
                 force=false;
                 var result=await Task.Run(()=>Components.Read(refreshSony));
+                if(disposed || app.IsQuitting)return;
                 lastComponents=result;
                 var rows=componentRows;
                 if(rows!=null)ApplyComponents(rows,result);
-            }while(componentPending && componentRows!=null);
+            }while(componentPending && componentRows!=null && !disposed && !app.IsQuitting);
         }catch(Exception e){if(!App.Testing)Log.Write(e.Message);}
         finally{querying=false;}
     }

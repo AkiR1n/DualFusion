@@ -96,13 +96,14 @@ internal sealed class Shell : IDisposable
     delegate nint LowLevelMouseProc(int nCode, nint wParam, nint lParam);
 
     const int WhMouseLl = 14;
+    const uint WmNull = 0x0000;
     const nint WmMouseWheel = 0x020A;
     const uint WmDeviceChange = 0x0219;
     const uint WmTimer = 0x0113;
     const uint WmHotKey = 0x0312;
     const uint WmTrayCallback = 0x8041;
     const uint WmTrayWheel = 0x8042;
-    const uint WmAppWake = 0x8043;
+    internal const uint WmAppWake = 0x8043;
     const uint WmDispatchAction = 0x8044;
     const uint DbtDevnodesChanged = 0x0007;
     const uint DbtDeviceArrival = 0x8000;
@@ -565,6 +566,14 @@ internal sealed class Shell : IDisposable
 
     public void PostAppWake(int code = 0) => TryPostAppWake(code);
 
+    internal bool PostNullWake()
+    {
+        nint hwnd = Volatile.Read(ref hostHwnd);
+        return !disposed && hwnd != 0 && PostMessageW(hwnd, WmNull, 0, 0);
+    }
+
+    internal static void DismissPopupMenu() => EndMenu();
+
     internal bool PostDispatch(int id)
     {
         nint hwnd = Volatile.Read(ref hostHwnd);
@@ -878,7 +887,7 @@ internal sealed class Shell : IDisposable
 
     nint Process(nint h, uint msg, nint w, nint l)
     {
-        if (msg == recreated)
+        if (recreated != 0 && msg == recreated)
         {
             HasTray = !testingMode && Shell_NotifyIcon(0, ref data);
             trayRectValid = false;
@@ -966,6 +975,9 @@ internal sealed class Shell : IDisposable
                     GetCursorPos(out var point);
                     SetForegroundWindow(h);
                     var command = TrackPopupMenu(menu, 0x102, point.X, point.Y, 0, h, 0);
+                    // MSDN Q135788: post WM_NULL after TrackPopupMenu on a hidden tray window so
+                    // subsequent right-clicks and click-away dismissals always behave reliably.
+                    PostMessageW(h, WmNull, 0, 0);
                     if (command != 0) dispatch((int)command);
                 }
                 finally { DestroyMenu(menu); }

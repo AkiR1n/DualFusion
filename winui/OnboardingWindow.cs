@@ -210,7 +210,15 @@ internal sealed class OnboardingWindow : IDisposable
     PointInt32 dragStartCursor;
     PointInt32 dragStartWinPos;
 
-    internal bool IsVisible => !disposed && !closing && window.AppWindow.IsVisible;
+    internal bool IsVisible
+    {
+        get
+        {
+            if (disposed || closing || app.IsQuitting) return false;
+            try { return window.AppWindow.IsVisible; }
+            catch { return false; }
+        }
+    }
     internal FrameworkElement CaptureRoot => shellBorder;
     internal Window HostWindow => window;
     internal int PipsPagerPageIndex => pipsPager.SelectedPageIndex;
@@ -856,7 +864,10 @@ internal sealed class OnboardingWindow : IDisposable
         };
         window.Closed += (_, _) =>
         {
-            if (!closing) app.OnOnboardingWindowClosedUnexpectedly();
+            bool unexpected = !closing;
+            closing = true;
+            if (unexpected) app.OnOnboardingWindowClosedUnexpectedly();
+            Dispose();
         };
 
         pollTimer = window.DispatcherQueue.CreateTimer();
@@ -1043,7 +1054,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void ShowCentered()
     {
-        if (disposed) return;
+        if (disposed || closing || app.IsQuitting) return;
         SizeAndCenter();
         Render(app.CurrentStatusSnapshot);
         window.AppWindow.Show(true);
@@ -1080,6 +1091,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void SetStep(int nextStep)
     {
+        if (disposed || closing || app.IsQuitting) return;
         int prevStep = step;
         int clamped = Math.Clamp(nextStep, 1, 3);
         bool stepChanged = clamped != prevStep;
@@ -1335,6 +1347,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     void UpdateModeWheelVisuals(bool immediatePop = false)
     {
+        if (disposed || closing || app.IsQuitting) return;
         OutputMode displayMode = step3HoveredMode ?? step3SelectedMode;
         string model = string.IsNullOrEmpty(lastStatus.Model) ? "DualSense" : lastStatus.Model;
         Color displayColor = ProtocolTheme.OutputColor(displayMode, model, paused: false, waiting: false, dark: dark);
@@ -1455,6 +1468,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void ApplyLanguage()
     {
+        if (disposed || closing || app.IsQuitting) return;
         usbTitle.Text = L.T("USB 有线", "USB Wired");
         usbSub.Text = L.T("插线即用 · 触觉与音频", "Plug & play · haptics & audio");
         btTitle.Text = L.T("蓝牙无线", "Bluetooth");
@@ -1493,6 +1507,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void ApplyLook(bool isDark, GlassLevel level)
     {
+        if (disposed || closing || app.IsQuitting) return;
         dark = isDark;
         shellBorder.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
         backdrop.Apply(isDark, level);
@@ -1511,7 +1526,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     internal void Render(Status s)
     {
-        if (disposed) return;
+        if (disposed || closing || app.IsQuitting) return;
         lastStatus = s;
         UpdateVisuals();
     }
@@ -1546,7 +1561,7 @@ internal sealed class OnboardingWindow : IDisposable
 
     async void RefreshEnvironmentAsync()
     {
-        if (disposed || closing) return;
+        if (disposed || closing || app.IsQuitting) return;
         if (probing) { refreshPending = true; return; }
         probing = true;
         refreshPending = false;
@@ -1573,7 +1588,7 @@ internal sealed class OnboardingWindow : IDisposable
                 catch { }
                 return (btRes, hidRes, vigemOk, usbipOk, ocOn, ocUsbPresent);
             });
-            if (disposed || closing) return;
+            if (disposed || closing || app.IsQuitting) return;
             btEnv = bt;
             bool wasReady = hidProbe.Usable;
             hidProbe = hid;
@@ -1599,14 +1614,14 @@ internal sealed class OnboardingWindow : IDisposable
         finally
         {
             probing = false;
-            if (refreshPending && !disposed && !closing)
+            if (refreshPending && !disposed && !closing && !app.IsQuitting)
                 RefreshEnvironmentAsync();
         }
     }
 
     void UpdateVisuals(bool immediateWheelPop = false)
     {
-        if (disposed) return;
+        if (disposed || closing || app.IsQuitting) return;
         bool conn = lastStatus.Connected;
         bool isBt = conn && (lastStatus.Raw is Frame rf ? rf.BT : lastStatus.ProbedBluetooth);
         bool isUsb = conn && !isBt;
@@ -2036,7 +2051,7 @@ internal sealed class OnboardingWindow : IDisposable
             holdsAppBusy = false;
             app.Busy = false;
         }
-        if (disposed) return;
+        if (disposed || closing || app.IsQuitting) return;
         busyOverlay.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
         primaryBtn.IsEnabled = !value;
         backOrSkipBtn.IsEnabled = !value;
