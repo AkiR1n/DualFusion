@@ -113,7 +113,7 @@ jobs:
 
           $projectPath = 'winui\DualFusion.csproj'
           $xml = [xml](Get-Content -LiteralPath $projectPath -Raw)
-          $baseVersion = $xml.Project.PropertyGroup.Version
+          $baseVersion = ([string]($xml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)).Trim()
           if ($baseVersion -match '^(\d+)\.(\d+)\.(\d+)-preview\.\d+$') {
             $nextCore = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
           } elseif ($baseVersion -match '^(\d+)\.(\d+)\.(\d+)$') {

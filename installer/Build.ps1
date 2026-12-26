@@ -13,13 +13,13 @@ $buildDir = Join-Path $work ('setup-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $buildDir 'payload'
 $project = Join-Path $root 'winui\DualFusion.csproj'
 $projectXml = [xml](Get-Content -LiteralPath $project -Raw)
-$version = $projectXml.Project.PropertyGroup.Version
+$version = ([string]($projectXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)).Trim()
 if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-preview\.([1-9]\d{0,4}))?$' -or [int]$Matches[2] -gt 65534) {
     throw 'Use X.Y.Z or X.Y.Z-preview.N'
 }
 $coreVersion = $Matches[1]
 $revision = if ($Matches[2]) { [int]$Matches[2] } else { 65535 }
-$package = $projectXml.Project.ItemGroup.PackageReference | Where-Object Include -eq 'Microsoft.WindowsAppSDK'
+$package = $projectXml.Project.ItemGroup.PackageReference | Where-Object { $_ -and $_.Include -eq 'Microsoft.WindowsAppSDK' } | Select-Object -First 1
 $packages = $env:NUGET_PACKAGES
 if (!$packages) { $packages = Join-Path $env:USERPROFILE '.nuget\packages' }
 $appSdk = Join-Path $packages ('microsoft.windowsappsdk\' + $package.Version)

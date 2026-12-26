@@ -50,7 +50,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\installer\Build.ps1
           $projectXml = [xml](Get-Content -LiteralPath winui\DualFusion.csproj -Raw)
-          $version = $projectXml.Project.PropertyGroup.Version
+          $version = ([string]($projectXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)).Trim()
           $setup = "DualFusion-$version-Setup.exe"
           $portable = "DualFusion-$version-Portable.zip"
           if (!(Test-Path -LiteralPath $setup)) { throw "Missing $setup" }
