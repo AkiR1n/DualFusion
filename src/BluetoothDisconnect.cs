@@ -459,6 +459,7 @@ internal sealed class BtIdleTracker
     long idleSinceMs = -1;
     long lastObservedFrameMs = -1;
     long cooldownUntilMs;
+    long activityEpoch;
     string seededPath = "";
     long seededElapsedMs;
 
@@ -467,9 +468,12 @@ internal sealed class BtIdleTracker
     internal long IdleSinceMs => idleSinceMs;
     internal long LastObservedFrameMs => lastObservedFrameMs;
     internal long CooldownUntilMs => cooldownUntilMs;
+    internal long ActivityEpoch => activityEpoch;
 
     internal void Reset()
     {
+        if (tracking || !string.IsNullOrEmpty(trackedPath) || seededElapsedMs > 0)
+            activityEpoch++;
         tracking = false;
         trackedPath = "";
         idleSinceMs = -1;
@@ -513,7 +517,19 @@ internal sealed class BtIdleTracker
     {
         long backoff = nowMs + FailureBackoffMs;
         if (backoff > cooldownUntilMs) cooldownUntilMs = backoff;
-        if (tracking) idleSinceMs = nowMs;
+        if (tracking)
+        {
+            idleSinceMs = nowMs;
+            activityEpoch++;
+        }
+    }
+
+    internal void DeferTriggerOnContention(int timeoutMinutes, long nowMs)
+    {
+        int mins = NormalizeMinutes(timeoutMinutes);
+        if (!tracking || mins <= 0) return;
+        idleSinceMs = nowMs - mins * 60_000L;
+        cooldownUntilMs = nowMs + 250;
     }
 
     internal void ObserveBatchFrame(Frame f, string devicePath, bool isBluetooth, int timeoutMinutes, long nowMs)
@@ -538,6 +554,7 @@ internal sealed class BtIdleTracker
             seededPath = "";
             seededElapsedMs = 0;
             lastObservedFrameMs = nowMs;
+            activityEpoch++;
             return;
         }
 
@@ -545,16 +562,21 @@ internal sealed class BtIdleTracker
         {
             lastTimeoutMinutes = mins;
             idleSinceMs = nowMs;
+            activityEpoch++;
         }
 
         if (nowMs < lastObservedFrameMs || nowMs - lastObservedFrameMs > ObservationStaleMs)
         {
             idleSinceMs = nowMs;
+            activityEpoch++;
         }
         lastObservedFrameMs = nowMs;
 
         if (active)
+        {
             idleSinceMs = nowMs;
+            activityEpoch++;
+        }
     }
 
     internal bool CompleteBatch(string devicePath, bool isBluetooth, int timeoutMinutes, long nowMs)
@@ -572,6 +594,7 @@ internal sealed class BtIdleTracker
         {
             cooldownUntilMs = nowMs + CooldownAfterTriggerMs;
             idleSinceMs = nowMs;
+            activityEpoch++;
             return true;
         }
         return false;
@@ -599,6 +622,7 @@ internal sealed class BtIdleTracker
         {
             lastTimeoutMinutes = mins;
             idleSinceMs = nowMs;
+            activityEpoch++;
             return false;
         }
 
@@ -618,6 +642,7 @@ internal sealed class BtIdleTracker
         {
             cooldownUntilMs = nowMs + CooldownAfterTriggerMs;
             idleSinceMs = nowMs;
+            activityEpoch++;
             return true;
         }
         return false;

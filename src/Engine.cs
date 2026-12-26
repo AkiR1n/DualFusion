@@ -13,6 +13,8 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
 {
     public string DisplayNote => string.IsNullOrEmpty(Note) ? L.T("正在扫描 USB 与蓝牙…", "Scanning USB & Bluetooth…") : Note;
     public bool WaitingForeground {get;init;}
+    public bool Authoritative {get;init;}
+    public bool IsAuthoritative => Authoritative || Connected;
     public bool Virtual=>Mode is not (OutputMode.Direct or OutputMode.Keyboard);
     public bool Released {get;init;}
     public bool OverlayInput {get;init;}
@@ -378,6 +380,7 @@ sealed class Engine : IDisposable
     volatile bool btIdleDisconnecting;
     readonly object hardwareOpGate = new();
     int activeBtDisconnectOps;
+    int activeTrimOps;
     bool reclaimReserved;
     readonly object btIdleTransferGate = new();
     string pendingBtIdleSeedPath = "";
@@ -385,12 +388,14 @@ sealed class Engine : IDisposable
     string snapBtIdlePath = "";
     long snapBtIdleSinceMs = -1;
     long snapBtIdleLastObsMs = -1;
+    long snapBtIdleEpoch;
     bool snapBtIdleTracking;
 
     public bool IsUsbAudioBridgeActive => activeUsbBridge;
     public bool IsVirtualSessionActive => activeVirtualSession;
     public bool IsKeyboardSessionActive => activeKeyboardSession;
     public bool IsBtIdleDisconnecting => btIdleDisconnecting;
+    public bool IsMemoryTrimActive { get { lock (hardwareOpGate) return activeTrimOps > 0; } }
     public bool IsHidHideActive => filter.Active;
     public bool IsBtPacerActive => activeBtPacer != null;
 
@@ -398,7 +403,7 @@ sealed class Engine : IDisposable
     {
         lock (hardwareOpGate)
         {
-            if (reclaimReserved) return false;
+            if (reclaimReserved || activeTrimOps > 0) return false;
             activeBtDisconnectOps++;
             btIdleDisconnecting = true;
             return true;
@@ -414,11 +419,30 @@ sealed class Engine : IDisposable
         }
     }
 
-    internal bool TryAcquireReclaimReservation()
+    internal bool TryBeginMemoryTrimOp()
     {
         lock (hardwareOpGate)
         {
             if (reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting)
+                return false;
+            activeTrimOps++;
+            return true;
+        }
+    }
+
+    internal void EndMemoryTrimOp()
+    {
+        lock (hardwareOpGate)
+        {
+            if (activeTrimOps > 0) activeTrimOps--;
+        }
+    }
+
+    internal bool TryAcquireReclaimReservation()
+    {
+        lock (hardwareOpGate)
+        {
+            if (reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting || activeTrimOps > 0)
                 return false;
             reclaimReserved = true;
             return true;
@@ -473,13 +497,20 @@ sealed class Engine : IDisposable
             snapBtIdlePath = tracker.TrackedPath;
             snapBtIdleSinceMs = tracker.IdleSinceMs;
             snapBtIdleLastObsMs = tracker.LastObservedFrameMs;
+            snapBtIdleEpoch = tracker.ActivityEpoch;
         }
     }
 
-    internal bool TryCaptureBtIdleTransfer(long nowMs, out string devicePath, out long elapsedMs)
+    internal void CaptureBtIdleReclaimSnapshot(
+        long nowMs,
+        out bool hasTransfer,
+        out string devicePath,
+        out long elapsedMs,
+        out long activityEpoch)
     {
         lock (btIdleTransferGate)
         {
+            activityEpoch = snapBtIdleEpoch;
             if (snapBtIdleTracking &&
                 snapBtIdleLastObsMs >= 0 &&
                 nowMs >= snapBtIdleSinceMs &&
@@ -490,15 +521,22 @@ sealed class Engine : IDisposable
                 long elapsed = nowMs - snapBtIdleSinceMs;
                 if (elapsed > 0)
                 {
+                    hasTransfer = true;
                     devicePath = snapBtIdlePath;
                     elapsedMs = Math.Min(elapsed, 86_400_000L);
-                    return true;
+                    return;
                 }
             }
+            hasTransfer = false;
+            devicePath = "";
+            elapsedMs = 0;
         }
-        devicePath = "";
-        elapsedMs = 0;
-        return false;
+    }
+
+    internal bool TryCaptureBtIdleTransfer(long nowMs, out string devicePath, out long elapsedMs)
+    {
+        CaptureBtIdleReclaimSnapshot(nowMs, out bool hasTransfer, out devicePath, out elapsedMs, out _);
+        return hasTransfer;
     }
     public bool RadialOpening => radialOpening;
     public bool HasActiveImpulseOrLoadTest => pendingImpulseTest != null
@@ -1444,6 +1482,7 @@ sealed class Engine : IDisposable
                             Warning: directWarning,
                             Mode: OutputMode.Direct)
                         {
+                            Authoritative = true,
                             Released = true,
                             ProbedConnected = probe.Connected,
                             ProbedBluetooth = probe.Bluetooth,
@@ -1629,35 +1668,43 @@ sealed class Engine : IDisposable
                         }
 
                         tick = Environment.TickCount64;
-                        bool uipiBlockedDirect = !passiveHid.IsActive && !VirtualSense.Elevated && Native.IsForegroundElevated();
-                        bool canObserveDirectBt = probe.Connected && probe.Bluetooth && (rawReceiver.IsActive || passiveHid.IsActive) && !uipiBlockedDirect;
+                        bool uipiBlockedDirect = wantBtIdle && !passiveHid.IsActive && !VirtualSense.Elevated && Native.IsForegroundElevated();
+                        bool canObserveDirectBt = wantBtIdle && (rawReceiver.IsActive || passiveHid.IsActive) && !uipiBlockedDirect;
                         if (!directBtIdleTriggered)
                         {
                             directBtIdleTriggered = btIdle.OnTick(probe.Connected, probe.Bluetooth, probe.Path, canObserveDirectBt, BtIdleDisconnectMinutes, tick);
                             SyncBtIdleSnapshot(btIdle);
                         }
-                        if (directBtIdleTriggered && TryBeginBtIdleDisconnectOp())
+                        if (directBtIdleTriggered)
                         {
-                            try
+                            if (TryBeginBtIdleDisconnectOp())
                             {
-                                int idleMins = BtIdleDisconnectMinutes;
-                                string idleModel = probe.Model;
-                                string idlePath = probe.Path;
-                                BluetoothDisconnect.TryResolveBluetoothAddress(idlePath, null, out ulong idleMac, out string idleSrc);
-                                ResetDirectInputs(preserveFingerLock: false, resetMapper: true, nowTick: tick, forceImmediate: true);
-                                rawReceiver.Stop();
-                                passiveHid.Stop();
-                                ExecuteBtIdleDisconnect(idleModel, idlePath, idleMac, idleSrc, idleMins, callerHoldsOpGate: true);
+                                try
+                                {
+                                    int idleMins = BtIdleDisconnectMinutes;
+                                    string idleModel = probe.Model;
+                                    string idlePath = probe.Path;
+                                    BluetoothDisconnect.TryResolveBluetoothAddress(idlePath, null, out ulong idleMac, out string idleSrc);
+                                    ResetDirectInputs(preserveFingerLock: false, resetMapper: true, nowTick: tick, forceImmediate: true);
+                                    rawReceiver.Stop();
+                                    passiveHid.Stop();
+                                    ExecuteBtIdleDisconnect(idleModel, idlePath, idleMac, idleSrc, idleMins, callerHoldsOpGate: true);
+                                }
+                                finally
+                                {
+                                    EndBtIdleDisconnectOp();
+                                }
+                                // Route post-disconnect through the normal probe & transport reconciliation path below
+                                // so btFlipped / Desired.ForTransport() / Direct audio / battery state stay completely consistent.
+                                deviceChanged = true;
+                                nextProbe = 0;
+                                tick = Environment.TickCount64;
                             }
-                            finally
+                            else
                             {
-                                EndBtIdleDisconnectOp();
+                                btIdle.DeferTriggerOnContention(BtIdleDisconnectMinutes, tick);
+                                SyncBtIdleSnapshot(btIdle);
                             }
-                            // Route post-disconnect through the normal probe & transport reconciliation path below
-                            // so btFlipped / Desired.ForTransport() / Direct audio / battery state stay completely consistent.
-                            deviceChanged = true;
-                            nextProbe = 0;
-                            tick = Environment.TickCount64;
                         }
                         if (radialOpening && !radialOpen && tick - Interlocked.Read(ref radialOpeningAtMs) >= RadialOpenAckTimeoutMs)
                         {
@@ -1809,6 +1856,7 @@ sealed class Engine : IDisposable
                     if (error != msg) { error = msg; Log.Write(msg); }
                     Current = new(preModel, L.T("未就绪", "Not ready"), null, default, 0, false, resolved.Title, msg, OutputMode.Direct, false, false)
                     {
+                        Authoritative = true,
                         Released = true,
                         ProbedConnected = true,
                         ProbedBluetooth = isDevBt,
@@ -1946,7 +1994,7 @@ sealed class Engine : IDisposable
                 SyncBtIdleSnapshot(btIdle);
                 NotifyRadialDisconnect();
                 if(error!=e.Message){error=e.Message;Log.Write(error);}
-                Current=new(Note:e.Message);
+                Current=new(Note:e.Message){Authoritative=true};
                 var failed=Desired;
                 for(int retry=0;retry<26 && !Restart && ReferenceEquals(Desired,failed);retry++)
                 {
@@ -2053,9 +2101,14 @@ sealed class Engine : IDisposable
                 TryResetPendingMouse(mouse,tickNow,ref nextKbMouseRetry);
             }
         }
-        bool RequestKeyboardBtIdleDisconnect()
+        bool RequestKeyboardBtIdleDisconnect(long nowMs)
         {
-            if (!TryBeginBtIdleDisconnectOp()) return false;
+            if (!TryBeginBtIdleDisconnectOp())
+            {
+                btIdle.DeferTriggerOnContention(BtIdleDisconnectMinutes, nowMs);
+                SyncBtIdleSnapshot(btIdle);
+                return false;
+            }
             try
             {
                 int idleMins = BtIdleDisconnectMinutes;
@@ -2084,7 +2137,7 @@ sealed class Engine : IDisposable
                 {
                     bool kbIdleFired = btIdle.OnFrameObserved(frame, devPath, true, BtIdleDisconnectMinutes, now);
                     SyncBtIdleSnapshot(btIdle);
-                    if (kbIdleFired && RequestKeyboardBtIdleDisconnect())
+                    if (kbIdleFired && RequestKeyboardBtIdleDisconnect(now))
                         return;
                 }
                 else
@@ -2268,10 +2321,11 @@ sealed class Engine : IDisposable
                     }
                     if (bt && !btIdleExit && rawBatch.Count > 0)
                     {
-                        bool batchIdleFired = btIdle.CompleteBatch(devPath, true, BtIdleDisconnectMinutes, Environment.TickCount64);
+                        long batchNow = Environment.TickCount64;
+                        bool batchIdleFired = btIdle.CompleteBatch(devPath, true, BtIdleDisconnectMinutes, batchNow);
                         SyncBtIdleSnapshot(btIdle);
                         if (batchIdleFired)
-                            RequestKeyboardBtIdleDisconnect();
+                            RequestKeyboardBtIdleDisconnect(batchNow);
                     }
                     if(btIdleExit)break;
                 }else{
@@ -2279,7 +2333,7 @@ sealed class Engine : IDisposable
                     bool kbCanObserve = !(!VirtualSense.Elevated && Native.IsForegroundElevated());
                     bool kbTickFired = btIdle.OnTick(true, bt, devPath, kbCanObserve, BtIdleDisconnectMinutes, tick);
                     SyncBtIdleSnapshot(btIdle);
-                    if (kbTickFired && RequestKeyboardBtIdleDisconnect()) break;
+                    if (kbTickFired && RequestKeyboardBtIdleDisconnect(tick)) break;
                     RetryDanglingInputs(tick, keys, mouse);
                     CheckKeyboardIdleOrFocusLoss(tick);
                     if(devChanged || tick-lastPresentCheck>=400){
@@ -2307,7 +2361,7 @@ sealed class Engine : IDisposable
                 if(kbQuietSince<0) kbQuietSince=tick;
                 bool kbTimeoutFired = btIdle.OnTick(true, bt, devPath, true, BtIdleDisconnectMinutes, tick);
                 SyncBtIdleSnapshot(btIdle);
-                if (kbTimeoutFired && RequestKeyboardBtIdleDisconnect()) break;
+                if (kbTimeoutFired && RequestKeyboardBtIdleDisconnect(tick)) break;
                 RetryDanglingInputs(tick, keys, mouse);
                 CheckKeyboardIdleOrFocusLoss(tick);
                 if(!Reports.IsDevicePresent(d.DevicePath))throw new IOException(L.T("连接已断开","Controller disconnected"));
@@ -2999,6 +3053,7 @@ sealed class Engine : IDisposable
             }
         }
         int sessionPreemptBurst = 0;
+        var overlayFrames = new List<Frame>(16);
         try{
             while(!Restart && !stop.WaitOne(0)){
                 if (exclusiveTargetLost) return;
@@ -3042,8 +3097,9 @@ sealed class Engine : IDisposable
                 }
                 int len=0;
                 bool fromOverlay=rawInput;
+                overlayFrames.Clear();
                 if(fromOverlay){
-                    len=rawReceiver.Read(raw);
+                    len=rawReceiver.Read(raw, overlayFrames);
                     if(len>0)lastRawRxTick=Environment.TickCount64;
                 }
                 if(len==0){
@@ -3052,20 +3108,25 @@ sealed class Engine : IDisposable
                         bool overlayCanObserve = !(!VirtualSense.Elevated && Native.IsForegroundElevated());
                         bool overlayIdleFired = btIdle.OnTick(true, bt, devPath, overlayCanObserve, BtIdleDisconnectMinutes, tickRaw);
                         SyncBtIdleSnapshot(btIdle);
-                        if (overlayIdleFired && TryBeginBtIdleDisconnectOp())
+                        if (overlayIdleFired)
                         {
-                            try
+                            if (TryBeginBtIdleDisconnectOp())
                             {
-                                int idleMins = BtIdleDisconnectMinutes;
-                                BluetoothDisconnect.TryResolveBluetoothAddress(d.DevicePath, stream.TryGetFeature09, out ulong mac, out string src);
-                                btIdleReq = new BtIdleDisconnectRequest(true, mac, src, idleMins, model, d.DevicePath, OpGateHeld: true);
+                                try
+                                {
+                                    int idleMins = BtIdleDisconnectMinutes;
+                                    BluetoothDisconnect.TryResolveBluetoothAddress(d.DevicePath, stream.TryGetFeature09, out ulong mac, out string src);
+                                    btIdleReq = new BtIdleDisconnectRequest(true, mac, src, idleMins, model, d.DevicePath, OpGateHeld: true);
+                                }
+                                catch
+                                {
+                                    EndBtIdleDisconnectOp();
+                                    throw;
+                                }
+                                break;
                             }
-                            catch
-                            {
-                                EndBtIdleDisconnectOp();
-                                throw;
-                            }
-                            break;
+                            btIdle.DeferTriggerOnContention(BtIdleDisconnectMinutes, tickRaw);
+                            SyncBtIdleSnapshot(btIdle);
                         }
                         CheckVirtualSilenceZeroing(tickRaw);
                         if (exclusiveTargetLost) return;
@@ -3101,20 +3162,25 @@ sealed class Engine : IDisposable
                         long tick=Environment.TickCount64;
                         bool timeoutIdleFired = btIdle.OnTick(true, bt, devPath, true, BtIdleDisconnectMinutes, tick);
                         SyncBtIdleSnapshot(btIdle);
-                        if (timeoutIdleFired && TryBeginBtIdleDisconnectOp())
+                        if (timeoutIdleFired)
                         {
-                            try
+                            if (TryBeginBtIdleDisconnectOp())
                             {
-                                int idleMins = BtIdleDisconnectMinutes;
-                                BluetoothDisconnect.TryResolveBluetoothAddress(d.DevicePath, stream.TryGetFeature09, out ulong mac, out string src);
-                                btIdleReq = new BtIdleDisconnectRequest(true, mac, src, idleMins, model, d.DevicePath, OpGateHeld: true);
+                                try
+                                {
+                                    int idleMins = BtIdleDisconnectMinutes;
+                                    BluetoothDisconnect.TryResolveBluetoothAddress(d.DevicePath, stream.TryGetFeature09, out ulong mac, out string src);
+                                    btIdleReq = new BtIdleDisconnectRequest(true, mac, src, idleMins, model, d.DevicePath, OpGateHeld: true);
+                                }
+                                catch
+                                {
+                                    EndBtIdleDisconnectOp();
+                                    throw;
+                                }
+                                break;
                             }
-                            catch
-                            {
-                                EndBtIdleDisconnectOp();
-                                throw;
-                            }
-                            break;
+                            btIdle.DeferTriggerOnContention(BtIdleDisconnectMinutes, tick);
+                            SyncBtIdleSnapshot(btIdle);
                         }
                         if(!Reports.IsDevicePresent(d.DevicePath)){skipResetDeviceWrites=true;throw new IOException(L.T("连接已断开","Controller disconnected"));}
                         if(quietSince<0) quietSince=tick;
@@ -3246,22 +3312,40 @@ sealed class Engine : IDisposable
                 lastChargeEta = chargeEta.Observe(devGen, model, true, f.Full && sBat >= 0, sBat, sChg, f.BatteryFull, wallNow);
                 if (bt)
                 {
-                    bool sessionIdleFired = btIdle.OnFrameObserved(f, devPath, true, BtIdleDisconnectMinutes, wallNow);
-                    SyncBtIdleSnapshot(btIdle);
-                    if (sessionIdleFired && TryBeginBtIdleDisconnectOp())
+                    bool sessionIdleFired;
+                    if (fromOverlay && overlayFrames.Count > 0)
                     {
-                        try
+                        for (int oi = 0; oi < overlayFrames.Count; oi++)
                         {
-                            int idleMins = BtIdleDisconnectMinutes;
-                            BluetoothDisconnect.TryResolveBluetoothAddress(d.DevicePath, stream.TryGetFeature09, out ulong mac, out string src);
-                            btIdleReq = new BtIdleDisconnectRequest(true, mac, src, idleMins, model, d.DevicePath, OpGateHeld: true);
+                            var of = stream.Calibration.Valid ? stream.Calibration.Apply(overlayFrames[oi]) : overlayFrames[oi];
+                            btIdle.ObserveBatchFrame(of, devPath, true, BtIdleDisconnectMinutes, wallNow);
                         }
-                        catch
+                        sessionIdleFired = btIdle.CompleteBatch(devPath, true, BtIdleDisconnectMinutes, wallNow);
+                    }
+                    else
+                    {
+                        sessionIdleFired = btIdle.OnFrameObserved(f, devPath, true, BtIdleDisconnectMinutes, wallNow);
+                    }
+                    SyncBtIdleSnapshot(btIdle);
+                    if (sessionIdleFired)
+                    {
+                        if (TryBeginBtIdleDisconnectOp())
                         {
-                            EndBtIdleDisconnectOp();
-                            throw;
+                            try
+                            {
+                                int idleMins = BtIdleDisconnectMinutes;
+                                BluetoothDisconnect.TryResolveBluetoothAddress(d.DevicePath, stream.TryGetFeature09, out ulong mac, out string src);
+                                btIdleReq = new BtIdleDisconnectRequest(true, mac, src, idleMins, model, d.DevicePath, OpGateHeld: true);
+                            }
+                            catch
+                            {
+                                EndBtIdleDisconnectOp();
+                                throw;
+                            }
+                            break;
                         }
-                        break;
+                        btIdle.DeferTriggerOnContention(BtIdleDisconnectMinutes, wallNow);
+                        SyncBtIdleSnapshot(btIdle);
                     }
                 }
                 var desired=ResolveDesired();

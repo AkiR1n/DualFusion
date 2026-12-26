@@ -207,9 +207,17 @@ sealed class VirtualSense : ITarget
     public delegate void HidOutputHandler(ReadOnlySpan<byte> body47);
     public event HidOutputHandler? FullOutputReceived;
 
-    public static bool Elevated {
-        get {using var id=WindowsIdentity.GetCurrent();return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);}
+    static readonly bool cachedElevated = QueryCurrentProcessElevated();
+    static bool QueryCurrentProcessElevated()
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
     }
+    public static bool Elevated => cachedElevated;
     public static bool IsUsbipAvailable()
     {
         try { return HMContext.IsUsbipBackendAvailable; }

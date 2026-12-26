@@ -135,6 +135,7 @@ public partial class App : Application
     bool timerFast = true;
     readonly IdleReclaimController idleReclaim = new();
     volatile bool reclaimInProgress;
+    int trimWorkerActive;
     bool releasingCompanionWindow;
     volatile bool quitting;
     internal bool IsQuitting => quitting;
@@ -2955,36 +2956,9 @@ public partial class App : Application
                 string link = effBt == null ? "无" : effBt.Value ? "蓝牙" : "USB";
                 Log.Write($"设备={s.Model} 连接={link} 方案={reqMode} 输出={(s.Released ? "直连" : s.Mode == OutputMode.Direct ? "未就绪" : s.Mode.ToString())} 接管={s.Managed} 暂停={Paused} {s.Warning}");
             }
-            int effBat = s.EffectiveBattery;
-            bool effChg = s.EffectiveCharging;
-            if (s.Connected)
+            if (CoreRuntime.ReconcileLowBatteryNotification(s, effBt, ref lowBatteryNotified, ref lowBatteryDevicePath))
             {
-                if (!string.IsNullOrEmpty(lowBatteryDevicePath) &&
-                    !string.IsNullOrEmpty(s.DevicePath) &&
-                    !s.DevicePath.Equals(lowBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
-                {
-                    lowBatteryNotified = false;
-                    lowBatteryDevicePath = "";
-                }
-                if (effBat is >= 0 and <= 15 && !effChg)
-                {
-                    if (!lowBatteryNotified)
-                    {
-                        lowBatteryNotified = true;
-                        lowBatteryDevicePath = s.DevicePath;
-                        NotifyHud(L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat), L.T("请连接 USB 充电", "Connect USB to charge"));
-                    }
-                }
-                else if (effBat > 25 || effChg)
-                {
-                    lowBatteryNotified = false;
-                    lowBatteryDevicePath = "";
-                }
-            }
-            else if (effBt == null)
-            {
-                lowBatteryNotified = false;
-                lowBatteryDevicePath = "";
+                NotifyHud(L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, s.EffectiveBattery), L.T("请连接 USB 充电", "Connect USB to charge"));
             }
         }
 
@@ -3035,7 +3009,7 @@ public partial class App : Application
             AnyWindowVisible: anyVisible,
             WindowPinned: Coordinator.IsPinned,
             Busy: Busy,
-            HardwareOpBusy: headphoneCapBusy || physicalMicBusy || eng?.IsBtIdleDisconnecting == true,
+            HardwareOpBusy: headphoneCapBusy || physicalMicBusy || eng?.IsBtIdleDisconnecting == true || eng?.IsMemoryTrimActive == true,
             ConfigDirty: dirty,
             DraftDirty: Draft.IsDirty,
             AppearanceSavePending: themeDue != 0,
@@ -3109,24 +3083,60 @@ public partial class App : Application
 
         if (!Testing)
         {
-            _ = Task.Run(() =>
+            if (Interlocked.CompareExchange(ref trimWorkerActive, 1, 0) != 0)
             {
-                try
+                idleReclaim.DeferTrim();
+            }
+            else
+            {
+                var eng = engine;
+                _ = Task.Run(() =>
                 {
-                    if (quitting) return;
-                    if (allowBlockingCompact)
+                    bool gateHeld = false;
+                    bool deferred = false;
+                    try
                     {
-                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                        if (quitting) return;
+                        if (headphoneCapBusy || physicalMicBusy)
+                        {
+                            deferred = true;
+                            return;
+                        }
+                        if (eng != null)
+                        {
+                            if (!eng.TryBeginMemoryTrimOp())
+                            {
+                                deferred = true;
+                                return;
+                            }
+                            gateHeld = true;
+                        }
+                        if (quitting || headphoneCapBusy || physicalMicBusy)
+                        {
+                            deferred = !quitting;
+                            return;
+                        }
+                        if (allowBlockingCompact)
+                        {
+                            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                        }
+                        else
+                        {
+                            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                        }
+                        if (!quitting) CoreRuntime.TryTrimWorkingSet();
                     }
-                    else
+                    catch { }
+                    finally
                     {
-                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                        if (gateHeld) eng?.EndMemoryTrimOp();
+                        Volatile.Write(ref trimWorkerActive, 0);
+                        if (deferred && !quitting)
+                            TryEnqueueUi(quickWindow.DispatcherQueue, () => idleReclaim.DeferTrim(), "DeferIdleTrim");
                     }
-                    if (!quitting) CoreRuntime.TryTrimWorkingSet();
-                }
-                catch { }
-            });
+                });
+            }
         }
 
         if (!Testing && shedAnyWindow)
@@ -3149,12 +3159,18 @@ public partial class App : Application
         bool capturedPaused = Paused;
         bool capturedLowBat = lowBatteryNotified;
         string capturedLowBatPath = lowBatteryDevicePath;
+        bool capturedBtIdleHas = false;
         string capturedBtIdlePath = "";
         long capturedBtIdleElapsedMs = 0;
-        if (engine != null && engine.TryCaptureBtIdleTransfer(Environment.TickCount64, out var bip, out var bie))
+        long capturedBtIdleEpoch = 0;
+        if (engine != null)
         {
-            capturedBtIdlePath = bip;
-            capturedBtIdleElapsedMs = bie;
+            engine.CaptureBtIdleReclaimSnapshot(
+                Environment.TickCount64,
+                out capturedBtIdleHas,
+                out capturedBtIdlePath,
+                out capturedBtIdleElapsedMs,
+                out capturedBtIdleEpoch);
         }
         reclaimInProgress = true;
         EventWaitHandle? ready = null;
@@ -3218,13 +3234,28 @@ public partial class App : Application
             }
 
             // Acquire exclusive engine reclaim reservation BEFORE final eligibility check & commit so
-            // no BT idle disconnect teardown or IOCTL can start concurrently while we hand off and quit.
+            // no BT idle disconnect teardown, IOCTL, or async trim can run concurrently while we hand off and quit.
             engineReserved = engine == null || engine.TryAcquireReclaimReservation();
             var finalCheck = CaptureIdleReclaimInput() with { ReclaimInProgress = false };
+            bool btIdleStillMatches = true;
+            if (engine != null)
+            {
+                engine.CaptureBtIdleReclaimSnapshot(
+                    Environment.TickCount64,
+                    out bool nowBtIdleHas,
+                    out string nowBtIdlePath,
+                    out _,
+                    out long nowBtIdleEpoch);
+                btIdleStillMatches =
+                    nowBtIdleHas == capturedBtIdleHas &&
+                    nowBtIdleEpoch == capturedBtIdleEpoch &&
+                    string.Equals(nowBtIdlePath, capturedBtIdlePath, StringComparison.OrdinalIgnoreCase);
+            }
             bool transferStillMatches =
                 Paused == capturedPaused &&
                 lowBatteryNotified == capturedLowBat &&
-                string.Equals(lowBatteryDevicePath, capturedLowBatPath, StringComparison.OrdinalIgnoreCase);
+                string.Equals(lowBatteryDevicePath, capturedLowBatPath, StringComparison.OrdinalIgnoreCase) &&
+                btIdleStillMatches;
             if (!engineReserved || !transferStillMatches || !IdleReclaimPolicy.CanReclaimToHeadless(in finalCheck))
             {
                 try { abort.Set(); } catch { }

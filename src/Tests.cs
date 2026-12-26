@@ -4165,6 +4165,40 @@ static class Tests
                                     Check(!seedPre && seedCaptured && capPath == btPathA && capElapsed == 241_000 && seedFiredAt60s && swapDiscardedSeed && actDiscardedSeed,
                                           "BtIdleTracker transfers device-bound idle elapsed across reclaim and discards seed on device swap or activity");
 
+                                    // B2 multi-report RAWHID regression: intermediate press-and-release inside a single RAWHID packet must cancel idle timeout
+                                    {
+                                        var rawHid = new byte[8 + 10 * 2];
+                                        BinaryPrimitives.WriteUInt32LittleEndian(rawHid.AsSpan(0, 4), 10); // dwSizeHid = 10 (BT simple report)
+                                        BinaryPrimitives.WriteUInt32LittleEndian(rawHid.AsSpan(4, 4), 2);  // dwCount = 2
+                                        // Report 0: Cross pressed (0x28 = Cross + neutral hat 8)
+                                        rawHid[8 + 0] = 1; rawHid[8 + 1] = 128; rawHid[8 + 2] = 128; rawHid[8 + 3] = 128; rawHid[8 + 4] = 128; rawHid[8 + 5] = 0x28;
+                                        // Report 1: Neutral released (0x08 = neutral hat 8)
+                                        rawHid[18 + 0] = 1; rawHid[18 + 1] = 128; rawHid[18 + 2] = 128; rawHid[18 + 3] = 128; rawHid[18 + 4] = 128; rawHid[18 + 5] = 0x08;
+                                        var latestBuf = new byte[78];
+                                        var extractedBatch = new List<Frame>(4);
+                                        int latestLen = GameBarInput.CopyLatestReportAndExtractBatch(rawHid, latestBuf, extractedBatch);
+                                        var trOverlay = new BtIdleTracker();
+                                        for (long ts = 0; ts < 300_000; ts += 1_000)
+                                            trOverlay.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                        long epochBeforePress = trOverlay.ActivityEpoch;
+                                        for (int bi = 0; bi < extractedBatch.Count; bi++)
+                                            trOverlay.ObserveBatchFrame(extractedBatch[bi], btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                        bool overlayCanceled = !trOverlay.CompleteBatch(btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                        bool latestIsNeutral = Frame.Parse(latestBuf.AsSpan(0, latestLen), out var latestF) && !BtIdleTracker.HasUserActivity(latestF);
+                                        // Also verify DeferTriggerOnContention retries after 250ms instead of resetting full 5min window
+                                        var trDefer = new BtIdleTracker();
+                                        for (long ts = 0; ts < 300_000; ts += 1_000)
+                                            trDefer.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                        bool firstFire = trDefer.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                        trDefer.DeferTriggerOnContention(5, 300_000);
+                                        bool blockedAt100 = !trDefer.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_100);
+                                        bool retriedAt250 = trDefer.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_250);
+                                        Check(latestLen == 10 && extractedBatch.Count == 2 && latestIsNeutral &&
+                                              overlayCanceled && trOverlay.IdleSinceMs == 300_000 && trOverlay.ActivityEpoch > epochBeforePress &&
+                                              firstFire && blockedAt100 && retriedAt250,
+                                              "GameBarInput.CopyLatestReportAndExtractBatch preserves intermediate press-and-release activity and BtIdleTracker handles ActivityEpoch + contention deferral");
+                                    }
+
                                     // 5. GeneralOptions BtIdleDisconnectMinutes legacy compatibility & validation (Source Generator)
                                     var legacyGen = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
                                     bool allAllowedOk = true;
@@ -4814,21 +4848,61 @@ static class Tests
                     Check(selfSidOk && peerOk,
                           "CoreRuntime.VerifyReclaimPeer and Native.TryGetProcessUserSid enforce actual parent TokenUser SID, same-session, same-binary contract");
 
-                    // B6 regression: Engine hardwareOpGate strictly excludes concurrent BT idle disconnect and reclaim reservation
+                    // B4a regression: unprobed startup Status must preserve transferred lowBatteryNotified until authoritative engine probe completes
+                    {
+                        bool lbFlag = true;
+                        string lbPath = reclaimDevPath;
+                        bool notify1 = CoreRuntime.ReconcileLowBatteryNotification(new Status(), effBt: null, ref lbFlag, ref lbPath);
+                        bool preservedBeforeProbe = !notify1 && lbFlag && lbPath == reclaimDevPath;
+                        var sameLowSt = new Status("DualSense", "Direct", Mode: OutputMode.Direct)
+                        {
+                            Authoritative = true,
+                            ProbedConnected = true,
+                            ProbedBluetooth = true,
+                            DevicePath = reclaimDevPath,
+                            StabilizedBattery = 12,
+                            StabilizedCharging = false
+                        };
+                        bool notify2 = CoreRuntime.ReconcileLowBatteryNotification(sameLowSt, effBt: true, ref lbFlag, ref lbPath);
+                        bool suppressedOnSameDevice = !notify2 && lbFlag && lbPath == reclaimDevPath;
+                        var authDisconn = new Status(Note: "Waiting") { Authoritative = true };
+                        bool notify3 = CoreRuntime.ReconcileLowBatteryNotification(authDisconn, effBt: null, ref lbFlag, ref lbPath);
+                        bool clearedOnAuthDisconnect = !notify3 && !lbFlag && lbPath == "";
+                        Check(preservedBeforeProbe && suppressedOnSameDevice && clearedOnAuthDisconnect,
+                              "CoreRuntime.ReconcileLowBatteryNotification preserves transferred low-battery state until first authoritative probe and resets on authoritative disconnect");
+                    }
+
+                    // B6 regression: Engine hardwareOpGate strictly excludes BT idle disconnect, async memory trim, and reclaim reservation + DeferTrim re-arms Tier 2
                     using (var engGate = new Engine(autoStart: false))
                     {
                         bool op1 = engGate.TryBeginBtIdleDisconnectOp();
                         bool reclaimBlockedDuringOp = !engGate.TryAcquireReclaimReservation();
+                        bool trimBlockedDuringOp = !engGate.TryBeginMemoryTrimOp();
                         bool busyFlagSet = engGate.IsBtIdleDisconnecting;
                         engGate.EndBtIdleDisconnectOp();
                         bool busyFlagCleared = !engGate.IsBtIdleDisconnecting;
+                        bool trim1 = engGate.TryBeginMemoryTrimOp();
+                        bool trimActive = engGate.IsMemoryTrimActive;
+                        bool opBlockedDuringTrim = !engGate.TryBeginBtIdleDisconnectOp();
+                        bool reclaimBlockedDuringTrim = !engGate.TryAcquireReclaimReservation();
+                        engGate.EndMemoryTrimOp();
+                        bool trimCleared = !engGate.IsMemoryTrimActive;
                         bool rec1 = engGate.TryAcquireReclaimReservation();
                         bool opBlockedDuringReclaim = !engGate.TryBeginBtIdleDisconnectOp();
+                        bool trimBlockedDuringReclaim = !engGate.TryBeginMemoryTrimOp();
                         engGate.ReleaseReclaimReservation();
                         bool op2 = engGate.TryBeginBtIdleDisconnectOp();
                         engGate.EndBtIdleDisconnectOp();
-                        Check(op1 && reclaimBlockedDuringOp && busyFlagSet && busyFlagCleared && rec1 && opBlockedDuringReclaim && op2 && !engGate.IsBtIdleDisconnecting,
-                              "Engine hardwareOpGate enforces strict mutual exclusion between BT idle disconnect teardown and reclaim reservation");
+                        var deferCtrl = new IdleReclaimController(trimDelayMs: 15_000, reclaimDelayMs: 45_000);
+                        deferCtrl.Evaluate(1_000, in idleBase);
+                        var dTrim1 = deferCtrl.Evaluate(16_000, in idleBase);
+                        deferCtrl.DeferTrim();
+                        var dTrim2 = deferCtrl.Evaluate(17_000, in idleBase);
+                        Check(op1 && reclaimBlockedDuringOp && trimBlockedDuringOp && busyFlagSet && busyFlagCleared &&
+                              trim1 && trimActive && opBlockedDuringTrim && reclaimBlockedDuringTrim && trimCleared &&
+                              rec1 && opBlockedDuringReclaim && trimBlockedDuringReclaim && op2 && !engGate.IsBtIdleDisconnecting &&
+                              dTrim1 == IdleReclaimAction.TrimInProcess && dTrim2 == IdleReclaimAction.TrimInProcess,
+                              "Engine hardwareOpGate enforces strict mutual exclusion across BT disconnect, async memory trim, and reclaim reservation, and DeferTrim re-arms Tier 2");
                     }
 
                     var hTicket = Guid.NewGuid();

@@ -185,16 +185,31 @@ sealed class GameBarInput : IDisposable
     }
 
     // Legacy single-latest report copy helper preserved for unit tests and Game Bar raw buffer path.
-    internal static int CopyReport(ReadOnlySpan<byte> hid, Span<byte> output)
+    internal static int CopyReport(ReadOnlySpan<byte> hid, Span<byte> output) =>
+        CopyLatestReportAndExtractBatch(hid, output, null);
+
+    // Extracts EVERY validated report in a batched RAWHID packet (for press-and-release activity tracking)
+    // while copying the latest validated report into latestOutput for virtual-session processing.
+    internal static int CopyLatestReportAndExtractBatch(ReadOnlySpan<byte> hid, Span<byte> latestOutput, List<Frame>? batchFrames)
     {
         if (hid.Length < 8) return 0;
         uint size = BinaryPrimitives.ReadUInt32LittleEndian(hid);
         uint count = BinaryPrimitives.ReadUInt32LittleEndian(hid[4..]);
-        if (size is not (10 or 64 or 78) || size > output.Length || count == 0 ||
+        if (size is not (10 or 64 or 78) || size > latestOutput.Length || count == 0 || count > 128 ||
             (ulong)size * count > (ulong)(hid.Length - 8)) return 0;
-        var report = hid.Slice(8 + (int)((count - 1) * size), (int)size);
-        if (!Frame.Parse(report, out _)) return 0;
-        report.CopyTo(output);
+        int lastValidOffset = -1;
+        for (uint i = 0; i < count; i++)
+        {
+            int off = 8 + (int)(i * size);
+            var report = hid.Slice(off, (int)size);
+            if (Frame.Parse(report, out var parsed))
+            {
+                batchFrames?.Add(parsed);
+                lastValidOffset = off;
+            }
+        }
+        if (lastValidOffset < 0) return 0;
+        hid.Slice(lastValidOffset, (int)size).CopyTo(latestOutput);
         return (int)size;
     }
 
@@ -304,9 +319,12 @@ sealed class GameBarInput : IDisposable
         return true;
     }
 
-    // Bounded Game Bar fallback reader (returns raw bytes of latest report).
-    public int Read(byte[] output)
+    // Bounded Game Bar fallback reader (returns raw bytes of latest report and optionally all validated frames in the RAWHID batch).
+    public int Read(byte[] output) => Read(output, null);
+
+    public int Read(byte[] output, List<Frame>? batchFrames)
     {
+        batchFrames?.Clear();
         if (!registered) return 0;
         long until = Environment.TickCount64 + 48;
         do
@@ -320,7 +338,8 @@ sealed class GameBarInput : IDisposable
                 }
                 else if (m.Id == WmInput && TryReadRawInput(m.LParam, out int total, out _))
                 {
-                    len = CopyReport(buffer.AsSpan(HeaderSize, total - HeaderSize), output);
+                    batchFrames?.Clear();
+                    len = CopyLatestReportAndExtractBatch(buffer.AsSpan(HeaderSize, total - HeaderSize), output, batchFrames);
                 }
                 DefWindowProcW(m.Hwnd, m.Id, m.WParam, m.LParam);
                 if (len != 0) return len;
@@ -331,6 +350,7 @@ sealed class GameBarInput : IDisposable
                 if (wait <= 0 || MsgWaitForMultipleObjectsEx(0, 0, (uint)wait, 0x0400, 4) != 0) break;
             }
         } while (Environment.TickCount64 < until);
+        batchFrames?.Clear();
         return 0;
     }
 

@@ -285,6 +285,50 @@ internal static class CoreRuntime
         return true;
     }
 
+    // Shared device-bound low-battery notification reconciler used by both App and HeadlessHost.
+    // Preserves transferred notification state across startup until the first authoritative engine probe completes,
+    // resets cleanly on controller swap, charge/recovery (>25% or charging), or authoritative disconnect.
+    internal static bool ReconcileLowBatteryNotification(
+        Status s,
+        bool? effBt,
+        ref bool lowBatteryNotified,
+        ref string lowBatteryDevicePath)
+    {
+        if (s.Connected)
+        {
+            if (!string.IsNullOrEmpty(lowBatteryDevicePath) &&
+                !string.IsNullOrEmpty(s.DevicePath) &&
+                !s.DevicePath.Equals(lowBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                lowBatteryNotified = false;
+                lowBatteryDevicePath = "";
+            }
+            int effBat = s.EffectiveBattery;
+            bool effChg = s.EffectiveCharging;
+            if (effBat is >= 0 and <= 15 && !effChg)
+            {
+                if (!lowBatteryNotified)
+                {
+                    lowBatteryNotified = true;
+                    lowBatteryDevicePath = s.DevicePath;
+                    return true;
+                }
+            }
+            else if (effBat > 25 || effChg)
+            {
+                lowBatteryNotified = false;
+                lowBatteryDevicePath = "";
+            }
+            return false;
+        }
+        if (s.IsAuthoritative && effBt == null)
+        {
+            lowBatteryNotified = false;
+            lowBatteryDevicePath = "";
+        }
+        return false;
+    }
+
     internal static GeneralOptions LoadGeneralOptions()
     {
         var opts = new GeneralOptions();
@@ -740,6 +784,8 @@ internal sealed class IdleReclaimController
         reclaimEligibleSinceMs = 0;
         trimDone = false;
     }
+
+    internal void DeferTrim() => trimDone = false;
 
     internal void RecordReclaimAborted()
     {

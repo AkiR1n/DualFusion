@@ -676,41 +676,11 @@ internal static class HeadlessHost
                     () => CoreRuntime.FormatTrayTooltip(s, prof, paused),
                     shell.Tip);
 
-                int effBat = s.EffectiveBattery;
-                bool effChg = s.EffectiveCharging;
-                if (s.Connected)
+                if (CoreRuntime.ReconcileLowBatteryNotification(s, effBt, ref lowBatteryNotified, ref lowBatteryDevicePath) && general.HudEnabled)
                 {
-                    if (!string.IsNullOrEmpty(lowBatteryDevicePath) &&
-                        !string.IsNullOrEmpty(s.DevicePath) &&
-                        !s.DevicePath.Equals(lowBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        lowBatteryNotified = false;
-                        lowBatteryDevicePath = "";
-                    }
-                    if (effBat is >= 0 and <= 15 && !effChg)
-                    {
-                        if (!lowBatteryNotified)
-                        {
-                            lowBatteryNotified = true;
-                            lowBatteryDevicePath = s.DevicePath;
-                            if (general.HudEnabled)
-                            {
-                                RequestUiHandoff(HandoffActionKind.NotifyHud,
-                                    hudTitle: L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat),
-                                    hudSub: L.T("请连接 USB 充电", "Connect USB to charge"));
-                            }
-                        }
-                    }
-                    else if (effBat > 25 || effChg)
-                    {
-                        lowBatteryNotified = false;
-                        lowBatteryDevicePath = "";
-                    }
-                }
-                else if (effBt == null)
-                {
-                    lowBatteryNotified = false;
-                    lowBatteryDevicePath = "";
+                    RequestUiHandoff(HandoffActionKind.NotifyHud,
+                        hudTitle: L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, s.EffectiveBattery),
+                        hudSub: L.T("请连接 USB 充电", "Connect USB to charge"));
                 }
             }
 
@@ -886,7 +856,7 @@ internal static class HeadlessHost
             fgMon.ForegroundChanged += onFgChanged;
 
             long headlessTrimAt = Environment.TickCount64 + 5_000;
-            bool headlessTrimDone = false;
+            int headlessTrimState = 0; // 0=pending, 1=running, 2=done
 
             Action onTimerTick = () =>
             {
@@ -921,13 +891,41 @@ internal static class HeadlessHost
                 if (fgMon.SweepMissingWatchPaths(config, now))
                     ApplyProfile();
                 SyncTray();
-                if (!headlessTrimDone && now >= headlessTrimAt && !engine.IsVirtualSessionActive && !engine.IsKeyboardSessionActive)
+                if (Volatile.Read(ref headlessTrimState) == 0 &&
+                    now >= Interlocked.Read(ref headlessTrimAt) &&
+                    !engine.IsVirtualSessionActive &&
+                    !engine.IsKeyboardSessionActive &&
+                    !engine.IsBtIdleDisconnecting &&
+                    Volatile.Read(ref micBusy) == 0 &&
+                    Volatile.Read(ref headphoneCapBusy) == 0 &&
+                    Interlocked.CompareExchange(ref headlessTrimState, 1, 0) == 0)
                 {
-                    headlessTrimDone = true;
                     _ = Task.Run(() =>
                     {
-                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
-                        CoreRuntime.TryTrimWorkingSet();
+                        bool gateHeld = false;
+                        bool completed = false;
+                        try
+                        {
+                            if (!takeoverGate.CanRunHeadlessAction ||
+                                Volatile.Read(ref micBusy) != 0 ||
+                                Volatile.Read(ref headphoneCapBusy) != 0 ||
+                                !engine.TryBeginMemoryTrimOp())
+                            {
+                                Interlocked.Exchange(ref headlessTrimAt, Environment.TickCount64 + 2_000);
+                                return;
+                            }
+                            gateHeld = true;
+                            if (!takeoverGate.CanRunHeadlessAction) return;
+                            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                            CoreRuntime.TryTrimWorkingSet();
+                            completed = true;
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (gateHeld) engine.EndMemoryTrimOp();
+                            Volatile.Write(ref headlessTrimState, completed ? 2 : 0);
+                        }
                     });
                 }
             };
