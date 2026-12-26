@@ -4941,15 +4941,16 @@ static class Tests
                         var dispEng = new Engine(autoStart: false);
                         dispEng.SetWorkerStartedForTesting(true);
                         var waitTask = System.Threading.Tasks.Task.Run(() => dispEng.TryQuiesceForReclaim(2_000));
-                        long waitPollEnd = Environment.TickCount64 + 500;
+                        long waitPollEnd = Environment.TickCount64 + 1_000;
                         while (!dispEng.IsReclaimQuiescePending && Environment.TickCount64 < waitPollEnd)
                             Thread.Sleep(5);
+                        bool enteredPending = dispEng.IsReclaimQuiescePending;
                         dispEng.Dispose();
                         bool abortedOnDispose = waitTask.Wait(1_000) && !waitTask.Result;
                         bool rejectedPostDispose = !dispEng.TryQuiesceForReclaim(100);
 
                         Check(timedOut && opAfterTimeout && quiesced && acked && parkedStillWaiting && blockedWhileParked &&
-                              resumedCleanly && abortedOnDispose && rejectedPostDispose,
+                              resumedCleanly && enteredPending && abortedOnDispose && rejectedPostDispose,
                               "Engine.TryQuiesceForReclaim enforces multi-threaded worker acknowledgement, timeout auto-release, resume, and concurrent Dispose safety");
                     }
 

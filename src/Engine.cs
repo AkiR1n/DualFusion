@@ -1040,6 +1040,8 @@ sealed class Engine : IDisposable
         worker.Start();
     }
     public void Dispose(){
+        try{stopCts.Cancel();}catch{}
+        stop.Set();
         lock (hardwareOpGate)
         {
             disposing = true;
@@ -1048,8 +1050,6 @@ sealed class Engine : IDisposable
             Volatile.Write(ref reclaimQuiescePendingFlag, 0);
             Monitor.PulseAll(hardwareOpGate);
         }
-        try{stopCts.Cancel();}catch{}
-        stop.Set();
         Wake();
         if(!started || worker.Join(2500))
         {
