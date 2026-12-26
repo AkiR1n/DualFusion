@@ -373,7 +373,20 @@ sealed class Engine : IDisposable
     }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
     volatile bool activeUsbBridge;
+    volatile bool activeVirtualSession;
+    volatile bool activeKeyboardSession;
+    volatile bool btIdleDisconnecting;
     public bool IsUsbAudioBridgeActive => activeUsbBridge;
+    public bool IsVirtualSessionActive => activeVirtualSession;
+    public bool IsKeyboardSessionActive => activeKeyboardSession;
+    public bool IsBtIdleDisconnecting => btIdleDisconnecting;
+    public bool IsHidHideActive => filter.Active;
+    public bool IsBtPacerActive => activeBtPacer != null;
+    public bool RadialOpening => radialOpening;
+    public bool HasActiveImpulseOrLoadTest => pendingImpulseTest != null
+        || Interlocked.Read(ref PulseUntil) > Environment.TickCount64
+        || Interlocked.Read(ref TriggerLoadTestUntil) > Environment.TickCount64;
+    public bool IsGuideOpening => Interlocked.Read(ref GuideUntil) > Environment.TickCount64;
     public void InjectBtHapticsTest(int durationMs = 800) => activeBtPacer?.InjectHapticsTest(durationMs);
     public void InjectBtSpeakerTest(int durationMs = 800) => activeBtPacer?.InjectSpeakerTest(durationMs);
     public void InjectBtTriggerTest(int durationMs = 2500) => activeBtPacer?.InjectTriggerTest(durationMs);
@@ -918,33 +931,41 @@ sealed class Engine : IDisposable
 
         void ExecuteBtIdleDisconnect(string model, string devicePath, ulong preResolvedMac, string preResolvedSource, int timeoutMinutes)
         {
-            ulong mac = preResolvedMac;
-            string source = preResolvedSource;
-            if (mac == 0 && !BluetoothDisconnect.TryResolveBluetoothAddress(devicePath, null, out mac, out source))
+            btIdleDisconnecting = true;
+            try
             {
-                btIdle.NoteDisconnectFailed(Environment.TickCount64);
-                Log.Write($"蓝牙空闲自动断连跳过：未能解析手柄蓝牙地址 ({model})");
-                return;
-            }
-            if (BluetoothDisconnect.DisconnectByAddress(mac, out int win32Err))
-            {
-                Log.Write($"蓝牙空闲 {timeoutMinutes} 分钟，已发送断连关机指令 ({model}, MAC={BluetoothDisconnect.FormatMacMasked(mac)}, src={source})");
-                btIdle.Reset();
-                BtIdleDisconnected?.Invoke(string.IsNullOrWhiteSpace(model) ? "DualSense" : model, timeoutMinutes);
-                // Wait briefly for Windows PnP to tear down the disconnecting BT HID interface before re-scanning.
-                if (!string.IsNullOrEmpty(devicePath))
+                ulong mac = preResolvedMac;
+                string source = preResolvedSource;
+                if (mac == 0 && !BluetoothDisconnect.TryResolveBluetoothAddress(devicePath, null, out mac, out source))
                 {
-                    for (int i = 0; i < 16 && !stop.WaitOne(0); i++)
+                    btIdle.NoteDisconnectFailed(Environment.TickCount64);
+                    Log.Write($"蓝牙空闲自动断连跳过：未能解析手柄蓝牙地址 ({model})");
+                    return;
+                }
+                if (BluetoothDisconnect.DisconnectByAddress(mac, out int win32Err))
+                {
+                    Log.Write($"蓝牙空闲 {timeoutMinutes} 分钟，已发送断连关机指令 ({model}, MAC={BluetoothDisconnect.FormatMacMasked(mac)}, src={source})");
+                    btIdle.Reset();
+                    BtIdleDisconnected?.Invoke(string.IsNullOrWhiteSpace(model) ? "DualSense" : model, timeoutMinutes);
+                    // Wait briefly for Windows PnP to tear down the disconnecting BT HID interface before re-scanning.
+                    if (!string.IsNullOrEmpty(devicePath))
                     {
-                        if (!Reports.IsDevicePresent(devicePath)) break;
-                        if (stop.WaitOne(50)) break;
+                        for (int i = 0; i < 16 && !stop.WaitOne(0); i++)
+                        {
+                            if (!Reports.IsDevicePresent(devicePath)) break;
+                            if (stop.WaitOne(50)) break;
+                        }
                     }
                 }
+                else
+                {
+                    btIdle.NoteDisconnectFailed(Environment.TickCount64);
+                    Log.Write($"蓝牙空闲自动断连失败：系统或蓝牙驱动拒绝断连 (Win32={win32Err}, MAC={BluetoothDisconnect.FormatMacMasked(mac)}, src={source})");
+                }
             }
-            else
+            finally
             {
-                btIdle.NoteDisconnectFailed(Environment.TickCount64);
-                Log.Write($"蓝牙空闲自动断连失败：系统或蓝牙驱动拒绝断连 (Win32={win32Err}, MAC={BluetoothDisconnect.FormatMacMasked(mac)}, src={source})");
+                btIdleDisconnecting = false;
             }
         }
 
@@ -1742,8 +1763,18 @@ sealed class Engine : IDisposable
                 using (var s=new InputStream(d,request,true))
                 {
                     try{
-                        if(initial.Mode==OutputMode.Keyboard)btIdleReq = KeyboardSession(d,s,rawInitial,initial,rawReceiver,btIdle);
-                        else Session(d,s,request,rawReceiver,btIdle,out btIdleReq,preFilterWarning);
+                        if(initial.Mode==OutputMode.Keyboard)
+                        {
+                            activeKeyboardSession = true;
+                            try { btIdleReq = KeyboardSession(d,s,rawInitial,initial,rawReceiver,btIdle); }
+                            finally { activeKeyboardSession = false; }
+                        }
+                        else
+                        {
+                            activeVirtualSession = true;
+                            try { Session(d,s,request,rawReceiver,btIdle,out btIdleReq,preFilterWarning); }
+                            finally { activeVirtualSession = false; }
+                        }
                     }finally{
                         rawReceiver.Stop();
                         passiveHid.Stop();

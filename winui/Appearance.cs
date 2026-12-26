@@ -111,10 +111,28 @@ public partial class App
     internal Appearance Look=new();
     internal WriteableBitmap? BackgroundPhoto;
     Wallpaper? original;
+    string? wallpaperLoadingPath;
     long themeDue;
     int generation;
     internal string PictureError="";
     static string LookFile=>Path.Combine(Settings.Folder,"theme.json");
+    internal bool HasWallpaperCache => BackgroundPhoto != null || original != null || wallpaperLoadingPath != null;
+
+    internal void ReleaseWallpaperCache()
+    {
+        generation++;
+        wallpaperLoadingPath = null;
+        BackgroundPhoto = null;
+        original = null;
+    }
+
+    internal void EnsureWallpaperPrewarmed()
+    {
+        if (quitting || Look.Picture.Length == 0 || (BackgroundPhoto != null && original != null)) return;
+        if (string.Equals(wallpaperLoadingPath, Look.Picture, StringComparison.OrdinalIgnoreCase)) return;
+        _ = LoadPicture(Look.Picture, save: false);
+    }
+
     void LoadAppearance(){
         if(Testing)return;
         try{if(File.Exists(LookFile))Look=Appearance.Parse(File.ReadAllText(LookFile));}
@@ -124,33 +142,60 @@ public partial class App
     }
     internal async Task LoadPicture(string path,bool save=true){
         int ticket=++generation;
+        int latestTicket=ticket;
+        wallpaperLoadingPath=path.Length==0?null:path;
         try{
             var decoded=path.Length==0?null:await Wallpaper.Read(path);
             if(ticket!=generation)return;
             original=decoded;pictureColor=decoded==null?null:Extract(decoded);Look.Picture=path;PictureError="";
-            await BlurPicture(false);
+            latestTicket=await RenderBlurCoreAsync(delay:false);
+            if(latestTicket!=generation)return;
             ApplyAppearance(save);
         }catch(Exception e){
             if(ticket!=generation)return;
             PictureError=L.T("背景图无法读取，请重新选择","Unable to read background image; choose another file.");
             if(!Testing)Log.Write(e.Message);
+        }finally{
+            if(latestTicket==generation || ticket==generation)wallpaperLoadingPath=null;
         }
         if(companion!=null && companion.Route==CompanionRoute.SettingsAppearance)companion.BuildEditor();
     }
     internal async Task BlurPicture(bool delay){
+        int ticket=await RenderBlurCoreAsync(delay);
+        if(ticket!=generation)return;
+        if(companion!=null)ApplyAppearance(false);
+    }
+    async Task<int> RenderBlurCoreAsync(bool delay){
         int ticket=++generation;
         if(delay)await Task.Delay(130);
-        if(ticket!=generation)return;
+        if(ticket!=generation)return ticket;
+        if(original==null && Look.Picture.Length>0){
+            wallpaperLoadingPath=Look.Picture;
+            try{
+                var decoded=await Wallpaper.Read(Look.Picture);
+                if(ticket!=generation)return ticket;
+                original=decoded;
+                pictureColor=Extract(decoded);
+                PictureError="";
+            }catch(Exception e){
+                if(ticket!=generation)return ticket;
+                PictureError=L.T("背景图无法读取，请重新选择","Unable to read background image; choose another file.");
+                if(!Testing)Log.Write(e.Message);
+                return ticket;
+            }finally{
+                if(ticket==generation)wallpaperLoadingPath=null;
+            }
+        }
         if(original is {} photo){
             int strength=Look.Frost;
             var data=await Task.Run(()=>photo.Blur(strength));
-            if(ticket!=generation)return;
+            if(ticket!=generation)return ticket;
             var bmp=BackgroundPhoto is {} current && current.PixelWidth==photo.Width && current.PixelHeight==photo.Height
                 ?current:new WriteableBitmap(photo.Width,photo.Height);
             using(var output=bmp.PixelBuffer.AsStream())output.Write(data);
             bmp.Invalidate();BackgroundPhoto=bmp;
         }else BackgroundPhoto=null;
-        if(companion!=null)ApplyAppearance(false);
+        return ticket;
     }
     internal void ApplyAppearance(bool save=true){
         if(save && !Testing)themeDue=Environment.TickCount64+350;
@@ -180,6 +225,7 @@ public sealed partial class Dashboard
     internal PageComboBox? HudPositionChoice, RadialPositionChoice;
     internal ToggleSwitch? LaunchAnimToggle;
     internal double Dimming=>Surface.Shade.Opacity;
+    internal ImageSource? WallpaperSource=>Surface.Photo.Source;
     internal void ApplyLook(Appearance a,bool dark,ImageSource? image,FontFamily family,Brush brush){
         FontFamily=family;
         backdrop?.Apply(dark,a.Glass);

@@ -315,12 +315,13 @@ internal static class HeadlessHost
             mode = "--login";
 
         bool restart = mode == "--restart-admin";
-        bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray"));
-        bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray"));
+        bool reclaim = mode == CoreRuntime.ReclaimHeadlessFlag;
+        bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray")) || reclaim;
+        bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray")) || reclaim;
 
         SingleInstanceLease lease = default;
         // Ultra-fast duplicate-instance wake & authenticated elevated takeover (<20 ms, zero WinUI load!) for non-restart launches.
-        if (!restart)
+        if (!restart && !reclaim)
         {
             lease = Shell.TryAcquireSingleInstance(allowTakeover: !explicitBackground);
             if (!lease.Acquired)
@@ -341,9 +342,9 @@ internal static class HeadlessHost
 
         var general = CoreRuntime.LoadGeneralOptions();
         bool needsOnboarding = general.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion;
-        bool trayLaunch = !lease.TookOverFromStandard && !(needsOnboarding && mode != "--login") && CoreRuntime.StartInTray(mode, general.Silent, forcedTray);
-        bool firstLaunch = !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
-        if (firstLaunch || (needsOnboarding && mode != "--login") || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch)
+        bool trayLaunch = reclaim || (!lease.TookOverFromStandard && !(needsOnboarding && mode != "--login") && CoreRuntime.StartInTray(mode, general.Silent, forcedTray));
+        bool firstLaunch = !reclaim && !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
+        if (!reclaim && (firstLaunch || (needsOnboarding && mode != "--login") || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch))
         {
             if (lease.Acquired) preAcquiredLease = lease;
             return false;
@@ -359,7 +360,27 @@ internal static class HeadlessHost
 
         try
         {
-            if (restart)
+            bool reclaimPaused = false;
+            if (reclaim)
+            {
+                if (!CoreRuntime.AwaitReclaimPrevious(args, out reclaimPaused))
+                {
+                    Environment.ExitCode = 0;
+                    handoff = null;
+                    return true;
+                }
+                lease = Shell.TryAcquireSingleInstance(allowTakeover: false);
+                if (!lease.Acquired || lease.DesktopMutex == null)
+                {
+                    lease.Dispose();
+                    Environment.ExitCode = 0;
+                    handoff = null;
+                    return true;
+                }
+                mutex = lease.DesktopMutex;
+                elevatedMutex = lease.ElevatedMutex;
+            }
+            else if (restart)
             {
                 CoreRuntime.AwaitPrevious(args);
                 lease = Shell.TryAcquireSingleInstance(allowTakeover: false);
@@ -376,13 +397,13 @@ internal static class HeadlessHost
             if (mutex == null) return false;
             Mutex ownedMutex = mutex;
 
-            bool paused = lease.InheritedPaused || ((trayLaunch || restart) && args.Contains("--paused"));
+            bool paused = reclaimPaused || lease.InheritedPaused || ((trayLaunch || restart) && args.Contains("--paused"));
             bool? alwaysAdmin = CoreRuntime.LoadPermission();
             bool setup = trayLaunch && args.Contains("--setup-start");
             bool elevated = VirtualSense.Elevated;
-            bool permissionPending = setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild;
+            bool permissionPending = !reclaim && setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild;
 
-            if (CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged || StoreEnv.IsStoreBuild) &&
+            if (!reclaim && CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged || StoreEnv.IsStoreBuild) &&
                 CoreRuntime.TryRequestAdminSync(tray: true, paused))
             {
                 try { elevatedMutex?.Dispose(); } catch { }
@@ -391,7 +412,7 @@ internal static class HeadlessHost
                 return true;
             }
 
-            if (elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
+            if (!reclaim && elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
             {
                 string? selfExe = Environment.ProcessPath;
                 if (!string.IsNullOrEmpty(selfExe))
@@ -843,6 +864,9 @@ internal static class HeadlessHost
             };
             fgMon.ForegroundChanged += onFgChanged;
 
+            long headlessTrimAt = Environment.TickCount64 + 5_000;
+            bool headlessTrimDone = false;
+
             Action onTimerTick = () =>
             {
                 if (shell.TryConsumeCommittedTakeover())
@@ -876,6 +900,15 @@ internal static class HeadlessHost
                 if (fgMon.SweepMissingWatchPaths(config, now))
                     ApplyProfile();
                 SyncTray();
+                if (!headlessTrimDone && now >= headlessTrimAt && !engine.IsVirtualSessionActive && !engine.IsKeyboardSessionActive)
+                {
+                    headlessTrimDone = true;
+                    _ = Task.Run(() =>
+                    {
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                        CoreRuntime.TryTrimWorkingSet();
+                    });
+                }
             };
             shell.TimerTick += onTimerTick;
 
@@ -896,7 +929,9 @@ internal static class HeadlessHost
             });
             SyncTray();
             shell.StartTimer(500);
-            Log.Write($"DualFusion {DebugReport.Version} 零 WinUI 静默启动完成，管理员={elevated}，OSBuild={Environment.OSVersion.Version.Build}，耗时={startupSw.ElapsedMilliseconds}ms");
+            Log.Write(reclaim
+                ? $"DualFusion {DebugReport.Version} 空闲内存回收已切回零 WinUI 静默宿主，管理员={elevated}，暂停={paused}，耗时={startupSw.ElapsedMilliseconds}ms"
+                : $"DualFusion {DebugReport.Version} 零 WinUI 静默启动完成，管理员={elevated}，OSBuild={Environment.OSVersion.Version.Build}，耗时={startupSw.ElapsedMilliseconds}ms");
 
             // Pure Win32 STA message pump — 0% CPU until event/timer/UI wake.
             RunMessagePump(() => takeoverGate.IsExited);
@@ -947,6 +982,12 @@ internal static class HeadlessHost
             try { engine?.Dispose(); } catch { }
             try { elevatedMutex?.Dispose(); } catch { }
             try { mutex?.Dispose(); } catch { }
+            if (reclaim)
+            {
+                Environment.ExitCode = 1;
+                handoff = null;
+                return true;
+            }
             return false;
         }
     }
