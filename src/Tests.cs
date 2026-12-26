@@ -3736,6 +3736,32 @@ static class Tests
                                     Check(ok75 && ok75Dup && !fail65 && needsRetry && retry65 && synced65 && afterLostTray && afterRecreated && ipcCalls == 3,
                                           $"TrayTipSyncState retries failed NIF_TIP without latching stale state and preserves latest tip across TaskbarCreated (ipc={ipcCalls})");
 
+                                    // B7 regression: A succeeds -> B fails (PendingTip=B) -> returns to A -> TrayTipHostSync must replace PendingTip back to A so WM_MOUSEMOVE never resurrects stale B
+                                    {
+                                        var b7Shell = new TrayTipSyncState();
+                                        b7Shell.OnIconCreated(hasTray: true, "DualFusion");
+                                        var b7Host = new TrayTipHostSync();
+                                        int b7Ipc = 0;
+                                        bool b7FailB = true;
+                                        var profB7 = new Profile { Name = "全局默认" };
+                                        var stA = new Status("DualSense", "DS5", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 75, false, true, true), Mode: OutputMode.DS5, Managed: true) { StabilizedBattery = 75, StabilizedCharging = false };
+                                        var stB = new Status("DualSense", "DS5", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 65, true, true, true), Mode: OutputMode.DS5, Managed: true) { StabilizedBattery = 65, StabilizedCharging = true };
+                                        var keyA = CoreRuntime.TrayTipKey.From(stA, profB7, paused: false);
+                                        var keyB = CoreRuntime.TrayTipKey.From(stB, profB7, paused: false);
+                                        string txtA = CoreRuntime.FormatTrayTooltip(stA, profB7, paused: false);
+                                        string txtB = CoreRuntime.FormatTrayTooltip(stB, profB7, paused: false);
+
+                                        bool step1 = b7Host.Sync(keyA, 1_000, false, b7Shell.NeedsApply, () => txtA, t => b7Shell.Apply(t, true, _ => { b7Ipc++; return true; }));
+                                        bool step2 = b7Host.Sync(keyB, 1_100, false, b7Shell.NeedsApply, () => txtB, t => b7Shell.Apply(t, true, _ => { b7Ipc++; return !b7FailB; }));
+                                        bool afterFail = !step2 && b7Host.HasPendingFailure && b7Shell.NeedsApply && b7Shell.PendingTip == TrayTipSyncState.Normalize(txtB) && b7Shell.AppliedTip == TrayTipSyncState.Normalize(txtA);
+                                        // Return to A only 10ms later (well inside 500ms retry backoff for B): must clear PendingTip back to A immediately with 0 extra IPC
+                                        bool step3 = b7Host.Sync(keyA, 1_110, false, b7Shell.NeedsApply, () => txtA, t => b7Shell.Apply(t, true, _ => { b7Ipc++; return true; }));
+                                        bool hoverOk = b7Shell.RetryPending(true, _ => { b7Ipc++; return true; });
+                                        Check(step1 && afterFail && step3 && !b7Host.HasPendingFailure && !b7Shell.NeedsApply &&
+                                              hoverOk && b7Shell.AppliedTip == TrayTipSyncState.Normalize(txtA) && b7Shell.PendingTip == TrayTipSyncState.Normalize(txtA) && b7Ipc == 2,
+                                              $"TrayTipHostSync clears PendingTip on A->B(fail)->A so WM_MOUSEMOVE never resurrects obsolete tooltip B (ipc={b7Ipc})");
+                                    }
+
                                     // CoreRuntime.FormatTrayTooltip & TrayTipKey include stabilized battery, charging/ETA state, and language consistently within 120 chars
                                     var savedLang = L.Current;
                                     try
@@ -4089,6 +4115,55 @@ static class Tests
                                     trCfg.NoteDisconnectFailed(700_000);
                                     Check(!shortenInstant && !switchPathInstant && disableResets && trCfg.CooldownUntilMs >= 700_000 + BtIdleTracker.FailureBackoffMs,
                                           "BtIdleTracker handles live timeout changes, device swaps, disable=0 reset, and failure backoff cleanly");
+
+                                    // B1 regression: TryResolveBluetoothAddress never falls back to unverified global Bluetooth enumeration
+                                    bool rejectEmptyResolve = !BluetoothDisconnect.TryResolveBluetoothAddress("", null, out _, out _);
+                                    bool rejectUsbResolve = !BluetoothDisconnect.TryResolveBluetoothAddress(@"\\?\usb#vid_054c&pid_0ce6#0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null, out _, out _);
+                                    Check(rejectEmptyResolve && rejectUsbResolve,
+                                          "BluetoothDisconnect.TryResolveBluetoothAddress refuses empty or unbound non-BT HID paths without global radio fallback");
+
+                                    // B2 regression: same-batch button press cancels earlier neutral frame at timeout; OnTick requires fresh observable frame
+                                    var trBatch = new BtIdleTracker();
+                                    for (long ts = 0; ts < 300_000; ts += 1_000)
+                                        trBatch.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                    trBatch.ObserveBatchFrame(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                    trBatch.ObserveBatchFrame(btNeutral with { Bits = 1 << 1 }, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                    trBatch.ObserveBatchFrame(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000);
+                                    bool batchCanceled = !trBatch.CompleteBatch(btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 300_000) && trBatch.IdleSinceMs == 300_000;
+                                    for (long ts = 301_000; ts < 600_000; ts += 1_000)
+                                        trBatch.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                    trBatch.ObserveBatchFrame(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 600_000);
+                                    trBatch.ObserveBatchFrame(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 600_000);
+                                    bool batchNeutralFired = trBatch.CompleteBatch(btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 600_000);
+                                    var trTickFresh = new BtIdleTracker();
+                                    for (long ts = 0; ts <= 298_500; ts += 500)
+                                        trTickFresh.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                    // 1500ms silent window (> FreshObservationWindowMs=250ms, <= ObservationStaleMs=2000ms): must NOT false-disconnect on UIPI silence
+                                    bool silentTickBlocked = !trTickFresh.OnTick(true, true, btPathA, canObserveInput: true, timeoutMinutes: 5, nowMs: 300_000);
+                                    // Fresh neutral frame at 299,800ms (200ms <= 250ms): OnTick at 300,000ms fires cleanly
+                                    trTickFresh.ObserveBatchFrame(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 299_800);
+                                    bool freshTickFired = trTickFresh.OnTick(true, true, btPathA, canObserveInput: true, timeoutMinutes: 5, nowMs: 300_000);
+                                    Check(batchCanceled && batchNeutralFired && silentTickBlocked && freshTickFired,
+                                          "BtIdleTracker cancels timeout on same-batch activity and gates OnTick on fresh observable frames");
+
+                                    // B4 regression: device-bound reclaim idle seed preserves elapsed time on same device and resets on swap/activity
+                                    var trSeedMatch = new BtIdleTracker();
+                                    trSeedMatch.SeedIdleElapsed(btPathA, 240_000);
+                                    bool seedPre = trSeedMatch.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 10_000);
+                                    bool seedCaptured = trSeedMatch.TryCaptureIdleElapsed(11_000, out string capPath, out long capElapsed);
+                                    for (long ts = 11_000; ts < 70_000; ts += 1_000)
+                                        trSeedMatch.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: ts);
+                                    bool seedFiredAt60s = trSeedMatch.OnFrameObserved(btNeutral, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 70_000);
+                                    var trSeedSwap = new BtIdleTracker();
+                                    trSeedSwap.SeedIdleElapsed(btPathA, 240_000);
+                                    trSeedSwap.OnFrameObserved(btNeutral, btPathB, isBluetooth: true, timeoutMinutes: 5, nowMs: 10_000);
+                                    bool swapDiscardedSeed = trSeedSwap.IdleSinceMs == 10_000;
+                                    var trSeedAct = new BtIdleTracker();
+                                    trSeedAct.SeedIdleElapsed(btPathA, 240_000);
+                                    trSeedAct.OnFrameObserved(btNeutral with { Bits = 1 << 2 }, btPathA, isBluetooth: true, timeoutMinutes: 5, nowMs: 10_000);
+                                    bool actDiscardedSeed = trSeedAct.IdleSinceMs == 10_000;
+                                    Check(!seedPre && seedCaptured && capPath == btPathA && capElapsed == 241_000 && seedFiredAt60s && swapDiscardedSeed && actDiscardedSeed,
+                                          "BtIdleTracker transfers device-bound idle elapsed across reclaim and discards seed on device swap or activity");
 
                                     // 5. GeneralOptions BtIdleDisconnectMinutes legacy compatibility & validation (Source Generator)
                                     var legacyGen = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
@@ -4627,6 +4702,7 @@ static class Tests
                         !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { Busy = true }) &&
                         !IdleReclaimPolicy.CanTrimInProcess(idleBase with { Busy = true }) &&
                         !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { HardwareOpBusy = true }) &&
+                        !IdleReclaimPolicy.CanTrimInProcess(idleBase with { HardwareOpBusy = true }) &&
                         !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { ConfigDirty = true }) &&
                         !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { DraftDirty = true }) &&
                         !IdleReclaimPolicy.CanReclaimToHeadless(idleBase with { AppearanceSavePending = true }) &&
@@ -4696,10 +4772,13 @@ static class Tests
 
                     var tk = Guid.NewGuid();
                     string sid = "S-1-5-21-1000-2000-3000-1001";
+                    const string reclaimDevPath = @"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&2c3d4e5f&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
                     string[] validNormal = CoreRuntime.FormatReclaimArgs(tk, 4242, sid, paused: false).Split(' ');
                     string[] validPaused = CoreRuntime.FormatReclaimArgs(tk, 4242, sid, paused: true).Split(' ');
+                    string[] validTransfer = CoreRuntime.FormatReclaimArgs(tk, 4242, sid, paused: true, lowBatteryNotified: true, lowBatteryDevicePath: reclaimDevPath, btIdleDevicePath: reclaimDevPath, btIdleElapsedMs: 125_000).Split(' ');
                     bool pNorm = CoreRuntime.TryParseReclaimArgs(validNormal, out var tk1, out int pid1, out string sid1, out bool paused1);
                     bool pPaus = CoreRuntime.TryParseReclaimArgs(validPaused, out var tk2, out int pid2, out string sid2, out bool paused2);
+                    bool pXfer = CoreRuntime.TryParseReclaimArgs(validTransfer, out var tk3, out int pid3, out string sid3, out bool paused3, out var xfer3);
                     bool rejectBad =
                         !CoreRuntime.TryParseReclaimArgs(["--restart-admin", tk.ToString("N"), "4242", sid], out _, out _, out _, out _) &&
                         !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, Guid.Empty.ToString("N"), "4242", sid], out _, out _, out _, out _) &&
@@ -4707,21 +4786,50 @@ static class Tests
                         !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "-5", sid], out _, out _, out _, out _) &&
                         !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", ""], out _, out _, out _, out _) &&
                         !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--paused", "--paused"], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--low-bat", "ZZZ"], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--bt-idle", "0", "4142"], out _, out _, out _, out _) &&
+                        !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--bt-idle", "999999999", "4142"], out _, out _, out _, out _) &&
                         !CoreRuntime.TryParseReclaimArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--setup-usbip"], out _, out _, out _, out _);
                     Check(pNorm && tk1 == tk && pid1 == 4242 && sid1 == sid && !paused1 &&
                           pPaus && tk2 == tk && pid2 == 4242 && sid2 == sid && paused2 &&
+                          pXfer && tk3 == tk && pid3 == 4242 && sid3 == sid && paused3 &&
+                          xfer3.LowBatteryNotified && xfer3.LowBatteryDevicePath == reclaimDevPath &&
+                          xfer3.BtIdleDevicePath == reclaimDevPath && xfer3.BtIdleElapsedMs == 125_000 &&
                           rejectBad,
-                          "CoreRuntime.TryParseReclaimArgs validates --reclaim-headless ticket, PID, SID, and strict flag allowlist");
+                          "CoreRuntime.TryParseReclaimArgs validates --reclaim-headless ticket, PID, SID, hex transfer state, and strict flag allowlist");
 
+                    // B5 regression: VerifyReclaimPeer requires actual parent TokenUser SID match (spoofed CLI claim fails closed)
+                    using var curWinId = System.Security.Principal.WindowsIdentity.GetCurrent();
+                    string myActualSid = curWinId.User?.Value ?? "";
+                    bool selfSidOk = Native.TryGetProcessUserSid(Environment.ProcessId, out string queriedSelfSid) && queriedSelfSid == myActualSid && !Native.TryGetProcessUserSid(0, out _);
                     bool peerOk =
-                        CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"c:\app\dualfusion.exe") &&
-                        !CoreRuntime.VerifyReclaimPeer(200, 200, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
-                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, "S-1-5-21-other", 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
-                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, 1, 2, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
-                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, 1, 1, @"C:\Evil\DualFusion.exe", @"C:\App\DualFusion.exe") &&
-                        !CoreRuntime.VerifyReclaimPeer(0, 200, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe");
-                    Check(peerOk,
-                          "CoreRuntime.VerifyReclaimPeer enforces same-account, same-session, same-binary, non-self parent contract");
+                        CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"c:\app\dualfusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(200, 200, sid, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, "S-1-5-21-other", sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, "", sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, "S-1-5-21-other", 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, sid, 1, 2, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(100, 200, sid, sid, sid, 1, 1, @"C:\Evil\DualFusion.exe", @"C:\App\DualFusion.exe") &&
+                        !CoreRuntime.VerifyReclaimPeer(0, 200, sid, sid, sid, 1, 1, @"C:\App\DualFusion.exe", @"C:\App\DualFusion.exe");
+                    Check(selfSidOk && peerOk,
+                          "CoreRuntime.VerifyReclaimPeer and Native.TryGetProcessUserSid enforce actual parent TokenUser SID, same-session, same-binary contract");
+
+                    // B6 regression: Engine hardwareOpGate strictly excludes concurrent BT idle disconnect and reclaim reservation
+                    using (var engGate = new Engine(autoStart: false))
+                    {
+                        bool op1 = engGate.TryBeginBtIdleDisconnectOp();
+                        bool reclaimBlockedDuringOp = !engGate.TryAcquireReclaimReservation();
+                        bool busyFlagSet = engGate.IsBtIdleDisconnecting;
+                        engGate.EndBtIdleDisconnectOp();
+                        bool busyFlagCleared = !engGate.IsBtIdleDisconnecting;
+                        bool rec1 = engGate.TryAcquireReclaimReservation();
+                        bool opBlockedDuringReclaim = !engGate.TryBeginBtIdleDisconnectOp();
+                        engGate.ReleaseReclaimReservation();
+                        bool op2 = engGate.TryBeginBtIdleDisconnectOp();
+                        engGate.EndBtIdleDisconnectOp();
+                        Check(op1 && reclaimBlockedDuringOp && busyFlagSet && busyFlagCleared && rec1 && opBlockedDuringReclaim && op2 && !engGate.IsBtIdleDisconnecting,
+                              "Engine hardwareOpGate enforces strict mutual exclusion between BT idle disconnect teardown and reclaim reservation");
+                    }
 
                     var hTicket = Guid.NewGuid();
                     using (var hReady = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(hTicket)))

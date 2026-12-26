@@ -712,7 +712,34 @@ internal sealed partial class DualCircleOrb : Grid
     internal string? OutputTooltip { get; set; }
     internal bool IsOutputHovered => hoveredZone == HitZone.Output;
     internal string InputTooltipTextForTesting => BuildInputTooltip();
-    internal string BatteryEtaTextForTesting => "";
+    internal string BatteryEtaTextForTesting => CollectExtraStageTextForTesting(stage);
+
+    string CollectExtraStageTextForTesting(Panel root)
+    {
+        var sb = new System.Text.StringBuilder();
+        CollectExtraStageTextRecursive(root, sb);
+        return sb.ToString();
+    }
+
+    void CollectExtraStageTextRecursive(Panel panel, System.Text.StringBuilder sb)
+    {
+        foreach (var child in panel.Children)
+        {
+            if (child is TextBlock tb)
+            {
+                if (ReferenceEquals(tb, batteryPercentText) || ReferenceEquals(tb, batteryAlertText)) continue;
+                if (tb.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(tb.Text))
+                {
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append(tb.Text);
+                }
+            }
+            else if (child is Panel nested && nested.Visibility == Visibility.Visible)
+            {
+                CollectExtraStageTextRecursive(nested, sb);
+            }
+        }
+    }
 
     internal DualCircleOrb(OrbSize size = OrbSize.Hero)
     {
@@ -2254,6 +2281,7 @@ internal sealed partial class DualCircleOrb : Grid
             lastPaletteKey = palKey;
             ApplyPaletteAndShapes(state, hc);
             UpdateAccessibilityLabel(state);
+            RefreshHoveredInputTooltip();
         }
 
         if (size == OrbSize.Hero)
@@ -2411,6 +2439,12 @@ internal sealed partial class DualCircleOrb : Grid
             outIncomingGlyphLayer.Visibility = Visibility.Collapsed;
     }
 
+    void RefreshHoveredInputTooltip()
+    {
+        if (hitOverlay != null && hoveredZone == HitZone.Input && (ShowTooltips || ShowInputTooltip))
+            ToolTipService.SetToolTip(hitOverlay, BuildInputTooltip());
+    }
+
     void ApplyBatteryTelemetry(bool showBattery, bool hc)
     {
         if (batteryTrackPath == null || batteryValuePath == null) return;
@@ -2421,6 +2455,7 @@ internal sealed partial class DualCircleOrb : Grid
             if (batteryBadgeHost != null) batteryBadgeHost.Visibility = Visibility.Collapsed;
             if (batteryChargeIcon != null) batteryChargeIcon.Visibility = Visibility.Collapsed;
             if (batteryAlertText != null) batteryAlertText.Visibility = Visibility.Collapsed;
+            RefreshHoveredInputTooltip();
             return;
         }
 
@@ -2476,8 +2511,7 @@ internal sealed partial class DualCircleOrb : Grid
         if (batteryAlertText != null)
             batteryAlertText.Visibility = criticalLow ? Visibility.Visible : Visibility.Collapsed;
 
-        if (hitOverlay != null && hoveredZone == HitZone.Input && (ShowTooltips || ShowInputTooltip))
-            ToolTipService.SetToolTip(hitOverlay, BuildInputTooltip());
+        RefreshHoveredInputTooltip();
 
         if (pct <= 0)
         {

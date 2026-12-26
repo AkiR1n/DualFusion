@@ -145,12 +145,11 @@ public partial class App : Application
     internal string Recent { get; private set; } = "";
     internal bool RecentIsForeground => Recent != "" && focused == Recent;
     bool lowBatteryNotified;
+    string lowBatteryDevicePath = "";
     bool? lastTransportBt;
     long btDisconnectGraceUntilMs;
     Profile? lastHudActive;
-    CoreRuntime.TrayTipKey? lastTrayTipKey;
-    CoreRuntime.TrayTipKey? lastFailedTrayTipKey;
-    long nextTrayTipRetryMs;
+    readonly TrayTipHostSync trayTipSync = new();
 
     internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? Demo : new Status());
     internal bool CurrentTransportIsBt
@@ -451,6 +450,7 @@ public partial class App : Application
                 Recent = h.Recent;
                 startupWarning = h.StartupWarning;
                 lowBatteryNotified = h.LowBatteryNotified;
+                lowBatteryDevicePath = h.LowBatteryDevicePath;
                 lastTransportBt = h.LastTransportBt;
                 btDisconnectGraceUntilMs = h.BtDisconnectGraceUntilMs;
                 trayLaunch = true;
@@ -2798,19 +2798,13 @@ public partial class App : Application
         if (shell == null) return;
         var tipProf = active ?? Edited;
         var tipKey = CoreRuntime.TrayTipKey.From(s, tipProf, Paused);
-        if (!forceRetry && tipKey == lastTrayTipKey) return;
-        if (!forceRetry && tipKey == lastFailedTrayTipKey && now < nextTrayTipRetryMs) return;
-        if (shell.Tip(CoreRuntime.FormatTrayTooltip(s, tipProf, Paused)))
-        {
-            lastTrayTipKey = tipKey;
-            lastFailedTrayTipKey = null;
-            nextTrayTipRetryMs = 0;
-        }
-        else
-        {
-            lastFailedTrayTipKey = tipKey;
-            nextTrayTipRetryMs = now + 500;
-        }
+        trayTipSync.Sync(
+            tipKey,
+            now,
+            forceRetry,
+            shellNeedsApply: shell.NeedsTipApply,
+            () => CoreRuntime.FormatTrayTooltip(s, tipProf, Paused),
+            shell.Tip);
     }
 
     internal void Tick()
@@ -2963,17 +2957,34 @@ public partial class App : Application
             }
             int effBat = s.EffectiveBattery;
             bool effChg = s.EffectiveCharging;
-            if (s.Connected && effBat is >= 0 and <= 15 && !effChg)
+            if (s.Connected)
             {
-                if (!lowBatteryNotified)
+                if (!string.IsNullOrEmpty(lowBatteryDevicePath) &&
+                    !string.IsNullOrEmpty(s.DevicePath) &&
+                    !s.DevicePath.Equals(lowBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
                 {
-                    lowBatteryNotified = true;
-                    NotifyHud(L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat), L.T("请连接 USB 充电", "Connect USB to charge"));
+                    lowBatteryNotified = false;
+                    lowBatteryDevicePath = "";
+                }
+                if (effBat is >= 0 and <= 15 && !effChg)
+                {
+                    if (!lowBatteryNotified)
+                    {
+                        lowBatteryNotified = true;
+                        lowBatteryDevicePath = s.DevicePath;
+                        NotifyHud(L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat), L.T("请连接 USB 充电", "Connect USB to charge"));
+                    }
+                }
+                else if (effBat > 25 || effChg)
+                {
+                    lowBatteryNotified = false;
+                    lowBatteryDevicePath = "";
                 }
             }
-            else if (s.Connected && (effBat > 25 || effChg))
+            else if (effBt == null)
             {
                 lowBatteryNotified = false;
+                lowBatteryDevicePath = "";
             }
         }
 
@@ -3136,11 +3147,21 @@ public partial class App : Application
         }
 
         bool capturedPaused = Paused;
+        bool capturedLowBat = lowBatteryNotified;
+        string capturedLowBatPath = lowBatteryDevicePath;
+        string capturedBtIdlePath = "";
+        long capturedBtIdleElapsedMs = 0;
+        if (engine != null && engine.TryCaptureBtIdleTransfer(Environment.TickCount64, out var bip, out var bie))
+        {
+            capturedBtIdlePath = bip;
+            capturedBtIdleElapsedMs = bie;
+        }
         reclaimInProgress = true;
         EventWaitHandle? ready = null;
         EventWaitHandle? commit = null;
         EventWaitHandle? abort = null;
         Process? child = null;
+        bool engineReserved = false;
         bool committed = false;
         try
         {
@@ -3155,7 +3176,15 @@ public partial class App : Application
             if (string.IsNullOrEmpty(userSid))
                 throw new InvalidOperationException("Missing current Windows user SID.");
 
-            string launchArgs = CoreRuntime.FormatReclaimArgs(ticket, Environment.ProcessId, userSid, capturedPaused);
+            string launchArgs = CoreRuntime.FormatReclaimArgs(
+                ticket,
+                Environment.ProcessId,
+                userSid,
+                capturedPaused,
+                capturedLowBat,
+                capturedLowBatPath,
+                capturedBtIdlePath,
+                capturedBtIdleElapsedMs);
             var readyHandle = ready;
 
             var (spawned, childReady) = await Task.Run(() =>
@@ -3188,14 +3217,19 @@ public partial class App : Application
                 return;
             }
 
-            // Final atomic UI-thread gate before commit: abort cleanly if user interacted, Paused changed,
-            // controller entered virtual mode, config dirtied, or an elevated takeover was reserved.
+            // Acquire exclusive engine reclaim reservation BEFORE final eligibility check & commit so
+            // no BT idle disconnect teardown or IOCTL can start concurrently while we hand off and quit.
+            engineReserved = engine == null || engine.TryAcquireReclaimReservation();
             var finalCheck = CaptureIdleReclaimInput() with { ReclaimInProgress = false };
-            if (Paused != capturedPaused || !IdleReclaimPolicy.CanReclaimToHeadless(in finalCheck))
+            bool transferStillMatches =
+                Paused == capturedPaused &&
+                lowBatteryNotified == capturedLowBat &&
+                string.Equals(lowBatteryDevicePath, capturedLowBatPath, StringComparison.OrdinalIgnoreCase);
+            if (!engineReserved || !transferStillMatches || !IdleReclaimPolicy.CanReclaimToHeadless(in finalCheck))
             {
                 try { abort.Set(); } catch { }
                 idleReclaim.RecordReclaimAborted();
-                Log.Write("空闲内存回收交接前状态已变化，已无感取消并保持当前实例");
+                Log.Write("空闲内存回收交接前状态已变化或硬件操作进行中，已无感取消并保持当前实例");
                 return;
             }
 
@@ -3223,7 +3257,11 @@ public partial class App : Application
             try { ready?.Dispose(); } catch { }
             try { commit?.Dispose(); } catch { }
             try { abort?.Dispose(); } catch { }
-            if (!committed) reclaimInProgress = false;
+            if (!committed)
+            {
+                if (engineReserved) engine?.ReleaseReclaimReservation();
+                reclaimInProgress = false;
+            }
         }
     }
 }

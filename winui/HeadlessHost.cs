@@ -39,6 +39,7 @@ internal sealed class HandoffState
     internal string Recent = "";
     internal string StartupWarning = "";
     internal bool LowBatteryNotified;
+    internal string LowBatteryDevicePath = "";
     internal bool? LastTransportBt;
     internal long BtDisconnectGraceUntilMs;
     internal long StartupElapsedMs;
@@ -316,6 +317,12 @@ internal static class HeadlessHost
 
         bool restart = mode == "--restart-admin";
         bool reclaim = mode == CoreRuntime.ReclaimHeadlessFlag;
+        if (reclaim && (CoreRuntime.IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild))
+        {
+            Environment.ExitCode = 0;
+            handoff = null;
+            return true;
+        }
         bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray")) || reclaim;
         bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray")) || reclaim;
 
@@ -361,9 +368,10 @@ internal static class HeadlessHost
         try
         {
             bool reclaimPaused = false;
+            CoreRuntime.ReclaimTransferState reclaimTransfer = default;
             if (reclaim)
             {
-                if (!CoreRuntime.AwaitReclaimPrevious(args, out reclaimPaused))
+                if (!CoreRuntime.AwaitReclaimPrevious(args, out reclaimPaused, out reclaimTransfer))
                 {
                     Environment.ExitCode = 0;
                     handoff = null;
@@ -431,7 +439,8 @@ internal static class HeadlessHost
             Profile? lastHudActive = null;
             string focused = "";
             string recent = "";
-            bool lowBatteryNotified = false;
+            bool lowBatteryNotified = reclaim && reclaimTransfer.LowBatteryNotified;
+            string lowBatteryDevicePath = reclaim && reclaimTransfer.LowBatteryNotified ? reclaimTransfer.LowBatteryDevicePath : "";
             bool? lastTransportBt = null;
             long btDisconnectGraceUntilMs = 0;
             long pendingRadialEpoch = 0;
@@ -442,17 +451,19 @@ internal static class HeadlessHost
             Tuple<string, int>? pendingBtIdleHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
             bool wantQuit = false;
-            CoreRuntime.TrayTipKey? lastTipKey = null;
-            CoreRuntime.TrayTipKey? lastFailedTipKey = null;
-            long nextTipRetryMs = 0;
+            var trayTipSync = new TrayTipHostSync();
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
+
+            engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, BtIdleDisconnectMinutes = general.BtIdleDisconnectMinutes, IsPaused = paused };
+            if (reclaim && reclaimTransfer.BtIdleElapsedMs > 0 && !string.IsNullOrEmpty(reclaimTransfer.BtIdleDevicePath))
+                engine.SeedBtIdleTransfer(reclaimTransfer.BtIdleDevicePath, reclaimTransfer.BtIdleElapsedMs);
 
             var state = new HandoffState
             {
                 Mutex = ownedMutex,
                 ElevatedMutex = elevatedMutex,
                 UpdateRequest = updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId),
-                Engine = engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, BtIdleDisconnectMinutes = general.BtIdleDisconnectMinutes, IsPaused = paused },
+                Engine = engine,
                 Shell = null!,
                 Foreground = fgMon = new ForegroundMonitor(),
                 Config = config,
@@ -657,39 +668,49 @@ internal static class HeadlessHost
                 var prof = active ?? config.Profiles[0];
                 var tipKey = CoreRuntime.TrayTipKey.From(s, prof, paused);
                 long tipNow = Environment.TickCount64;
-                if (tipKey != lastTipKey && (tipKey != lastFailedTipKey || tipNow >= nextTipRetryMs))
-                {
-                    if (shell.Tip(CoreRuntime.FormatTrayTooltip(s, prof, paused)))
-                    {
-                        lastTipKey = tipKey;
-                        lastFailedTipKey = null;
-                        nextTipRetryMs = 0;
-                    }
-                    else
-                    {
-                        lastFailedTipKey = tipKey;
-                        nextTipRetryMs = tipNow + 500;
-                    }
-                }
+                trayTipSync.Sync(
+                    tipKey,
+                    tipNow,
+                    forceRetry: false,
+                    shellNeedsApply: shell.NeedsTipApply,
+                    () => CoreRuntime.FormatTrayTooltip(s, prof, paused),
+                    shell.Tip);
 
                 int effBat = s.EffectiveBattery;
                 bool effChg = s.EffectiveCharging;
-                if (s.Connected && effBat is >= 0 and <= 15 && !effChg)
+                if (s.Connected)
                 {
-                    if (!lowBatteryNotified)
+                    if (!string.IsNullOrEmpty(lowBatteryDevicePath) &&
+                        !string.IsNullOrEmpty(s.DevicePath) &&
+                        !s.DevicePath.Equals(lowBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
                     {
-                        lowBatteryNotified = true;
-                        if (general.HudEnabled)
+                        lowBatteryNotified = false;
+                        lowBatteryDevicePath = "";
+                    }
+                    if (effBat is >= 0 and <= 15 && !effChg)
+                    {
+                        if (!lowBatteryNotified)
                         {
-                            RequestUiHandoff(HandoffActionKind.NotifyHud,
-                                hudTitle: L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat),
-                                hudSub: L.T("请连接 USB 充电", "Connect USB to charge"));
+                            lowBatteryNotified = true;
+                            lowBatteryDevicePath = s.DevicePath;
+                            if (general.HudEnabled)
+                            {
+                                RequestUiHandoff(HandoffActionKind.NotifyHud,
+                                    hudTitle: L.F("{0} 电量低 (约 {1}%)", "{0} Low Battery (~{1}%)", s.Model, effBat),
+                                    hudSub: L.T("请连接 USB 充电", "Connect USB to charge"));
+                            }
                         }
                     }
+                    else if (effBat > 25 || effChg)
+                    {
+                        lowBatteryNotified = false;
+                        lowBatteryDevicePath = "";
+                    }
                 }
-                else if (s.Connected && (effBat > 25 || effChg))
+                else if (effBt == null)
                 {
                     lowBatteryNotified = false;
+                    lowBatteryDevicePath = "";
                 }
             }
 
@@ -962,6 +983,7 @@ internal static class HeadlessHost
             state.Focused = focused;
             state.Recent = recent;
             state.LowBatteryNotified = lowBatteryNotified;
+            state.LowBatteryDevicePath = lowBatteryDevicePath;
             state.LastTransportBt = lastTransportBt;
             state.BtDisconnectGraceUntilMs = btDisconnectGraceUntilMs;
             state.StartupElapsedMs = startupSw.ElapsedMilliseconds;

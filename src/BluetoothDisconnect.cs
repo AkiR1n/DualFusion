@@ -18,8 +18,6 @@ internal static class BluetoothDisconnect
     const uint GenericRead = 0x80000000u;
     const int ErrorInvalidParameter = 87;
     const int ErrorDeviceNotConnected = 1167;
-    const uint CmGetIdListFilterEnumerator = 0x00000001;
-    const int CrBufferSmall = 0x1A;
 
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     static extern nint BluetoothFindFirstRadio(ref BluetoothProbe.BluetoothFindRadioParams pbtfrp, out nint phRadio);
@@ -31,19 +29,6 @@ internal static class BluetoothDisconnect
     [DllImport("BluetoothAPIs.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool BluetoothFindRadioClose(nint hFind);
-
-    [DllImport("BluetoothAPIs.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern nint BluetoothFindFirstDevice(
-        ref BluetoothProbe.BluetoothDeviceSearchParams pbtsp,
-        ref BluetoothProbe.BluetoothDeviceInfo pbtdi);
-
-    [DllImport("BluetoothAPIs.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool BluetoothFindNextDevice(nint hFind, ref BluetoothProbe.BluetoothDeviceInfo pbtdi);
-
-    [DllImport("BluetoothAPIs.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool BluetoothFindDeviceClose(nint hFind);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -77,12 +62,6 @@ internal static class BluetoothDisconnect
 
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
     static extern int CM_Get_Device_IDW(uint node, StringBuilder id, int length, int flags);
-
-    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-    static extern int CM_Get_Device_ID_List_SizeW(out uint pulLen, string? pszFilter, uint ulFlags);
-
-    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-    static extern int CM_Get_Device_ID_ListW(string? pszFilter, char[] buffer, uint bufferLen, uint ulFlags);
 
     internal static bool IsValidMac(ulong btAddress) =>
         btAddress != 0 && (btAddress >> 48) == 0 && btAddress != 0xFFFFFFFFFFFFUL;
@@ -310,90 +289,21 @@ internal static class BluetoothDisconnect
         }
     }
 
-    // Source 3 (fallback B): enumerate currently connected Bluetooth DualSense/Edge devices;
-    // succeeds ONLY when exactly one connected DualSense/Edge exists so multi-controller setups never disconnect the wrong pad.
-    internal static bool TryFindUniqueConnectedDualSenseAddress(out ulong btAddress)
-    {
-        btAddress = 0;
-        try
-        {
-            string[] bthIds = EnumerateBthEnumIds();
-            var search = new BluetoothProbe.BluetoothDeviceSearchParams
-            {
-                dwSize = (uint)Marshal.SizeOf<BluetoothProbe.BluetoothDeviceSearchParams>(),
-                fReturnAuthenticated = true,
-                fReturnRemembered = true,
-                fReturnUnknown = false,
-                fReturnConnected = true,
-                fIssueInquiry = false,
-                cTimeoutMultiplier = 0,
-                hRadio = 0
-            };
-            var info = new BluetoothProbe.BluetoothDeviceInfo
-            {
-                dwSize = (uint)Marshal.SizeOf<BluetoothProbe.BluetoothDeviceInfo>()
-            };
-            nint hFind = BluetoothFindFirstDevice(ref search, ref info);
-            if (hFind == 0) return false;
-
-            ulong foundAddr = 0;
-            int matchCount = 0;
-            try
-            {
-                do
-                {
-                    if (!info.fConnected) continue;
-                    ulong addr = info.Address & 0xFFFFFFFFFFFFUL;
-                    if (!IsValidMac(addr)) continue;
-
-                    string macHex = BluetoothProbe.FormatMacHex(addr);
-                    bool matched = false;
-                    bool sawExplicitHw = false;
-                    for (int i = 0; i < bthIds.Length; i++)
-                    {
-                        string id = bthIds[i];
-                        if (!id.Contains(macHex, StringComparison.OrdinalIgnoreCase)) continue;
-                        if (id.Contains("VID", StringComparison.OrdinalIgnoreCase) && id.Contains("PID", StringComparison.OrdinalIgnoreCase))
-                            sawExplicitHw = true;
-                        if (BluetoothProbe.MatchDualSense(null, id, out _))
-                        {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched && !sawExplicitHw)
-                        matched = BluetoothProbe.MatchDualSense(info.szName, null, out _);
-
-                    if (matched)
-                    {
-                        matchCount++;
-                        foundAddr = addr;
-                        if (matchCount > 1) return false;
-                    }
-                    info.dwSize = (uint)Marshal.SizeOf<BluetoothProbe.BluetoothDeviceInfo>();
-                }
-                while (BluetoothFindNextDevice(hFind, ref info));
-            }
-            finally
-            {
-                BluetoothFindDeviceClose(hFind);
-            }
-            if (matchCount == 1 && IsValidMac(foundAddr))
-            {
-                btAddress = foundAddr;
-                return true;
-            }
-        }
-        catch { }
-        return false;
-    }
-
+    // Resolves a Bluetooth MAC address strictly bound to the tracked HID device path or active InputStream handle.
+    // Never falls back to unverified global Bluetooth radio enumeration so a wrong controller can never be disconnected.
     internal static bool TryResolveBluetoothAddress(
         string? hidDevicePath,
         Func<byte[], bool>? readFeature09,
         out ulong btAddress,
         out string source)
     {
+        if (string.IsNullOrWhiteSpace(hidDevicePath) && readFeature09 == null)
+        {
+            btAddress = 0;
+            source = "";
+            return false;
+        }
+
         if (TryGetMacFromDevNodeParents(hidDevicePath, out btAddress))
         {
             source = "devnode";
@@ -417,12 +327,6 @@ internal static class BluetoothDisconnect
         else if (TryReadMacFromHidFeature09(hidDevicePath, out btAddress))
         {
             source = "feature09";
-            return true;
-        }
-
-        if (TryFindUniqueConnectedDualSenseAddress(out btAddress))
-        {
-            source = "btapi";
             return true;
         }
 
@@ -493,47 +397,22 @@ internal static class BluetoothDisconnect
             return false;
         }
     }
-
-    static string[] EnumerateBthEnumIds()
-    {
-        try
-        {
-            for (int attempt = 0; attempt < 3; attempt++)
-            {
-                if (CM_Get_Device_ID_List_SizeW(out uint len, "BTHENUM", CmGetIdListFilterEnumerator) != 0 || len <= 1)
-                    return [];
-                var buf = new char[len];
-                int cr = CM_Get_Device_ID_ListW("BTHENUM", buf, len, CmGetIdListFilterEnumerator);
-                if (cr == CrBufferSmall) continue;
-                if (cr != 0) return [];
-                var list = new List<string>(16);
-                int start = 0;
-                for (int i = 0; i < buf.Length; i++)
-                {
-                    if (buf[i] != '\0') continue;
-                    if (i == start) break;
-                    list.Add(new string(buf, start, i - start));
-                    start = i + 1;
-                }
-                return [.. list];
-            }
-            return [];
-        }
-        catch { return []; }
-    }
 }
 
 // Pure-C# drift-resistant Bluetooth idle inactivity state machine.
 // Guarantees:
 //  - Never times or triggers on USB wired connections, when disabled (0), or when input frames cannot be observed.
 //  - Ignores minor stick drift (<=24/128 ~= 18.75%), trigger deadzone noise (<=20/255), and stationary gyro/accel noise.
-//  - Resets cleanly on observation gaps (>2s, e.g. UIPI-blocked Direct mode or sleep/resume) to prevent false disconnects.
+//  - Evaluates timeout after an entire input batch so real activity later in the same batch cancels an earlier neutral frame.
+//  - Requires fresh observable frames before triggering on a tick and resets cleanly on observation gaps (>2s).
+//  - Supports device-bound idle elapsed transfer across Tier 1 headless reclaim, resetting immediately on device swap or activity.
 //  - Debounces triggered disconnects (15s cooldown; 60s backoff on Win32 IOCTL failure).
 internal sealed class BtIdleTracker
 {
     internal static readonly int[] AllowedMinutes = [0, 5, 10, 15, 30];
     internal const int StickDeltaThreshold = 24;
     internal const int TriggerThreshold = 20;
+    internal const long FreshObservationWindowMs = 250;
     internal const long ObservationStaleMs = 2_000;
     internal const long CooldownAfterTriggerMs = 15_000;
     internal const long FailureBackoffMs = 60_000;
@@ -580,8 +459,11 @@ internal sealed class BtIdleTracker
     long idleSinceMs = -1;
     long lastObservedFrameMs = -1;
     long cooldownUntilMs;
+    string seededPath = "";
+    long seededElapsedMs;
 
     internal bool IsTracking => tracking;
+    internal string TrackedPath => trackedPath;
     internal long IdleSinceMs => idleSinceMs;
     internal long LastObservedFrameMs => lastObservedFrameMs;
     internal long CooldownUntilMs => cooldownUntilMs;
@@ -593,6 +475,38 @@ internal sealed class BtIdleTracker
         idleSinceMs = -1;
         lastObservedFrameMs = -1;
         lastTimeoutMinutes = 0;
+        seededPath = "";
+        seededElapsedMs = 0;
+    }
+
+    internal void SeedIdleElapsed(string? devicePath, long elapsedMs)
+    {
+        if (string.IsNullOrWhiteSpace(devicePath) || elapsedMs <= 0)
+        {
+            seededPath = "";
+            seededElapsedMs = 0;
+            return;
+        }
+        seededPath = devicePath.Trim();
+        seededElapsedMs = Math.Min(elapsedMs, 86_400_000L);
+    }
+
+    internal bool TryCaptureIdleElapsed(long nowMs, out string devicePath, out long elapsedMs)
+    {
+        if (tracking &&
+            lastObservedFrameMs >= 0 &&
+            nowMs >= idleSinceMs &&
+            nowMs >= lastObservedFrameMs &&
+            nowMs - lastObservedFrameMs <= ObservationStaleMs &&
+            !string.IsNullOrWhiteSpace(trackedPath))
+        {
+            devicePath = trackedPath;
+            elapsedMs = Math.Max(0, nowMs - idleSinceMs);
+            return elapsedMs > 0;
+        }
+        devicePath = "";
+        elapsedMs = 0;
+        return false;
     }
 
     internal void NoteDisconnectFailed(long nowMs)
@@ -602,23 +516,29 @@ internal sealed class BtIdleTracker
         if (tracking) idleSinceMs = nowMs;
     }
 
-    internal bool OnFrameObserved(Frame f, string devicePath, bool isBluetooth, int timeoutMinutes, long nowMs)
+    internal void ObserveBatchFrame(Frame f, string devicePath, bool isBluetooth, int timeoutMinutes, long nowMs)
     {
         int mins = NormalizeMinutes(timeoutMinutes);
         if (mins <= 0 || !isBluetooth || string.IsNullOrWhiteSpace(devicePath))
         {
             Reset();
-            return false;
+            return;
         }
 
+        bool active = HasUserActivity(f);
         if (!tracking || !devicePath.Equals(trackedPath, StringComparison.OrdinalIgnoreCase))
         {
             tracking = true;
             trackedPath = devicePath;
             lastTimeoutMinutes = mins;
-            idleSinceMs = nowMs;
+            if (!active && seededElapsedMs > 0 && devicePath.Equals(seededPath, StringComparison.OrdinalIgnoreCase))
+                idleSinceMs = nowMs - seededElapsedMs;
+            else
+                idleSinceMs = nowMs;
+            seededPath = "";
+            seededElapsedMs = 0;
             lastObservedFrameMs = nowMs;
-            return false;
+            return;
         }
 
         if (mins != lastTimeoutMinutes)
@@ -633,20 +553,34 @@ internal sealed class BtIdleTracker
         }
         lastObservedFrameMs = nowMs;
 
-        if (HasUserActivity(f))
-        {
+        if (active)
             idleSinceMs = nowMs;
+    }
+
+    internal bool CompleteBatch(string devicePath, bool isBluetooth, int timeoutMinutes, long nowMs)
+    {
+        int mins = NormalizeMinutes(timeoutMinutes);
+        if (!tracking || !isBluetooth || mins <= 0 || string.IsNullOrWhiteSpace(devicePath))
             return false;
-        }
+        if (!devicePath.Equals(trackedPath, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (mins != lastTimeoutMinutes)
+            return false;
 
         long timeoutMs = mins * 60_000L;
-        if (idleSinceMs >= 0 && nowMs - idleSinceMs >= timeoutMs && nowMs >= cooldownUntilMs)
+        if (nowMs - idleSinceMs >= timeoutMs && nowMs >= cooldownUntilMs)
         {
             cooldownUntilMs = nowMs + CooldownAfterTriggerMs;
             idleSinceMs = nowMs;
             return true;
         }
         return false;
+    }
+
+    internal bool OnFrameObserved(Frame f, string devicePath, bool isBluetooth, int timeoutMinutes, long nowMs)
+    {
+        ObserveBatchFrame(f, devicePath, isBluetooth, timeoutMinutes, nowMs);
+        return CompleteBatch(devicePath, isBluetooth, timeoutMinutes, nowMs);
     }
 
     internal bool OnTick(bool connected, bool isBluetooth, string devicePath, bool canObserveInput, int timeoutMinutes, long nowMs)
@@ -674,8 +608,13 @@ internal sealed class BtIdleTracker
             return false;
         }
 
+        // Require freshly observed frames before firing on a timer tick so UIPI silence or brief stalls
+        // never count unobserved time toward an auto-disconnect trigger.
+        if (nowMs - lastObservedFrameMs > FreshObservationWindowMs)
+            return false;
+
         long timeoutMs = mins * 60_000L;
-        if (idleSinceMs >= 0 && nowMs - idleSinceMs >= timeoutMs && nowMs >= cooldownUntilMs)
+        if (nowMs - idleSinceMs >= timeoutMs && nowMs >= cooldownUntilMs)
         {
             cooldownUntilMs = nowMs + CooldownAfterTriggerMs;
             idleSinceMs = nowMs;

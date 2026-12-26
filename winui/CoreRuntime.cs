@@ -90,25 +90,117 @@ internal static class CoreRuntime
     internal static string ReclaimCommitName(Guid ticket) => @"Local\DualFusion.ReclaimCommit." + ticket.ToString("N");
     internal static string ReclaimAbortName(Guid ticket) => @"Local\DualFusion.ReclaimAbort." + ticket.ToString("N");
 
-    internal static string FormatReclaimArgs(Guid ticket, int parentPid, string userSid, bool paused) =>
-        $"{ReclaimHeadlessFlag} {ticket:N} {parentPid} {userSid}" + (paused ? " --paused" : "");
+    internal readonly record struct ReclaimTransferState(
+        bool LowBatteryNotified,
+        string LowBatteryDevicePath,
+        string BtIdleDevicePath,
+        long BtIdleElapsedMs);
 
-    internal static bool TryParseReclaimArgs(string[] args, out Guid ticket, out int parentPid, out string userSid, out bool paused)
+    static string EncodeReclaimPathHex(string path) =>
+        Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(path.Trim()));
+
+    static bool TryDecodeReclaimPathHex(string hex, out string path)
+    {
+        path = "";
+        if (string.IsNullOrWhiteSpace(hex) || hex.Length > 2048 || (hex.Length & 1) != 0)
+            return false;
+        try
+        {
+            byte[] bytes = Convert.FromHexString(hex);
+            string decoded = System.Text.Encoding.UTF8.GetString(bytes).Trim();
+            if (string.IsNullOrWhiteSpace(decoded)) return false;
+            path = decoded;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static string FormatReclaimArgs(
+        Guid ticket,
+        int parentPid,
+        string userSid,
+        bool paused,
+        bool lowBatteryNotified = false,
+        string? lowBatteryDevicePath = null,
+        string? btIdleDevicePath = null,
+        long btIdleElapsedMs = 0)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(ReclaimHeadlessFlag).Append(' ')
+          .Append(ticket.ToString("N")).Append(' ')
+          .Append(parentPid.ToString(CultureInfo.InvariantCulture)).Append(' ')
+          .Append(userSid);
+        if (paused) sb.Append(" --paused");
+        if (lowBatteryNotified && !string.IsNullOrWhiteSpace(lowBatteryDevicePath))
+        {
+            sb.Append(" --low-bat ").Append(EncodeReclaimPathHex(lowBatteryDevicePath));
+        }
+        if (btIdleElapsedMs > 0 && !string.IsNullOrWhiteSpace(btIdleDevicePath))
+        {
+            long clamped = Math.Min(btIdleElapsedMs, 86_400_000L);
+            sb.Append(" --bt-idle ")
+              .Append(clamped.ToString(CultureInfo.InvariantCulture)).Append(' ')
+              .Append(EncodeReclaimPathHex(btIdleDevicePath));
+        }
+        return sb.ToString();
+    }
+
+    internal static bool TryParseReclaimArgs(string[] args, out Guid ticket, out int parentPid, out string userSid, out bool paused) =>
+        TryParseReclaimArgs(args, out ticket, out parentPid, out userSid, out paused, out _);
+
+    internal static bool TryParseReclaimArgs(
+        string[] args,
+        out Guid ticket,
+        out int parentPid,
+        out string userSid,
+        out bool paused,
+        out ReclaimTransferState transfer)
     {
         ticket = Guid.Empty;
         parentPid = 0;
         userSid = "";
         paused = false;
+        transfer = default;
         if (args.Length < 4 || args[0] != ReclaimHeadlessFlag) return false;
         if (!Guid.TryParseExact(args[1], "N", out ticket) || ticket == Guid.Empty) return false;
         if (!int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out parentPid) || parentPid <= 0) return false;
         if (string.IsNullOrWhiteSpace(args[3])) return false;
         userSid = args[3];
+
+        bool lowBat = false;
+        string lowBatPath = "";
+        bool sawBtIdle = false;
+        string btIdlePath = "";
+        long btIdleElapsedMs = 0;
+
         for (int i = 4; i < args.Length; i++)
         {
-            if (args[i] == "--paused" && !paused) paused = true;
-            else return false;
+            if (args[i] == "--paused" && !paused)
+            {
+                paused = true;
+            }
+            else if (args[i] == "--low-bat" && !lowBat && i + 1 < args.Length)
+            {
+                if (!TryDecodeReclaimPathHex(args[++i], out lowBatPath)) return false;
+                lowBat = true;
+            }
+            else if (args[i] == "--bt-idle" && !sawBtIdle && i + 2 < args.Length)
+            {
+                if (!long.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out btIdleElapsedMs) ||
+                    btIdleElapsedMs <= 0 || btIdleElapsedMs > 86_400_000L)
+                    return false;
+                if (!TryDecodeReclaimPathHex(args[++i], out btIdlePath)) return false;
+                sawBtIdle = true;
+            }
+            else
+            {
+                return false;
+            }
         }
+        transfer = new ReclaimTransferState(lowBat, lowBatPath, btIdlePath, btIdleElapsedMs);
         return true;
     }
 
@@ -116,6 +208,7 @@ internal static class CoreRuntime
         int parentPid,
         int currentPid,
         string expectedUserSid,
+        string? parentTokenUserSid,
         string actualUserSid,
         int parentSessionId,
         int currentSessionId,
@@ -124,7 +217,10 @@ internal static class CoreRuntime
         parentPid > 0 &&
         parentPid != currentPid &&
         !string.IsNullOrWhiteSpace(expectedUserSid) &&
+        !string.IsNullOrWhiteSpace(parentTokenUserSid) &&
+        !string.IsNullOrWhiteSpace(actualUserSid) &&
         string.Equals(expectedUserSid, actualUserSid, StringComparison.Ordinal) &&
+        string.Equals(parentTokenUserSid, actualUserSid, StringComparison.Ordinal) &&
         parentSessionId == currentSessionId &&
         !string.IsNullOrWhiteSpace(parentImagePath) &&
         !string.IsNullOrWhiteSpace(currentImagePath) &&
@@ -153,12 +249,18 @@ internal static class CoreRuntime
         };
     }
 
-    internal static bool AwaitReclaimPrevious(string[] args, out bool paused)
+    internal static bool AwaitReclaimPrevious(string[] args, out bool paused, out ReclaimTransferState transfer)
     {
-        if (!TryParseReclaimArgs(args, out var ticket, out int parentPid, out string expectedUserSid, out paused))
+        paused = false;
+        transfer = default;
+        if (IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+            return false;
+        if (!TryParseReclaimArgs(args, out var ticket, out int parentPid, out string expectedUserSid, out paused, out transfer))
             throw new InvalidOperationException(L.T("空闲回收参数无效。", "Invalid headless reclaim parameters."));
         using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
         string actualUserSid = user.User?.Value ?? "";
+        if (!Native.TryGetProcessUserSid(parentPid, out string parentTokenSid))
+            throw new InvalidOperationException(L.T("无法读取原实例令牌身份，已取消交接。", "Could not query parent process token SID; reclaim canceled."));
         using var previous = Process.GetProcessById(parentPid);
         using var current = Process.GetCurrentProcess();
         string? parentImage = Native.ImagePath(parentPid);
@@ -166,7 +268,7 @@ internal static class CoreRuntime
         {
             try { parentImage = previous.MainModule?.FileName; } catch { }
         }
-        if (!VerifyReclaimPeer(parentPid, current.Id, expectedUserSid, actualUserSid,
+        if (!VerifyReclaimPeer(parentPid, current.Id, expectedUserSid, parentTokenSid, actualUserSid,
             previous.SessionId, current.SessionId, parentImage, Environment.ProcessPath))
             throw new InvalidOperationException(L.T("无法验证原实例身份，已取消交接。", "Could not verify parent instance; reclaim canceled."));
 
@@ -581,7 +683,7 @@ internal static class IdleReclaimPolicy
     internal static bool CanTrimInProcess(in IdleReclaimInput x)
     {
         if (x.Testing || x.Quitting || x.ReclaimInProgress || x.TakeoverReserved) return false;
-        if (IsUiInteractive(in x) || x.UpdateInstalling) return false;
+        if (IsUiInteractive(in x) || x.HardwareOpBusy || x.UpdateInstalling) return false;
         return true;
     }
 

@@ -1673,6 +1673,92 @@ static class Native
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
     static extern bool QueryFullProcessImageName(Microsoft.Win32.SafeHandles.SafeProcessHandle process,uint flags,
         System.Text.StringBuilder buffer,ref int length);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool OpenProcessToken(Microsoft.Win32.SafeHandles.SafeProcessHandle process,uint access,
+        out Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool GetTokenInformation(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token,int infoClass,
+        IntPtr buffer,int length,out int returnLength);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool GetTokenInformation(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token,int infoClass,
+        out int value,int length,out int returnLength);
+
+    public static bool TryGetProcessUserSid(int id,out string userSid){
+        userSid="";
+        const uint QueryLimitedInformation=0x1000;
+        const uint TokenQuery=0x0008;
+        const int TokenUserClass=1;
+        if(id<=0)return false;
+        try{
+            using var proc=OpenProcess(QueryLimitedInformation,false,id);
+            if(proc.IsInvalid)return false;
+            if(!OpenProcessToken(proc,TokenQuery,out var token)){
+                token?.Dispose();
+                return false;
+            }
+            using(token){
+                if(token.IsInvalid)return false;
+                GetTokenInformation(token,TokenUserClass,IntPtr.Zero,0,out int len);
+                if(len<=0 || len>65536)return false;
+                IntPtr buf=Marshal.AllocHGlobal(len);
+                try{
+                    if(!GetTokenInformation(token,TokenUserClass,buf,len,out _))return false;
+                    IntPtr sidPtr=Marshal.ReadIntPtr(buf);
+                    if(sidPtr==IntPtr.Zero)return false;
+                    userSid=new System.Security.Principal.SecurityIdentifier(sidPtr).Value;
+                    return !string.IsNullOrWhiteSpace(userSid);
+                }finally{
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }catch{
+            userSid="";
+            return false;
+        }
+    }
+
+    static readonly object fgElevGate=new();
+    static IntPtr lastFgElevHwnd;
+    static int lastFgElevPid;
+    static bool lastFgElevated;
+
+    public static bool IsForegroundElevated(){
+        IntPtr hwnd=GetForegroundWindow();
+        if(hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out int pid)==0 || pid<=0 || pid==Environment.ProcessId)
+            return false;
+        lock(fgElevGate){
+            if(hwnd==lastFgElevHwnd && pid==lastFgElevPid)return lastFgElevated;
+        }
+        bool elevated=QueryProcessElevatedOrProtected(pid);
+        lock(fgElevGate){
+            lastFgElevHwnd=hwnd;
+            lastFgElevPid=pid;
+            lastFgElevated=elevated;
+        }
+        return elevated;
+    }
+
+    static bool QueryProcessElevatedOrProtected(int pid){
+        const uint QueryLimitedInformation=0x1000;
+        const uint TokenQuery=0x0008;
+        const int TokenElevationClass=20;
+        try{
+            using var proc=OpenProcess(QueryLimitedInformation,false,pid);
+            if(proc.IsInvalid)return true;
+            if(!OpenProcessToken(proc,TokenQuery,out var token)){
+                token?.Dispose();
+                return true;
+            }
+            using(token){
+                if(token.IsInvalid)return true;
+                if(!GetTokenInformation(token,TokenElevationClass,out int elev,sizeof(int),out _))return true;
+                return elev!=0;
+            }
+        }catch{
+            return true;
+        }
+    }
+
     public static string ImagePath(int id){
         const uint QueryLimitedInformation=0x1000;
         if(id<=0)return "";

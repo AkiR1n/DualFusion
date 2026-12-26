@@ -77,6 +77,43 @@ internal sealed class TrayTipSyncState
         hasTray && !NeedsApply ? true : Apply(PendingTip, hasTray, sendToShell);
 }
 
+// Shared dirty-gate for both WinUI App and HeadlessHost tray tooltip updates.
+// Guarantees that if key A succeeds, key B fails transiently (leaving Shell PendingTip=B), and state
+// returns to A, we still invoke applyToShell(A) so PendingTip is immediately replaced with A and
+// WM_MOUSEMOVE hover retry can never resurrect obsolete B.
+internal sealed class TrayTipHostSync
+{
+    CoreRuntime.TrayTipKey? lastAppliedKey;
+    CoreRuntime.TrayTipKey? lastFailedKey;
+    long nextRetryMs;
+
+    internal bool HasPendingFailure => lastFailedKey != null;
+
+    internal bool Sync(
+        CoreRuntime.TrayTipKey tipKey,
+        long nowMs,
+        bool forceRetry,
+        bool shellNeedsApply,
+        Func<string> formatTooltip,
+        Func<string, bool> applyToShell)
+    {
+        if (!forceRetry && lastFailedKey == null && !shellNeedsApply && lastAppliedKey == tipKey)
+            return true;
+        if (!forceRetry && lastFailedKey == tipKey && nowMs < nextRetryMs)
+            return false;
+        if (applyToShell(formatTooltip()))
+        {
+            lastAppliedKey = tipKey;
+            lastFailedKey = null;
+            nextRetryMs = 0;
+            return true;
+        }
+        lastFailedKey = tipKey;
+        nextRetryMs = nowMs + 500;
+        return false;
+    }
+}
+
 // Pure-Win32 tray icon, global hotkey, tray wheel scroll, and WM_DEVICECHANGE host.
 // Owns its own lightweight hidden top-level Win32 window (ZERO WinUI / WinRT / D3D11 dependencies!),
 // enabling Phase 3 zero-WinUI silent startup and flicker-free handoff into App on first UI open.
@@ -933,6 +970,8 @@ internal sealed class Shell : IDisposable
         data.tip = normalizedTip;
         return true;
     }
+
+    public bool NeedsTipApply => tipSync.NeedsApply;
 
     public bool Tip(string text)
     {
