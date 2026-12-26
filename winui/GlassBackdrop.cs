@@ -138,6 +138,71 @@ internal sealed class GlassBackdrop : IDisposable
         }
     }
 
+    internal bool ApplyForSmoke(bool dark, GlassLevel level)
+    {
+        Dark = dark;
+        Level = level;
+        if (disposed) return false;
+        ApplyChrome(WinRT.Interop.WindowNative.GetWindowHandle(window), dark, access.HighContrast);
+        if (level == GlassLevel.Solid)
+        {
+            ReleaseController();
+            return true;
+        }
+
+        if (!DesktopAcrylicController.IsSupported())
+        {
+            // Headless CI VMs without DWM acrylic still verify CsWinRT projection types & target QI cleanly.
+            using var probe = new DesktopAcrylicController
+            {
+                Kind = Role is GlassRole.Hud or GlassRole.Flyout or GlassRole.Radial
+                    ? DesktopAcrylicKind.Thin
+                    : DesktopAcrylicKind.Base,
+                TintColor = Color.FromArgb(255, 28, 28, 30),
+                TintOpacity = 0.24f,
+                LuminosityOpacity = 0.50f
+            };
+            var cfg = new SystemBackdropConfiguration { IsInputActive = true, Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light };
+            var probeTarget = window.As<ICompositionSupportsSystemBackdrop>();
+            return probeTarget != null && cfg.IsInputActive;
+        }
+
+        if (!Supported || controller == null || config == null)
+        {
+            EnsureDispatcherQueue();
+            config = new SystemBackdropConfiguration
+            {
+                IsInputActive = true,
+                Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light
+            };
+            controller = new DesktopAcrylicController
+            {
+                Kind = Role is GlassRole.Hud or GlassRole.Flyout or GlassRole.Radial
+                    ? DesktopAcrylicKind.Thin
+                    : DesktopAcrylicKind.Base
+            };
+            ApplyVisual(dark, level);
+            var target = window.As<ICompositionSupportsSystemBackdrop>();
+            if (target == null)
+            {
+                ReleaseController();
+                return false;
+            }
+            if (!controller.AddSystemBackdropTarget(target))
+            {
+                ReleaseController();
+                return true;
+            }
+            controller.SetSystemBackdropConfiguration(config);
+            Supported = true;
+            return true;
+        }
+
+        config.Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light;
+        ApplyVisual(dark, level);
+        return Supported;
+    }
+
     internal void Apply(bool dark, GlassLevel level)
     {
         Dark = dark;

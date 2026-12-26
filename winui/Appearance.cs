@@ -86,7 +86,7 @@ internal sealed record Wallpaper(int Width,int Height,byte[] Pixels)
     }
 }
 
-public sealed class ThemeSurface : Grid
+public sealed partial class ThemeSurface : Grid
 {
     internal readonly Image Photo=new(){Stretch=Stretch.UniformToFill};
     internal readonly Border Shade=new(){Background=new SolidColorBrush(Microsoft.UI.Colors.Black)};

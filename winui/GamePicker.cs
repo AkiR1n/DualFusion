@@ -10,7 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Windows.System;
 
 namespace DualFusion;
-internal sealed class GamePicker : ContentDialog
+internal sealed partial class GamePicker : ContentDialog
 {
     static readonly HashSet<string> Launchers=new(StringComparer.OrdinalIgnoreCase){
         "steam.exe","steamwebhelper.exe","epicgameslauncher.exe","eadesktop.exe",

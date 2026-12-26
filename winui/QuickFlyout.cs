@@ -24,7 +24,7 @@ namespace DualFusion;
 // Frameless high-transparency acrylic surface with living Dual-Orb, progressive directional fill
 // (1.0s hover / 0.2s leave), labeled hover protocol rail, borderless USB Hz + 1000Hz overclock
 // indicator, compact icon-driven Direct/Virtual/Keyboard controls, and consolidated footer.
-internal sealed class QuickFlyout : UserControl
+internal sealed partial class QuickFlyout : UserControl
 {
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -150,6 +150,9 @@ internal sealed class QuickFlyout : UserControl
     readonly FontIcon directMicIcon;
     readonly Button directMoreBtn;
     readonly MenuFlyout directMoreMenu;
+    internal MenuFlyout BtAudioMenuForSmoke => btAudioMenu;
+    internal MenuFlyout DirectMoreMenuForSmoke => directMoreMenu;
+    internal Button DirectMoreButtonForSmoke => directMoreBtn;
     readonly MenuFlyoutItem directChimeMenuItem;
     readonly MenuFlyoutItem directRefreshMenuItem;
     readonly MenuFlyoutItem directSoundMenuItem;

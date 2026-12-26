@@ -72,9 +72,26 @@ internal static class Components
         if(!File.Exists(path))return L.T("缺失","Missing");
         try{return FileVersionInfo.GetVersionInfo(path).FileVersion??L.T("已包含","Bundled");}catch{return L.T("已包含","Bundled");}
     }
+    static string WinUiVersion(){
+        string? local=WindowsAppRuntimeGuard.TryReadLocalFileVersion(App.FileInApp("Microsoft.WinUI.dll"));
+        string? loaded=WindowsAppRuntimeGuard.TryGetLoadedModuleFileVersion("Microsoft.UI.Xaml.dll")
+            ?? WindowsAppRuntimeGuard.TryGetLoadedModuleFileVersion("Microsoft.WindowsAppRuntime.dll");
+        string? asmVer=null;
+        try{
+            var asm=typeof(Application).Assembly;
+            asmVer=System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyFileVersionAttribute>(asm)?.Version
+                ?? asm.GetName().Version?.ToString();
+        }catch{}
+        return WindowsAppRuntimeGuard.FormatWinUiVersion(
+            local,
+            loaded,
+            asmVer,
+            WindowsAppRuntimeGuard.IsFrameworkDependentBuild,
+            L.IsEnglish);
+    }
     static string[] StaticVersions()=>[
         FileVersion("HIDMaestro.Core.dll"),FileVersion("Nefarius.ViGEm.Client.dll"),
-        FileVersion("HidSharp.dll"),FileVersion("NAudio.Wasapi.dll"),Environment.Version.ToString(),FileVersion("Microsoft.WinUI.dll")];
+        FileVersion("HidSharp.dll"),FileVersion("NAudio.Wasapi.dll"),Environment.Version.ToString(),WinUiVersion()];
     static string HidUsbfStatus(){
         var h=Overclock.Inspect();
         if(!h.ServiceInstalled && !h.DriverFileExists)return L.T("可选（仅 USB 标准 DS5）","Optional (USB DS5)");

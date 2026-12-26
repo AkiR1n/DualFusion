@@ -99,11 +99,14 @@ Requires Windows 11 x64 and the .NET 10 SDK:
 # 1. Restore locked NuGet packages
 dotnet restore winui --locked-mode
 
-# 2. Build GitHub Standalone Edition
+# 2. Build GitHub Standalone Edition (full self-contained)
 dotnet publish winui -c Release -o release --no-restore
 .\release\DualFusion.exe
 
-# 3. Build Microsoft Store Edition (MSIX + .msixupload, zero .sys guard)
+# 3. Optional: Build Framework-Dependent Slim Edition (~10.8 MB; requires .NET 10 Desktop Runtime + Windows App Runtime 1.8)
+dotnet publish winui -c Release -p:FrameworkDependent=true -o release-slim
+
+# 4. Build Microsoft Store Edition (MSIX + .msixupload, zero .sys guard)
 .\store\Build-Msix.ps1 -SkipRestore -SelfSign
 ```
 

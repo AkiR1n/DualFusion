@@ -56,11 +56,28 @@ internal static class Program
         {
             if (handoff == null || handoff.ShouldQuit)
                 return Environment.ExitCode;
+            if (!WindowsAppRuntimeGuard.EnsureInitialized(testing))
+            {
+                DisposeHandoff(handoff);
+                return Environment.ExitCode;
+            }
             StartUi(handoff);
             return Environment.ExitCode;
         }
+        if (!WindowsAppRuntimeGuard.EnsureInitialized(testing))
+            return Environment.ExitCode;
         StartUi(null);
         return Environment.ExitCode;
+    }
+
+    static void DisposeHandoff(HandoffState handoff)
+    {
+        try { handoff.Foreground.Dispose(); } catch { }
+        try { handoff.Shell.Dispose(); } catch { }
+        try { handoff.Engine.Dispose(); } catch { }
+        try { handoff.UpdateRequest.Dispose(); } catch { }
+        try { handoff.ElevatedMutex?.Dispose(); } catch { }
+        try { handoff.Mutex.Dispose(); } catch { }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

@@ -23,7 +23,7 @@ DualFusion 采用 **单代码库、单主干 (`main`)、编译期开关 (`-p:Sto
 ## 二、日常开发与本地验证
 
 ```powershell
-# 1. 标准版发布 + 单元测试 + WinUI 冒烟测试
+# 1. 标准版发布 + 单元测试 + WinUI 冒烟测试（全自包含，默认，--locked-mode）
 dotnet restore winui --locked-mode
 dotnet publish winui -c Release -o out-std --no-restore
 .\out-std\DualFusion.exe --test
@@ -31,7 +31,16 @@ dotnet publish winui -c Release -o out-std --no-restore
 
 # 2. Store MSIX 打包 + 本地自签名验证（含 0 .sys 硬校验与 resources.pri 校验）
 .\store\Build-Msix.ps1 -SkipRestore -SelfSign
+
+# 3. 可选：框架依赖极轻版（~10.8 MB 解压 / ~4.7 MB ZIP，仅依赖系统已安装的 .NET 10 Desktop Runtime 与 Windows App Runtime 1.8）
+#    保持 winui/packages.lock.json 零变更；若目标机未安装 Windows App Runtime 1.8，启动 UI 时会弹出中英双语安装引导。
+dotnet publish winui -c Release -p:FrameworkDependent=true -o release-slim
+.\release-slim\DualFusion.exe --test
+.\release-slim\DualFusion.exe --smoke
 ```
+
+> [!NOTE]
+> `-p:FrameworkDependent=true` 仅对非 Store 桌面构建生效，自动禁用 `.NET` 与 `WindowsAppSDK` 自包含并仅对应用本地的 CsWinRT 投影库执行 ILLink 裁剪（业务代码不裁剪）。如需跳过投影裁剪可直接附加 `-p:SlimTrimProjections=false`；默认桌面版与 Store MSIX 版不受任何影响。
 
 ---
 
