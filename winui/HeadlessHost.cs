@@ -419,7 +419,9 @@ internal static class HeadlessHost
             Tuple<string, string, int>? pendingMicHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
             bool wantQuit = false;
-            (bool Connected, string Model, bool? Bt, int Bat, bool Released, OutputMode Mode, bool Managed, bool Paused, string ProfileTitle, string Note)? lastTipKey = null;
+            CoreRuntime.TrayTipKey? lastTipKey = null;
+            CoreRuntime.TrayTipKey? lastFailedTipKey = null;
+            long nextTipRetryMs = 0;
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
 
             var state = new HandoffState
@@ -630,11 +632,21 @@ internal static class HeadlessHost
 
                 shell.SetTrayIcon(CoreRuntime.TrayIconName(s, paused));
                 var prof = active ?? config.Profiles[0];
-                var tipKey = (s.Connected, s.Model, rawBt, s.EffectiveBattery, s.Released, s.Mode, s.Managed, paused, prof.Title, s.Connected ? "" : s.DisplayNote);
-                if (tipKey != lastTipKey)
+                var tipKey = CoreRuntime.TrayTipKey.From(s, prof, paused);
+                long tipNow = Environment.TickCount64;
+                if (tipKey != lastTipKey && (tipKey != lastFailedTipKey || tipNow >= nextTipRetryMs))
                 {
-                    lastTipKey = tipKey;
-                    shell.Tip(CoreRuntime.FormatTrayTooltip(s, prof, paused));
+                    if (shell.Tip(CoreRuntime.FormatTrayTooltip(s, prof, paused)))
+                    {
+                        lastTipKey = tipKey;
+                        lastFailedTipKey = null;
+                        nextTipRetryMs = 0;
+                    }
+                    else
+                    {
+                        lastFailedTipKey = tipKey;
+                        nextTipRetryMs = tipNow + 500;
+                    }
                 }
 
                 int effBat = s.EffectiveBattery;

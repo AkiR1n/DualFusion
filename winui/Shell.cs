@@ -28,6 +28,55 @@ internal readonly record struct SingleInstanceLease(
     }
 }
 
+internal sealed class TrayTipSyncState
+{
+    public const int MaxTipLength = 120;
+    public string PendingTip { get; private set; } = "DualFusion";
+    public string? AppliedTip { get; private set; }
+
+    public static string Normalize(string? text)
+    {
+        string normalized = (text ?? "").Replace("\r\n", "\n").TrimEnd('\r', '\n');
+        if (normalized.Length > MaxTipLength)
+            normalized = normalized[..MaxTipLength].TrimEnd('\r', '\n');
+        return normalized;
+    }
+
+    public void OnIconCreated(bool hasTray, string initialTip)
+    {
+        PendingTip = Normalize(initialTip);
+        AppliedTip = hasTray ? PendingTip : null;
+    }
+
+    public void OnTaskbarRecreated(bool hasTray)
+    {
+        AppliedTip = hasTray ? PendingTip : null;
+    }
+
+    public bool NeedsApply => AppliedTip != PendingTip;
+
+    public bool Apply(string text, bool hasTray, Func<string, bool> sendToShell)
+    {
+        string norm = Normalize(text);
+        PendingTip = norm;
+        if (hasTray && AppliedTip == norm) return true;
+        if (!hasTray)
+        {
+            AppliedTip = null;
+            return false;
+        }
+        if (sendToShell(norm))
+        {
+            AppliedTip = norm;
+            return true;
+        }
+        return false;
+    }
+
+    public bool RetryPending(bool hasTray, Func<string, bool> sendToShell) =>
+        hasTray && !NeedsApply ? true : Apply(PendingTip, hasTray, sendToShell);
+}
+
 // Pure-Win32 tray icon, global hotkey, tray wheel scroll, and WM_DEVICECHANGE host.
 // Owns its own lightweight hidden top-level Win32 window (ZERO WinUI / WinRT / D3D11 dependencies!),
 // enabling Phase 3 zero-WinUI silent startup and flicker-free handoff into App on first UI open.
@@ -175,6 +224,7 @@ internal sealed class Shell : IDisposable
     long committedTakeoverId;
     long handledTakeoverId;
     long lastWakeTick;
+    readonly TrayTipSyncState tipSync = new();
     Notice data;
     nint hostHwnd;
     nint mouseHookHandle;
@@ -270,6 +320,7 @@ internal sealed class Shell : IDisposable
             title = ""
         };
         HasTray = Shell_NotifyIcon(0, ref data);
+        tipSync.OnIconCreated(HasTray, data.tip);
     }
 
     public void RebindDispatch(Action<int> newDispatch) => dispatch = newDispatch;
@@ -873,23 +924,30 @@ internal sealed class Shell : IDisposable
         if (previous != 0) DestroyIcon(previous);
     }
 
-    public void Tip(string text)
+    bool SendTipToShell(string normalizedTip)
     {
-        text = text.Replace("\r\n", "\n").TrimEnd('\r', '\n');
-        if (text.Length > 120) text = text[..120].TrimEnd('\r', '\n');
-        if (data.tip == text) return;
-        data.tip = text;
-        if (!HasTray) return;
         var update = data;
         update.flags = 4; // NIF_TIP
-        Shell_NotifyIcon(1, ref update);
+        update.tip = normalizedTip;
+        if (!Shell_NotifyIcon(1, ref update)) return false;
+        data.tip = normalizedTip;
+        return true;
+    }
+
+    public bool Tip(string text)
+    {
+        bool ok = tipSync.Apply(text, HasTray, SendTipToShell);
+        data.tip = tipSync.PendingTip;
+        return ok;
     }
 
     nint Process(nint h, uint msg, nint w, nint l)
     {
         if (recreated != 0 && msg == recreated)
         {
+            data.tip = tipSync.PendingTip;
             HasTray = !testingMode && Shell_NotifyIcon(0, ref data);
+            tipSync.OnTaskbarRecreated(HasTray);
             trayRectValid = false;
         }
         if (msg == WmDeviceChange)
@@ -958,7 +1016,11 @@ internal sealed class Shell : IDisposable
         }
         if (msg == data.message && w == 1)
         {
-            if (l == 0x200 && mouseHookHandle != 0) RefreshTrayRectOnHover();
+            if (l == 0x200)
+            {
+                if (tipSync.NeedsApply) tipSync.RetryPending(HasTray, SendTipToShell);
+                if (mouseHookHandle != 0) RefreshTrayRectOnHover();
+            }
             if (l == 0x202) dispatch(0);
             if (l == 0x208) dispatch(3);
             if (l == 0x205)
