@@ -381,10 +381,12 @@ sealed class Engine : IDisposable
     readonly object hardwareOpGate = new();
     int activeBtDisconnectOps;
     int activeTrimOps;
+    bool disposing;
+    bool workerStarted;
     bool reclaimReserved;
-    int reclaimQuiesceRequested;
-    readonly ManualResetEventSlim reclaimQuiesced = new(false);
-    readonly ManualResetEvent reclaimResume = new(false);
+    bool reclaimQuiesceRequested;
+    bool reclaimQuiesced;
+    int reclaimQuiescePendingFlag;
     readonly object btIdleTransferGate = new();
     string pendingBtIdleSeedPath = "";
     long pendingBtIdleSeedElapsedMs;
@@ -402,11 +404,13 @@ sealed class Engine : IDisposable
     public bool IsHidHideActive => filter.Active;
     public bool IsBtPacerActive => activeBtPacer != null;
 
+    internal bool IsReclaimQuiescePending => Volatile.Read(ref reclaimQuiescePendingFlag) != 0;
+
     internal bool TryBeginBtIdleDisconnectOp()
     {
         lock (hardwareOpGate)
         {
-            if (reclaimReserved || activeTrimOps > 0) return false;
+            if (disposing || reclaimReserved || activeTrimOps > 0) return false;
             activeBtDisconnectOps++;
             btIdleDisconnecting = true;
             return true;
@@ -426,7 +430,7 @@ sealed class Engine : IDisposable
     {
         lock (hardwareOpGate)
         {
-            if (reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting)
+            if (disposing || reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting)
                 return false;
             activeTrimOps++;
             return true;
@@ -445,29 +449,72 @@ sealed class Engine : IDisposable
     {
         lock (hardwareOpGate)
         {
-            if (reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting || activeTrimOps > 0)
+            if (disposing || reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting || activeTrimOps > 0)
                 return false;
             reclaimReserved = true;
             return true;
         }
     }
 
+    internal void SetWorkerStartedForTesting(bool value)
+    {
+        lock (hardwareOpGate) workerStarted = value;
+    }
+
     internal bool TryQuiesceForReclaim(int timeoutMs = 400)
     {
-        if (!TryAcquireReclaimReservation()) return false;
-        if (!started || stop.WaitOne(0)) return true;
-        try
+        long span = Math.Clamp(timeoutMs, 50, 2000);
+        long deadline = Environment.TickCount64 + span;
+        lock (hardwareOpGate)
         {
-            reclaimQuiesced.Reset();
-            reclaimResume.Reset();
-            Volatile.Write(ref reclaimQuiesceRequested, 1);
-            Wake();
-            if (reclaimQuiesced.Wait(Math.Clamp(timeoutMs, 50, 2000), stopCts.Token))
+            if (disposing || reclaimReserved || activeBtDisconnectOps > 0 || btIdleDisconnecting || activeTrimOps > 0)
+                return false;
+            reclaimReserved = true;
+            if (!workerStarted)
                 return true;
+            reclaimQuiesceRequested = true;
+            reclaimQuiesced = false;
+            Volatile.Write(ref reclaimQuiescePendingFlag, 1);
         }
-        catch { }
-        ReleaseReclaimReservation();
-        return false;
+        Wake();
+        lock (hardwareOpGate)
+        {
+            while (!reclaimQuiesced && !disposing && reclaimQuiesceRequested)
+            {
+                long rem = deadline - Environment.TickCount64;
+                if (rem <= 0) break;
+                Monitor.Wait(hardwareOpGate, (int)Math.Min(rem, 50));
+            }
+            if (reclaimQuiesced && !disposing && reclaimQuiesceRequested)
+                return true;
+            reclaimReserved = false;
+            reclaimQuiesceRequested = false;
+            reclaimQuiesced = false;
+            Volatile.Write(ref reclaimQuiescePendingFlag, 0);
+            Monitor.PulseAll(hardwareOpGate);
+            return false;
+        }
+    }
+
+    internal bool WaitAtReclaimBarrier(Action? beforeAcknowledge = null)
+    {
+        if (!IsReclaimQuiescePending) return false;
+        lock (hardwareOpGate)
+        {
+            if (!reclaimQuiesceRequested || disposing) return false;
+        }
+        beforeAcknowledge?.Invoke();
+        lock (hardwareOpGate)
+        {
+            if (!reclaimQuiesceRequested || disposing) return false;
+            reclaimQuiesced = true;
+            Monitor.PulseAll(hardwareOpGate);
+            while (reclaimQuiesceRequested && !disposing)
+                Monitor.Wait(hardwareOpGate, 100);
+            reclaimQuiesced = false;
+            Monitor.PulseAll(hardwareOpGate);
+            return true;
+        }
     }
 
     internal void ReleaseReclaimReservation()
@@ -475,9 +522,10 @@ sealed class Engine : IDisposable
         lock (hardwareOpGate)
         {
             reclaimReserved = false;
-            Volatile.Write(ref reclaimQuiesceRequested, 0);
-            try { reclaimQuiesced.Reset(); } catch { }
-            try { reclaimResume.Set(); } catch { }
+            reclaimQuiesceRequested = false;
+            reclaimQuiesced = false;
+            Volatile.Write(ref reclaimQuiescePendingFlag, 0);
+            Monitor.PulseAll(hardwareOpGate);
         }
     }
 
@@ -982,23 +1030,32 @@ sealed class Engine : IDisposable
         if (autoStart) Start();
     }
     public void Start(){
-        if (started) return;
-        started = true;
+        lock (hardwareOpGate)
+        {
+            if (disposing || workerStarted) return;
+            workerStarted = true;
+            started = true;
+        }
         RefreshNonDualSenseDefaultsAsync();
         worker.Start();
     }
     public void Dispose(){
+        lock (hardwareOpGate)
+        {
+            disposing = true;
+            reclaimQuiesceRequested = false;
+            reclaimQuiesced = false;
+            Volatile.Write(ref reclaimQuiescePendingFlag, 0);
+            Monitor.PulseAll(hardwareOpGate);
+        }
         try{stopCts.Cancel();}catch{}
         stop.Set();
-        try{reclaimResume.Set();}catch{}
         Wake();
         if(!started || worker.Join(2500))
         {
             RetryDanglingInputs(long.MaxValue);
             stop.Dispose();
             engineWake.Dispose();
-            reclaimQuiesced.Dispose();
-            reclaimResume.Dispose();
         }
     }
 
@@ -1158,18 +1215,15 @@ sealed class Engine : IDisposable
             }
         }
 
-        WaitHandle[] reclaimParkWaits = [stop, reclaimResume];
         void PauseIfReclaimQuiescing()
         {
-            if (Volatile.Read(ref reclaimQuiesceRequested) == 0 || stop.WaitOne(0)) return;
-            rawReceiver.Stop();
-            passiveHid.Stop();
-            SyncBtIdleSnapshot(btIdle);
-            reclaimQuiesced.Set();
-            while (Volatile.Read(ref reclaimQuiesceRequested) != 0 && !stop.WaitOne(0))
+            if (!IsReclaimQuiescePending || stop.WaitOne(0)) return;
+            WaitAtReclaimBarrier(() =>
             {
-                if (WaitHandle.WaitAny(reclaimParkWaits, 100) == 0) break;
-            }
+                rawReceiver.Stop();
+                passiveHid.Stop();
+                SyncBtIdleSnapshot(btIdle);
+            });
         }
 
         while(!stop.WaitOne(0)){
@@ -1912,7 +1966,7 @@ sealed class Engine : IDisposable
                     WaitHandle[] waitHandles = [stop, engineWake];
                     while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
                     {
-                        if (Volatile.Read(ref reclaimQuiesceRequested) != 0) break;
+                        if (IsReclaimQuiescePending) break;
                         RetryDanglingInputs(Environment.TickCount64);
                         if (WaitHandle.WaitAny(waitHandles, HasDanglingInputs ? 100 : 500) == 0) break;
                         if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
@@ -2044,7 +2098,7 @@ sealed class Engine : IDisposable
                 var failed=Desired;
                 for(int retry=0;retry<26 && !Restart && ReferenceEquals(Desired,failed);retry++)
                 {
-                    if (Volatile.Read(ref reclaimQuiesceRequested) != 0) break;
+                    if (IsReclaimQuiescePending) break;
                     RetryDanglingInputs(Environment.TickCount64);
                     if(stop.WaitOne(50))break;
                 }

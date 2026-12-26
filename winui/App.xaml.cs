@@ -3273,9 +3273,9 @@ public partial class App : Application
                 return;
             }
 
-            committed = true;
             Log.Write("全部窗口空闲且无活跃虚拟输出，正在无感交接回零 WinUI 静默宿主以释放 WinUI/GPU 内存");
             commit.Set();
+            committed = true;
             Quit();
         }
         catch (Exception ex)

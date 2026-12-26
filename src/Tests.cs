@@ -4905,6 +4905,54 @@ static class Tests
                               "Engine hardwareOpGate enforces strict mutual exclusion across BT disconnect, async memory trim, and reclaim reservation, and DeferTrim re-arms Tier 2");
                     }
 
+                    // Multi-threaded worker quiescence barrier test: timeout release, worker park/ack/resume, and concurrent Dispose safety
+                    {
+                        using var liveEng = new Engine(autoStart: false);
+                        liveEng.SetWorkerStartedForTesting(true);
+                        // 1. Timeout with no acknowledging worker returns false and releases reservation cleanly
+                        bool timedOut = !liveEng.TryQuiesceForReclaim(60);
+                        bool opAfterTimeout = liveEng.TryBeginBtIdleDisconnectOp();
+                        if (opAfterTimeout) liveEng.EndBtIdleDisconnectOp();
+
+                        // 2. Worker reaches barrier, runs beforeAcknowledge, parks until ReleaseReclaimReservation()
+                        int ackCount = 0;
+                        using var workerStartedEv = new ManualResetEventSlim(false);
+                        var workerTask = System.Threading.Tasks.Task.Run(() =>
+                        {
+                            workerStartedEv.Set();
+                            long end = Environment.TickCount64 + 2_000;
+                            while (Environment.TickCount64 < end)
+                            {
+                                if (liveEng.WaitAtReclaimBarrier(() => Volatile.Write(ref ackCount, 1)))
+                                    return true;
+                                Thread.Sleep(5);
+                            }
+                            return false;
+                        });
+                        workerStartedEv.Wait(500);
+                        bool quiesced = liveEng.TryQuiesceForReclaim(1_000);
+                        bool acked = Volatile.Read(ref ackCount) == 1;
+                        bool parkedStillWaiting = !workerTask.IsCompleted;
+                        bool blockedWhileParked = !liveEng.TryBeginBtIdleDisconnectOp() && !liveEng.TryBeginMemoryTrimOp();
+                        liveEng.ReleaseReclaimReservation();
+                        bool resumedCleanly = workerTask.Wait(1_000) && workerTask.Result;
+
+                        // 3. Concurrent Dispose while TryQuiesceForReclaim is waiting aborts cleanly with zero ObjectDisposedException
+                        var dispEng = new Engine(autoStart: false);
+                        dispEng.SetWorkerStartedForTesting(true);
+                        var waitTask = System.Threading.Tasks.Task.Run(() => dispEng.TryQuiesceForReclaim(2_000));
+                        long waitPollEnd = Environment.TickCount64 + 500;
+                        while (!dispEng.IsReclaimQuiescePending && Environment.TickCount64 < waitPollEnd)
+                            Thread.Sleep(5);
+                        dispEng.Dispose();
+                        bool abortedOnDispose = waitTask.Wait(1_000) && !waitTask.Result;
+                        bool rejectedPostDispose = !dispEng.TryQuiesceForReclaim(100);
+
+                        Check(timedOut && opAfterTimeout && quiesced && acked && parkedStillWaiting && blockedWhileParked &&
+                              resumedCleanly && abortedOnDispose && rejectedPostDispose,
+                              "Engine.TryQuiesceForReclaim enforces multi-threaded worker acknowledgement, timeout auto-release, resume, and concurrent Dispose safety");
+                    }
+
                     var hTicket = Guid.NewGuid();
                     using (var hReady = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(hTicket)))
                     using (var hCommit = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitName(hTicket)))
