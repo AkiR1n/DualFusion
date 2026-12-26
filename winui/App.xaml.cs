@@ -3233,9 +3233,11 @@ public partial class App : Application
                 return;
             }
 
-            // Acquire exclusive engine reclaim reservation BEFORE final eligibility check & commit so
-            // no BT idle disconnect teardown, IOCTL, or async trim can run concurrently while we hand off and quit.
-            engineReserved = engine == null || engine.TryAcquireReclaimReservation();
+            // Quiesce the engine thread under an exclusive reclaim reservation BEFORE final eligibility
+            // & activityEpoch validation so no controller input, BT disconnect, or async trim can mutate
+            // btIdle state between final validation and commit.Set() / Quit().
+            var engForQuiesce = engine;
+            engineReserved = engForQuiesce == null || await Task.Run(() => engForQuiesce.TryQuiesceForReclaim(400));
             var finalCheck = CaptureIdleReclaimInput() with { ReclaimInProgress = false };
             bool btIdleStillMatches = true;
             if (engine != null)

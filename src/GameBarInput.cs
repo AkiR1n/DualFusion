@@ -184,9 +184,19 @@ sealed class GameBarInput : IDisposable
         return null;
     }
 
-    // Legacy single-latest report copy helper preserved for unit tests and Game Bar raw buffer path.
-    internal static int CopyReport(ReadOnlySpan<byte> hid, Span<byte> output) =>
-        CopyLatestReportAndExtractBatch(hid, output, null);
+    // Legacy single-latest report copy helper preserved for unit tests and strict final-report validation.
+    internal static int CopyReport(ReadOnlySpan<byte> hid, Span<byte> output)
+    {
+        if (hid.Length < 8) return 0;
+        uint size = BinaryPrimitives.ReadUInt32LittleEndian(hid);
+        uint count = BinaryPrimitives.ReadUInt32LittleEndian(hid[4..]);
+        if (size is not (10 or 64 or 78) || size > output.Length || count == 0 ||
+            (ulong)size * count > (ulong)(hid.Length - 8)) return 0;
+        var report = hid.Slice(8 + (int)((count - 1) * size), (int)size);
+        if (!Frame.Parse(report, out _)) return 0;
+        report.CopyTo(output);
+        return (int)size;
+    }
 
     // Extracts EVERY validated report in a batched RAWHID packet (for press-and-release activity tracking)
     // while copying the latest validated report into latestOutput for virtual-session processing.

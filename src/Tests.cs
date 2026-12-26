@@ -4887,7 +4887,7 @@ static class Tests
                         bool reclaimBlockedDuringTrim = !engGate.TryAcquireReclaimReservation();
                         engGate.EndMemoryTrimOp();
                         bool trimCleared = !engGate.IsMemoryTrimActive;
-                        bool rec1 = engGate.TryAcquireReclaimReservation();
+                        bool rec1 = engGate.TryQuiesceForReclaim(100);
                         bool opBlockedDuringReclaim = !engGate.TryBeginBtIdleDisconnectOp();
                         bool trimBlockedDuringReclaim = !engGate.TryBeginMemoryTrimOp();
                         engGate.ReleaseReclaimReservation();

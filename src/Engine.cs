@@ -382,6 +382,9 @@ sealed class Engine : IDisposable
     int activeBtDisconnectOps;
     int activeTrimOps;
     bool reclaimReserved;
+    int reclaimQuiesceRequested;
+    readonly ManualResetEventSlim reclaimQuiesced = new(false);
+    readonly ManualResetEvent reclaimResume = new(false);
     readonly object btIdleTransferGate = new();
     string pendingBtIdleSeedPath = "";
     long pendingBtIdleSeedElapsedMs;
@@ -449,11 +452,32 @@ sealed class Engine : IDisposable
         }
     }
 
+    internal bool TryQuiesceForReclaim(int timeoutMs = 400)
+    {
+        if (!TryAcquireReclaimReservation()) return false;
+        if (!started || stop.WaitOne(0)) return true;
+        try
+        {
+            reclaimQuiesced.Reset();
+            reclaimResume.Reset();
+            Volatile.Write(ref reclaimQuiesceRequested, 1);
+            Wake();
+            if (reclaimQuiesced.Wait(Math.Clamp(timeoutMs, 50, 2000), stopCts.Token))
+                return true;
+        }
+        catch { }
+        ReleaseReclaimReservation();
+        return false;
+    }
+
     internal void ReleaseReclaimReservation()
     {
         lock (hardwareOpGate)
         {
             reclaimReserved = false;
+            Volatile.Write(ref reclaimQuiesceRequested, 0);
+            try { reclaimQuiesced.Reset(); } catch { }
+            try { reclaimResume.Set(); } catch { }
         }
     }
 
@@ -966,12 +990,15 @@ sealed class Engine : IDisposable
     public void Dispose(){
         try{stopCts.Cancel();}catch{}
         stop.Set();
+        try{reclaimResume.Set();}catch{}
         Wake();
         if(!started || worker.Join(2500))
         {
             RetryDanglingInputs(long.MaxValue);
             stop.Dispose();
             engineWake.Dispose();
+            reclaimQuiesced.Dispose();
+            reclaimResume.Dispose();
         }
     }
 
@@ -1131,8 +1158,24 @@ sealed class Engine : IDisposable
             }
         }
 
+        WaitHandle[] reclaimParkWaits = [stop, reclaimResume];
+        void PauseIfReclaimQuiescing()
+        {
+            if (Volatile.Read(ref reclaimQuiesceRequested) == 0 || stop.WaitOne(0)) return;
+            rawReceiver.Stop();
+            passiveHid.Stop();
+            SyncBtIdleSnapshot(btIdle);
+            reclaimQuiesced.Set();
+            while (Volatile.Read(ref reclaimQuiesceRequested) != 0 && !stop.WaitOne(0))
+            {
+                if (WaitHandle.WaitAny(reclaimParkWaits, 100) == 0) break;
+            }
+        }
+
         while(!stop.WaitOne(0)){
             try{
+                PauseIfReclaimQuiescing();
+                if (stop.WaitOne(0)) break;
                 RetryDanglingInputs(Environment.TickCount64);
                 long waitMs = Interlocked.Read(ref suspendUntil) - Environment.TickCount64;
                 if (waitMs > 0)
@@ -1511,6 +1554,8 @@ sealed class Engine : IDisposable
 
                     try{
                     while(!Restart && !stop.WaitOne(0)){
+                        PauseIfReclaimQuiescing();
+                        if (stop.WaitOne(0)) break;
                         var rawDesired = Desired;
                         Profile desired = ReferenceEquals(rawDesired, lastRawProfile)
                             ? currentProfile
@@ -1867,6 +1912,7 @@ sealed class Engine : IDisposable
                     WaitHandle[] waitHandles = [stop, engineWake];
                     while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
                     {
+                        if (Volatile.Read(ref reclaimQuiesceRequested) != 0) break;
                         RetryDanglingInputs(Environment.TickCount64);
                         if (WaitHandle.WaitAny(waitHandles, HasDanglingInputs ? 100 : 500) == 0) break;
                         if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
@@ -1998,6 +2044,7 @@ sealed class Engine : IDisposable
                 var failed=Desired;
                 for(int retry=0;retry<26 && !Restart && ReferenceEquals(Desired,failed);retry++)
                 {
+                    if (Volatile.Read(ref reclaimQuiesceRequested) != 0) break;
                     RetryDanglingInputs(Environment.TickCount64);
                     if(stop.WaitOne(50))break;
                 }
