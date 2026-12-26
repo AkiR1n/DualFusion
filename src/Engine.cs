@@ -21,6 +21,8 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
     public bool PassiveRadialReady {get;init;}
     public int PassiveBattery {get;init;} = -1;
     public bool PassiveCharging {get;init;}
+    public bool PassiveBatteryFull {get;init;}
+    public bool PassiveBatteryFresh {get;init;}
     public bool PassiveFull {get;init;}
     public bool PassiveFresh {get;init;}
     public bool PassiveMeasuring {get;init;}
@@ -33,13 +35,18 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
     public int ActiveImpulseStrength {get;init;}
     public bool ActiveHasCustomResistance {get;init;}
     public Guid ActiveProfileKey {get;init;}
+    public ChargeEtaEstimate ChargeEta {get;init;} = ChargeEtaEstimate.None;
 
     public int? StabilizedBattery {get;init;}
     public bool? StabilizedCharging {get;init;}
 
     public bool Connected => Raw != null || ProbedConnected;
-    public int EffectiveBattery => StabilizedBattery ?? (Raw is Frame rf ? rf.Battery : (PassiveFresh && PassiveFull ? PassiveBattery : -1));
-    public bool EffectiveCharging => StabilizedCharging ?? (Raw is Frame rf ? rf.Charging : (PassiveFresh && PassiveFull && PassiveCharging));
+    public int EffectiveBattery => StabilizedBattery ?? (Raw is Frame rf ? rf.Battery : ((PassiveFresh || PassiveBatteryFresh) && PassiveFull ? PassiveBattery : -1));
+    public bool EffectiveCharging => StabilizedCharging ?? (Raw is Frame rf ? rf.Charging : ((PassiveFresh || PassiveBatteryFresh) && PassiveFull && PassiveCharging));
+    public bool EffectiveBatteryFull => Raw is Frame rf ? rf.BatteryFull : ((PassiveFresh || PassiveBatteryFresh) && PassiveFull && PassiveBatteryFull);
+    public ChargeEtaEstimate EffectiveChargeEta => ChargeEta.State != ChargeEtaState.NotCharging
+        ? ChargeEta
+        : ChargeEtaEstimator.FromSnapshot(Model, Connected, EffectiveBattery, EffectiveCharging, EffectiveBatteryFull);
     public bool? EffectiveHeadphoneState => Raw is Frame rf ? (rf.Full ? rf.HeadphonePlugged : (bool?)null) : PassiveHeadphoneState;
     public bool EffectiveHeadphonePlugged => EffectiveHeadphoneState == true;
 }
@@ -256,6 +263,7 @@ sealed class Engine : IDisposable
     readonly PsChordGuard chordGuard=new();
     HeadphonePlugDetector headphoneDetector;
     readonly BatteryStabilizer batteryStabilizer=new();
+    readonly ChargeEtaEstimator chargeEta=new();
     public readonly RadialReducer Radial=new();
     public readonly TelemetryCollector Telemetry=new();
 
@@ -1009,8 +1017,10 @@ sealed class Engine : IDisposable
 
                     rateMeter.Reset();
                     int passiveBat = -1;
-                    bool passiveChg = false, passiveFull = false;
+                    bool passiveChg = false, passiveBatFull = false, passiveFull = false;
                     bool? passiveHeadphone = null;
+                    long lastPassiveBatTick = -1;
+                    ChargeEtaEstimate passiveEta = ChargeEtaEstimate.None;
                     int retryStep = 0;
                     int probeBurstStep = 0;
                     long nextRetryAt = 0;
@@ -1063,10 +1073,14 @@ sealed class Engine : IDisposable
                             ResetDirectInputs(preserveFingerLock: false, nowTick: nowTick);
                             rateMeter.Reset();
                             batteryStabilizer.Reset();
+                            chargeEta.Reset();
                             passiveBat = -1;
                             passiveChg = false;
+                            passiveBatFull = false;
                             passiveFull = false;
                             passiveHeadphone = null;
+                            lastPassiveBatTick = -1;
+                            passiveEta = ChargeEtaEstimate.None;
                             passiveUnavailable = false;
                             retryStep = 0;
                             nextRetryAt = 0;
@@ -1165,7 +1179,7 @@ sealed class Engine : IDisposable
                                     directMouse.Submit(0, 0, 0, 0, mb);
                                 }
                             }
-                            if (pathMatch && (wantTelem || wantRadial))
+                            if (pathMatch && (wantTelem || wantRadial || wantMute))
                             {
                                 if (wantTelem)
                                 {
@@ -1178,7 +1192,11 @@ sealed class Engine : IDisposable
                                     var (sBat, sChg) = batteryStabilizer.Observe(devGen, true, item.Frame.Battery, item.Frame.Charging, frameWall);
                                     passiveBat = sBat;
                                     passiveChg = sChg;
+                                    passiveBatFull = item.Frame.BatteryFull;
                                     passiveFull = sBat >= 0;
+                                    lastPassiveBatTick = frameWall;
+                                    passiveEta = chargeEta.Observe(devGen, probe.Model, probe.Connected, sBat >= 0,
+                                        sBat, sChg, item.Frame.BatteryFull, frameWall);
                                 }
                                 else
                                 {
@@ -1186,7 +1204,10 @@ sealed class Engine : IDisposable
                                     batteryStabilizer.Reset();
                                     passiveBat = -1;
                                     passiveChg = false;
+                                    passiveBatFull = false;
                                     passiveFull = false;
+                                    lastPassiveBatTick = -1;
+                                    passiveEta = chargeEta.Observe(devGen, probe.Model, probe.Connected, false, -1, false, false, frameWall);
                                 }
                             }
                         }
@@ -1206,28 +1227,39 @@ sealed class Engine : IDisposable
                     long startTick = Environment.TickCount64;
                     SyncReceiver(startTick);
 
-                    Status BuildDirectStatus(Profile prof) => new(
-                        Model: probe.Model,
-                        Note: probe.Connected ? L.T("直连", "Direct") : L.T("等待 DualSense 接入", "Waiting for DualSense"),
-                        Rate: rateMeter.Fresh ? rateMeter.RateHz : 0,
-                        Name: prof.Title,
-                        Warning: directWarning,
-                        Mode: OutputMode.Direct)
+                    Status BuildDirectStatus(Profile prof)
                     {
-                        Released = true,
-                        ProbedConnected = probe.Connected,
-                        ProbedBluetooth = probe.Bluetooth,
-                        PassiveRadialReady = WantRadial() && (rawReceiver.IsActive || passiveHid.IsActive),
-                        PassiveBattery = passiveFull && (rateMeter.Fresh || radialOpen || radialOpening) ? passiveBat : -1,
-                        PassiveCharging = passiveFull && (rateMeter.Fresh || radialOpen || radialOpening) && passiveChg,
-                        PassiveFull = passiveFull && (rateMeter.Fresh || radialOpen || radialOpening),
-                        PassiveFresh = rateMeter.Fresh || radialOpen || radialOpening,
-                        PassiveMeasuring = probe.Connected && (rawReceiver.IsActive || passiveHid.IsActive) && rateMeter.Measuring,
-                        PassiveUnavailable = probe.Connected && passiveUnavailable && !passiveHid.IsActive,
-                        PassiveHeadphoneState = probe.Connected ? passiveHeadphone : null,
-                        DeviceGeneration = devGen,
-                        DevicePath = probe.Path
-                    };
+                        long nowTick = Environment.TickCount64;
+                        bool batFresh = probe.Connected && passiveFull && lastPassiveBatTick >= 0 && nowTick - lastPassiveBatTick <= 5000;
+                        bool activeBat = probe.Connected && passiveFull && (rateMeter.Fresh || radialOpen || radialOpening || batFresh);
+                        if (activeBat)
+                            passiveEta = chargeEta.Observe(devGen, probe.Model, probe.Connected, true, passiveBat, passiveChg, passiveBatFull, nowTick);
+                        return new(
+                            Model: probe.Model,
+                            Note: probe.Connected ? L.T("直连", "Direct") : L.T("等待 DualSense 接入", "Waiting for DualSense"),
+                            Rate: rateMeter.Fresh ? rateMeter.RateHz : 0,
+                            Name: prof.Title,
+                            Warning: directWarning,
+                            Mode: OutputMode.Direct)
+                        {
+                            Released = true,
+                            ProbedConnected = probe.Connected,
+                            ProbedBluetooth = probe.Bluetooth,
+                            PassiveRadialReady = WantRadial() && (rawReceiver.IsActive || passiveHid.IsActive),
+                            PassiveBattery = activeBat ? passiveBat : -1,
+                            PassiveCharging = activeBat && passiveChg,
+                            PassiveBatteryFull = activeBat && passiveBatFull,
+                            PassiveBatteryFresh = batFresh,
+                            PassiveFull = activeBat,
+                            PassiveFresh = rateMeter.Fresh || radialOpen || radialOpening,
+                            PassiveMeasuring = probe.Connected && (rawReceiver.IsActive || passiveHid.IsActive) && rateMeter.Measuring,
+                            PassiveUnavailable = probe.Connected && passiveUnavailable && !passiveHid.IsActive,
+                            PassiveHeadphoneState = probe.Connected ? passiveHeadphone : null,
+                            DeviceGeneration = devGen,
+                            DevicePath = probe.Path,
+                            ChargeEta = activeBat ? passiveEta : ChargeEtaEstimate.None
+                        };
+                    }
 
                     Current = BuildDirectStatus(currentProfile);
                     var monoClock = Stopwatch.StartNew();
@@ -1440,12 +1472,16 @@ sealed class Engine : IDisposable
                                 passiveHid.Stop();
                                 rateMeter.Reset();
                                 batteryStabilizer.Reset();
+                                chargeEta.Reset();
                                 ResetDirectInputs(preserveFingerLock: false, nowTick: tick);
                                 passiveBat = -1;
                                 passiveChg = false;
+                                passiveBatFull = false;
                                 passiveFull = false;
                                 passiveHeadphone = null;
                                 AudioGuard.SetPhysicalHeadphoneSafetyState(-1);
+                                lastPassiveBatTick = -1;
+                                passiveEta = ChargeEtaEstimate.None;
                                 lastRawFrameTick = tick;
                                 lastSelectedPath = updated.Path;
                                 devGen = AdvanceDeviceGeneration();
@@ -1639,7 +1675,11 @@ sealed class Engine : IDisposable
             }catch(Exception e){
                 rawReceiver.Stop();
                 passiveHid.Stop();
+<<<<<<< HEAD
                 batteryStabilizer.Reset();
+=======
+                chargeEta.Reset();
+>>>>>>> pr-20
                 NotifyRadialDisconnect();
                 if(error!=e.Message){error=e.Message;Log.Write(error);}
                 Current=new(Note:e.Message);
@@ -1750,6 +1790,7 @@ sealed class Engine : IDisposable
             long rxQpc=DiagnosticsRequested?Stopwatch.GetTimestamp():0;
             long now=Environment.TickCount64;
             var (kbStableBat,kbStableChg)=batteryStabilizer.Observe(devGen,frame.Full,frame.Battery,frame.Charging,now);
+            var kbEta=chargeEta.Observe(devGen,model,true,frame.Full && kbStableBat>=0,kbStableBat,kbStableChg,frame.BatteryFull,now);
             lastKbValidFrameTick=now;
             kbKeySilentZeroed=false;
             kbMouseSilentZeroed=false;
@@ -1773,7 +1814,7 @@ sealed class Engine : IDisposable
                 count++;
                 if(now-start>=1000){rate=(int)(count*1000L/(now-start));start=now;count=0;}
                 if(now-ui>=32){
-                    Current=new(model,L.T("键盘 · 轮盘菜单","Keyboard · Radial Menu"),frame,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath,StabilizedBattery=kbStableBat,StabilizedCharging=kbStableChg};
+                    Current=new(model,L.T("键盘 · 轮盘菜单","Keyboard · Radial Menu"),frame,Rate:rate,Name:p.Title,Warning:audioWarning,Mode:OutputMode.Keyboard){DeviceGeneration=devGen,DevicePath=devPath,StabilizedBattery=kbStableBat,StabilizedCharging=kbStableChg,ChargeEta=kbEta};
                     ui=now;
                 }
                 return;
@@ -1826,7 +1867,7 @@ sealed class Engine : IDisposable
             int uiStep = TelemetryRequested || DiagnosticsRequested ? 32 : 500;
             if (now - ui >= uiStep)
             {
-                Current = new(model, allowed ? L.T("键盘", "Keyboard") : L.T("键盘 · 等待前台", "Keyboard · Waiting for focus"), guarded, Rate: rate, Name: p.Title, Warning: audioWarning, Mode: OutputMode.Keyboard) { WaitingForeground = !allowed, DeviceGeneration = devGen, DevicePath = devPath, StabilizedBattery = kbStableBat, StabilizedCharging = kbStableChg };
+                Current = new(model, allowed ? L.T("键盘", "Keyboard") : L.T("键盘 · 等待前台", "Keyboard · Waiting for focus"), guarded, Rate: rate, Name: p.Title, Warning: audioWarning, Mode: OutputMode.Keyboard) { WaitingForeground = !allowed, DeviceGeneration = devGen, DevicePath = devPath, StabilizedBattery = kbStableBat, StabilizedCharging = kbStableChg, ChargeEta = kbEta };
                 ui = now;
             }
         }
@@ -2113,6 +2154,7 @@ sealed class Engine : IDisposable
         Frame? lastFrame=null;
         int? lastStableBat=null;
         bool? lastStableChg=null;
+        ChargeEtaEstimate lastChargeEta=ChargeEtaEstimate.None;
         int seq=0,motors=0,rate=0,count=0,calN=0,invalid=0;
         double pitch=0,yaw=0;
         var clock=Stopwatch.StartNew();
@@ -2715,7 +2757,7 @@ sealed class Engine : IDisposable
                         if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                             ui=clock.ElapsedMilliseconds;
                             string idleNote=GameBarFocused?effective.ModeName+" · Game Bar":effective.ModeName+L.T(" · 已连接"," · Connected");
-                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg};
+                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
                         }
                         continue;
                     }
@@ -2755,7 +2797,7 @@ sealed class Engine : IDisposable
                             }
                             if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                                 ui=clock.ElapsedMilliseconds;
-                                Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg};
+                                Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
                             }
                             continue;
                         }
@@ -2849,6 +2891,7 @@ sealed class Engine : IDisposable
                 var (sBat, sChg) = batteryStabilizer.Observe(devGen, f.Full, f.Battery, f.Charging, wallNow);
                 lastStableBat = sBat;
                 lastStableChg = sChg;
+                lastChargeEta = chargeEta.Observe(devGen, model, true, f.Full && sBat >= 0, sBat, sChg, f.BatteryFull, wallNow);
                 var desired=ResolveDesired();
                 if(!desired.Virtual || request!=(desired.Exclusive && !ReferenceEquals(lastRawDesired, failedExclusive)))break;
                 long curMicGen = Interlocked.Read(ref manualMicGen);
@@ -3363,7 +3406,7 @@ sealed class Engine : IDisposable
                     if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                     if(now-ui>=32){
                         string note=target==null?L.T("转换未就绪","Output not ready"):p.ModeName+L.T(" · 轮盘菜单"," · Radial Menu");
-                        Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,EffectiveWarning(),target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg};
+                        Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,EffectiveWarning(),target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
                         ui=now;
                     }
                     continue;
@@ -3669,7 +3712,8 @@ sealed class Engine : IDisposable
                         ActiveHasCustomResistance = p.HasResistance,
                         ActiveProfileKey = p.RuntimeKey,
                         StabilizedBattery = lastStableBat,
-                        StabilizedCharging = lastStableChg
+                        StabilizedCharging = lastStableChg,
+                        ChargeEta = lastChargeEta
                     };
                     ui = now;
                 }
