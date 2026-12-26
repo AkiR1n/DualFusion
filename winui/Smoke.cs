@@ -178,15 +178,17 @@ public partial class App
             Language = AppLanguage.EnUs,
             RadialTrigger = RadialTrigger.TouchOptions,
             HudPosition = OverlayPosition.TopRight,
-            RadialPosition = OverlayPosition.BottomRight
+            RadialPosition = OverlayPosition.BottomRight,
+            BtIdleDisconnectMinutes = 15
         }, AppJsonContext.Default.GeneralOptions));
         Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && !roundTrip.LaunchAnimation &&
               roundTrip.Language == AppLanguage.EnUs &&
               roundTrip.RadialTrigger == RadialTrigger.TouchOptions &&
               roundTrip.HudPosition == OverlayPosition.TopRight &&
               roundTrip.RadialPosition == OverlayPosition.BottomRight &&
+              roundTrip.BtIdleDisconnectMinutes == 15 &&
               roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R",
-              "persist general options, language, launch animation, overlay positions, tray scroll, and 5 shortcuts");
+              "persist general options, language, launch animation, overlay positions, BT idle disconnect, tray scroll, and 5 shortcuts");
         // Verify OverlayPlacement geometry across all 7 screen anchors
         {
             var area = new Windows.Graphics.RectInt32(0, 0, 1920, 1040);
@@ -324,7 +326,7 @@ public partial class App
             // Companion: Settings Popouts (All 5 Win11 Flat Zero-Scroll Tabs: 通用 / 外观 / 驱动 / 调试 / 关于)
             OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
             await Task.Delay(60);
-            Check(companion.TrayScrollToggle != null, "tray scroll toggle present in General settings");
+            Check(companion.TrayScrollToggle != null && companion.BtIdleChoice != null, "tray scroll toggle and BT idle auto-off picker present in General settings");
             Check(companion.SettingsScrollableHeight <= 1.0, $"General settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
             await Capture(companion, "companion-settings-general" + (isDark ? "-dark" : ""));
 
@@ -592,9 +594,18 @@ public partial class App
 
         OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
         await Task.Delay(80);
-        Check(companion.LanguageChoice?.SelectedIndex == (int)AppLanguage.EnUs, "Language picker shows English");
+        Check(companion.LanguageChoice?.SelectedIndex == (int)AppLanguage.EnUs && companion.BtIdleChoice != null, "Language picker shows English and BT idle picker present");
         Check(companion.SettingsScrollableHeight <= 1.0, $"English General settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
         await Capture(companion, "companion-settings-general-en-dark");
+
+        SetTheme(false, false);
+        companion.BuildEditor();
+        await Task.Delay(80);
+        Check(companion.SettingsScrollableHeight <= 1.0, $"English Light General settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
+        await Capture(companion, "companion-settings-general-en-light");
+        SetTheme(true, false);
+        companion.BuildEditor();
+        await Task.Delay(60);
 
         // Verify opaque Win11 Fluent 2 dropdown surface in both Dark & Light ThemeDictionaries (no transparent bleed)
         var darkDict = (ResourceDictionary)Application.Current.Resources.ThemeDictionaries["Dark"];

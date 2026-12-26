@@ -735,6 +735,12 @@ sealed class InputStream : IDisposable
             if (cal.Valid) Calibration = cal;
         }
     }
+    internal bool TryGetFeature09(byte[] buf20)
+    {
+        if (IsDisposed || buf20.Length < 20) return false;
+        buf20[0] = 0x09;
+        return TryGetFeature(buf20, 400);
+    }
     System.Threading.CancellationTokenSource? readTimeout = new();
     System.Threading.CancellationTokenSource? writeTimeout = new();
     System.Threading.Tasks.Task<int>? pendingExclusiveRead;

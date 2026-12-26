@@ -96,6 +96,7 @@ internal sealed record GeneralOptions
     public RadialTrigger RadialTrigger {get;set;}=RadialTrigger.MuteHold;
     public OverlayPosition HudPosition {get;set;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;set;}=OverlayPosition.Center;
+    public int BtIdleDisconnectMinutes {get;set;}
     public int OnboardingVersion {get;set;}
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public bool? HeadphoneSafeCap {get;set;}
@@ -109,7 +110,7 @@ internal sealed record GeneralOptions
         if(bindings is not {Length:Shortcut.Count} || bindings.Any(k=>!k.Valid) ||
             bindings.Where(k=>k!=default).GroupBy(k=>k).Any(group=>group.Count()>1))
             throw new InvalidDataException();
-        if(!Enum.IsDefined(prefs.Language) || !Enum.IsDefined(prefs.RadialTrigger) || !Enum.IsDefined(prefs.HudPosition) || !Enum.IsDefined(prefs.RadialPosition))
+        if(!Enum.IsDefined(prefs.Language) || !Enum.IsDefined(prefs.RadialTrigger) || !Enum.IsDefined(prefs.HudPosition) || !Enum.IsDefined(prefs.RadialPosition) || !BtIdleTracker.IsValidMinutes(prefs.BtIdleDisconnectMinutes))
             throw new InvalidDataException();
         return prefs with{Bindings=bindings};
     }
@@ -193,7 +194,10 @@ public partial class App
         }
         General=next;
         L.Set(next.Language);
-        if(engine!=null)engine.RadialMode=next.RadialTrigger;
+        if(engine!=null){
+            engine.RadialMode=next.RadialTrigger;
+            engine.BtIdleDisconnectMinutes=next.BtIdleDisconnectMinutes;
+        }
         shell?.SetTrayScrollEnabled(next.TrayScroll);
         hud?.SetPosition(next.HudPosition);
         radial?.SetPosition(next.RadialPosition);
@@ -235,7 +239,7 @@ public sealed partial class Dashboard
         LoginToggle.IsOn=app.StartAtLogin;
         syncingLoginToggle=false;
     }
-    internal PageComboBox? LanguageChoice;
+    internal PageComboBox? LanguageChoice,BtIdleChoice;
     internal Button[] BindingButtons=new Button[Shortcut.Count];
     ToggleSwitch GeneralSwitch(string label,bool enabled,Action<bool> apply,Panel? host=null,int labelWidth=200){
         var toggle=new ToggleSwitch{IsOn=enabled,OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
@@ -253,6 +257,7 @@ public sealed partial class Dashboard
         return toggle;
     }
     void GeneralPage(){
+        Page.Spacing=4;
         SettingsSection(Page,L.T("启动与浮层","Startup & Overlays"));
         if(StoreEnv.IsPackaged && !App.Testing){
             var loginSw=new ToggleSwitch{IsOn=app.StartAtLogin,OnContent="",OffContent="",MinWidth=0,Width=40,HorizontalAlignment=HorizontalAlignment.Right};
@@ -276,7 +281,7 @@ public sealed partial class Dashboard
         TrayScrollToggle=CreateBoundToggle(L.T("托盘滚轮切模式","Tray scroll"),app.General.TrayScroll,v=>app.SaveGeneral(app.General with {TrayScroll=v}));
         HudToggle=CreateBoundToggle(L.T("状态切换提示","Status HUD"),app.General.HudEnabled,v=>app.SaveGeneral(app.General with {HudEnabled=v}));
 
-        var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=2};
+        var toggleGrid=new Grid{ColumnSpacing=18,RowSpacing=1};
         toggleGrid.ColumnDefinitions.Add(new());
         toggleGrid.ColumnDefinitions.Add(new());
         toggleGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
@@ -290,9 +295,12 @@ public sealed partial class Dashboard
         AddToggleCell(0,1,L.T("静默收至托盘","Start in tray"),SilentToggle);
         AddToggleCell(1,0,L.T("托盘滚轮切模式","Tray scroll"),TrayScrollToggle);
         AddToggleCell(1,1,L.T("状态切换提示","Status HUD"),HudToggle);
-        Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,5,12,5)));
+        Page.Children.Add(SettingsCard(toggleGrid,new Thickness(12,3,12,3)));
 
-        SettingsSection(Page,L.T("语言、轮盘与权限","Language, Radial & Access"));
+        var prefSec=SettingsSection(Page,StoreEnv.IsPackaged || StoreEnv.IsStoreBuild
+            ? L.T("偏好设置","Preferences")
+            : L.T("偏好与权限","Preferences & Access"));
+        prefSec.Margin=new Thickness(2,1,0,0);
         LanguageChoice=new PageComboBox{
             ItemsSource=L.LanguageLabels,
             SelectedIndex=(int)app.General.Language,
@@ -342,13 +350,31 @@ public sealed partial class Dashboard
         var radialIcon=KeyVisual.RadialWheelIcon(RowIconFontSize);
         radialIcon.Opacity=0.82;
         var radialRow=MakeInlineRowIcon(radialIcon,L.T("呼出轮盘","Radial trigger"),null,radialTrailing,compact:true);
-        if(StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
-            Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow));
-        else
-            Page.Children.Add(SettingsGroupCardCompact(langRow,radialRow,BuildPermissionInlineRow()));
 
-        SettingsSection(Page,L.T("全局快捷键","Global Hotkeys"));
-        var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=3};
+        BtIdleChoice=new PageComboBox{
+            ItemsSource=BtIdleTracker.Labels,
+            SelectedIndex=BtIdleTracker.IndexOfMinutes(app.General.BtIdleDisconnectMinutes),
+            MinWidth=156,
+            HorizontalAlignment=HorizontalAlignment.Right
+        };
+        Describe(BtIdleChoice,L.T("蓝牙空闲自动关机（仅蓝牙模式生效，忽略轻微摇杆漂移与陀螺仪噪点）","Bluetooth idle auto-off (Bluetooth only; ignores minor stick drift and gyro noise)"));
+        BtIdleChoice.SelectionChanged+=(_,_)=>{
+            if(BtIdleChoice.SelectedIndex<0 || syncing)return;
+            int mins=BtIdleTracker.MinutesAtIndex(BtIdleChoice.SelectedIndex);
+            if(mins==app.General.BtIdleDisconnectMinutes)return;
+            app.SaveGeneral(app.General with{BtIdleDisconnectMinutes=mins});
+        };
+        var btIdleRow=MakeInlineRow("\uE702",L.T("蓝牙空闲自动关机","BT idle auto-off"),null,BtIdleChoice,compact:true);
+        ToolTipService.SetToolTip(btIdleRow,L.T("蓝牙连接下连续无操作达设定时长后，自动断开蓝牙令手柄熄灯关机（仅蓝牙模式生效）","Disconnects Bluetooth to power off the controller after inactivity (Bluetooth only)"));
+
+        if(StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+            Page.Children.Add(SettingsGroupCardStyled(1,new Thickness(12,3,12,3),langRow,radialRow,btIdleRow));
+        else
+            Page.Children.Add(SettingsGroupCardStyled(1,new Thickness(12,3,12,3),langRow,radialRow,btIdleRow,BuildPermissionInlineRow()));
+
+        var shortcutSec=SettingsSection(Page,L.T("全局快捷键","Global Hotkeys"));
+        shortcutSec.Margin=new Thickness(2,1,0,0);
+        var shortcutGrid=new Grid{ColumnSpacing=12,RowSpacing=2};
         shortcutGrid.ColumnDefinitions.Add(new());
         shortcutGrid.ColumnDefinitions.Add(new());
         for(int r=0;r<3;r++)shortcutGrid.RowDefinitions.Add(new(){Height=GridLength.Auto});
@@ -391,7 +417,7 @@ public sealed partial class Dashboard
             if(i==Shortcut.Count-1 && Shortcut.Count%2==1)Grid.SetColumnSpan(cell,2);
             shortcutGrid.Children.Add(cell);
         }
-        Page.Children.Add(SettingsCard(shortcutGrid,new Thickness(12,5,12,5)));
+        Page.Children.Add(SettingsCard(shortcutGrid,new Thickness(12,3,12,3)));
     }
     internal ContentDialog ShortcutDialog(int slot)=>
         HotkeyBox.CreateShortcutDialog(XamlRoot,RequestedTheme,Shortcut.Labels[slot],app.General.Bindings[slot],key=>app.ChangeShortcut(slot,key));

@@ -389,6 +389,15 @@ public partial class App : Application
         EnsureHud().Show(title, subtitle, s.Model, mode, Paused, waiting, direct, durationMs);
     }
 
+    internal void NotifyBtIdleDisconnected(string model, int minutes)
+    {
+        NotifyHud(
+            L.T("蓝牙手柄已自动关机", "BT Controller Powered Off"),
+            L.F("空闲 {0} 分钟 · 已断开蓝牙", "Idle {0} min · Bluetooth disconnected", minutes),
+            2400,
+            OutputMode.Direct);
+    }
+
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         var startupSw = Stopwatch.StartNew();
@@ -508,7 +517,7 @@ public partial class App : Application
                         startupSetupOutcome = await ExecuteElevationSetupPlanOnStartupAsync(setupPlan);
                     LoadTriggers();
                     StartUpdates();
-                    engine = new(autoStart: false) { RadialMode = General.RadialTrigger, IsPaused = Paused };
+                    engine = new(autoStart: false) { RadialMode = General.RadialTrigger, BtIdleDisconnectMinutes = General.BtIdleDisconnectMinutes, IsPaused = Paused };
                 }
             }
 
@@ -580,6 +589,7 @@ public partial class App : Application
             // to keep cold startup fast and avoid spawning unused WinUI windows.
             if (engine != null)
             {
+                engine.BtIdleDisconnectMinutes = General.BtIdleDisconnectMinutes;
                 engine.RadialOpenRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => OpenRadialFromGamepad(epoch), "RadialOpen");
                 engine.RadialCloseRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.Close(epoch), "RadialClose");
                 engine.RadialWakeUi = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.WakeFromReducer(), "RadialWake");
@@ -587,6 +597,7 @@ public partial class App : Application
                 engine.PhysicalHeadphonePluggedRequested = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalHeadphonePluggedAsync(), "HeadphonePlug");
                 if (engine.ConsumePendingHeadphonePlug())
                     TryEnqueueUi(quickWindow.DispatcherQueue, () => OnPhysicalHeadphonePluggedAsync(), "HeadphonePlugHandoff");
+                engine.BtIdleDisconnected = (model, minutes) => TryEnqueueUi(quickWindow.DispatcherQueue, () => NotifyBtIdleDisconnected(model, minutes), "BtIdleDisconnect");
                 if (initialHandoff == null || !initialHandoff.EngineStarted)
                 {
                     engine.Start();
