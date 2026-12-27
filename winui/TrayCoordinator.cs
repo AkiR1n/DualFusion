@@ -71,6 +71,7 @@ internal sealed class TrayCoordinator : IDisposable
 
     readonly Window primary;
     readonly Func<Window> companionFactory;
+    readonly Action<Action, string>? safeInvoke;
     Window? companion;
     readonly nint primaryHwnd;
     nint companionHwnd;
@@ -85,6 +86,7 @@ internal sealed class TrayCoordinator : IDisposable
     bool deferredDismissWhileTransfer;
     bool pinned;
     bool companionOwned;
+    bool primaryEverActivated;
     bool userDragged;
     bool dragging;
     bool darkChrome = true;
@@ -99,8 +101,22 @@ internal sealed class TrayCoordinator : IDisposable
     CompanionRoute? backRoute;
 
     internal bool IsPinned => pinned;
-    internal bool IsPrimaryVisible => primary.AppWindow.IsVisible;
-    internal bool IsCompanionVisible => companion?.AppWindow.IsVisible == true;
+    internal bool IsPrimaryVisible
+    {
+        get
+        {
+            if (disposed) return false;
+            try { return primary.AppWindow.IsVisible; } catch { return false; }
+        }
+    }
+    internal bool IsCompanionVisible
+    {
+        get
+        {
+            if (disposed || companion == null) return false;
+            try { return companion.AppWindow.IsVisible; } catch { return false; }
+        }
+    }
     internal bool IsAnyVisible => IsPrimaryVisible || IsCompanionVisible;
     internal bool HasOpenPopupAny => HasOpenPopup(primary.Content?.XamlRoot) || HasOpenPopup(companion?.Content?.XamlRoot);
     internal bool HasCompanion => companion != null;
@@ -113,10 +129,37 @@ internal sealed class TrayCoordinator : IDisposable
         return fg != 0 && BelongsToGroup(fg);
     }
 
-    static DisplayArea SafeDisplayArea(PointInt32 point)
+    static (RectInt32 WorkArea, RectInt32 OuterBounds) SafeDisplayBounds(PointInt32 point)
     {
-        try { return DisplayArea.GetFromPoint(point, DisplayAreaFallback.Primary); }
-        catch { return DisplayArea.Primary; }
+        try
+        {
+            var da = DisplayArea.GetFromPoint(point, DisplayAreaFallback.Primary);
+            if (da != null && da.WorkArea.Width > 160 && da.WorkArea.Height > 160)
+                return (da.WorkArea, da.OuterBounds);
+        }
+        catch { }
+        try
+        {
+            var primaryDa = DisplayArea.Primary;
+            if (primaryDa != null && primaryDa.WorkArea.Width > 160 && primaryDa.WorkArea.Height > 160)
+                return (primaryDa.WorkArea, primaryDa.OuterBounds);
+        }
+        catch { }
+        if (CoreRuntime.TryGetMonitorBoundsForPoint(
+                point.X, point.Y, minSize: 160, defaultToNearest: false,
+                out int wx, out int wy, out int ww, out int wh,
+                out int ox, out int oy, out int ow, out int oh))
+        {
+            return (new RectInt32(wx, wy, ww, wh), new RectInt32(ox, oy, ow, oh));
+        }
+        var fallback = new RectInt32(0, 0, 1920, 1080);
+        return (fallback, fallback);
+    }
+
+    void RunSafe(Action action, string source)
+    {
+        if (safeInvoke != null) { safeInvoke(action, source); return; }
+        try { action(); } catch { }
     }
 
     internal Func<bool>? IsModalBusy;
@@ -125,23 +168,24 @@ internal sealed class TrayCoordinator : IDisposable
     internal Action<CompanionRoute>? RouteChanged;
     internal Action<bool>? VisibilityChanged;
 
-    internal TrayCoordinator(Window primaryWindow, Func<Window> getCompanionWindow)
+    internal TrayCoordinator(Window primaryWindow, Func<Window> getCompanionWindow, Action<Action, string>? safeUi = null)
     {
         primary = primaryWindow;
         companionFactory = getCompanionWindow;
+        safeInvoke = safeUi;
         primaryHwnd = WinRT.Interop.WindowNative.GetWindowHandle(primary);
         dispatcher = primary.DispatcherQueue;
 
         recheckTimer = dispatcher.CreateTimer();
         recheckTimer.Interval = TimeSpan.FromMilliseconds(50);
         recheckTimer.IsRepeating = false;
-        recheckTimer.Tick += (_, _) => EvaluateDismiss(armedTimerGen, allowRetry: false);
+        recheckTimer.Tick += (_, _) => RunSafe(() => EvaluateDismiss(armedTimerGen, allowRetry: false), "TrayDismissTimer");
 
-        primary.Activated += (_, e) =>
+        primary.Activated += (_, e) => RunSafe(() =>
         {
             if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
             else CancelDismissCheck();
-        };
+        }, "PrimaryActivated");
     }
 
     Window EnsureCompanionWindow()
@@ -157,8 +201,11 @@ internal sealed class TrayCoordinator : IDisposable
     void OnCompanionActivated(object sender, WindowActivatedEventArgs e)
     {
         if (!ReferenceEquals(sender, companion)) return;
-        if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
-        else CancelDismissCheck();
+        RunSafe(() =>
+        {
+            if (e.WindowActivationState == WindowActivationState.Deactivated) ScheduleDismissCheck();
+            else CancelDismissCheck();
+        }, "CompanionActivated");
     }
 
     internal void ReleaseCompanion()
@@ -269,6 +316,7 @@ internal sealed class TrayCoordinator : IDisposable
             showGraceUntil = Environment.TickCount64 + ShowFocusGraceMs;
             showRecoveryAttempts = 0;
             primary.Activate();
+            primaryEverActivated = true;
             Shell.BringToForegroundSafe(primaryHwnd);
         }
         if (IsCompanionVisible) PlaceCompanion();
@@ -322,6 +370,11 @@ internal sealed class TrayCoordinator : IDisposable
             PlacePrimary(preservePosition: false);
             primary.AppWindow.Show(!App.Testing);
             GlassBackdrop.ApplyChrome(primaryHwnd, darkChrome, GlassBackdrop.IsHighContrast());
+            if (!App.Testing && !primaryEverActivated)
+            {
+                primary.Activate();
+                primaryEverActivated = true;
+            }
         }
 
         var cwWin = EnsureCompanionWindow();
@@ -403,24 +456,22 @@ internal sealed class TrayCoordinator : IDisposable
             return;
         }
 
-        DisplayArea display;
+        RectInt32 work, outer;
         if (!preservePosition || !IsPrimaryVisible)
         {
             if (IsPrimaryVisible)
             {
                 var curPos = primary.AppWindow.Position;
                 var curSize = primary.AppWindow.Size;
-                display = SafeDisplayArea(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2));
+                (work, outer) = SafeDisplayBounds(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2));
             }
             else
             {
                 GetCursorPos(out var cursor);
-                display = SafeDisplayArea(cursor);
-                primary.AppWindow.Move(new PointInt32(display.WorkArea.X + 8, display.WorkArea.Y + 8));
+                (work, outer) = SafeDisplayBounds(cursor);
+                primary.AppWindow.Move(new PointInt32(work.X + 8, work.Y + 8));
             }
 
-            var work = display.WorkArea;
-            var outer = display.OuterBounds;
             double scale = Math.Max(1.0, GetDpiForWindow(primaryHwnd) / 96.0);
             int margin = (int)Math.Round(EdgeMarginDip * scale);
             int pw = Math.Min(Math.Max(160, work.Width - margin * 2), (int)Math.Ceiling(primaryWidthDip * scale));
@@ -438,9 +489,7 @@ internal sealed class TrayCoordinator : IDisposable
         {
             var curPos = primary.AppWindow.Position;
             var curSize = primary.AppWindow.Size;
-            display = SafeDisplayArea(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2));
-            var work = display.WorkArea;
-            var outer = display.OuterBounds;
+            (work, outer) = SafeDisplayBounds(new PointInt32(curPos.X + curSize.Width / 2, curPos.Y + curSize.Height / 2));
             double sc = Math.Max(1.0, GetDpiForWindow(primaryHwnd) / 96.0);
             int marginPx = (int)Math.Round(EdgeMarginDip * sc);
             int maxW = Math.Max(160, work.Width - marginPx * 2);
@@ -474,7 +523,7 @@ internal sealed class TrayCoordinator : IDisposable
 
         var pPos = primary.AppWindow.Position;
         var pSize = primary.AppWindow.Size;
-        var work = SafeDisplayArea(new PointInt32(pPos.X + pSize.Width / 2, pPos.Y + pSize.Height / 2)).WorkArea;
+        var (work, _) = SafeDisplayBounds(new PointInt32(pPos.X + pSize.Width / 2, pPos.Y + pSize.Height / 2));
 
         if (!IsCompanionVisible) companion.AppWindow.Move(new PointInt32(work.X + 8, work.Y + 8));
         double scale = Math.Max(1.0, GetDpiForWindow(companionHwnd) / 96.0);
@@ -530,11 +579,11 @@ internal sealed class TrayCoordinator : IDisposable
         nullFgRetries = 0;
         if (queuedDismissGen == gen) return;
         queuedDismissGen = gen;
-        if (!dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        if (!dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => RunSafe(() =>
         {
             if (queuedDismissGen == gen) queuedDismissGen = -1;
             EvaluateDismiss(gen, allowRetry: true);
-        }))
+        }, "TrayDismissQueue")))
         {
             if (queuedDismissGen == gen) queuedDismissGen = -1;
         }

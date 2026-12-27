@@ -272,11 +272,20 @@ internal sealed class Shell : IDisposable
     int trayWheelRemainder;
     long lastTrayWheelTick;
     volatile bool trayRectValid;
+    volatile bool uiDegraded;
+    volatile bool allowRestartUi = true;
     bool timerRunning;
     volatile bool disposed;
 
     public nint Hwnd => hostHwnd;
     public bool HasTray { get; private set; }
+    public bool IsUiDegraded => uiDegraded;
+
+    public void SetUiDegraded(bool degraded, bool canRestartUi = true)
+    {
+        uiDegraded = degraded;
+        allowRestartUi = canRestartUi;
+    }
     public event Action<int>? TrayScrolled;
     public event Action? DeviceChanged;
     public event Action<int>? AppWake;
@@ -729,7 +738,7 @@ internal sealed class Shell : IDisposable
     // - When an elevated interactive launch collides with a running standard instance, performs an authenticated
     //   named-pipe handshake (kernel Admin-only DACL + PID/image/session/SID check) and waits for acknowledged exit
     //   before atomically acquiring DesktopMutex.
-    public static SingleInstanceLease TryAcquireSingleInstance(bool allowTakeover, int takeoverTimeoutMs = 4500)
+    public static SingleInstanceLease TryAcquireSingleInstance(bool allowTakeover, int takeoverTimeoutMs = 4500, bool bypassHandoffLock = false)
     {
         static bool TryCreateOwned(out Mutex? desktop, out Mutex? elevated)
         {
@@ -763,7 +772,25 @@ internal sealed class Shell : IDisposable
             return true;
         }
 
-        if (TryCreateOwned(out var desk, out var elev))
+        // Serialize non-handoff launches against any in-flight --reclaim-headless / --recover-ui child so
+        // ordinary launches cannot steal DesktopMutex between parent release and child acquisition.
+        // Fails closed if HandoffLock cannot be acquired; only a verified child already holding HandoffLock
+        // passes bypassHandoffLock=true. Always releases HandoffLock before any pipe I/O.
+        bool TryCreateOwnedSerialized(int lockTimeoutMs, out Mutex? desktop, out Mutex? elevated)
+        {
+            desktop = null;
+            elevated = null;
+            if (bypassHandoffLock)
+                return TryCreateOwned(out desktop, out elevated);
+            Mutex? d = null, e = null;
+            bool acquired = CoreRuntime.TryWithHandoffLock(lockTimeoutMs, () => TryCreateOwned(out d, out e));
+            if (!acquired) return false;
+            desktop = d;
+            elevated = e;
+            return true;
+        }
+
+        if (TryCreateOwnedSerialized(16_000, out var desk, out var elev))
             return new SingleInstanceLease(true, desk, elev, TookOverFromStandard: false, InheritedPaused: false);
 
         if (!allowTakeover || !VirtualSense.Elevated || IsExistingInstanceElevated())
@@ -824,8 +851,9 @@ internal sealed class Shell : IDisposable
         long postAckDeadline = Math.Max(deadline, Environment.TickCount64 + 3500);
         while (Environment.TickCount64 < postAckDeadline)
         {
-            if (TryCreateOwned(out desk, out elev))
-                return new SingleInstanceLease(true, desk, elev, TookOverFromStandard: true, InheritedPaused: inheritedPaused);
+            int lockBudget = (int)Math.Clamp(postAckDeadline - Environment.TickCount64, 50, 1000);
+            if (TryCreateOwnedSerialized(lockBudget, out var postDesk, out var postElev))
+                return new SingleInstanceLease(true, postDesk, postElev, TookOverFromStandard: true, InheritedPaused: inheritedPaused);
             Thread.Sleep(50);
         }
         return new SingleInstanceLease(false, null, null, TookOverFromStandard: false, InheritedPaused: false);
@@ -923,13 +951,15 @@ internal sealed class Shell : IDisposable
 
     public static string Icon => Path.Combine(AppContext.BaseDirectory, "controller.ico");
 
-    public void Notify(string text)
+    public void Notify(string text) => Notify(L.T("DualFusion · 更新", "DualFusion · Update"), text);
+
+    public void Notify(string title, string text)
     {
         if (!HasTray || testingMode) return;
         var notice = data;
         notice.flags = 0x10;
-        notice.title = L.T("DualFusion · 更新", "DualFusion · Update");
-        notice.info = text;
+        notice.title = title.Length <= 63 ? title : title[..63];
+        notice.info = text.Length <= 255 ? text : text[..255];
         notice.infoFlags = 1;
         Shell_NotifyIcon(1, ref notice);
     }
@@ -1067,6 +1097,11 @@ internal sealed class Shell : IDisposable
                 var menu = CreatePopupMenu();
                 try
                 {
+                    if (uiDegraded && allowRestartUi)
+                    {
+                        AppendMenu(menu, 0, 7, L.T("重启界面（恢复假死）", "Restart UI (Recover)"));
+                        AppendMenu(menu, 0x800, 0, "");
+                    }
                     AppendMenu(menu, 0, 1, L.T("打开主面板", "Open Panel"));
                     AppendMenu(menu, 0, 6, L.T("轮盘浮窗", "Radial Menu"));
                     AppendMenu(menu, 0, 2, L.T("软件设置", "Settings"));

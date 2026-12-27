@@ -138,12 +138,18 @@ internal sealed class GlassBackdrop : IDisposable
         }
     }
 
+    bool SafeHighContrast()
+    {
+        try { return access.HighContrast; }
+        catch { return false; }
+    }
+
     internal bool ApplyForSmoke(bool dark, GlassLevel level)
     {
         Dark = dark;
         Level = level;
         if (disposed) return false;
-        ApplyChrome(WinRT.Interop.WindowNative.GetWindowHandle(window), dark, access.HighContrast);
+        ApplyChrome(WinRT.Interop.WindowNative.GetWindowHandle(window), dark, SafeHighContrast());
         if (level == GlassLevel.Solid)
         {
             ReleaseController();
@@ -208,7 +214,7 @@ internal sealed class GlassBackdrop : IDisposable
         Dark = dark;
         Level = level;
         if (disposed) return;
-        ApplyChrome(WinRT.Interop.WindowNative.GetWindowHandle(window), dark, access.HighContrast);
+        ApplyChrome(WinRT.Interop.WindowNative.GetWindowHandle(window), dark, SafeHighContrast());
         if (level == GlassLevel.Solid)
         {
             ReleaseController();
@@ -269,10 +275,16 @@ internal sealed class GlassBackdrop : IDisposable
 
     void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
-        if (config != null)
+        if (disposed || config == null) return;
+        try
         {
             // Keep acrylic glassy even when unfocused over games or while switching panels.
             config.IsInputActive = true;
+        }
+        catch (Exception ex)
+        {
+            ReleaseController();
+            App.NotifyUiException(ex, "GlassBackdropActivated");
         }
     }
 

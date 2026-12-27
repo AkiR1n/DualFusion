@@ -657,8 +657,10 @@ internal sealed partial class DualCircleOrb : Grid
 
     // Pure-GPU DualFusion Launch Intro host (120/144Hz DWM compositor thread, zero layout passes)
     readonly Grid? introHost;
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? introWatchdog;
     int introGeneration;
     bool introActive;
+    bool pendingFusionIntro;
 
     // Pure-GPU Pause Separation state
     bool pauseTarget;
@@ -1047,6 +1049,11 @@ internal sealed partial class DualCircleOrb : Grid
                 ApplyAll(force: true);
             }
         }
+        if (pendingFusionIntro && size == OrbSize.Hero)
+        {
+            pendingFusionIntro = false;
+            PlayFusionIntro();
+        }
     }
 
     void OnUnloaded(object sender, RoutedEventArgs e)
@@ -1357,11 +1364,46 @@ internal sealed partial class DualCircleOrb : Grid
     }
 
     // ---- Pure-GPU Signature DualFusion Launch Intro (144Hz DWM Compositor, Zero XAML Layout Passes) ----
-    internal void PlayFusionIntro()
+    internal void PlayFusionIntro() => PlayFusionIntroCore(forceForSmoke: false);
+
+    internal bool RunFusionIntroLifecycleForSmoke()
     {
-        if (size != OrbSize.Hero || App.Testing || introHost == null)
+        if (size != OrbSize.Hero || introHost == null) return false;
+        PlayFusionIntroCore(forceForSmoke: true);
+        bool armed = introActive && introWatchdog != null && introWatchdog.IsRunning;
+        CancelFusionIntro();
+        bool cleaned = !introActive && !pendingFusionIntro && (introWatchdog == null || !introWatchdog.IsRunning);
+        return armed && cleaned;
+    }
+
+    void PlayFusionIntroCore(bool forceForSmoke)
+    {
+        if (size != OrbSize.Hero || (!forceForSmoke && App.Testing) || introHost == null)
             return;
-        if (!UiSettings.AnimationsEnabled || AccessSettings.HighContrast) return;
+        if (!forceForSmoke)
+        {
+            bool animEnabled = false;
+            bool highContrast = false;
+            try
+            {
+                animEnabled = UiSettings.AnimationsEnabled;
+                highContrast = AccessSettings.HighContrast;
+            }
+            catch (Exception ex)
+            {
+                App.NotifyUiException(ex, "OrbIntroSettings");
+                return;
+            }
+            if (!animEnabled || highContrast) return;
+        }
+
+        // Defer until the visual tree is loaded so ElementCompositionPreview / ScopedBatch never races
+        // cold-start XAML Island bring-up (e.g. HeadlessHost -> WinUI handoff over a fullscreen game).
+        if (!IsLoaded || !introHost.IsLoaded)
+        {
+            pendingFusionIntro = true;
+            return;
+        }
 
         CancelFusionIntro();
         introActive = true;
@@ -1520,16 +1562,35 @@ internal sealed partial class DualCircleOrb : Grid
                 if (introGeneration != myGen) return;
                 CancelFusionIntro();
             });
+            try
+            {
+                if (introWatchdog == null && DispatcherQueue != null)
+                {
+                    introWatchdog = DispatcherQueue.CreateTimer();
+                    introWatchdog.Interval = TimeSpan.FromMilliseconds(1600);
+                    introWatchdog.IsRepeating = false;
+                    introWatchdog.Tick += (_, _) =>
+                    {
+                        if (introActive) CancelFusionIntro();
+                    };
+                }
+                introWatchdog?.Stop();
+                introWatchdog?.Start();
+            }
+            catch { }
         }
-        catch
+        catch (Exception ex)
         {
             CancelFusionIntro();
+            App.NotifyUiException(ex, "OrbFusionIntro");
         }
     }
 
     internal void CancelFusionIntro()
     {
+        pendingFusionIntro = false;
         introGeneration++;
+        try { introWatchdog?.Stop(); } catch { }
         if (!introActive) return;
         introActive = false;
         if (introHost != null)

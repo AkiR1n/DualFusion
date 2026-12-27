@@ -54,7 +54,6 @@ internal sealed partial class RadialOverlay : IDisposable
     const uint SwpNoActivate = 0x0010;
     const uint SwpFrameChanged = 0x0020;
     const uint SwpShowWindow = 0x0040;
-    const uint MonitorDefaultToNearest = 2;
 
     static readonly double[] FourModeAngles = [-90, 0, 90, 180];
     static readonly double[] FiveModeAngles = [-90, -18, 54, 126, 198];
@@ -62,12 +61,6 @@ internal sealed partial class RadialOverlay : IDisposable
     static readonly UISettings UiSettings = new();
 
     delegate nint SubclassProc(nint hwnd, uint msg, nint wParam, nint lParam, nuint id, nuint data);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct WinRect { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct MonitorInfo { public uint Size; public WinRect Monitor; public WinRect Work; public uint Flags; }
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -78,13 +71,6 @@ internal sealed partial class RadialOverlay : IDisposable
 
     [DllImport("user32.dll")]
     static extern nint GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    static extern nint MonitorFromWindow(nint hwnd, uint flags);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool GetMonitorInfoW(nint monitor, ref MonitorInfo info);
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     static extern nint GetWindowLongPtrW(nint hwnd, int index);
@@ -228,6 +214,7 @@ internal sealed partial class RadialOverlay : IDisposable
     bool pendingEntrance;
     bool disposed;
 
+    internal nint Hwnd => hwnd;
     internal bool IsOpen { get; private set; }
     internal OverlayPosition Position => position;
     internal bool OpenedByGamepad => gamepadMode;
@@ -278,11 +265,20 @@ internal sealed partial class RadialOverlay : IDisposable
 
         window.Activated += (_, e) =>
         {
-            if (!App.Testing && !disposed && IsOpen && !gamepadMode &&
-                e.WindowActivationState == WindowActivationState.Deactivated &&
-                Environment.TickCount64 - openedAt > 200)
+            if (App.Testing) return;
+            try
             {
-                Close();
+                if (!disposed && IsOpen && !gamepadMode &&
+                    e.WindowActivationState == WindowActivationState.Deactivated &&
+                    Environment.TickCount64 - openedAt > 200)
+                {
+                    Close();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("轮盘窗口失焦处理异常：" + ex.Message);
+                App.NotifyUiException(ex, "RadialActivated", alreadyLogged: true);
             }
         };
 
@@ -616,11 +612,16 @@ internal sealed partial class RadialOverlay : IDisposable
         };
         shellBorder.Loaded += (_, _) =>
         {
-            if (pendingEntrance && IsOpen && !App.Testing)
+            if (App.Testing) return;
+            try
             {
-                pendingEntrance = false;
-                PlayEntrance();
+                if (pendingEntrance && IsOpen)
+                {
+                    pendingEntrance = false;
+                    PlayEntrance();
+                }
             }
+            catch { ResetVisualTransform(); }
         };
 
         Dashboard.ApplyAccentResources(shellBorder.Resources, accentColor, dark);
@@ -628,9 +629,24 @@ internal sealed partial class RadialOverlay : IDisposable
 
         drainTimer = window.DispatcherQueue.CreateTimer();
         drainTimer.Interval = TimeSpan.FromMilliseconds(16);
-        drainTimer.Tick += (_, _) => DrainBoundReducer();
+        drainTimer.Tick += (_, _) =>
+        {
+            if (App.Testing) { DrainBoundReducer(); return; }
+            try { DrainBoundReducer(); }
+            catch (Exception ex)
+            {
+                Log.Write("轮盘定时器刷新异常：" + ex.Message);
+                App.NotifyUiException(ex, "RadialDrainTimer", alreadyLogged: true);
+            }
+        };
 
         RefreshVisuals();
+    }
+
+    static bool SafeAnimationsEnabled()
+    {
+        try { return UiSettings.AnimationsEnabled; }
+        catch { return false; }
     }
 
     static Color ResolveDefaultAccent()
@@ -644,7 +660,18 @@ internal sealed partial class RadialOverlay : IDisposable
         if (msg == WmMouseActivate && gamepadMode)
             return MaNoActivate;
         if (msg == WmDpiChanged && !disposed && IsOpen)
-            window.DispatcherQueue.TryEnqueue(() => { if (!disposed && IsOpen) PositionOverlay(anchorForegroundHwnd); });
+        {
+            window.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (disposed || !IsOpen) return;
+                try { PositionOverlay(anchorForegroundHwnd); }
+                catch (Exception ex)
+                {
+                    Log.Write("轮盘 DPI 变更重定位异常：" + ex.Message);
+                    App.NotifyUiException(ex, "RadialDpiChanged", alreadyLogged: true);
+                }
+            });
+        }
         return DefSubclassProc(h, msg, w, l);
     }
 
@@ -1344,7 +1371,7 @@ internal sealed partial class RadialOverlay : IDisposable
         if (!CompositionMotion.TryEnableTranslation(node.Layer, out var v)) return;
         try
         {
-            if (immediate || App.Testing || !UiSettings.AnimationsEnabled || !node.Layer.IsLoaded)
+            if (immediate || App.Testing || !SafeAnimationsEnabled() || !node.Layer.IsLoaded)
             {
                 v.StopAnimation("Translation");
                 v.Properties.InsertVector3("Translation", target);
@@ -1625,24 +1652,29 @@ internal sealed partial class RadialOverlay : IDisposable
 
     RectInt32 ResolveTargetWorkArea(nint targetHwnd)
     {
-        if (targetHwnd != 0)
-        {
-            nint monitor = MonitorFromWindow(targetHwnd, MonitorDefaultToNearest);
-            if (monitor != 0)
-            {
-                var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
-                if (GetMonitorInfoW(monitor, ref info))
-                {
-                    int w = info.Work.Right - info.Work.Left;
-                    int h = info.Work.Bottom - info.Work.Top;
-                    if (w > 200 && h > 200)
-                        return new RectInt32(info.Work.Left, info.Work.Top, w, h);
-                }
-            }
-        }
+        if (CoreRuntime.TryGetMonitorWorkAreaForWindow(targetHwnd, minSize: 200, out int fx, out int fy, out int fw, out int fh))
+            return new RectInt32(fx, fy, fw, fh);
         GetCursorPos(out var cursor);
-        try { return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea; }
-        catch { return DisplayArea.Primary.WorkArea; }
+        try
+        {
+            var da = DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary);
+            if (da != null && da.WorkArea.Width > 200 && da.WorkArea.Height > 200)
+                return da.WorkArea;
+        }
+        catch { }
+        try
+        {
+            var primary = DisplayArea.Primary;
+            if (primary != null && primary.WorkArea.Width > 200 && primary.WorkArea.Height > 200)
+                return primary.WorkArea;
+        }
+        catch { }
+        if (CoreRuntime.TryGetMonitorBoundsForPoint(
+                cursor.X, cursor.Y, minSize: 200, defaultToNearest: true,
+                out int wx, out int wy, out int ww, out int wh,
+                out _, out _, out _, out _))
+            return new RectInt32(wx, wy, ww, wh);
+        return new RectInt32(0, 0, 1920, 1080);
     }
 
     void PositionOverlay(nint targetHwnd)
@@ -1651,7 +1683,9 @@ internal sealed partial class RadialOverlay : IDisposable
         var area = ResolveTargetWorkArea(targetHwnd);
 
         if (!App.Testing && !IsOpen)
-            window.AppWindow.Move(new PointInt32(area.X + 8, area.Y + 8));
+        {
+            try { window.AppWindow.Move(new PointInt32(area.X + 8, area.Y + 8)); } catch { }
+        }
 
         double scale = Math.Max(1.0, GetDpiForWindow(hwnd) / 96.0);
         int w = Math.Min(area.Width - 16, (int)Math.Ceiling(WindowWidthDip * scale));
@@ -1660,16 +1694,20 @@ internal sealed partial class RadialOverlay : IDisposable
         int bottomLift = (int)Math.Round(28 * scale);
         var (x, y) = OverlayPlacement.Compute(area, w, h, position, margin, bottomLift);
 
-        window.AppWindow.MoveAndResize(new RectInt32(
+        var rect = new RectInt32(
             App.Testing ? -22000 : x,
             App.Testing ? -22000 : y,
             w,
-            h));
+            h);
+        if (App.Testing)
+            window.AppWindow.MoveAndResize(rect);
+        else
+            try { window.AppWindow.MoveAndResize(rect); } catch { }
     }
 
     void PlayEntrance()
     {
-        if (!shellBorder.IsLoaded || !UiSettings.AnimationsEnabled) { ResetVisualTransform(); return; }
+        if (!shellBorder.IsLoaded || !SafeAnimationsEnabled()) { ResetVisualTransform(); return; }
         if (!CompositionMotion.TryGetVisual(shellBorder, out var visual)) return;
         try
         {
