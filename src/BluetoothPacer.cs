@@ -41,6 +41,129 @@ readonly record struct BtDebugSnapshot(
     bool AsyncWritePoolActive = false,
     long Packets39 = 0);
 
+// Pure deterministic backoff/degradation state machine for Bluetooth 0x39 audio and 0x32 haptics streaming.
+// Prevents sustained 547B hidbth write failures from saturating a congested radio into BTHUSB Event 3.
+internal sealed class BtStreamBackoffPolicy
+{
+    public const int AudioFailThreshold = 4;
+    public const int HapticsFailThreshold = 4;
+    public const long AudioStableResetMs = 10_000;
+    public const long HapticsCooldownMs = 1_000;
+    public const long LogMinIntervalMs = 10_000;
+    public static readonly long[] AudioBackoffStepsMs = [4_000, 8_000, 15_000];
+
+    int audioConsecFailures;
+    int audioBackoffTier;
+    long audioCooldownUntilMs;
+    bool hasAudioCooldown;
+    long audioStableSinceMs;
+    bool hasAudioStableStart;
+    long lastAudioLogMs;
+    bool hasAudioLog;
+
+    int hapticsConsecFailures;
+    long hapticsCooldownUntilMs;
+    bool hasHapticsCooldown;
+    long lastHapticsLogMs;
+    bool hasHapticsLog;
+
+    public int AudioConsecutiveFailures => audioConsecFailures;
+    public int AudioBackoffTier => audioBackoffTier;
+    public long AudioCooldownUntilMs => hasAudioCooldown ? audioCooldownUntilMs : 0;
+    public int HapticsConsecutiveFailures => hapticsConsecFailures;
+    public long HapticsCooldownUntilMs => hasHapticsCooldown ? hapticsCooldownUntilMs : 0;
+
+    public bool AllowAudio39(long nowMs) => !hasAudioCooldown || nowMs >= audioCooldownUntilMs;
+    public bool AllowHaptics32(long nowMs) => !hasHapticsCooldown || nowMs >= hapticsCooldownUntilMs;
+
+    public void RecordAudioOk(long nowMs)
+    {
+        audioConsecFailures = 0;
+        if (hasAudioCooldown && nowMs >= audioCooldownUntilMs)
+            hasAudioCooldown = false;
+        if (audioBackoffTier > 0)
+        {
+            if (!hasAudioStableStart)
+            {
+                audioStableSinceMs = nowMs;
+                hasAudioStableStart = true;
+            }
+            else if (nowMs - audioStableSinceMs >= AudioStableResetMs)
+            {
+                audioBackoffTier = 0;
+                audioStableSinceMs = 0;
+                hasAudioStableStart = false;
+            }
+        }
+        else
+        {
+            audioStableSinceMs = 0;
+            hasAudioStableStart = false;
+        }
+    }
+
+    public bool RecordAudioFailed(long nowMs, out long cooldownMs)
+    {
+        audioStableSinceMs = 0;
+        hasAudioStableStart = false;
+        audioConsecFailures++;
+        if (audioConsecFailures < AudioFailThreshold)
+        {
+            cooldownMs = 0;
+            return false;
+        }
+        int stepIdx = Math.Min(audioBackoffTier, AudioBackoffStepsMs.Length - 1);
+        cooldownMs = AudioBackoffStepsMs[stepIdx];
+        audioCooldownUntilMs = nowMs + cooldownMs;
+        hasAudioCooldown = true;
+        audioBackoffTier = Math.Min(audioBackoffTier + 1, AudioBackoffStepsMs.Length - 1);
+        audioConsecFailures = 0;
+        return true;
+    }
+
+    public void RecordHapticsOk()
+    {
+        hapticsConsecFailures = 0;
+    }
+
+    public bool RecordHapticsFailed(long nowMs, out long cooldownMs)
+    {
+        hapticsConsecFailures++;
+        if (hapticsConsecFailures < HapticsFailThreshold)
+        {
+            cooldownMs = 0;
+            return false;
+        }
+        cooldownMs = HapticsCooldownMs;
+        hapticsCooldownUntilMs = nowMs + cooldownMs;
+        hasHapticsCooldown = true;
+        hapticsConsecFailures = 0;
+        return true;
+    }
+
+    public bool ShouldLogAudioBackoff(long nowMs)
+    {
+        if (!hasAudioLog || nowMs - lastAudioLogMs >= LogMinIntervalMs)
+        {
+            lastAudioLogMs = nowMs;
+            hasAudioLog = true;
+            return true;
+        }
+        return false;
+    }
+
+    public bool ShouldLogHapticsBackoff(long nowMs)
+    {
+        if (!hasHapticsLog || nowMs - lastHapticsLogMs >= LogMinIntervalMs)
+        {
+            lastHapticsLogMs = nowMs;
+            hasHapticsLog = true;
+            return true;
+        }
+        return false;
+    }
+}
+
 // Single-owner high-priority 10.667 ms (512 / 48000 s) Bluetooth output pacer for Composite DualSense:
 // - M3a: Full 47-byte 0x02 -> 0x31 state passthrough (adaptive triggers, RGB lightbar, LEDs, mute LED)
 // - M3b: Report 0x32 (142B logical, 547B Windows HID pad) stereo 3 kHz HD voice-coil haptics (~13.3 KB/s)
@@ -872,6 +995,7 @@ internal sealed class BluetoothPacer : IDisposable
         bool hapFilterActive = false;
         bool audioPrimed = false;
         ResamplerState resamplerState = default;
+        var streamBackoff = new BtStreamBackoffPolicy();
 
         try
         {
@@ -1304,8 +1428,10 @@ internal sealed class BluetoothPacer : IDisposable
             // Active audio+haptics uses Sony's official 547-byte batched Report 0x39 (2 frames / 21.333 ms = 46.875 pkt/s),
             // halving Windows hidbth radio rate & bandwidth (410 -> 205 kbps) with zero wasted pad bytes and zero 0x90 layout mutation.
             // State updates (0x31) ride in the quiet 10.67 ms odd-tick gap between 0x39 carriers (matches DS5_Bridge output_scheduler).
+            long nowMs = Environment.TickCount64;
             bool stateNeedsSync = hasState && !(tickState47[0] == 0 && (tickState47[1] & ~0x44) == 0 && tickState47[38] == 0);
-            bool useAudioReport39 = wantAudio && (audioHoldTicks > 0 || duplexMic);
+            bool allowAudio39 = streamBackoff.AllowAudio39(nowMs);
+            bool useAudioReport39 = wantAudio && (audioHoldTicks > 0 || duplexMic) && allowAudio39;
             if (useAudioReport39)
             {
                 silentTicks = 0;
@@ -1366,13 +1492,20 @@ internal sealed class BluetoothPacer : IDisposable
                     {
                         seqBt = nextSeq39;
                         audioPacketCounter = nextAudioCnt;
+                        streamBackoff.RecordAudioOk(nowMs);
+                    }
+                    else if (outcome == WriteOutcome.Failed)
+                    {
+                        if (streamBackoff.RecordAudioFailed(nowMs, out long audioCooldownMs) && streamBackoff.ShouldLogAudioBackoff(nowMs))
+                            Log.Write($"蓝牙 0x39 音频流连续写入失败，自动降级暂停音频载波 {audioCooldownMs / 1000.0:0.#}s（保留 0x32 触觉 / 0x31 状态：{lastWriteError}）");
                     }
                     continue;
                 }
             }
             hasBatchFrame0 = false;
 
-            if (hapNonSilent || hapHoldTicks > 0 || duplexMic)
+            bool allowHaptics32 = streamBackoff.AllowHaptics32(nowMs);
+            if ((hapNonSilent || hapHoldTicks > 0 || duplexMic) && allowHaptics32)
             {
                 silentTicks = 0;
                 int nextSeq32 = seqBt;
@@ -1383,7 +1516,16 @@ internal sealed class BluetoothPacer : IDisposable
                 var outcome = stateNeedsSync
                     ? SafeWriteSync(txBuf, btWriteLen, ref packets32)
                     : SafeWriteStreaming(txBuf, btWriteLen, ref packets32);
-                if (outcome == WriteOutcome.Ok) seqBt = nextSeq32;
+                if (outcome == WriteOutcome.Ok)
+                {
+                    seqBt = nextSeq32;
+                    streamBackoff.RecordHapticsOk();
+                }
+                else if (outcome == WriteOutcome.Failed)
+                {
+                    if (streamBackoff.RecordHapticsFailed(nowMs, out long hapCooldownMs) && streamBackoff.ShouldLogHapticsBackoff(nowMs))
+                        Log.Write($"蓝牙 0x32 触觉流连续写入失败，暂停触觉包 {hapCooldownMs} ms（{lastWriteError}）");
+                }
                 HandleStateWriteOutcome(outcome);
             }
             else if (hasState)
@@ -1394,7 +1536,7 @@ internal sealed class BluetoothPacer : IDisposable
                 if (outcome == WriteOutcome.Ok) seqBt = nextSeq31;
                 HandleStateWriteOutcome(outcome);
             }
-            else if (silentTicks < 12 && (packets32 > 0 || packets36 > 0 || packets39 > 0))
+            else if (silentTicks < 12 && (packets32 > 0 || packets36 > 0 || packets39 > 0) && allowHaptics32)
             {
                 // Trailing zero frames let voice coils settle cleanly before pausing BT traffic.
                 silentTicks++;
@@ -1402,7 +1544,16 @@ internal sealed class BluetoothPacer : IDisposable
                 int nextSeqTail = seqBt;
                 BuildReport32(txBuf, ref nextSeqTail, hap64, duplexMic: false);
                 var tailOutcome = SafeWriteStreaming(txBuf, btWriteLen, ref packets32);
-                if (tailOutcome == WriteOutcome.Ok) seqBt = nextSeqTail;
+                if (tailOutcome == WriteOutcome.Ok)
+                {
+                    seqBt = nextSeqTail;
+                    streamBackoff.RecordHapticsOk();
+                }
+                else if (tailOutcome == WriteOutcome.Failed)
+                {
+                    if (streamBackoff.RecordHapticsFailed(nowMs, out long hapCooldownMs) && streamBackoff.ShouldLogHapticsBackoff(nowMs))
+                        Log.Write($"蓝牙 0x32 触觉流连续写入失败，暂停触觉包 {hapCooldownMs} ms（{lastWriteError}）");
+                }
             }
             else
             {

@@ -11,6 +11,11 @@ namespace DualFusion;
 
 static class Tests
 {
+    sealed class OrderTrackingStream(List<string> events) : IDisposable
+    {
+        public void Dispose() => events.Add("dispose");
+    }
+
     // Exercise the actual parent/child pipes and timeout without touching Game Bar or a controller.
     internal static int GameBarStall(string stage)
     {
@@ -5311,6 +5316,224 @@ static class Tests
                 Check(!WindowsAppRuntimeGuard.IsFrameworkDependentBuild && WindowsAppRuntimeGuard.EnsureInitialized(testing: true),
                       "Self-contained build keeps WindowsAppRuntimeGuard.EnsureInitialized as a zero-overhead no-op");
 #endif
+            }
+            {
+                // ---- PR #A: HidHide release ordering, CR_REMOVE_VETOED retry, retiring BT handle close, USB DS5/DSE fallback guard, and BT streaming backoff ----
+                // 1) Strict handle-before-HidHide release ordering invariant across normal & exception exit paths
+                {
+                    var evNormal = new List<string>();
+                    Engine.RunStreamSessionThenReleaseFilter(
+                        openStream: () => { evNormal.Add("open"); return new OrderTrackingStream(evNormal); },
+                        runSession: _ => evNormal.Add("session"),
+                        stopPassiveReceivers: () => evNormal.Add("stop-passive"),
+                        clearObservedInput: () => evNormal.Add("clear-observe"),
+                        releaseFilter: () => evNormal.Add("release-filter"));
+                    Check(evNormal.SequenceEqual(["open", "session", "dispose", "stop-passive", "clear-observe", "release-filter"]),
+                          "RunStreamSessionThenReleaseFilter disposes InputStream before passive stop and filter.Release on normal exit");
+
+                    var evSessionEx = new List<string>();
+                    bool caughtSessionEx = false;
+                    try
+                    {
+                        Engine.RunStreamSessionThenReleaseFilter(
+                            openStream: () => { evSessionEx.Add("open"); return new OrderTrackingStream(evSessionEx); },
+                            runSession: _ => { evSessionEx.Add("session-throw"); throw new IOException("boom"); },
+                            stopPassiveReceivers: () => evSessionEx.Add("stop-passive"),
+                            clearObservedInput: () => evSessionEx.Add("clear-observe"),
+                            releaseFilter: () => evSessionEx.Add("release-filter"));
+                    }
+                    catch (IOException) { caughtSessionEx = true; }
+                    Check(caughtSessionEx && evSessionEx.SequenceEqual(["open", "session-throw", "dispose", "stop-passive", "clear-observe", "release-filter"]),
+                          "RunStreamSessionThenReleaseFilter disposes InputStream before filter.Release on session exception");
+
+                    var evOpenEx = new List<string>();
+                    bool caughtOpenEx = false;
+                    try
+                    {
+                        Engine.RunStreamSessionThenReleaseFilter<OrderTrackingStream>(
+                            openStream: () => { evOpenEx.Add("open-throw"); throw new IOException("open-fail"); },
+                            runSession: _ => evOpenEx.Add("session"),
+                            stopPassiveReceivers: () => evOpenEx.Add("stop-passive"),
+                            clearObservedInput: () => evOpenEx.Add("clear-observe"),
+                            releaseFilter: () => evOpenEx.Add("release-filter"));
+                    }
+                    catch (IOException) { caughtOpenEx = true; }
+                    Check(caughtOpenEx && evOpenEx.SequenceEqual(["open-throw", "stop-passive", "clear-observe", "release-filter"]),
+                          "RunStreamSessionThenReleaseFilter still releases HidHide when InputStream construction throws");
+
+                    var evObserveEx = new List<string>();
+                    bool caughtObsEx = false;
+                    try
+                    {
+                        Engine.RunStreamSessionThenReleaseFilter(
+                            openStream: () => { evObserveEx.Add("open"); return new OrderTrackingStream(evObserveEx); },
+                            runSession: _ => evObserveEx.Add("session"),
+                            stopPassiveReceivers: () => evObserveEx.Add("stop-passive"),
+                            clearObservedInput: () => { evObserveEx.Add("clear-throw"); throw new InvalidOperationException("obs"); },
+                            releaseFilter: () => evObserveEx.Add("release-filter"));
+                    }
+                    catch (InvalidOperationException) { caughtObsEx = true; }
+                    Check(caughtObsEx && evObserveEx.SequenceEqual(["open", "session", "dispose", "stop-passive", "clear-throw", "release-filter"]),
+                          "RunStreamSessionThenReleaseFilter guarantees filter.Release runs after Dispose even if ObserveInput throws");
+                }
+
+                // 2) HidHide cycle-on-release gating helper
+                Check(Engine.ShouldCycleHidOnRelease(btIdleRequested: false, OutputMode.Direct, releaseCycleRequested: false, isBluetooth: false, hasPhysicalUsb: false, devicePresent: true) &&
+                      Engine.ShouldCycleHidOnRelease(btIdleRequested: false, OutputMode.DS5, releaseCycleRequested: true, isBluetooth: false, hasPhysicalUsb: false, devicePresent: true) &&
+                      !Engine.ShouldCycleHidOnRelease(btIdleRequested: false, OutputMode.XInput, releaseCycleRequested: false, isBluetooth: false, hasPhysicalUsb: false, devicePresent: true) &&
+                      !Engine.ShouldCycleHidOnRelease(btIdleRequested: true, OutputMode.Direct, releaseCycleRequested: true, isBluetooth: true, hasPhysicalUsb: false, devicePresent: true) &&
+                      !Engine.ShouldCycleHidOnRelease(btIdleRequested: false, OutputMode.Direct, releaseCycleRequested: true, isBluetooth: true, hasPhysicalUsb: true, devicePresent: true) &&
+                      !Engine.ShouldCycleHidOnRelease(btIdleRequested: false, OutputMode.Direct, releaseCycleRequested: true, isBluetooth: false, hasPhysicalUsb: false, devicePresent: false),
+                      "Engine.ShouldCycleHidOnRelease cycles on Direct or wired USB recovery, and skips on BT idle / preemption / unplug");
+
+                // 3) Reports.DisableDevNodeWithVetoRetry: single bounded retry only on CR_REMOVE_VETOED (0x17)
+                {
+                    var sleeps = new List<int>();
+                    int rImmediate = Reports.DisableDevNodeWithVetoRetry(() => 0, sleeps.Add, out int aImmediate);
+                    Check(rImmediate == 0 && aImmediate == 1 && sleeps.Count == 0,
+                          "DisableDevNodeWithVetoRetry succeeds in 1 attempt with zero delay when not vetoed");
+
+                    int callIdx = 0;
+                    int rRetryOk = Reports.DisableDevNodeWithVetoRetry(
+                        () => callIdx++ == 0 ? Reports.CrRemoveVetoed : 0,
+                        sleeps.Add,
+                        out int aRetryOk);
+                    Check(rRetryOk == 0 && aRetryOk == 2 && sleeps.SequenceEqual([Reports.CycleVetoRetryDelayMs]),
+                          "DisableDevNodeWithVetoRetry retries once after 120ms on CR_REMOVE_VETOED and succeeds");
+
+                    sleeps.Clear();
+                    int rRetryFail = Reports.DisableDevNodeWithVetoRetry(() => Reports.CrRemoveVetoed, sleeps.Add, out int aRetryFail);
+                    Check(rRetryFail == Reports.CrRemoveVetoed && aRetryFail == 2 && sleeps.SequenceEqual([Reports.CycleVetoRetryDelayMs]),
+                          "DisableDevNodeWithVetoRetry stops after at most 1 retry on persistent CR_REMOVE_VETOED");
+
+                    sleeps.Clear();
+                    int rOtherErr = Reports.DisableDevNodeWithVetoRetry(() => 0x0D, sleeps.Add, out int aOtherErr);
+                    Check(rOtherErr == 0x0D && aOtherErr == 1 && sleeps.Count == 0,
+                          "DisableDevNodeWithVetoRetry does not retry non-veto ConfigMgr errors");
+                }
+
+                // 4) InputStream.Dispose() waits boundedly for off-thread retiring btAsyncStream close before returning
+                {
+                    string pipe1 = "DualFusion-RetireClose1-" + Guid.NewGuid().ToString("N");
+                    using var srv1 = new System.IO.Pipes.NamedPipeServerStream(pipe1, System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+                    var conn1 = srv1.WaitForConnectionAsync();
+                    var cli1 = new FileStream(@"\\.\pipe\" + pipe1, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                    Check(conn1.Wait(1000), "InputStream retiring-close test pipe 1 connected");
+                    var is1 = new InputStream(cli1, isBt: true, maxOutputReportLength: 547);
+                    int closedFlag = 0;
+                    is1.TrackRetiringStreamCloseForTesting(System.Threading.Tasks.Task.Run(() =>
+                    {
+                        Thread.Sleep(45);
+                        Interlocked.Exchange(ref closedFlag, 1);
+                    }));
+                    is1.Dispose();
+                    Check(Volatile.Read(ref closedFlag) == 1,
+                          "InputStream.Dispose() waits for in-flight retiring btAsyncStream handle close to finish before returning");
+
+                    string pipe2 = "DualFusion-RetireClose2-" + Guid.NewGuid().ToString("N");
+                    using var srv2 = new System.IO.Pipes.NamedPipeServerStream(pipe2, System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+                    var conn2 = srv2.WaitForConnectionAsync();
+                    var cli2 = new FileStream(@"\\.\pipe\" + pipe2, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                    Check(conn2.Wait(1000), "InputStream retiring-close test pipe 2 connected");
+                    var is2 = new InputStream(cli2, isBt: true, maxOutputReportLength: 547);
+                    var stalledClose = new System.Threading.Tasks.TaskCompletionSource<object?>();
+                    is2.TrackRetiringStreamCloseForTesting(stalledClose.Task);
+                    var swStalled = Stopwatch.StartNew();
+                    is2.Dispose();
+                    swStalled.Stop();
+                    stalledClose.TrySetResult(null);
+                    Check(swStalled.ElapsedMilliseconds >= InputStream.DisposeRetiringHandleWaitMs - 40 && swStalled.ElapsedMilliseconds < 900,
+                          $"InputStream.Dispose() bounds stalled retiring handle close wait ({swStalled.ElapsedMilliseconds}ms)");
+                }
+
+                // 5) Engine.ShouldFallbackSonyToXInput full transport / mode / prerequisite matrix
+                {
+                    bool matrixOk = true;
+                    foreach (var fbMode in new[] { OutputMode.Direct, OutputMode.XInput, OutputMode.DS4, OutputMode.DS5, OutputMode.DSE, OutputMode.Keyboard })
+                    {
+                        foreach (bool isBt in new[] { false, true })
+                        foreach (bool fbManaged in new[] { false, true })
+                        foreach (bool hidHide in new[] { false, true })
+                        foreach (bool vigem in new[] { false, true })
+                        {
+                            bool actual = Engine.ShouldFallbackSonyToXInput(fbMode, isBt, fbManaged, hidHide, vigem);
+                            bool expected = fbManaged && hidHide && vigem && fbMode switch
+                            {
+                                OutputMode.DS5 or OutputMode.DSE => isBt,
+                                OutputMode.DS4 => true,
+                                _ => false
+                            };
+                            if (actual != expected) { matrixOk = false; break; }
+                        }
+                    }
+                    Check(matrixOk &&
+                          !Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: false, managed: true, hidHideActiveOrAvailable: true, vigemAvailable: true) &&
+                          !Engine.ShouldFallbackSonyToXInput(OutputMode.DSE, isBluetooth: false, managed: true, hidHideActiveOrAvailable: true, vigemAvailable: true) &&
+                          Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: true, managed: true, hidHideActiveOrAvailable: true, vigemAvailable: true) &&
+                          Engine.ShouldFallbackSonyToXInput(OutputMode.DSE, isBluetooth: true, managed: true, hidHideActiveOrAvailable: true, vigemAvailable: true) &&
+                          Engine.ShouldFallbackSonyToXInput(OutputMode.DS4, isBluetooth: false, managed: true, hidHideActiveOrAvailable: true, vigemAvailable: true),
+                          "Engine.ShouldFallbackSonyToXInput blocks wired USB DS5/DSE fallback while preserving BT DS5/DSE and DS4 fallback");
+                }
+
+                // 6) BtStreamBackoffPolicy: threshold, exponential backoff cap (4s -> 8s -> 15s), 0x32 downgrade, stability reset, 0x32 cooldown, log rate-limit
+                {
+                    var bp = new BtStreamBackoffPolicy();
+                    Check(bp.AllowAudio39(0) && bp.AllowHaptics32(0) && bp.AudioBackoffTier == 0,
+                          "BtStreamBackoffPolicy starts open for 0x39 and 0x32");
+
+                    // 3 failures below threshold + Ok resets streak cleanly
+                    for (int i = 0; i < 3; i++)
+                        Check(!bp.RecordAudioFailed(100 + i * 20, out long c0) && c0 == 0, "BtStreamBackoffPolicy <4 failures do not trigger cooldown");
+                    Check(bp.AudioConsecutiveFailures == 3 && bp.AllowAudio39(160), "BtStreamBackoffPolicy tracks 3 audio failures without cooldown");
+                    bp.RecordAudioOk(180);
+                    Check(bp.AudioConsecutiveFailures == 0 && bp.AudioBackoffTier == 0, "BtStreamBackoffPolicy audio Ok clears consecutive failure counter");
+
+                    // 4 consecutive failures -> 4s cooldown while keeping 0x32 haptics allowed (graceful downgrade)
+                    long cd1 = 0;
+                    bool entered1 = false;
+                    for (int i = 0; i < 4; i++) entered1 = bp.RecordAudioFailed(1_000 + i * 20, out cd1);
+                    Check(entered1 && cd1 == 4_000 && !bp.AllowAudio39(1_060) && !bp.AllowAudio39(5_059) && bp.AllowAudio39(5_060) && bp.AllowHaptics32(1_060),
+                          "BtStreamBackoffPolicy 4x 0x39 failure enters 4s cooldown and degrades cleanly to 0x32 haptics");
+
+                    // Escalate: 8s -> 15s -> capped at 15s
+                    long cd2 = 0, cd3 = 0, cd4 = 0;
+                    for (int i = 0; i < 4; i++) bp.RecordAudioFailed(5_100 + i * 20, out cd2);
+                    for (int i = 0; i < 4; i++) bp.RecordAudioFailed(13_200 + i * 20, out cd3);
+                    for (int i = 0; i < 4; i++) bp.RecordAudioFailed(28_300 + i * 20, out cd4);
+                    Check(cd2 == 8_000 && cd3 == 15_000 && cd4 == 15_000 &&
+                          !bp.AllowAudio39(43_359) && bp.AllowAudio39(43_360),
+                          "BtStreamBackoffPolicy escalates 0x39 cooldown 4s -> 8s -> 15s and caps at 15s");
+
+                    // Stability recovery: single failure before 10s resets stability timer; >= 10s continuous Ok resets tier to 0
+                    bp.RecordAudioOk(44_000);
+                    bp.RecordAudioOk(53_999);
+                    Check(bp.AudioBackoffTier > 0, "BtStreamBackoffPolicy keeps backoff tier before 10s stability window completes");
+                    bp.RecordAudioFailed(53_999, out _); // interrupts stability window
+                    bp.RecordAudioOk(54_000);
+                    bp.RecordAudioOk(63_999);
+                    Check(bp.AudioBackoffTier > 0, "BtStreamBackoffPolicy restarts 10s stability timer after an intervening failure");
+                    bp.RecordAudioOk(64_000);
+                    Check(bp.AudioBackoffTier == 0 && bp.AudioConsecutiveFailures == 0,
+                          "BtStreamBackoffPolicy resets backoff tier after 10s of continuous 0x39 success");
+                    long cdReset = 0;
+                    for (int i = 0; i < 4; i++) bp.RecordAudioFailed(65_000 + i * 20, out cdReset);
+                    Check(cdReset == 4_000, "BtStreamBackoffPolicy starts back at 4s cooldown after stability reset");
+
+                    // 0x32 haptics consecutive failure short backoff (1000ms)
+                    for (int i = 0; i < 3; i++) Check(!bp.RecordHapticsFailed(70_000 + i * 10, out _), "BtStreamBackoffPolicy <4 haptics failures do not pause");
+                    bp.RecordHapticsOk();
+                    Check(bp.HapticsConsecutiveFailures == 0, "BtStreamBackoffPolicy haptics Ok resets consecutive failures");
+                    long hapCd = 0;
+                    bool hapEntered = false;
+                    for (int i = 0; i < 4; i++) hapEntered = bp.RecordHapticsFailed(71_000 + i * 10, out hapCd);
+                    Check(hapEntered && hapCd == 1_000 && !bp.AllowHaptics32(71_030) && !bp.AllowHaptics32(72_029) && bp.AllowHaptics32(72_030),
+                          "BtStreamBackoffPolicy 4x 0x32 failure pauses haptics for 1000ms then resumes");
+
+                    // Rate-limited diagnostic logging
+                    Check(bp.ShouldLogAudioBackoff(1_000) && !bp.ShouldLogAudioBackoff(5_000) && bp.ShouldLogAudioBackoff(11_000) &&
+                          bp.ShouldLogHapticsBackoff(2_000) && !bp.ShouldLogHapticsBackoff(9_000) && bp.ShouldLogHapticsBackoff(12_000),
+                          "BtStreamBackoffPolicy rate-limits audio and haptics backoff logs");
+                }
             }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");

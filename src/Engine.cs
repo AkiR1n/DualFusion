@@ -1157,6 +1157,63 @@ sealed class Engine : IDisposable
     }
 
     readonly record struct BtIdleDisconnectRequest(bool Requested, ulong Mac, string Source, int Minutes, string Model, string DevicePath, bool OpGateHeld = false);
+    readonly record struct WiredSonyFailure(Profile RawProfile, Profile ResolvedProfile, string Message, bool IsRuntimeFailure);
+
+    // Wired USB DualSense / DualSense Edge already exposes full native features (gyro, touchpad, adaptive triggers,
+    // 4ch USB audio/haptics) in Direct mode. Never cloak a wired USB DualSense with HidHide just to downgrade it
+    // to Xbox 360 (XInput) when DS5/DSE prerequisites or VirtualSense startup fail.
+    internal static bool ShouldFallbackSonyToXInput(
+        OutputMode mode,
+        bool isBluetooth,
+        bool managed,
+        bool hidHideActiveOrAvailable,
+        bool vigemAvailable)
+    {
+        if (!managed || !hidHideActiveOrAvailable || !vigemAvailable)
+            return false;
+        return mode switch
+        {
+            OutputMode.DS5 or OutputMode.DSE => isBluetooth,
+            OutputMode.DS4 => true,
+            _ => false
+        };
+    }
+
+    internal static bool ShouldCycleHidOnRelease(
+        bool btIdleRequested,
+        OutputMode nextMode,
+        bool releaseCycleRequested,
+        bool isBluetooth,
+        bool hasPhysicalUsb,
+        bool devicePresent)
+    {
+        if (btIdleRequested || !devicePresent) return false;
+        if (isBluetooth && hasPhysicalUsb) return false;
+        return nextMode == OutputMode.Direct || releaseCycleRequested;
+    }
+
+    // Strict handle-before-HidHide release ordering invariant:
+    // InputStream.Dispose() and passive HID receivers MUST finish closing all physical HID handles
+    // before filter.Release(cycleOnRelease: ...) invokes CM_Disable_DevNode (prevents Kernel-PnP Event 225 / CR=0x17).
+    internal static void RunStreamSessionThenReleaseFilter<TStream>(
+        Func<TStream> openStream,
+        Action<TStream> runSession,
+        Action stopPassiveReceivers,
+        Action clearObservedInput,
+        Action releaseFilter) where TStream : IDisposable
+    {
+        try
+        {
+            using var stream = openStream();
+            runSession(stream);
+        }
+        finally
+        {
+            stopPassiveReceivers();
+            try { clearObservedInput(); }
+            finally { releaseFilter(); }
+        }
+    }
 
     void Run()
     {
@@ -1944,7 +2001,7 @@ sealed class Engine : IDisposable
                 // Pre-check DS5/DSE prerequisites BEFORE HidHide cloaking or opening physical HID / sending BT EnableMotion(0x05).
                 // When prerequisites are missing and HidHide+ViGEmBus XInput fallback isn't viable, never hold the physical
                 // controller handle idle or force BT into 0x31 report mode (which breaks native games like Genshin).
-                void WaitPrerequisiteNotReady(HidDevice dev, bool isDevBt, Profile rawRef, Profile resolved, string? preErr)
+                void WaitPrerequisiteNotReady(HidDevice dev, bool isDevBt, Profile rawRef, Profile resolved, string? preErr, bool waitForChangeOnly = false)
                 {
                     btIdle.Reset();
                     SyncBtIdleSnapshot(btIdle);
@@ -1969,10 +2026,10 @@ sealed class Engine : IDisposable
                         if (IsReclaimQuiescePending) break;
                         RetryDanglingInputs(Environment.TickCount64);
                         if (WaitHandle.WaitAny(waitHandles, HasDanglingInputs ? 100 : 500) == 0) break;
-                        if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
+                        if (!waitForChangeOnly && Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
                         if (isDevBt && Reports.HasPhysicalUsb()) break;
                         if (!Reports.IsDevicePresent(dev.DevicePath)) break;
-                        if (Environment.TickCount64 >= recheckAt) break;
+                        if (!waitForChangeOnly && Environment.TickCount64 >= recheckAt) break;
                     }
                 }
                 bool isSonyPre = initial.Mode is OutputMode.DS5 or OutputMode.DSE;
@@ -1983,7 +2040,12 @@ sealed class Engine : IDisposable
                     bool wantCompPre = VirtualSense.IsUsbipAvailable();
                     ds5PrereqOk = VirtualSense.CheckPrerequisites(wantCompPre, out ds5PreErr, isBluetooth: devBt, isStoreBuild: StoreEnv.IsStoreBuild);
                 }
-                bool canFallbackXbox = initial.Managed && VirtualSense.IsVigemAvailable();
+                bool canFallbackXbox = isSonyPre && !ds5PrereqOk && ShouldFallbackSonyToXInput(
+                    initial.Mode,
+                    isBluetooth: devBt,
+                    managed: initial.Managed,
+                    hidHideActiveOrAvailable: filter.Active || Takeover.Available(),
+                    vigemAvailable: VirtualSense.IsVigemAvailable());
                 if (isSonyPre && !ds5PrereqOk && !canFallbackXbox)
                 {
                     WaitPrerequisiteNotReady(d, devBt, rawInitial, initial, ds5PreErr);
@@ -2034,7 +2096,7 @@ sealed class Engine : IDisposable
                 if (transportSwitchedDuringCycle) continue;
                 // After attempting HidHide, re-verify fallback viability before constructing enhanced InputStream
                 // (prevents BT EnableMotion(0x05) when DS5 prereqs failed and HidHide failed to activate).
-                if (isSonyPre && !ds5PrereqOk && !filter.Active)
+                if (isSonyPre && !ds5PrereqOk && !ShouldFallbackSonyToXInput(initial.Mode, devBt, initial.Managed, filter.Active, VirtualSense.IsVigemAvailable()))
                 {
                     WaitPrerequisiteNotReady(d, devBt, rawInitial, initial, ds5PreErr);
                     continue;
@@ -2047,38 +2109,53 @@ sealed class Engine : IDisposable
                 }
                 bool request=initial.Virtual && initial.Exclusive && !ReferenceEquals(rawInitial, failedExclusive);
                 BtIdleDisconnectRequest btIdleReq = default;
+                bool releaseCycleRequested = false;
+                WiredSonyFailure? wiredSonyFailure = null;
                 try
                 {
-                    using (var s=new InputStream(d,request,true))
-                    {
-                        try{
-                            if(initial.Mode==OutputMode.Keyboard)
+                    RunStreamSessionThenReleaseFilter(
+                        openStream: () => new InputStream(d, request, true),
+                        runSession: s =>
+                        {
+                            if (initial.Mode == OutputMode.Keyboard)
                             {
                                 activeKeyboardSession = true;
-                                try { btIdleReq = KeyboardSession(d,s,rawInitial,initial,rawReceiver,btIdle); }
+                                try { btIdleReq = KeyboardSession(d, s, rawInitial, initial, rawReceiver, btIdle); }
                                 finally { activeKeyboardSession = false; }
                             }
                             else
                             {
                                 activeVirtualSession = true;
-                                try { Session(d,s,request,rawReceiver,btIdle,out btIdleReq,preFilterWarning); }
+                                try { Session(d, s, request, rawReceiver, btIdle, out btIdleReq, out releaseCycleRequested, out wiredSonyFailure, preFilterWarning); }
                                 finally { activeVirtualSession = false; }
                             }
-                        }finally{
+                        },
+                        stopPassiveReceivers: () =>
+                        {
                             rawReceiver.Stop();
                             passiveHid.Stop();
+                        },
+                        clearObservedInput: () => ObserveInput?.Invoke(new(null)),
+                        releaseFilter: () =>
+                        {
                             // Never cycle a disappearing Bluetooth HID devnode on BT->USB preemption, BT idle disconnect, or after physical unplug:
                             // CM_Disable_DevNode on a dying BT devnode can stall PnP for 5+ seconds or deadlock!
-                            bool goingDirect = !btIdleReq.Requested
-                                && Desired.ForTransport(devBt).Mode == OutputMode.Direct
-                                && !(devBt && Reports.HasPhysicalUsb())
-                                && Reports.IsDevicePresent(d.DevicePath);
-                            try{ObserveInput?.Invoke(new(null));}finally{filter.Release(cycleOnRelease: goingDirect);}
-                        }
-                    }
+                            bool goingDirect = ShouldCycleHidOnRelease(
+                                btIdleRequested: btIdleReq.Requested,
+                                nextMode: Desired.ForTransport(devBt).Mode,
+                                releaseCycleRequested: releaseCycleRequested,
+                                isBluetooth: devBt,
+                                hasPhysicalUsb: devBt && Reports.HasPhysicalUsb(),
+                                devicePresent: Reports.IsDevicePresent(d.DevicePath));
+                            filter.Release(cycleOnRelease: goingDirect);
+                        });
                     if (btIdleReq.Requested)
                     {
                         ExecuteBtIdleDisconnect(btIdleReq.Model, btIdleReq.DevicePath, btIdleReq.Mac, btIdleReq.Source, btIdleReq.Minutes, callerHoldsOpGate: btIdleReq.OpGateHeld);
+                    }
+                    else if (wiredSonyFailure is { } wsFail)
+                    {
+                        WaitPrerequisiteNotReady(d, devBt, wsFail.RawProfile, wsFail.ResolvedProfile, wsFail.Message, waitForChangeOnly: wsFail.IsRuntimeFailure);
                     }
                 }
                 finally
@@ -2518,9 +2595,11 @@ sealed class Engine : IDisposable
         return btIdleReq;
     }
 
-    void Session(HidDevice d,InputStream stream,bool request,GameBarInput rawReceiver,BtIdleTracker btIdle,out BtIdleDisconnectRequest btIdleReq,string initialFilterWarning="")
+    void Session(HidDevice d,InputStream stream,bool request,GameBarInput rawReceiver,BtIdleTracker btIdle,out BtIdleDisconnectRequest btIdleReq,out bool releaseCycleRequested,out WiredSonyFailure? wiredSonyFailure,string initialFilterWarning="")
     {
         btIdleReq = default;
+        releaseCycleRequested = false;
+        wiredSonyFailure = null;
         var model=d.ProductID==0x0df2?"DualSense Edge":"DualSense";
         int size=d.GetMaxInputReportLength();
         var raw=new byte[size];
@@ -3846,7 +3925,7 @@ sealed class Engine : IDisposable
                                     SyncActiveImpulseTarget();
                                 }
                             }catch(Exception e){
-                                bool canSafeFallback = desired.Managed && !desired.Xbox && filter.Active && VirtualSense.IsVigemAvailable();
+                                bool canSafeFallback = ShouldFallbackSonyToXInput(desired.Mode, bt, desired.Managed, filter.Active, VirtualSense.IsVigemAvailable());
                                 if(canSafeFallback){
                                     Log.Write(desired.ModeName+" 回退 XInput："+e.Message);
                                     try
@@ -3863,6 +3942,13 @@ sealed class Engine : IDisposable
                                     warning=e is IOException?e.Message:L.F("{0} 启动失败，请检查 {1} · {2}","{0} failed to start; check {1} · {2}",
                                         desired.ModeName, desired.Mode is OutputMode.DS4 or OutputMode.XInput?"ViGEmBus":"HIDMaestro", e.GetType().Name);
                                     Log.Write(e.ToString());
+                                    if (!bt && isSonyOut)
+                                    {
+                                        Log.Write($"有线 USB {desired.ModeName} 不回退 XInput，正在释放实体手柄回归原生直连：{warning}");
+                                        wiredSonyFailure = new WiredSonyFailure(lastRawDesired ?? Desired, desired, warning, IsRuntimeFailure: prereqOk);
+                                        releaseCycleRequested = filter.Active;
+                                        return;
+                                    }
                                     if(stream.Locked){failedExclusive=lastRawDesired;return;}
                                     if(isSonyOut && !prereqOk) return;
                                 }
@@ -3873,7 +3959,7 @@ sealed class Engine : IDisposable
                             warning=L.F("{0} 不可用，已切至 XInput。请检查驱动与管理员权限。","{0} unavailable; fell back to XInput. Check drivers and admin privileges.", desired.ModeName);
                         }
                         if(!desired.Managed || target==null){
-                            filter.Release();
+                            filter.Release(cycleOnRelease: false);
                             filterWarning="";
                         }
                         if(!bt && (last==null || effective.Speaker!=last.Speaker || effective.MuteMic!=last.MuteMic)){
