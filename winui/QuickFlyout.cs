@@ -226,6 +226,7 @@ internal sealed partial class QuickFlyout : UserControl
     internal bool IsRailVisible => railPanel.Opacity > 0.5;
     internal Vector3 RailTranslation => railPanel.Translation;
     internal bool IsOutputOrRailHovered => orbOutputHovered || railHovered;
+    internal bool IsHardwareOperationBusy => ocToggleBusy || audioTestBusy || micToggleBusy;
 
     internal QuickFlyout(App owner, Window host)
     {
@@ -237,17 +238,17 @@ internal sealed partial class QuickFlyout : UserControl
         railHideTimer = window.DispatcherQueue.CreateTimer();
         railHideTimer.Interval = TimeSpan.FromMilliseconds(520);
         railHideTimer.IsRepeating = false;
-        railHideTimer.Tick += (_, _) => UpdateRailVisibility();
+        railHideTimer.Tick += (_, _) => app.SafeUi(UpdateRailVisibility, "QuickRailHideTimer");
 
         fillTimer = window.DispatcherQueue.CreateTimer();
         fillTimer.Interval = TimeSpan.FromMilliseconds(50);
         fillTimer.IsRepeating = true;
-        fillTimer.Tick += (_, _) => OnFillTimerTick();
+        fillTimer.Tick += (_, _) => app.SafeUi(OnFillTimerTick, "QuickFillTimer");
 
         savedFadeTimer = window.DispatcherQueue.CreateTimer();
         savedFadeTimer.Interval = TimeSpan.FromMilliseconds(1300);
         savedFadeTimer.IsRepeating = false;
-        savedFadeTimer.Tick += (_, _) => { if (savedBadge != null) savedBadge.Opacity = 0.0; };
+        savedFadeTimer.Tick += (_, _) => app.SafeUi(() => { if (savedBadge != null) savedBadge.Opacity = 0.0; }, "QuickSavedFadeTimer");
 
         var corner = GlassBackdrop.WindowCornerRadius(8);
         bloomLayer = new Border
@@ -1539,11 +1540,14 @@ internal sealed partial class QuickFlyout : UserControl
             if (!ReferenceEquals(e.OriginalSource, el) || !e.GetCurrentPoint(el).Properties.IsLeftButtonPressed)
                 return;
             if (!GetCursorPos(out var cursor)) return;
+            PointInt32 startPos;
+            try { startPos = window.AppWindow.Position; }
+            catch { return; }
             windowDragging = true;
             dragPointerId = e.Pointer.PointerId;
             dragElement = el;
             dragStartCursor = cursor;
-            dragStartWinPos = window.AppWindow.Position;
+            dragStartWinPos = startPos;
             lastCompanionDragSync = 0;
             app.Coordinator?.BeginDrag();
             el.CapturePointer(e.Pointer);
@@ -1560,7 +1564,12 @@ internal sealed partial class QuickFlyout : UserControl
             if (!GetCursorPos(out var cur)) return;
             int nx = dragStartWinPos.X + (cur.X - dragStartCursor.X);
             int ny = dragStartWinPos.Y + (cur.Y - dragStartCursor.Y);
-            window.AppWindow.Move(new PointInt32(nx, ny));
+            try { window.AppWindow.Move(new PointInt32(nx, ny)); }
+            catch
+            {
+                EndWindowDrag(e.Pointer);
+                return;
+            }
             if (app.Coordinator?.IsCompanionVisible == true)
             {
                 long now = Environment.TickCount64;

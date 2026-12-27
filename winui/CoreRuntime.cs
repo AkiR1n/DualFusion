@@ -15,6 +15,86 @@ namespace DualFusion;
 // so JIT-compiling HeadlessHost never loads Microsoft.WinUI.dll, Microsoft.UI.Xaml.dll, or D3D11.
 internal static class CoreRuntime
 {
+    [StructLayout(LayoutKind.Sequential)]
+    struct WinPoint { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WinRect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo { public uint Size; public WinRect Monitor; public WinRect Work; public uint Flags; }
+
+    const uint MonitorDefaultToPrimary = 1;
+    const uint MonitorDefaultToNearest = 2;
+
+    [DllImport("user32.dll")]
+    static extern nint MonitorFromPoint(WinPoint point, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern nint MonitorFromWindow(nint hwnd, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetMonitorInfoW(nint monitor, ref MonitorInfo info);
+
+    internal static bool TryGetMonitorBoundsForPoint(
+        int x,
+        int y,
+        int minSize,
+        bool defaultToNearest,
+        out int workX,
+        out int workY,
+        out int workW,
+        out int workH,
+        out int outerX,
+        out int outerY,
+        out int outerW,
+        out int outerH)
+    {
+        workX = workY = workW = workH = outerX = outerY = outerW = outerH = 0;
+        try
+        {
+            nint mon = MonitorFromPoint(new WinPoint { X = x, Y = y }, defaultToNearest ? MonitorDefaultToNearest : MonitorDefaultToPrimary);
+            if (mon == 0) return false;
+            var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+            if (!GetMonitorInfoW(mon, ref info)) return false;
+            int ww = info.Work.Right - info.Work.Left;
+            int wh = info.Work.Bottom - info.Work.Top;
+            int ow = info.Monitor.Right - info.Monitor.Left;
+            int oh = info.Monitor.Bottom - info.Monitor.Top;
+            if (ww <= minSize || wh <= minSize || ow <= minSize || oh <= minSize) return false;
+            workX = info.Work.Left; workY = info.Work.Top; workW = ww; workH = wh;
+            outerX = info.Monitor.Left; outerY = info.Monitor.Top; outerW = ow; outerH = oh;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    internal static bool TryGetMonitorWorkAreaForWindow(
+        nint hwnd,
+        int minSize,
+        out int workX,
+        out int workY,
+        out int workW,
+        out int workH)
+    {
+        workX = workY = workW = workH = 0;
+        if (hwnd == 0) return false;
+        try
+        {
+            nint mon = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+            if (mon == 0) return false;
+            var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+            if (!GetMonitorInfoW(mon, ref info)) return false;
+            int ww = info.Work.Right - info.Work.Left;
+            int wh = info.Work.Bottom - info.Work.Top;
+            if (ww <= minSize || wh <= minSize) return false;
+            workX = info.Work.Left; workY = info.Work.Top; workW = ww; workH = wh;
+            return true;
+        }
+        catch { return false; }
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     static extern int GetCurrentPackageFullName(ref int packageFullNameLength, char[]? packageFullName);
 
@@ -86,9 +166,83 @@ internal static class CoreRuntime
     internal static string ReadyName(Guid ticket) => @"Local\DualFusion.Relaunch." + ticket.ToString("N");
 
     internal const string ReclaimHeadlessFlag = "--reclaim-headless";
+    internal const string RecoverUiFlag = "--recover-ui";
+    internal const string HandoffLockMutexName = @"Local\DualFusion.HandoffLock";
+    internal const int HandoffChildCommitWaitMs = 8_000;
+    internal const int HandoffParentMaxCommitAgeMs = 6_500;
+    internal const int HandoffCommitAckWaitMs = 2_000;
+
     internal static string ReclaimReadyName(Guid ticket) => @"Local\DualFusion.ReclaimReady." + ticket.ToString("N");
     internal static string ReclaimCommitName(Guid ticket) => @"Local\DualFusion.ReclaimCommit." + ticket.ToString("N");
     internal static string ReclaimAbortName(Guid ticket) => @"Local\DualFusion.ReclaimAbort." + ticket.ToString("N");
+    internal static string ReclaimCommitAckName(Guid ticket) => @"Local\DualFusion.ReclaimCommitAck." + ticket.ToString("N");
+    internal static string ReclaimDecisionSlotName(Guid ticket) => @"Local\DualFusion.ReclaimDecisionSlot." + ticket.ToString("N");
+
+    internal static bool TryAcquireHandoffLock(int timeoutMs, out Mutex? handoffLock) =>
+        TryAcquireNamedMutex(HandoffLockMutexName, timeoutMs, out handoffLock);
+
+    internal static bool TryAcquireNamedMutex(string name, int timeoutMs, out Mutex? acquired)
+    {
+        acquired = null;
+        Mutex? m = null;
+        bool held = false;
+        try
+        {
+            m = new Mutex(false, name);
+            try { held = m.WaitOne(Math.Clamp(timeoutMs, 0, 20_000)); }
+            catch (AbandonedMutexException) { held = true; }
+            if (held)
+            {
+                acquired = m;
+                m = null;
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try { m?.Dispose(); } catch { }
+        }
+    }
+
+    internal static void ReleaseHandoffLock(ref Mutex? handoffLock)
+    {
+        var m = handoffLock;
+        handoffLock = null;
+        if (m == null) return;
+        try { m.ReleaseMutex(); } catch { }
+        try { m.Dispose(); } catch { }
+    }
+
+    // Fail-closed serialization helper: executes action ONLY if the named handoff lock is acquired.
+    // Never bypasses the lock on timeout or error.
+    internal static bool TryWithNamedMutex(string name, int timeoutMs, Func<bool> action)
+    {
+        if (!TryAcquireNamedMutex(name, timeoutMs, out var guard) || guard == null)
+            return false;
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            ReleaseHandoffLock(ref guard);
+        }
+    }
+
+    internal static bool TryWithHandoffLock(int timeoutMs, Func<bool> action) =>
+        TryWithNamedMutex(HandoffLockMutexName, timeoutMs, action);
+
+    internal enum RecoverOpenTarget
+    {
+        None = 0,
+        Quick = 1,
+        Settings = 2
+    }
 
     internal readonly record struct ReclaimTransferState(
         bool LowBatteryNotified,
@@ -204,6 +358,110 @@ internal static class CoreRuntime
         return true;
     }
 
+    internal static string FormatRecoverArgs(
+        Guid ticket,
+        int parentPid,
+        string userSid,
+        bool paused,
+        RecoverOpenTarget openTarget,
+        bool lowBatteryNotified = false,
+        string? lowBatteryDevicePath = null,
+        string? btIdleDevicePath = null,
+        long btIdleElapsedMs = 0)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(RecoverUiFlag).Append(' ')
+          .Append(ticket.ToString("N")).Append(' ')
+          .Append(parentPid.ToString(CultureInfo.InvariantCulture)).Append(' ')
+          .Append(userSid);
+        if (paused) sb.Append(" --paused");
+        if (lowBatteryNotified && !string.IsNullOrWhiteSpace(lowBatteryDevicePath))
+        {
+            sb.Append(" --low-bat ").Append(EncodeReclaimPathHex(lowBatteryDevicePath));
+        }
+        if (btIdleElapsedMs > 0 && !string.IsNullOrWhiteSpace(btIdleDevicePath))
+        {
+            long clamped = Math.Min(btIdleElapsedMs, 86_400_000L);
+            sb.Append(" --bt-idle ")
+              .Append(clamped.ToString(CultureInfo.InvariantCulture)).Append(' ')
+              .Append(EncodeReclaimPathHex(btIdleDevicePath));
+        }
+        string openToken = openTarget switch
+        {
+            RecoverOpenTarget.Quick => "quick",
+            RecoverOpenTarget.Settings => "settings",
+            _ => "none"
+        };
+        sb.Append(" --open ").Append(openToken);
+        return sb.ToString();
+    }
+
+    internal static bool TryParseRecoverArgs(
+        string[] args,
+        out Guid ticket,
+        out int parentPid,
+        out string userSid,
+        out bool paused,
+        out RecoverOpenTarget openTarget,
+        out ReclaimTransferState transfer)
+    {
+        ticket = Guid.Empty;
+        parentPid = 0;
+        userSid = "";
+        paused = false;
+        openTarget = RecoverOpenTarget.None;
+        transfer = default;
+        if (args.Length < 4 || args[0] != RecoverUiFlag) return false;
+        if (!Guid.TryParseExact(args[1], "N", out ticket) || ticket == Guid.Empty) return false;
+        if (!int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out parentPid) || parentPid <= 0) return false;
+        if (string.IsNullOrWhiteSpace(args[3])) return false;
+        userSid = args[3];
+
+        bool lowBat = false;
+        string lowBatPath = "";
+        bool sawBtIdle = false;
+        string btIdlePath = "";
+        long btIdleElapsedMs = 0;
+        bool sawOpen = false;
+
+        for (int i = 4; i < args.Length; i++)
+        {
+            if (args[i] == "--paused" && !paused)
+            {
+                paused = true;
+            }
+            else if (args[i] == "--low-bat" && !lowBat && i + 1 < args.Length)
+            {
+                if (!TryDecodeReclaimPathHex(args[++i], out lowBatPath)) return false;
+                lowBat = true;
+            }
+            else if (args[i] == "--bt-idle" && !sawBtIdle && i + 2 < args.Length)
+            {
+                if (!long.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out btIdleElapsedMs) ||
+                    btIdleElapsedMs <= 0 || btIdleElapsedMs > 86_400_000L)
+                    return false;
+                if (!TryDecodeReclaimPathHex(args[++i], out btIdlePath)) return false;
+                sawBtIdle = true;
+            }
+            else if (args[i] == "--open" && !sawOpen && i + 1 < args.Length)
+            {
+                string tok = args[++i];
+                if (tok == "none") openTarget = RecoverOpenTarget.None;
+                else if (tok == "quick") openTarget = RecoverOpenTarget.Quick;
+                else if (tok == "settings") openTarget = RecoverOpenTarget.Settings;
+                else return false;
+                sawOpen = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        if (!sawOpen) return false;
+        transfer = new ReclaimTransferState(lowBat, lowBatPath, btIdlePath, btIdleElapsedMs);
+        return true;
+    }
+
     internal static bool VerifyReclaimPeer(
         int parentPid,
         int currentPid,
@@ -233,30 +491,141 @@ internal static class CoreRuntime
         TimedOut = 2
     }
 
+    // Lock-free, kernel-atomic single-token handoff protocol (4 events + Semaphore(1, 1) decisionSlot):
+    // - decisionSlot starts with exactly 1 token and is NEVER released; WaitOne(0) is a 0ms non-blocking
+    //   kernel-atomic CAS (Pending -> Committed | Aborted) with zero lock timeout or abandoned-mutex races.
+    // - INVARIANT: ONLY the child claims decisionSlot for Committed; ONLY the parent claims decisionSlot
+    //   for Aborted. Therefore, if the parent's WaitOne(0) returns false during TryCommitHandoff, the child
+    //   is mathematically guaranteed to have already committed (even if descheduled before commitAck.Set()).
+    // - Child timeout/abort/prep-failure NEVER claims decisionSlot; it only sets abort so parent's WaitOne(0)
+    //   still succeeds and both peers agree on Aborted/TimedOut.
     internal static ReclaimChildWaitOutcome RunReclaimChildHandshake(
         EventWaitHandle ready,
         EventWaitHandle commit,
         EventWaitHandle abort,
-        int commitWaitMs = 8000)
+        EventWaitHandle commitAck,
+        Semaphore decisionSlot,
+        Func<bool>? beforeAckCommit = null,
+        Action? releaseBeforeAck = null,
+        int commitWaitMs = HandoffChildCommitWaitMs,
+        Action? afterClaimCommitForTesting = null)
     {
         ready.Set();
-        int idx = WaitHandle.WaitAny([commit, abort], Math.Clamp(commitWaitMs, 50, 30_000));
-        return idx switch
+        int waitIdx = WaitHandle.WaitAny([commit, abort], Math.Clamp(commitWaitMs, 50, 30_000));
+        if (waitIdx != 0)
         {
-            0 => ReclaimChildWaitOutcome.Committed,
-            1 => ReclaimChildWaitOutcome.Aborted,
-            _ => ReclaimChildWaitOutcome.TimedOut
-        };
+            // TimedOut or Aborted: signal abort (never claim decisionSlot) so a delayed parent observes Abort.
+            try { abort.Set(); } catch { }
+            return waitIdx == 1 ? ReclaimChildWaitOutcome.Aborted : ReclaimChildWaitOutcome.TimedOut;
+        }
+
+        // Run potentially blocking preparation (e.g. acquiring HandoffLock) before attempting the atomic commit claim.
+        bool prepOk = true;
+        if (beforeAckCommit != null)
+        {
+            try { prepOk = beforeAckCommit(); }
+            catch { prepOk = false; }
+        }
+
+        bool committed = false;
+        try
+        {
+            if (!prepOk || abort.WaitOne(0) || !commit.WaitOne(0))
+            {
+                try { abort.Set(); } catch { }
+                return ReclaimChildWaitOutcome.Aborted;
+            }
+            // Single atomic kernel claim: either child wins Pending -> Committed, or parent already won Pending -> Aborted.
+            if (!decisionSlot.WaitOne(0))
+                return ReclaimChildWaitOutcome.Aborted;
+
+            committed = true;
+            afterClaimCommitForTesting?.Invoke();
+            commitAck.Set();
+            return ReclaimChildWaitOutcome.Committed;
+        }
+        finally
+        {
+            if (!committed)
+            {
+                try { releaseBeforeAck?.Invoke(); } catch { }
+            }
+        }
     }
 
-    internal static bool AwaitReclaimPrevious(string[] args, out bool paused, out ReclaimTransferState transfer)
+    // Parent-side lock-free atomic commit/abort using the single-token Semaphore(1, 1) decisionSlot.
+    // Because ONLY the child claims decisionSlot for Committed and ONLY the parent claims it for Aborted,
+    // parent and child can NEVER reach contradictory terminal decisions even under arbitrary thread suspension.
+    internal static bool TryCommitHandoff(
+        EventWaitHandle commit,
+        EventWaitHandle abort,
+        EventWaitHandle commitAck,
+        Semaphore decisionSlot,
+        long childReadyAtMs,
+        long nowMs,
+        Func<bool>? isChildAlive = null,
+        int maxCommitAgeMs = HandoffParentMaxCommitAgeMs,
+        int ackWaitMs = HandoffCommitAckWaitMs)
     {
-        paused = false;
-        transfer = default;
-        if (IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+        bool expired = childReadyAtMs <= 0 || nowMs < childReadyAtMs || nowMs - childReadyAtMs > maxCommitAgeMs;
+        if (abort.WaitOne(0) || expired || (isChildAlive != null && !isChildAlive()))
+        {
+            SignalAbortHandoff(abort, decisionSlot);
             return false;
-        if (!TryParseReclaimArgs(args, out var ticket, out int parentPid, out string expectedUserSid, out paused, out transfer))
-            throw new InvalidOperationException(L.T("空闲回收参数无效。", "Invalid headless reclaim parameters."));
+        }
+
+        commit.Set();
+
+        long ackDeadline = Environment.TickCount64 + Math.Clamp(ackWaitMs, 50, 10_000);
+        while (true)
+        {
+            if (commitAck.WaitOne(20))
+                return isChildAlive == null || isChildAlive();
+            if (abort.WaitOne(0))
+            {
+                // Child aborted or timed out; claim slot if still unclaimed so no late commit is possible.
+                if (decisionSlot.WaitOne(0))
+                {
+                    try { abort.Set(); } catch { }
+                    return false;
+                }
+                // Slot was already claimed by child before abort was observed -> child committed.
+                return isChildAlive == null || isChildAlive();
+            }
+            if (isChildAlive != null && !isChildAlive())
+            {
+                SignalAbortHandoff(abort, decisionSlot);
+                return false;
+            }
+            if (Environment.TickCount64 >= ackDeadline)
+            {
+                // Non-blocking atomic decision: if parent claims the single token, child can NEVER commit.
+                if (decisionSlot.WaitOne(0))
+                {
+                    try { abort.Set(); } catch { }
+                    return false;
+                }
+                // Child ALREADY claimed the single token (Committed), even if descheduled before commitAck.Set().
+                return isChildAlive == null || isChildAlive();
+            }
+        }
+    }
+
+    internal static void SignalAbortHandoff(EventWaitHandle? abort, Semaphore? decisionSlot)
+    {
+        if (decisionSlot != null)
+        {
+            try { _ = decisionSlot.WaitOne(0); } catch { }
+        }
+        if (abort != null)
+        {
+            try { abort.Set(); } catch { }
+        }
+    }
+
+    static bool AwaitVerifiedHandoffPrevious(Guid ticket, int parentPid, string expectedUserSid, out Mutex? handoffLock)
+    {
+        handoffLock = null;
         using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
         string actualUserSid = user.User?.Value ?? "";
         if (!Native.TryGetProcessUserSid(parentPid, out string parentTokenSid))
@@ -275,14 +644,62 @@ internal static class CoreRuntime
         using var ready = EventWaitHandle.OpenExisting(ReclaimReadyName(ticket));
         using var commit = EventWaitHandle.OpenExisting(ReclaimCommitName(ticket));
         using var abort = EventWaitHandle.OpenExisting(ReclaimAbortName(ticket));
+        using var commitAck = EventWaitHandle.OpenExisting(ReclaimCommitAckName(ticket));
+        using var decisionSlot = Semaphore.OpenExisting(ReclaimDecisionSlotName(ticket));
 
-        var outcome = RunReclaimChildHandshake(ready, commit, abort, commitWaitMs: 8000);
+        Mutex? acquiredHandoffLock = null;
+        var outcome = RunReclaimChildHandshake(
+            ready,
+            commit,
+            abort,
+            commitAck,
+            decisionSlot,
+            beforeAckCommit: () => TryAcquireHandoffLock(1_500, out acquiredHandoffLock),
+            releaseBeforeAck: () => ReleaseHandoffLock(ref acquiredHandoffLock),
+            commitWaitMs: HandoffChildCommitWaitMs);
         if (outcome != ReclaimChildWaitOutcome.Committed)
+        {
+            ReleaseHandoffLock(ref acquiredHandoffLock);
             return false;
+        }
 
         if (!previous.WaitForExit(15000))
+        {
+            ReleaseHandoffLock(ref acquiredHandoffLock);
             throw new TimeoutException(L.T("原界面进程尚未退出，已取消静默接管。", "Previous UI instance did not exit in time; reclaim canceled."));
+        }
+        handoffLock = acquiredHandoffLock;
         return true;
+    }
+
+    internal static bool AwaitReclaimPrevious(string[] args, out bool paused, out ReclaimTransferState transfer, out Mutex? handoffLock)
+    {
+        paused = false;
+        transfer = default;
+        handoffLock = null;
+        if (IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+            return false;
+        if (!TryParseReclaimArgs(args, out var ticket, out int parentPid, out string expectedUserSid, out paused, out transfer))
+            throw new InvalidOperationException(L.T("空闲回收参数无效。", "Invalid headless reclaim parameters."));
+        return AwaitVerifiedHandoffPrevious(ticket, parentPid, expectedUserSid, out handoffLock);
+    }
+
+    internal static bool AwaitRecoverPrevious(
+        string[] args,
+        out bool paused,
+        out RecoverOpenTarget openTarget,
+        out ReclaimTransferState transfer,
+        out Mutex? handoffLock)
+    {
+        paused = false;
+        openTarget = RecoverOpenTarget.None;
+        transfer = default;
+        handoffLock = null;
+        if (IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+            return false;
+        if (!TryParseRecoverArgs(args, out var ticket, out int parentPid, out string expectedUserSid, out paused, out openTarget, out transfer))
+            throw new InvalidOperationException(L.T("界面恢复参数无效。", "Invalid UI recovery parameters."));
+        return AwaitVerifiedHandoffPrevious(ticket, parentPid, expectedUserSid, out handoffLock);
     }
 
     // Shared device-bound low-battery notification reconciler used by both App and HeadlessHost.
@@ -711,7 +1128,8 @@ internal readonly record struct IdleReclaimInput(
     bool GyroCalibrating,
     bool ImpulseOrLoadTestActive,
     bool GuideOpening,
-    bool HasGameBoundProfileActive);
+    bool HasGameBoundProfileActive,
+    bool PreviewingProfile = false);
 
 // Pure-C# two-tier idle memory reclaim policy (zero WinUI dependency for direct --test verification):
 // - Tier 2 (In-process trim): tears down idle secondary windows/caches & trims working set even during active gaming or Store MSIX.
@@ -749,6 +1167,30 @@ internal static class IdleReclaimPolicy
         {
             if (x.HasGameBoundProfileActive) return false;
             if (!x.Paused && !(x.Released && x.LiveMode == OutputMode.Direct)) return false;
+        }
+        return true;
+    }
+
+    // Zero-disconnect safety gate for automatic / seamless UI recovery after WinUI XAML render/input stall:
+    // unlike idle reclaim, allows recovery while a broken/frozen window is visible or pinned, while strictly
+    // forbidding any restart that would drop a virtual controller, HidHide cloak, audio bridge, keyboard session,
+    // profile preview, connected game-bound profile (whose runningOrder could resolve differently), or unsaved edits.
+    internal static bool CanRestartZeroDisconnect(in IdleReclaimInput x)
+    {
+        if (x.Testing || x.Quitting || x.ReclaimInProgress || x.TakeoverReserved) return false;
+        if (x.Busy || x.HardwareOpBusy || x.ModeCandidateActive || x.RadialActiveOrOpening || x.PreviewingProfile) return false;
+        if (x.ConfigDirty || x.DraftDirty || x.AppearanceSavePending || x.PermissionPending) return false;
+        if (x.Updating || x.UpdateInstalling || x.PendingAutoUpdate) return false;
+        if (x.NeedsOnboarding || x.IsPackagedOrStore) return false;
+
+        if (x.VirtualOutputActive || x.HidHideActive || x.UsbAudioBridgeActive || x.BtAudioActive) return false;
+        if (x.KeyboardSessionActive || x.HasDanglingInputs || x.GyroCalibrating || x.ImpulseOrLoadTestActive || x.GuideOpening) return false;
+
+        if (x.LiveMode is not (OutputMode.Direct or OutputMode.Keyboard)) return false;
+        if (x.Connected && !x.Paused)
+        {
+            if (x.HasGameBoundProfileActive) return false;
+            if (!(x.Released && x.LiveMode == OutputMode.Direct)) return false;
         }
         return true;
     }
@@ -837,5 +1279,191 @@ internal sealed class IdleReclaimController
         }
 
         return IdleReclaimAction.None;
+    }
+}
+
+internal enum UiHealthState
+{
+    Healthy = 0,
+    ProbingPostException = 1,
+    ProbingWindowOpen = 2,
+    SuspectedStall = 3,
+    Corrupted = 4
+}
+
+internal enum UiHealthAction
+{
+    None = 0,
+    PassedProbe = 1,
+    EnteredSuspectedStall = 2,
+    ConfirmedCorrupted = 3,
+    RecoveredHealthy = 4,
+    TriggerAutoRecover = 5
+}
+
+// Pure-C# WinUI XAML render-pipeline liveness monitor (zero WinUI dependency for --test verification).
+// Detects the zombie-WinUI state (where DispatcherQueue + AppWindow + Engine remain alive after a native
+// COMException such as 0x80070490, yet XAML rendering & pointer hit-testing stop permanently and new
+// windows paint only Win32's default pure white background) using a zero-steady-state-overhead one-shot
+// CompositionTarget.Rendering probe, and coordinates safe automatic or user-initiated recovery.
+internal sealed class UiHealthMonitor
+{
+    internal const long DefaultPostExceptionStallMs = 2_500;
+    internal const long DefaultSilentOpenStallMs = 4_500;
+    internal const long DefaultAutoRecoverCooldownMs = 300_000;
+    internal const long DefaultFailureBackoffMs = 60_000;
+
+    readonly long postExceptionStallMs;
+    readonly long silentOpenStallMs;
+    readonly long autoRecoverCooldownMs;
+    readonly long failureBackoffMs;
+
+    UiHealthState state = UiHealthState.Healthy;
+    long visibleProbeStartMs;
+    long autoRecoverCooldownUntilMs;
+    long lastExceptionTickMs;
+    long generation;
+    string lastReason = "";
+    bool autoRecoverDispatched;
+    bool degradedSignaled;
+
+    internal UiHealthState State => state;
+    internal bool IsCorrupted => state == UiHealthState.Corrupted;
+    internal bool IsDegraded => state is UiHealthState.Corrupted or UiHealthState.SuspectedStall || degradedSignaled;
+    internal bool WantsRenderHeartbeat => state != UiHealthState.Healthy;
+    internal long Generation => generation;
+    internal string LastReason => lastReason;
+    internal long LastExceptionTickMs => lastExceptionTickMs;
+    internal long AutoRecoverCooldownUntilMs => autoRecoverCooldownUntilMs;
+
+    internal UiHealthMonitor(
+        long postExceptionStallMs = DefaultPostExceptionStallMs,
+        long silentOpenStallMs = DefaultSilentOpenStallMs,
+        long autoRecoverCooldownMs = DefaultAutoRecoverCooldownMs,
+        long failureBackoffMs = DefaultFailureBackoffMs)
+    {
+        this.postExceptionStallMs = Math.Max(200, postExceptionStallMs);
+        this.silentOpenStallMs = Math.Max(this.postExceptionStallMs, silentOpenStallMs);
+        this.autoRecoverCooldownMs = Math.Max(1_000, autoRecoverCooldownMs);
+        this.failureBackoffMs = Math.Max(1_000, failureBackoffMs);
+    }
+
+    internal void NotifyRecentlyRecovered(long nowMs)
+    {
+        autoRecoverCooldownUntilMs = nowMs + autoRecoverCooldownMs;
+    }
+
+    internal void OnUnhandledUiException(long nowMs, string reason)
+    {
+        lastExceptionTickMs = nowMs;
+        if (!string.IsNullOrWhiteSpace(reason)) lastReason = reason;
+        if (state == UiHealthState.Corrupted) return;
+        if (state == UiHealthState.ProbingPostException)
+        {
+            // Preserve the initial visible probe deadline so periodic exceptions (<2.5s apart) cannot starve confirmation.
+            return;
+        }
+        state = UiHealthState.ProbingPostException;
+        visibleProbeStartMs = 0;
+    }
+
+    internal void OnWindowShown(long nowMs)
+    {
+        _ = nowMs;
+        if (state == UiHealthState.Healthy)
+        {
+            state = UiHealthState.ProbingWindowOpen;
+            visibleProbeStartMs = 0;
+        }
+    }
+
+    internal UiHealthAction MarkCorruptedImmediately(long nowMs, string reason)
+    {
+        _ = nowMs;
+        if (!string.IsNullOrWhiteSpace(reason)) lastReason = reason;
+        if (state == UiHealthState.Corrupted) return UiHealthAction.None;
+        state = UiHealthState.Corrupted;
+        degradedSignaled = true;
+        generation++;
+        visibleProbeStartMs = 0;
+        autoRecoverDispatched = false;
+        return UiHealthAction.ConfirmedCorrupted;
+    }
+
+    internal UiHealthAction OnRenderFrameObserved(long nowMs)
+    {
+        _ = nowMs;
+        if (state == UiHealthState.Healthy && !degradedSignaled) return UiHealthAction.None;
+        bool wasDegraded = IsDegraded;
+        state = UiHealthState.Healthy;
+        degradedSignaled = false;
+        visibleProbeStartMs = 0;
+        autoRecoverDispatched = false;
+        generation++;
+        return wasDegraded ? UiHealthAction.RecoveredHealthy : UiHealthAction.PassedProbe;
+    }
+
+    internal bool IsRecoveryStillValid(long expectedGeneration) =>
+        state == UiHealthState.Corrupted && generation == expectedGeneration;
+
+    internal bool IsUserRecoveryStillValid(long expectedGeneration) =>
+        IsDegraded && generation == expectedGeneration;
+
+    internal bool CanAutoRecoverNow(long nowMs, bool canRestartZeroDisconnect) =>
+        state == UiHealthState.Corrupted &&
+        canRestartZeroDisconnect &&
+        !autoRecoverDispatched &&
+        (autoRecoverCooldownUntilMs == 0 || nowMs >= autoRecoverCooldownUntilMs);
+
+    internal UiHealthAction Evaluate(long nowMs, bool anyVisibleWindow, bool canRestartZeroDisconnect)
+    {
+        if (state == UiHealthState.Healthy)
+            return UiHealthAction.None;
+
+        if (state is UiHealthState.ProbingPostException or UiHealthState.ProbingWindowOpen)
+        {
+            if (!anyVisibleWindow)
+            {
+                visibleProbeStartMs = 0;
+                return UiHealthAction.None;
+            }
+            if (visibleProbeStartMs == 0 || nowMs < visibleProbeStartMs)
+            {
+                visibleProbeStartMs = nowMs;
+                return UiHealthAction.None;
+            }
+            long threshold = state == UiHealthState.ProbingPostException ? postExceptionStallMs : silentOpenStallMs;
+            if (nowMs - visibleProbeStartMs >= threshold)
+            {
+                visibleProbeStartMs = 0;
+                if (state == UiHealthState.ProbingPostException)
+                {
+                    state = UiHealthState.Corrupted;
+                    degradedSignaled = true;
+                    generation++;
+                    autoRecoverDispatched = false;
+                    return UiHealthAction.ConfirmedCorrupted;
+                }
+                state = UiHealthState.SuspectedStall;
+                degradedSignaled = true;
+                generation++;
+                return UiHealthAction.EnteredSuspectedStall;
+            }
+            return UiHealthAction.None;
+        }
+
+        if (state == UiHealthState.Corrupted && CanAutoRecoverNow(nowMs, canRestartZeroDisconnect))
+        {
+            autoRecoverDispatched = true;
+            return UiHealthAction.TriggerAutoRecover;
+        }
+
+        return UiHealthAction.None;
+    }
+
+    internal void RecordAutoRecoverOutcome(long nowMs, bool succeeded)
+    {
+        autoRecoverDispatched = false;
+        autoRecoverCooldownUntilMs = nowMs + (succeeded ? autoRecoverCooldownMs : failureBackoffMs);
     }
 }

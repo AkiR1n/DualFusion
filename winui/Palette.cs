@@ -12,7 +12,14 @@ namespace DualFusion;
 public partial class App
 {
     readonly UISettings systemColors=new();
-    internal bool SystemDark=>systemColors.GetColorValue(UIColorType.Background).R<128;
+    bool lastSystemDark=true;
+    Color lastSystemAccent=ProtocolTheme.DS5Light;
+    internal bool SystemDark{
+        get{
+            try{return lastSystemDark=systemColors.GetColorValue(UIColorType.Background).R<128;}
+            catch{return lastSystemDark;}
+        }
+    }
     Color? desktopColor,pictureColor;
     string desktopKey="";
     [DllImport("user32.dll",CharSet=CharSet.Unicode)]
@@ -30,35 +37,46 @@ public partial class App
         }
         return total==0?Microsoft.UI.Colors.SlateBlue:Color.FromArgb(255,(byte)(r/total),(byte)(g/total),(byte)(b/total));
     }
+    Color ReadSystemAccent(){
+        try{return lastSystemAccent=systemColors.GetColorValue(dark?UIColorType.AccentLight2:UIColorType.AccentDark1);}
+        catch{return lastSystemAccent;}
+    }
     internal Color Accent=>Look.Palette switch{
         1 when desktopColor!=null=>desktopColor.Value,
         2 when pictureColor!=null=>pictureColor.Value,
         3=>Color.FromArgb(255,(byte)(Look.Custom>>16),(byte)(Look.Custom>>8),(byte)Look.Custom),
-        _=>systemColors.GetColorValue(dark?UIColorType.AccentLight2:UIColorType.AccentDark1)
+        _=>ReadSystemAccent()
     };
     internal async System.Threading.Tasks.Task RefreshPalette(){
-        if(Look.FollowSystem && SystemDark!=dark)await SwitchTheme(SystemDark);
-        if(Look.Palette==1){
-            try{
-                var buffer=new StringBuilder(1024);
-                SystemParametersInfo(0x73,1024,buffer,0);
-                var path=buffer.ToString();
-                string key=string.IsNullOrEmpty(path)?"":path+File.GetLastWriteTimeUtc(path).Ticks;
-                if(key!=desktopKey){
-                    desktopKey=key;desktopColor=null;
-                    if(File.Exists(path)){
-                        var image=await Wallpaper.Read(path);
-                        if(key==desktopKey)desktopColor=Extract(image);
+        try{
+            if(Look.FollowSystem && SystemDark!=dark)await SwitchTheme(SystemDark);
+            if(Look.Palette==1){
+                try{
+                    var buffer=new StringBuilder(1024);
+                    SystemParametersInfo(0x73,1024,buffer,0);
+                    var path=buffer.ToString();
+                    string key=string.IsNullOrEmpty(path)?"":path+File.GetLastWriteTimeUtc(path).Ticks;
+                    if(key!=desktopKey){
+                        desktopKey=key;desktopColor=null;
+                        if(File.Exists(path)){
+                            var image=await Wallpaper.Read(path);
+                            if(key==desktopKey)desktopColor=Extract(image);
+                        }
                     }
-                }
-            }catch{desktopKey="";desktopColor=null;}
-        }
-        if(!quitting){
-            var acc=Accent;
-            if(companion!=null && companion.appliedColor!=acc)companion.ApplyAccent();
-            quickView?.ApplyAccent(acc,dark);
-            hud?.SetTheme(dark,Look.Glass,acc);
-            radial?.SetTheme(dark,Look.Glass,acc);
+                }catch{desktopKey="";desktopColor=null;}
+            }
+            if(!quitting){
+                var acc=Accent;
+                if(companion!=null && companion.appliedColor!=acc)companion.ApplyAccent();
+                quickView?.ApplyAccent(acc,dark);
+                hud?.SetTheme(dark,Look.Glass,acc);
+                radial?.SetTheme(dark,Look.Glass,acc);
+            }
+        }catch(Exception ex){
+            if(!Testing && !quitting){
+                Log.Write($"主题色刷新已安全跳过：{ex.GetType().Name} (0x{ex.HResult:X8})");
+                ReportGuardedUiException(ex,"RefreshPalette",alreadyLogged:true);
+            }
         }
     }
 }

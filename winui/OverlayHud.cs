@@ -27,17 +27,10 @@ internal sealed class OverlayHud : IDisposable
     const uint SwpNoActivate = 0x0010;
     const uint SwpFrameChanged = 0x0020;
     const uint SwpShowWindow = 0x0040;
-    const uint MonitorDefaultToNearest = 2;
     const int HudWidthDip = 264;
     const int HudHeightDip = 52;
     const int EdgeMarginDip = 20;
     const int BottomLiftDip = 48;
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct WinRect { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct MonitorInfo { public uint Size; public WinRect Monitor; public WinRect Work; public uint Flags; }
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     static extern nint GetWindowLongPtrW(nint hwnd, int index);
@@ -61,13 +54,6 @@ internal sealed class OverlayHud : IDisposable
     static extern nint GetForegroundWindow();
 
     [DllImport("user32.dll")]
-    static extern nint MonitorFromWindow(nint hwnd, uint flags);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool GetMonitorInfoW(nint monitor, ref MonitorInfo info);
-
-    [DllImport("user32.dll")]
     static extern uint GetDpiForWindow(nint hwnd);
 
     static readonly UISettings UiSettings = new();
@@ -89,6 +75,7 @@ internal sealed class OverlayHud : IDisposable
     bool pendingEntrance;
     bool disposed;
 
+    internal nint Hwnd => hwnd;
     internal bool IsVisible { get; private set; }
     internal OverlayPosition Position => position;
     internal FrameworkElement VisualRoot => shellBorder;
@@ -182,11 +169,16 @@ internal sealed class OverlayHud : IDisposable
         };
         shellBorder.Loaded += (_, _) =>
         {
-            if (pendingEntrance && IsVisible && !App.Testing)
+            if (App.Testing) return;
+            try
             {
-                pendingEntrance = false;
-                PlayEntrance();
+                if (pendingEntrance && IsVisible)
+                {
+                    pendingEntrance = false;
+                    PlayEntrance();
+                }
             }
+            catch { }
         };
 
         window.Content = shellBorder;
@@ -195,7 +187,18 @@ internal sealed class OverlayHud : IDisposable
         hideTimer = window.DispatcherQueue.CreateTimer();
         hideTimer.Interval = TimeSpan.FromMilliseconds(1800);
         hideTimer.IsRepeating = false;
-        hideTimer.Tick += (_, _) => Hide();
+        hideTimer.Tick += (_, _) =>
+        {
+            if (App.Testing) { Hide(); return; }
+            try { Hide(); }
+            catch (Exception ex) { App.NotifyUiException(ex, "OverlayHudHideTimer"); }
+        };
+    }
+
+    static bool SafeAnimationsEnabled()
+    {
+        try { return UiSettings.AnimationsEnabled; }
+        catch { return false; }
     }
 
     void ApplyOverlayExStyles()
@@ -309,24 +312,29 @@ internal sealed class OverlayHud : IDisposable
     static RectInt32 ResolveTargetWorkArea()
     {
         nint fg = GetForegroundWindow();
-        if (fg != 0)
-        {
-            nint mon = MonitorFromWindow(fg, MonitorDefaultToNearest);
-            if (mon != 0)
-            {
-                var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
-                if (GetMonitorInfoW(mon, ref info))
-                {
-                    int mw = info.Work.Right - info.Work.Left;
-                    int mh = info.Work.Bottom - info.Work.Top;
-                    if (mw > 200 && mh > 200)
-                        return new RectInt32(info.Work.Left, info.Work.Top, mw, mh);
-                }
-            }
-        }
+        if (CoreRuntime.TryGetMonitorWorkAreaForWindow(fg, minSize: 200, out int fx, out int fy, out int fw, out int fh))
+            return new RectInt32(fx, fy, fw, fh);
         GetCursorPos(out var cursor);
-        try { return DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary).WorkArea; }
-        catch { return DisplayArea.Primary.WorkArea; }
+        try
+        {
+            var da = DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Primary);
+            if (da != null && da.WorkArea.Width > 200 && da.WorkArea.Height > 200)
+                return da.WorkArea;
+        }
+        catch { }
+        try
+        {
+            var primary = DisplayArea.Primary;
+            if (primary != null && primary.WorkArea.Width > 200 && primary.WorkArea.Height > 200)
+                return primary.WorkArea;
+        }
+        catch { }
+        if (CoreRuntime.TryGetMonitorBoundsForPoint(
+                cursor.X, cursor.Y, minSize: 200, defaultToNearest: true,
+                out int wx, out int wy, out int ww, out int wh,
+                out _, out _, out _, out _))
+            return new RectInt32(wx, wy, ww, wh);
+        return new RectInt32(0, 0, 1920, 1080);
     }
 
     void PositionOverlay()
@@ -334,7 +342,9 @@ internal sealed class OverlayHud : IDisposable
         var area = ResolveTargetWorkArea();
 
         if (!App.Testing && !IsVisible)
-            window.AppWindow.Move(new PointInt32(area.X + 8, area.Y + 8));
+        {
+            try { window.AppWindow.Move(new PointInt32(area.X + 8, area.Y + 8)); } catch { }
+        }
 
         double scale = Math.Max(1.0, GetDpiForWindow(hwnd) / 96.0);
         int w = Math.Min(area.Width - 16, (int)Math.Ceiling(HudWidthDip * scale));
@@ -343,16 +353,20 @@ internal sealed class OverlayHud : IDisposable
         int lift = (int)Math.Round(BottomLiftDip * scale);
         var (x, y) = OverlayPlacement.Compute(area, w, h, position, margin, lift);
 
-        window.AppWindow.MoveAndResize(new RectInt32(
+        var rect = new RectInt32(
             App.Testing ? -22000 : x,
             App.Testing ? -22000 : y,
             w,
-            h));
+            h);
+        if (App.Testing)
+            window.AppWindow.MoveAndResize(rect);
+        else
+            try { window.AppWindow.MoveAndResize(rect); } catch { }
     }
 
     void PlayEntrance()
     {
-        if (!shellBorder.IsLoaded || !UiSettings.AnimationsEnabled) return;
+        if (!shellBorder.IsLoaded || !SafeAnimationsEnabled()) return;
         if (!CompositionMotion.TryEnableTranslation(shellBorder, out var visual)) return;
         try
         {

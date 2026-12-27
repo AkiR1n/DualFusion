@@ -4958,25 +4958,314 @@ static class Tests
                     using (var hReady = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(hTicket)))
                     using (var hCommit = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitName(hTicket)))
                     using (var hAbort = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimAbortName(hTicket)))
+                    using (var hAck = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitAckName(hTicket)))
                     {
-                        var commitTask = System.Threading.Tasks.Task.Run(() => CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, 2000));
-                        bool readySeen = hReady.WaitOne(1000);
-                        hCommit.Set();
-                        var commitRes = commitTask.GetAwaiter().GetResult();
+                        // 1. Committed with positive CommitAck acknowledgement
+                        bool readySeen, parentCommitted;
+                        CoreRuntime.ReclaimChildWaitOutcome commitRes;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        {
+                            var commitTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, hAck, slot, commitWaitMs: 2000));
+                            readySeen = hReady.WaitOne(1000);
+                            long readyAt = Environment.TickCount64;
+                            parentCommitted = CoreRuntime.TryCommitHandoff(hCommit, hAbort, hAck, slot, readyAt, readyAt + 50);
+                            commitRes = commitTask.GetAwaiter().GetResult();
+                        }
 
-                        hReady.Reset(); hCommit.Reset(); hAbort.Reset();
-                        var abortTask = System.Threading.Tasks.Task.Run(() => CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, 2000));
-                        bool readySeen2 = hReady.WaitOne(1000);
-                        hAbort.Set();
-                        var abortRes = abortTask.GetAwaiter().GetResult();
+                        // 2. Explicit Abort
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset(); hAck.Reset();
+                        bool readySeen2;
+                        CoreRuntime.ReclaimChildWaitOutcome abortRes;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        {
+                            var abortTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, hAck, slot, commitWaitMs: 2000));
+                            readySeen2 = hReady.WaitOne(1000);
+                            CoreRuntime.SignalAbortHandoff(hAbort, slot);
+                            abortRes = abortTask.GetAwaiter().GetResult();
+                        }
 
-                        hReady.Reset(); hCommit.Reset(); hAbort.Reset();
-                        var timeoutRes = CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, 80);
+                        // 3. Child times out BEFORE delayed parent tries to commit -> child sets Abort,
+                        //    parent TryCommitHandoff MUST return false (prevents lost handoff!).
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset(); hAck.Reset();
+                        CoreRuntime.ReclaimChildWaitOutcome timeoutRes;
+                        bool delayedParentRejected;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        {
+                            long readyAt = Environment.TickCount64;
+                            timeoutRes = CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, hAck, slot, commitWaitMs: 80);
+                            delayedParentRejected = !CoreRuntime.TryCommitHandoff(hCommit, hAbort, hAck, slot, readyAt, readyAt + 100);
+                        }
 
-                        Check(readySeen && commitRes == CoreRuntime.ReclaimChildWaitOutcome.Committed &&
+                        // 4. Parent exceeds shared deadline (maxCommitAgeMs) -> aborts child cleanly without quitting
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset(); hAck.Reset();
+                        bool readySeen4, expiredRejected;
+                        CoreRuntime.ReclaimChildWaitOutcome expiredRes;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        {
+                            var expiredTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, hAck, slot, commitWaitMs: 2000));
+                            readySeen4 = hReady.WaitOne(1000);
+                            long readyAt = Environment.TickCount64;
+                            expiredRejected = !CoreRuntime.TryCommitHandoff(hCommit, hAbort, hAck, slot, readyAt, readyAt + CoreRuntime.HandoffParentMaxCommitAgeMs + 1);
+                            expiredRes = expiredTask.GetAwaiter().GetResult();
+                        }
+
+                        // 5. beforeAckCommit failure (e.g. failed HandoffLock acquisition) -> child aborts and never sets CommitAck
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset(); hAck.Reset();
+                        bool readySeen5, failAckParentRejected;
+                        CoreRuntime.ReclaimChildWaitOutcome failAckRes;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        {
+                            var failAckTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.RunReclaimChildHandshake(hReady, hCommit, hAbort, hAck, slot, beforeAckCommit: () => false, commitWaitMs: 2000));
+                            readySeen5 = hReady.WaitOne(1000);
+                            long readyAt = Environment.TickCount64;
+                            failAckParentRejected = !CoreRuntime.TryCommitHandoff(hCommit, hAbort, hAck, slot, readyAt, readyAt + 10, ackWaitMs: 500);
+                            failAckRes = failAckTask.GetAwaiter().GetResult();
+                        }
+
+                        // 6. Deterministic barrier test (R2-5 + NIT 2): child pauses in beforeAckCommit (BEFORE atomic decisionSlot claim)
+                        //    until parent exhausts ackWaitMs -> parent atomically claims decisionSlot (Abort), child fails claim and releases HandoffLock.
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset(); hAck.Reset();
+                        int releasedSlowPrep = 0;
+                        bool readySeen6, slowParentRejected, slowNoAck;
+                        CoreRuntime.ReclaimChildWaitOutcome slowPrepRes;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        using (var prepEntered = new ManualResetEventSlim(false))
+                        using (var allowPrepExit = new ManualResetEventSlim(false))
+                        {
+                            var slowPrepTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.RunReclaimChildHandshake(
+                                    hReady, hCommit, hAbort, hAck, slot,
+                                    beforeAckCommit: () =>
+                                    {
+                                        prepEntered.Set();
+                                        allowPrepExit.Wait(5_000);
+                                        return true;
+                                    },
+                                    releaseBeforeAck: () => Interlocked.Exchange(ref releasedSlowPrep, 1),
+                                    commitWaitMs: 2000));
+                            readySeen6 = hReady.WaitOne(1000);
+                            long slowReadyAt = Environment.TickCount64;
+                            var slowParentTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.TryCommitHandoff(hCommit, hAbort, hAck, slot, slowReadyAt, slowReadyAt + 5, ackWaitMs: 120));
+                            bool didEnterPrep = prepEntered.Wait(2000);
+                            slowParentRejected = !slowParentTask.GetAwaiter().GetResult();
+                            allowPrepExit.Set();
+                            slowPrepRes = slowPrepTask.GetAwaiter().GetResult();
+                            slowNoAck = didEnterPrep && !hAck.WaitOne(0) && Volatile.Read(ref releasedSlowPrep) == 1;
+                        }
+
+                        // 7. Deterministic barrier test (R3-1 regression): child claims decisionSlot (Committed) and is suspended
+                        //    BEFORE publishing CommitAck until parent exhausts ackWaitMs -> parent observes unclaimed slot == false,
+                        //    both sides deterministically agree on Committed (zero contradiction, zero orphan HandoffLock).
+                        hReady.Reset(); hCommit.Reset(); hAbort.Reset(); hAck.Reset();
+                        int releasedPostClaim = 0;
+                        bool readySeen7, postClaimParentAgreed, postClaimAckSet;
+                        CoreRuntime.ReclaimChildWaitOutcome postClaimChildRes;
+                        using (var slot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(Guid.NewGuid())))
+                        using (var claimedEntered = new ManualResetEventSlim(false))
+                        using (var allowAckPublish = new ManualResetEventSlim(false))
+                        {
+                            var postClaimTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.RunReclaimChildHandshake(
+                                    hReady, hCommit, hAbort, hAck, slot,
+                                    beforeAckCommit: () => true,
+                                    releaseBeforeAck: () => Interlocked.Exchange(ref releasedPostClaim, 1),
+                                    commitWaitMs: 2000,
+                                    afterClaimCommitForTesting: () =>
+                                    {
+                                        claimedEntered.Set();
+                                        allowAckPublish.Wait(5_000);
+                                    }));
+                            readySeen7 = hReady.WaitOne(1000);
+                            long claimReadyAt = Environment.TickCount64;
+                            var postClaimParentTask = System.Threading.Tasks.Task.Run(() =>
+                                CoreRuntime.TryCommitHandoff(hCommit, hAbort, hAck, slot, claimReadyAt, claimReadyAt + 5, ackWaitMs: 120));
+                            bool didClaim = claimedEntered.Wait(2000);
+                            postClaimParentAgreed = postClaimParentTask.GetAwaiter().GetResult();
+                            allowAckPublish.Set();
+                            postClaimChildRes = postClaimTask.GetAwaiter().GetResult();
+                            postClaimAckSet = didClaim && hAck.WaitOne(500) && Volatile.Read(ref releasedPostClaim) == 0;
+                        }
+
+                        Check(readySeen && parentCommitted && commitRes == CoreRuntime.ReclaimChildWaitOutcome.Committed &&
                               readySeen2 && abortRes == CoreRuntime.ReclaimChildWaitOutcome.Aborted &&
-                              timeoutRes == CoreRuntime.ReclaimChildWaitOutcome.TimedOut,
-                              "3-event --reclaim-headless handshake distinguishes Committed, Aborted, and TimedOut deterministically");
+                              timeoutRes == CoreRuntime.ReclaimChildWaitOutcome.TimedOut && delayedParentRejected &&
+                              readySeen4 && expiredRejected && expiredRes == CoreRuntime.ReclaimChildWaitOutcome.Aborted &&
+                              readySeen5 && failAckParentRejected && failAckRes == CoreRuntime.ReclaimChildWaitOutcome.Aborted &&
+                              readySeen6 && slowParentRejected && slowPrepRes == CoreRuntime.ReclaimChildWaitOutcome.Aborted && slowNoAck &&
+                              readySeen7 && postClaimParentAgreed && postClaimChildRes == CoreRuntime.ReclaimChildWaitOutcome.Committed && postClaimAckSet,
+                              "Lock-free single-token Semaphore handoff guarantees linearizable agreement across commit, abort, timeout, deadline, slow pre-ack, and post-claim suspension");
+                    }
+
+                    // HandoffLock fail-closed TryWithNamedMutex serialization test (R2-3 regression)
+                    {
+                        string testLockName = @"Local\DualFusion.HandoffLock.Test." + Guid.NewGuid().ToString("N");
+                        bool acquired1 = CoreRuntime.TryAcquireNamedMutex(testLockName, 500, out var lock1);
+                        int callbackInvokedWhileLocked = 0;
+                        bool failClosedWhileHeld = !System.Threading.Tasks.Task.Run(() =>
+                            CoreRuntime.TryWithNamedMutex(testLockName, 80, () =>
+                            {
+                                Interlocked.Increment(ref callbackInvokedWhileLocked);
+                                return true;
+                            })).GetAwaiter().GetResult();
+                        CoreRuntime.ReleaseHandoffLock(ref lock1);
+                        int callbackInvokedAfterRelease = 0;
+                        bool succeededAfterRelease = System.Threading.Tasks.Task.Run(() =>
+                            CoreRuntime.TryWithNamedMutex(testLockName, 500, () =>
+                            {
+                                Interlocked.Increment(ref callbackInvokedAfterRelease);
+                                return true;
+                            })).GetAwaiter().GetResult();
+                        Check(acquired1 && failClosedWhileHeld && Volatile.Read(ref callbackInvokedWhileLocked) == 0 &&
+                              succeededAfterRelease && Volatile.Read(ref callbackInvokedAfterRelease) == 1,
+                              "CoreRuntime.TryWithNamedMutex fails closed when handoff lock is held and runs serialized acquisition after release");
+                    }
+
+                    // UI recovery CLI protocol (--recover-ui) + zero-disconnect restart policy + UiHealthMonitor liveness state machine
+                    {
+                        string[] recNone = CoreRuntime.FormatRecoverArgs(tk, 4242, sid, paused: false, CoreRuntime.RecoverOpenTarget.None).Split(' ');
+                        string[] recQuick = CoreRuntime.FormatRecoverArgs(tk, 4242, sid, paused: true, CoreRuntime.RecoverOpenTarget.Quick,
+                            lowBatteryNotified: true, lowBatteryDevicePath: reclaimDevPath, btIdleDevicePath: reclaimDevPath, btIdleElapsedMs: 95_000).Split(' ');
+                        string[] recSettings = CoreRuntime.FormatRecoverArgs(tk, 4242, sid, paused: false, CoreRuntime.RecoverOpenTarget.Settings).Split(' ');
+                        bool pRecNone = CoreRuntime.TryParseRecoverArgs(recNone, out var rtk1, out int rpid1, out string rsid1, out bool rp1, out var ro1, out var rx1);
+                        bool pRecQuick = CoreRuntime.TryParseRecoverArgs(recQuick, out var rtk2, out int rpid2, out string rsid2, out bool rp2, out var ro2, out var rx2);
+                        bool pRecSettings = CoreRuntime.TryParseRecoverArgs(recSettings, out var rtk3, out int rpid3, out string rsid3, out bool rp3, out var ro3, out _);
+                        bool recRejectBad =
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.ReclaimHeadlessFlag, tk.ToString("N"), "4242", sid, "--open", "none"], out _, out _, out _, out _, out _, out _) &&
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.RecoverUiFlag, tk.ToString("N"), "4242", sid], out _, out _, out _, out _, out _, out _) &&
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.RecoverUiFlag, Guid.Empty.ToString("N"), "4242", sid, "--open", "none"], out _, out _, out _, out _, out _, out _) &&
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.RecoverUiFlag, tk.ToString("N"), "4242", sid, "--open", "unknown"], out _, out _, out _, out _, out _, out _) &&
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.RecoverUiFlag, tk.ToString("N"), "4242", sid, "--open", "quick", "--open", "settings"], out _, out _, out _, out _, out _, out _) &&
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.RecoverUiFlag, tk.ToString("N"), "4242", sid, "--paused", "--paused", "--open", "quick"], out _, out _, out _, out _, out _, out _) &&
+                            !CoreRuntime.TryParseRecoverArgs([CoreRuntime.RecoverUiFlag, tk.ToString("N"), "4242", sid, "--open", "quick", "--setup-usbip"], out _, out _, out _, out _, out _, out _);
+                        Check(pRecNone && rtk1 == tk && rpid1 == 4242 && rsid1 == sid && !rp1 && ro1 == CoreRuntime.RecoverOpenTarget.None && !rx1.LowBatteryNotified &&
+                              pRecQuick && rtk2 == tk && rpid2 == 4242 && rsid2 == sid && rp2 && ro2 == CoreRuntime.RecoverOpenTarget.Quick &&
+                              rx2.LowBatteryNotified && rx2.LowBatteryDevicePath == reclaimDevPath && rx2.BtIdleDevicePath == reclaimDevPath && rx2.BtIdleElapsedMs == 95_000 &&
+                              pRecSettings && rtk3 == tk && rpid3 == 4242 && rsid3 == sid && !rp3 && ro3 == CoreRuntime.RecoverOpenTarget.Settings &&
+                              recRejectBad,
+                              "CoreRuntime.FormatRecoverArgs / TryParseRecoverArgs requires --open, round-trips targets & transfer state, and rejects malformed flags");
+
+                        // CanRestartZeroDisconnect allows recovery while frozen window is visible or pinned in idle/Direct Global/Paused state,
+                        // while strictly blocking virtual output, HidHide, audio, keyboard, profile preview, connected game-bound profiles, or dirty edits.
+                        var visibleDirectGlobal = idleBase with
+                        {
+                            AnyWindowVisible = true,
+                            WindowPinned = true,
+                            Connected = true,
+                            Released = true,
+                            LiveMode = OutputMode.Direct,
+                            HasGameBoundProfileActive = false
+                        };
+                        var visiblePausedGame = idleBase with
+                        {
+                            AnyWindowVisible = true,
+                            Connected = true,
+                            Paused = true,
+                            Released = false,
+                            HasGameBoundProfileActive = true
+                        };
+                        bool zeroDisconnectAllow =
+                            IdleReclaimPolicy.CanRestartZeroDisconnect(in idleBase) &&
+                            IdleReclaimPolicy.CanRestartZeroDisconnect(in visibleDirectGlobal) &&
+                            IdleReclaimPolicy.CanRestartZeroDisconnect(in visiblePausedGame);
+                        bool zeroDisconnectBlock =
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { VirtualOutputActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { HidHideActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { UsbAudioBridgeActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { BtAudioActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { KeyboardSessionActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { LiveMode = OutputMode.XInput }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { Connected = true, Paused = false, Released = false }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(visibleDirectGlobal with { HasGameBoundProfileActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(visibleDirectGlobal with { PreviewingProfile = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { RadialActiveOrOpening = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { ModeCandidateActive = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { Busy = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { ConfigDirty = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { DraftDirty = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { UpdateInstalling = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { IsPackagedOrStore = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { Testing = true }) &&
+                            !IdleReclaimPolicy.CanRestartZeroDisconnect(idleBase with { Quitting = true });
+                        Check(zeroDisconnectAllow && zeroDisconnectBlock,
+                              "IdleReclaimPolicy.CanRestartZeroDisconnect permits safe Direct-Global/Paused/visible recovery while blocking game-bound/preview/virtual/HidHide/audio/dirty/Store restarts");
+
+                        // 1. Healthy window-open probe passes on first rendered frame, then a later guarded UI exception re-arms post-exception probe (B8)
+                        var mon1 = new UiHealthMonitor(postExceptionStallMs: 2_500, silentOpenStallMs: 4_500, autoRecoverCooldownMs: 300_000, failureBackoffMs: 60_000);
+                        mon1.OnWindowShown(1_000);
+                        bool probe1Wanted = mon1.WantsRenderHeartbeat && mon1.State == UiHealthState.ProbingWindowOpen;
+                        var pass1 = mon1.OnRenderFrameObserved(1_016);
+                        bool probe1Done = pass1 == UiHealthAction.PassedProbe && mon1.State == UiHealthState.Healthy && !mon1.WantsRenderHeartbeat;
+                        mon1.OnUnhandledUiException(5_000, "SafeUi: COMException 0x80070490");
+                        bool postPassReArmed = mon1.WantsRenderHeartbeat && mon1.State == UiHealthState.ProbingPostException;
+                        _ = mon1.Evaluate(5_100, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        var postPassConfirmed = mon1.Evaluate(7_600, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+
+                        // 2. Silent white-window stall -> SuspectedStall permits UserSeamless (R2-8) while blocking Auto,
+                        //    and SuspectedStall -> exception -> late frame MUST still return RecoveredHealthy (B9)
+                        var mon2 = new UiHealthMonitor(postExceptionStallMs: 2_500, silentOpenStallMs: 4_500);
+                        mon2.OnWindowShown(1_000);
+                        var sWaitHidden = mon2.Evaluate(10_000, anyVisibleWindow: false, canRestartZeroDisconnect: true);
+                        var sVisStart = mon2.Evaluate(20_000, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        var sVisMid = mon2.Evaluate(24_499, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        var sVisStall = mon2.Evaluate(24_500, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        long sGen = mon2.Generation;
+                        bool sUserAllowedAutoBlocked = mon2.IsUserRecoveryStillValid(sGen) && !mon2.IsRecoveryStillValid(sGen);
+                        var sNoAuto = mon2.Evaluate(30_000, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        bool sDegraded = mon2.IsDegraded && !mon2.IsCorrupted && !mon2.CanAutoRecoverNow(30_000, true);
+                        mon2.OnUnhandledUiException(30_500, "follow-up COMException");
+                        bool stillDegradedInProbe = mon2.State == UiHealthState.ProbingPostException && mon2.IsDegraded;
+                        var sRecovered = mon2.OnRenderFrameObserved(31_000);
+                        bool sGenInvalidated = !mon2.IsUserRecoveryStillValid(sGen);
+                        bool silentStallOk = sWaitHidden == UiHealthAction.None && sVisStart == UiHealthAction.None &&
+                                             sVisMid == UiHealthAction.None && sVisStall == UiHealthAction.EnteredSuspectedStall &&
+                                             sUserAllowedAutoBlocked && sNoAuto == UiHealthAction.None && sDegraded && stillDegradedInProbe &&
+                                             sRecovered == UiHealthAction.RecoveredHealthy && sGenInvalidated && mon2.State == UiHealthState.Healthy && !mon2.IsDegraded;
+
+                        // 3. Repeated periodic exceptions (<2.5s apart) must NOT postpone confirmation (B9),
+                        //    holds off auto-recover while virtual controller is active, then auto-recovers once zero-disconnect safe,
+                        //    enforces single-dispatch + failure backoff.
+                        var mon3 = new UiHealthMonitor(postExceptionStallMs: 2_500, silentOpenStallMs: 4_500, autoRecoverCooldownMs: 300_000, failureBackoffMs: 60_000);
+                        mon3.OnUnhandledUiException(1_000, "COMException 0x80070490");
+                        var eHidden = mon3.Evaluate(50_000, anyVisibleWindow: false, canRestartZeroDisconnect: false);
+                        var eOpen = mon3.Evaluate(60_000, anyVisibleWindow: true, canRestartZeroDisconnect: false);
+                        mon3.OnUnhandledUiException(61_000, "periodic COMException 2");
+                        mon3.OnUnhandledUiException(62_000, "periodic COMException 3");
+                        var eBefore = mon3.Evaluate(62_499, anyVisibleWindow: true, canRestartZeroDisconnect: false);
+                        var eConfirm = mon3.Evaluate(62_500, anyVisibleWindow: true, canRestartZeroDisconnect: false);
+                        var eBlockedInGame = mon3.Evaluate(63_000, anyVisibleWindow: true, canRestartZeroDisconnect: false);
+                        var eTriggerAfterGame = mon3.Evaluate(70_000, anyVisibleWindow: false, canRestartZeroDisconnect: true);
+                        var eNoDoubleDispatch = mon3.Evaluate(71_000, anyVisibleWindow: false, canRestartZeroDisconnect: true);
+                        mon3.RecordAutoRecoverOutcome(71_500, succeeded: false);
+                        var eDuringFailBackoff = mon3.Evaluate(131_499, anyVisibleWindow: false, canRestartZeroDisconnect: true);
+                        var eRetryAfterBackoff = mon3.Evaluate(131_500, anyVisibleWindow: false, canRestartZeroDisconnect: true);
+
+                        // 4. Anti-loop cooldown + MarkCorruptedImmediately + late-frame invalidates in-flight recovery generation (B3)
+                        var mon4 = new UiHealthMonitor(postExceptionStallMs: 2_500, silentOpenStallMs: 4_500, autoRecoverCooldownMs: 300_000, failureBackoffMs: 60_000);
+                        mon4.NotifyRecentlyRecovered(10_000);
+                        var mImm = mon4.MarkCorruptedImmediately(20_000, "CompositionTarget subscribe fault");
+                        long genBeforeLateFrame = mon4.Generation;
+                        bool genValidBefore = mon4.IsRecoveryStillValid(genBeforeLateFrame);
+                        var mCooled = mon4.Evaluate(309_999, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        var mAllowed = mon4.Evaluate(310_000, anyVisibleWindow: true, canRestartZeroDisconnect: true);
+                        var mLateFrame = mon4.OnRenderFrameObserved(311_000);
+                        bool genInvalidatedAfterLateFrame = !mon4.IsRecoveryStillValid(genBeforeLateFrame) && mon4.Generation != genBeforeLateFrame;
+
+                        Check(probe1Wanted && probe1Done && postPassReArmed && postPassConfirmed == UiHealthAction.ConfirmedCorrupted &&
+                              silentStallOk &&
+                              eHidden == UiHealthAction.None && eOpen == UiHealthAction.None && eBefore == UiHealthAction.None &&
+                              eConfirm == UiHealthAction.ConfirmedCorrupted && mon3.IsCorrupted && mon3.LastReason.Contains("periodic COMException 3") &&
+                              eBlockedInGame == UiHealthAction.None && eTriggerAfterGame == UiHealthAction.TriggerAutoRecover &&
+                              eNoDoubleDispatch == UiHealthAction.None && eDuringFailBackoff == UiHealthAction.None &&
+                              eRetryAfterBackoff == UiHealthAction.TriggerAutoRecover &&
+                              mImm == UiHealthAction.ConfirmedCorrupted && genValidBefore && mCooled == UiHealthAction.None &&
+                              mAllowed == UiHealthAction.TriggerAutoRecover && mLateFrame == UiHealthAction.RecoveredHealthy &&
+                              genInvalidatedAfterLateFrame && mon4.State == UiHealthState.Healthy,
+                              "UiHealthMonitor verifies post-probe re-arm, degraded-recovery preservation, periodic-exception non-starvation, generation cancellation, backoff, and cooldown");
                     }
                 }
             }

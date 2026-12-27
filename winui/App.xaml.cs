@@ -97,6 +97,14 @@ public partial class App : Application
     [DllImport("user32.dll")]
     static extern nint GetForegroundWindow();
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool IsIconic(nint hwnd);
+
     internal static string FileInApp(string name) => Path.Combine(AppContext.BaseDirectory, name);
     internal static bool Testing { get; } = Environment.GetCommandLineArgs().Contains("--smoke");
 
@@ -133,8 +141,18 @@ public partial class App : Application
     Shell? shell;
     DispatcherQueueTimer? timer;
     bool timerFast = true;
+    static App? currentInstance;
     readonly IdleReclaimController idleReclaim = new();
+    readonly UiHealthMonitor uiHealth = new();
+    EventHandler<object>? subscribedRenderHandler;
+    long subscribedRenderGen;
+    long renderProbeGenSeq;
+    long activeRenderProbeGen;
+    bool uiProbePostException;
+    long uiProbeAttachedAtMs;
+    long lastUiDegradedNotifyMs;
     volatile bool reclaimInProgress;
+    volatile bool restartConfirmPending;
     int trimWorkerActive;
     bool releasingCompanionWindow;
     volatile bool quitting;
@@ -248,12 +266,245 @@ public partial class App : Application
 
     internal App(HandoffState? handoff)
     {
+        currentInstance = this;
         initialHandoff = handoff;
         InitializeComponent();
         UnhandledException += OnAppUnhandledException;
     }
 
+    internal static void NotifyUiException(Exception ex, string source, bool alreadyLogged = false) =>
+        currentInstance?.ReportGuardedUiException(ex, source, alreadyLogged);
+
     readonly UiExceptionGuard uiGuard = new();
+
+    string FormatUiDiagnosticContext(string? nativeMessage = null)
+    {
+        try
+        {
+            var s = CurrentStatusSnapshot;
+            bool qVis = Coordinator?.IsPrimaryVisible == true;
+            bool cVis = Coordinator?.IsCompanionVisible == true;
+            bool rVis = radial?.IsOpen == true;
+            bool hVis = hud?.IsVisible == true;
+            bool oVis = onboarding?.IsVisible == true;
+            bool qLoaded = quickView?.IsLoaded == true;
+            string fgName = string.IsNullOrEmpty(focused) ? "" : Path.GetFileName(focused);
+            string msgPart = !string.IsNullOrWhiteSpace(nativeMessage) ? $" msg=\"{nativeMessage.Trim()}\"" : "";
+            return $"win=[q:{(qVis ? 1 : 0)}/{(qLoaded ? 1 : 0)} c:{(cVis ? 1 : 0)} r:{(rVis ? 1 : 0)} h:{(hVis ? 1 : 0)} o:{(oVis ? 1 : 0)}] glass={Look.Glass} dark={dark} busy={Busy} paused={Paused} fg={fgName} mode={s.Mode} rel={s.Released} elev={VirtualSense.Elevated}{msgPart}";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    static bool IsHwndVisiblyShown(nint hwnd) =>
+        hwnd != 0 && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+
+    bool HasVisibleNonIconicUiWindow()
+    {
+        if (quitting) return false;
+        try
+        {
+            if (Coordinator?.IsPrimaryVisible == true && IsHwndVisiblyShown(Handle(quickWindow))) return true;
+            if (Coordinator?.IsCompanionVisible == true && companionWindow != null && IsHwndVisiblyShown(Handle(companionWindow))) return true;
+            if (radial?.IsOpen == true && IsHwndVisiblyShown(radial.Hwnd)) return true;
+            if (onboarding?.IsVisible == true && IsHwndVisiblyShown(Handle(onboarding.HostWindow))) return true;
+            if (hud?.IsVisible == true && IsHwndVisiblyShown(hud.Hwnd)) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    void InvalidateVisibleRootForProbe()
+    {
+        try
+        {
+            if (Coordinator?.IsPrimaryVisible == true) quickView?.InvalidateArrange();
+            if (Coordinator?.IsCompanionVisible == true) companion?.InvalidateArrange();
+            if (radial?.IsOpen == true) radial.VisualRoot.InvalidateArrange();
+            if (onboarding?.IsVisible == true) onboarding.CaptureRoot.InvalidateArrange();
+            if (hud?.IsVisible == true) hud.VisualRoot.InvalidateArrange();
+        }
+        catch { }
+    }
+
+    void DetachRenderHeartbeat()
+    {
+        // Invalidate current probe generation immediately so any stale callback is rejected even if -= fails.
+        activeRenderProbeGen = 0;
+        var handler = subscribedRenderHandler;
+        if (handler == null) return;
+        try
+        {
+            CompositionTarget.Rendering -= handler;
+            subscribedRenderHandler = null;
+            subscribedRenderGen = 0;
+        }
+        catch
+        {
+            // Retain subscribedRenderHandler so we retry -= before ever installing a replacement handler.
+        }
+    }
+
+    void OnCompositionTargetRendering(long handlerGen, object? sender, object e)
+    {
+        if (quitting || Testing || handlerGen != activeRenderProbeGen || handlerGen != subscribedRenderGen)
+        {
+            if (handlerGen == subscribedRenderGen && activeRenderProbeGen == 0)
+                DetachRenderHeartbeat();
+            return;
+        }
+        DetachRenderHeartbeat();
+
+        long now = Environment.TickCount64;
+        long elapsed = uiProbeAttachedAtMs > 0 ? Math.Max(0, now - uiProbeAttachedAtMs) : 0;
+        bool wasPostEx = uiProbePostException;
+        uiProbePostException = false;
+        var act = uiHealth.OnRenderFrameObserved(now);
+        if (!uiHealth.IsDegraded)
+            shell?.SetUiDegraded(false);
+        if (act == UiHealthAction.RecoveredHealthy)
+        {
+            Log.Write($"XAML 渲染管线已恢复响应（耗时={elapsed}ms），已解除托盘假死提示");
+        }
+        else if (act == UiHealthAction.PassedProbe && wasPostEx)
+        {
+            Log.Write($"XAML 渲染管线健康检查通过（异常后耗时={elapsed}ms）");
+        }
+    }
+
+    void SyncRenderHeartbeatSubscription(bool anyVisibleWindow)
+    {
+        if (Testing || quitting)
+        {
+            DetachRenderHeartbeat();
+            return;
+        }
+        bool shouldSubscribe = uiHealth.WantsRenderHeartbeat && anyVisibleWindow;
+        if (!shouldSubscribe)
+        {
+            if (activeRenderProbeGen != 0 || subscribedRenderHandler != null)
+                DetachRenderHeartbeat();
+            return;
+        }
+        if (activeRenderProbeGen != 0)
+            return;
+
+        // If a previous unsubscribe failed, retry removing the old delegate before publishing a new subscription.
+        if (subscribedRenderHandler != null)
+        {
+            DetachRenderHeartbeat();
+            if (subscribedRenderHandler != null)
+                return;
+        }
+
+        try
+        {
+            long gen = ++renderProbeGenSeq;
+            EventHandler<object> handler = (s, e) => OnCompositionTargetRendering(gen, s, e);
+            CompositionTarget.Rendering += handler;
+            subscribedRenderHandler = handler;
+            subscribedRenderGen = gen;
+            activeRenderProbeGen = gen;
+            uiProbeAttachedAtMs = Environment.TickCount64;
+            InvalidateVisibleRootForProbe();
+        }
+        catch (Exception ex)
+        {
+            activeRenderProbeGen = 0;
+            if (uiHealth.State == UiHealthState.ProbingPostException)
+            {
+                var act = uiHealth.MarkCorruptedImmediately(Environment.TickCount64, $"CompositionTarget.Rendering 订阅失败: {ex.GetType().Name} (0x{ex.HResult:X8})");
+                if (act == UiHealthAction.ConfirmedCorrupted)
+                    HandleUiHealthConfirmedCorrupted(Environment.TickCount64);
+            }
+        }
+    }
+
+    void ArmHealthProbeAfterException(long nowMs, string reason)
+    {
+        if (Testing || quitting) return;
+        uiProbePostException = true;
+        uiHealth.OnUnhandledUiException(nowMs, reason.Length > 240 ? reason[..240] : reason);
+        EnsureFastTimer();
+        var dq = quickWindow?.DispatcherQueue;
+        if (dq != null)
+            dq.TryEnqueue(() => { if (!quitting && !Testing) SyncRenderHeartbeatSubscription(HasVisibleNonIconicUiWindow()); });
+    }
+
+    internal void ReportGuardedUiException(Exception ex, string source, bool alreadyLogged = false)
+    {
+        if (Testing || quitting || UiExceptionGuard.IsFatal(ex)) return;
+        long now = Environment.TickCount64;
+        if (!alreadyLogged)
+        {
+            // Guarded OS/DWM/timer hooks intentionally never rethrow non-fatal exceptions; use uiGuard here
+            // strictly for log rate-limiting/deduplication while always arming the XAML liveness probe.
+            _ = uiGuard.TryAbsorb(ex, now, out bool shouldLog, out int recentCount);
+            if (shouldLog)
+                Log.Write($"UI 受保护回调异常已隔离 ({source}, recent={recentCount}, {FormatUiDiagnosticContext()})：{ex.GetType().FullName} (0x{ex.HResult:X8}): {ex.Message}");
+        }
+        ArmHealthProbeAfterException(now, $"{source}: {ex.GetType().Name} (0x{ex.HResult:X8}): {ex.Message}");
+    }
+
+    void NotifyUiWindowOpenedForHealthProbe()
+    {
+        if (Testing || quitting) return;
+        uiHealth.OnWindowShown(Environment.TickCount64);
+        SyncRenderHeartbeatSubscription(HasVisibleNonIconicUiWindow());
+    }
+
+    CoreRuntime.RecoverOpenTarget ResolveAutoRecoverOpenTarget()
+    {
+        if (Coordinator?.IsCompanionVisible == true)
+            return companion?.Route is CompanionRoute.SettingsGeneral or CompanionRoute.SettingsAppearance
+                or CompanionRoute.SettingsDrivers or CompanionRoute.SettingsDebug or CompanionRoute.SettingsAbout
+                ? CoreRuntime.RecoverOpenTarget.Settings
+                : CoreRuntime.RecoverOpenTarget.Quick;
+        if (Coordinator?.IsPrimaryVisible == true)
+            return CoreRuntime.RecoverOpenTarget.Quick;
+        return CoreRuntime.RecoverOpenTarget.None;
+    }
+
+    void NotifyUiDegradedIfDue(long nowMs, bool inGameVirtual)
+    {
+        if (Testing || quitting || shell == null) return;
+        if (lastUiDegradedNotifyMs != 0 && nowMs >= lastUiDegradedNotifyMs && nowMs - lastUiDegradedNotifyMs < 60_000)
+            return;
+        lastUiDegradedNotifyMs = nowMs;
+        bool storeIsolated = StoreEnv.IsPackaged || StoreEnv.IsStoreBuild;
+        string msg = storeIsolated
+            ? L.T("界面渲染异常（后台手柄继续运行），请右键托盘退出后重新打开 DualFusion。",
+                  "UI renderer stalled (controller engine is still active). Right-click tray to Exit and reopen DualFusion.")
+            : inGameVirtual
+                ? L.T("界面渲染异常（手柄控制不受影响），右键托盘点「重启界面」可立即恢复，或恢复空闲直连后自动恢复。",
+                      "UI renderer stalled (controller output unaffected). Right-click tray -> Restart UI to recover, or it will self-heal once idle in Direct mode.")
+                : L.T("界面渲染异常（后台手柄继续运行），右键托盘点「重启界面（恢复假死）」可一键恢复。",
+                      "UI renderer stalled (controller engine is still active). Right-click tray -> Restart UI (Recover).");
+        shell.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"), msg);
+    }
+
+    void HandleUiHealthConfirmedCorrupted(long nowMs)
+    {
+        bool canRestart = !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild;
+        shell?.SetUiDegraded(true, canRestartUi: canRestart);
+        string diag = FormatUiDiagnosticContext();
+        Log.Write($"检测到 WinUI 渲染管线假死（后台手柄引擎继续运行）：reason={uiHealth.LastReason} {diag}");
+
+        var reclaimInput = CaptureIdleReclaimInput();
+        bool zeroDisconnectSafe = canRestart && IdleReclaimPolicy.CanRestartZeroDisconnect(in reclaimInput);
+        if (zeroDisconnectSafe && uiHealth.CanAutoRecoverNow(nowMs, canRestartZeroDisconnect: true))
+        {
+            var nextAction = uiHealth.Evaluate(nowMs, anyVisibleWindow: HasVisibleNonIconicUiWindow(), canRestartZeroDisconnect: true);
+            if (nextAction == UiHealthAction.TriggerAutoRecover)
+            {
+                TryRecoverUiProcessAsync(UiRecoveryKind.AutomaticSeamless, ResolveAutoRecoverOpenTarget());
+                return;
+            }
+        }
+        NotifyUiDegradedIfDue(nowMs, inGameVirtual: reclaimInput.VirtualOutputActive || reclaimInput.HidHideActive || reclaimInput.HasGameBoundProfileActive);
+    }
 
     void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
@@ -262,19 +513,24 @@ public partial class App : Application
             Report(e.Exception);
             return;
         }
-        bool absorb = uiGuard.TryAbsorb(e.Exception, Environment.TickCount64, out bool shouldLog, out int recentCount);
+        long now = Environment.TickCount64;
+        bool absorb = uiGuard.TryAbsorb(e.Exception, now, out bool shouldLog, out int recentCount);
+        string exInfo = e.Exception != null
+            ? $"{e.Exception.GetType().FullName} (0x{e.Exception.HResult:X8}): {e.Exception}"
+            : $"<null exception> ({e.Message})";
         if (shouldLog)
         {
-            string exInfo = e.Exception != null
-                ? $"{e.Exception.GetType().FullName} (0x{e.Exception.HResult:X8}): {e.Exception}"
-                : $"<null exception> ({e.Message})";
+            string ctx = FormatUiDiagnosticContext(e.Message);
             if (absorb)
-                Log.Write($"UI 非致命异常已拦截（后台手柄引擎继续运行，recent={recentCount}）：{exInfo}");
+                Log.Write($"UI 非致命异常已拦截（后台手柄引擎继续运行，recent={recentCount}，{ctx}）：{exInfo}");
             else
-                Log.Write($"UI 致命或高频异常（recent={recentCount}，停止拦截）：{exInfo}");
+                Log.Write($"UI 致命或高频异常（recent={recentCount}，停止拦截，{ctx}）：{exInfo}");
         }
         if (absorb)
+        {
             e.Handled = true;
+            ArmHealthProbeAfterException(now, exInfo);
+        }
     }
 
     internal void SafeUi(Action action, string source)
@@ -286,10 +542,12 @@ public partial class App : Application
         }
         catch (Exception ex) when (!UiExceptionGuard.IsFatal(ex))
         {
-            bool absorb = uiGuard.TryAbsorb(ex, Environment.TickCount64, out bool shouldLog, out int recentCount);
+            long now = Environment.TickCount64;
+            bool absorb = uiGuard.TryAbsorb(ex, now, out bool shouldLog, out int recentCount);
             if (shouldLog)
-                Log.Write($"UI 回调非致命异常已拦截 ({source}, recent={recentCount})：{ex.GetType().FullName} (0x{ex.HResult:X8}): {ex}");
+                Log.Write($"UI 回调非致命异常已拦截 ({source}, recent={recentCount}, {FormatUiDiagnosticContext()})：{ex.GetType().FullName} (0x{ex.HResult:X8}): {ex}");
             if (!absorb) throw;
+            ArmHealthProbeAfterException(now, $"{source}: {ex.GetType().Name} (0x{ex.HResult:X8}): {ex.Message}");
         }
     }
 
@@ -405,6 +663,7 @@ public partial class App : Application
         OutputMode mode = modeOverride ?? (s.Released ? OutputMode.Direct : s.Mode);
         bool direct = !Paused && connected && mode == OutputMode.Direct;
         EnsureHud().Show(title, subtitle, s.Model, mode, Paused, waiting, direct, durationMs);
+        NotifyUiWindowOpenedForHealthProbe();
     }
 
     internal void NotifyBtIdleDisconnected(string model, int minutes)
@@ -427,6 +686,7 @@ public partial class App : Application
         var setupPlan = restart ? ElevationSetupPlan.Parse(command) : default;
         bool explicitBackground = mode is "--tray" or "--login" || (restart && command.Contains("--tray"));
         trayLaunch = mode == "--tray" || (restart && command.Contains("--tray"));
+        HeadlessHost.RecoveryLaunchState? recoveryLaunch = null;
         try
         {
             if (initialHandoff != null)
@@ -455,6 +715,8 @@ public partial class App : Application
                 lastTransportBt = h.LastTransportBt;
                 btDisconnectGraceUntilMs = h.BtDisconnectGraceUntilMs;
                 trayLaunch = true;
+                if (h.UiRecentlyRecovered)
+                    uiHealth.NotifyRecentlyRecovered(Environment.TickCount64);
                 LoadLoginState();
                 StartUpdates();
             }
@@ -492,6 +754,7 @@ public partial class App : Application
                 {
                     if (restart) AwaitPrevious(command);
                     LoadGeneral();
+                    recoveryLaunch = HeadlessHost.TakePreAcquiredRecovery();
                     var lease = HeadlessHost.TakePreAcquiredLease()
                         ?? Shell.TryAcquireSingleInstance(allowTakeover: !restart && !explicitBackground);
                     if (!lease.Acquired || lease.DesktopMutex == null)
@@ -510,15 +773,26 @@ public partial class App : Application
                     }
                     mutex = lease.DesktopMutex;
                     elevatedMutex = lease.ElevatedMutex;
-                    trayLaunch = !lease.TookOverFromStandard && StartInTray(mode, General.Silent, trayLaunch);
-                    Paused = lease.InheritedPaused || ((trayLaunch || restart) && command.Contains("--paused"));
+                    if (recoveryLaunch != null)
+                    {
+                        trayLaunch = false;
+                        Paused = recoveryLaunch.Paused;
+                        lowBatteryNotified = recoveryLaunch.Transfer.LowBatteryNotified;
+                        lowBatteryDevicePath = recoveryLaunch.Transfer.LowBatteryNotified ? recoveryLaunch.Transfer.LowBatteryDevicePath : "";
+                        uiHealth.NotifyRecentlyRecovered(Environment.TickCount64);
+                    }
+                    else
+                    {
+                        trayLaunch = !lease.TookOverFromStandard && StartInTray(mode, General.Silent, trayLaunch);
+                        Paused = lease.InheritedPaused || ((trayLaunch || restart) && command.Contains("--paused"));
+                    }
                     AlwaysAdmin = CoreRuntime.LoadPermission();
-                    bool setup = trayLaunch && command.Contains("--setup-start");
+                    bool setup = recoveryLaunch == null && trayLaunch && command.Contains("--setup-start");
                     bool elevated = VirtualSense.Elevated;
                     bool storeIsolated = StoreEnv.IsPackaged || StoreEnv.IsStoreBuild;
                     permissionPending = setup && AlwaysAdmin == true && !elevated && !storeIsolated;
-                    if (AutoRequest(AlwaysAdmin, elevated, setup, storeIsolated) && await RequestAdminAsync(trayLaunch)) return;
-                    if (elevated && AlwaysAdmin == true && !storeIsolated && CoreRuntime.IsInstalled)
+                    if (recoveryLaunch == null && AutoRequest(AlwaysAdmin, elevated, setup, storeIsolated) && await RequestAdminAsync(trayLaunch)) return;
+                    if (recoveryLaunch == null && elevated && AlwaysAdmin == true && !storeIsolated && CoreRuntime.IsInstalled)
                     {
                         string? selfExe = Environment.ProcessPath;
                         if (!string.IsNullOrEmpty(selfExe))
@@ -537,6 +811,8 @@ public partial class App : Application
                     LoadTriggers();
                     StartUpdates();
                     engine = new(autoStart: false) { RadialMode = General.RadialTrigger, BtIdleDisconnectMinutes = General.BtIdleDisconnectMinutes, IsPaused = Paused };
+                    if (recoveryLaunch != null && recoveryLaunch.Transfer.BtIdleElapsedMs > 0 && !string.IsNullOrEmpty(recoveryLaunch.Transfer.BtIdleDevicePath))
+                        engine.SeedBtIdleTransfer(recoveryLaunch.Transfer.BtIdleDevicePath, recoveryLaunch.Transfer.BtIdleElapsedMs);
                 }
             }
 
@@ -546,7 +822,7 @@ public partial class App : Application
 
             // Phase 2: Create ONLY primary quickWindow eagerly; companionWindow (Dashboard) is created lazily on first open!
             quickWindow = CreateQuickWindow();
-            Coordinator = new TrayCoordinator(quickWindow, EnsureCompanionWindow)
+            Coordinator = new TrayCoordinator(quickWindow, EnsureCompanionWindow, SafeUi)
             {
                 IsModalBusy = () => Busy,
                 GroupDeactivated = () =>
@@ -596,6 +872,7 @@ public partial class App : Application
                         quickView.OnPrimaryOpened();
                         if (General.LaunchAnimation)
                             quickView.Orb.PlayFusionIntro();
+                        NotifyUiWindowOpenedForHealthProbe();
                     }
                     else
                     {
@@ -706,6 +983,17 @@ public partial class App : Application
                 Tick();
                 ScheduleBackgroundWarmup();
                 Log.Write($"DualFusion WinUI 按需接管完成，动作={initialHandoff.Action}，WinUI 唤醒耗时={startupSw.ElapsedMilliseconds}ms");
+            }
+            else if (recoveryLaunch != null)
+            {
+                onboardingAutoChecked = true;
+                ShowQuick();
+                if (recoveryLaunch.OpenTarget == CoreRuntime.RecoverOpenTarget.Settings)
+                    OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
+                Tick();
+                updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId);
+                ScheduleBackgroundWarmup();
+                Log.Write($"DualFusion 界面恢复重启完成，目标={recoveryLaunch.OpenTarget}，暂停={Paused}，耗时={startupSw.ElapsedMilliseconds}ms");
             }
             else
             {
@@ -1168,6 +1456,7 @@ public partial class App : Application
         r.Open(s.Model, effMode, target.Title, Paused, waiting, Manage, intensity,
             fromGamepad: true, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fgHwnd, bluetooth: isBt,
             battery: s.EffectiveBattery, charging: s.EffectiveCharging);
+        NotifyUiWindowOpenedForHealthProbe();
     }
 
     internal void ToggleRadialOverlay(bool fromGamepad)
@@ -1194,12 +1483,23 @@ public partial class App : Application
         r.Open(s.Model, effMode, target.Title, Paused, waiting, Manage, intensity,
             fromGamepad: fromGamepad, epoch: epoch, reducer: engine?.Radial, foregroundHwnd: fromGamepad ? GetForegroundWindow() : 0, bluetooth: isBt,
             battery: s.EffectiveBattery, charging: s.EffectiveCharging);
+        NotifyUiWindowOpenedForHealthProbe();
     }
 
     void TrayAction(int id)
     {
         if (takeoverReserved && id != 4) return;
-        if (Busy && id is not (3 or 4)) return;
+        if (Busy && id is not (3 or 4 or 7)) return;
+        if (id is (0 or 1 or 2) && uiHealth.IsCorrupted && !reclaimInProgress && !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild)
+        {
+            var reclaimInput = CaptureIdleReclaimInput();
+            if (IdleReclaimPolicy.CanRestartZeroDisconnect(in reclaimInput))
+            {
+                TryRecoverUiProcessAsync(UiRecoveryKind.UserSeamless, id == 2 ? CoreRuntime.RecoverOpenTarget.Settings : CoreRuntime.RecoverOpenTarget.Quick);
+                return;
+            }
+            NotifyUiDegradedIfDue(Environment.TickCount64, inGameVirtual: reclaimInput.VirtualOutputActive || reclaimInput.HidHideActive || reclaimInput.HasGameBoundProfileActive);
+        }
         switch (id)
         {
             case 0:
@@ -1218,6 +1518,9 @@ public partial class App : Application
                 OpenCompanion(CompanionRoute.Log, toggleIfSame: false);
                 break;
             case 6: ToggleRadialOverlay(fromGamepad: false); break;
+            case 7:
+                HandleManualRestartUiRequestAsync();
+                break;
         }
     }
 
@@ -1259,6 +1562,7 @@ public partial class App : Application
         EnsureFastTimer();
         onboarding = new OnboardingWindow(this, dark, Look.Glass);
         onboarding.ShowCentered();
+        NotifyUiWindowOpenedForHealthProbe();
     }
 
     internal void CloseOnboarding(bool markDone, bool openQuickAfter)
@@ -1582,7 +1886,7 @@ public partial class App : Application
                     tcs.TrySetResult(new TakeoverDecision(true, Paused));
                     return;
                 }
-                if (takeoverReserved)
+                if (takeoverReserved || reclaimInProgress)
                 {
                     tcs.TrySetResult(new TakeoverDecision(false, Paused));
                     return;
@@ -2315,6 +2619,7 @@ public partial class App : Application
         {
             companion.PrepareEditor();
             OfferPermission(companion, companionWindow);
+            NotifyUiWindowOpenedForHealthProbe();
         }
     }
 
@@ -2324,40 +2629,76 @@ public partial class App : Application
         Coordinator.HideAll(recordDismissTime: false);
     }
 
-    internal void Quit()
+    internal void Quit() => Quit(forceExitWatchdog: false);
+
+    internal void Quit(bool forceExitWatchdog)
     {
         if (quitting) return;
         quitting = true;
+        currentInstance = null;
         takeoverReserved = false;
-        shell?.TryConsumeCommittedTakeover();
-        CancelModeCandidate();
-        CancelXboxImpulseDebugTest();
-        // Wait briefly for any active thread-pool WGI vibration cleanup (never blocks on UI continuation).
+
+        // Phase 1: Essential non-XAML hardware, persistence, tray, log, and mutex cleanup.
+        // Preserves Engine.Dispose() stop-before-barrier-release ordering and finishes BEFORE any
+        // potentially blocking XAML teardown or exit watchdog runs.
+        try { shell?.TryConsumeCommittedTakeover(); } catch { }
+        try { CancelXboxImpulseDebugTest(); } catch { }
         var wgiCleanup = Volatile.Read(ref activeWgiWorkerTask);
         if (wgiCleanup != null && !wgiCleanup.IsCompleted)
         {
             try { wgiCleanup.Wait(300); } catch { }
         }
-        updateJob?.Cancel();
-        updateRequest?.Dispose(); updateRequest = null;
-        SaveAppearance();
-        gameBarMonitor?.Dispose();
-        timer?.Stop(); foregroundMonitor?.Dispose(); shell?.Dispose(); engine?.Dispose();
-        if (dirty) Save();
-        hud?.Dispose();
-        radial?.Dispose();
-        onboarding?.HideAndClose();
-        onboarding = null;
-        Coordinator?.ReleaseCompanion();
-        Coordinator?.Dispose();
-        quickView?.Dispose();
-        companion?.Dispose();
-        companionWindow?.Close(); quickWindow?.Close();
-        if (!Testing && mutex != null) Log.Write("DualFusion 退出");
-        Log.Flush();
+        try { updateJob?.Cancel(); } catch { }
+        try { updateRequest?.Dispose(); } catch { }
+        updateRequest = null;
+        try { SaveAppearance(); } catch { }
+        if (dirty) try { SaveConfigSilent(); } catch { }
+        try { gameBarMonitor?.Dispose(); } catch { }
+        try { foregroundMonitor?.Dispose(); } catch { }
+        try { shell?.Dispose(); } catch { }
+        try { engine?.Dispose(); } catch { }
+        if (!Testing && mutex != null) try { Log.Write("DualFusion 退出"); } catch { }
+        try { Log.Flush(); } catch { }
         try { elevatedMutex?.Dispose(); } catch { }
         elevatedMutex = null;
-        mutex?.Dispose(); Exit();
+        try { mutex?.Dispose(); } catch { }
+        mutex = null;
+
+        // Phase 2: Arm bounded daemon exit watchdog BEFORE potentially hanging WinUI/XAML teardown
+        // so a corrupted XAML tree or RoUninitialize hang can never starve a verified --recover-ui child.
+        if (forceExitWatchdog && !Testing)
+        {
+            var watchdog = new Thread(() =>
+            {
+                Thread.Sleep(2_000);
+                Environment.Exit(0);
+            })
+            {
+                IsBackground = true,
+                Name = "UiRecoveryExitWatchdog"
+            };
+            watchdog.Start();
+        }
+
+        // Phase 3: Best-effort XAML/WinUI teardown (all individually isolated; never rethrows).
+        try { DetachRenderHeartbeat(); } catch { }
+        try { timer?.Stop(); } catch { }
+        try { ModeCandidate.Cancel(); } catch { }
+        try { hud?.Dispose(); } catch { }
+        try { radial?.Dispose(); } catch { }
+        try { onboarding?.HideAndClose(); } catch { }
+        onboarding = null;
+        try { Coordinator?.ReleaseCompanion(); } catch { }
+        try { Coordinator?.Dispose(); } catch { }
+        try { quickView?.Dispose(); } catch { }
+        try { companion?.Dispose(); } catch { }
+        try { companionWindow?.Close(); } catch { }
+        try { quickWindow?.Close(); } catch { }
+        try { Exit(); }
+        catch
+        {
+            if (forceExitWatchdog && !Testing) Environment.Exit(0);
+        }
     }
 
     internal void SetTheme(bool value, bool save = true)
@@ -2679,6 +3020,13 @@ public partial class App : Application
         quickView.ShowSaveFeedback(saving: false, error: false, customText: L.F("已应用死区 {0}%/{1}%", "Applied DZ {0}%/{1}%", l, r));
     }
 
+    void SaveConfigSilent()
+    {
+        if (!Testing) Config.Save(Settings.FileName);
+        dirty = false;
+        saveError = "";
+    }
+
     void Save()
     {
         try
@@ -2819,7 +3167,7 @@ public partial class App : Application
         long pendingCancel = Interlocked.Exchange(ref pendingTakeoverCancelId, 0);
         if (pendingCancel != 0)
             CancelAdminTakeoverReservation(pendingCancel);
-        if (!Busy && updateRequest?.WaitOne(0) == true)
+        if (!Busy && !reclaimInProgress && updateRequest?.WaitOne(0) == true)
         {
             updateRequest.Reset();
             if (autoHandoff)
@@ -2891,34 +3239,62 @@ public partial class App : Application
         bool comp = Coordinator.IsCompanionVisible;
         bool wheelOpen = radial?.IsOpen == true;
         bool oobeOpen = onboarding?.IsVisible == true;
+        bool hudOpen = hud?.IsVisible == true;
         bool visible = quick || comp || wheelOpen || oobeOpen;
+        bool anyVisibleWindow = HasVisibleNonIconicUiWindow();
 
         // Phase 1: Adaptive UI timer cadence — 40 ms (25 Hz) when visible/active, 250 ms (4 Hz) when hidden in tray.
-        bool needFast = visible || ModeCandidate.Active || logging || opening;
+        bool needFast = visible || hudOpen || ModeCandidate.Active || logging || opening;
         if (timer != null && needFast != timerFast)
         {
             timerFast = needFast;
             timer.Interval = TimeSpan.FromMilliseconds(needFast ? 40 : 250);
         }
 
-        // Two-tier idle memory reclaim:
+        // WinUI XAML render-pipeline liveness watchdog + two-tier idle memory reclaim:
+        // - If XAML stops delivering CompositionTarget.Rendering frames while a window is visible,
+        //   surface 1-click "Restart UI (Recover)" in the Win32 tray menu and self-heal automatically
+        //   whenever zero-disconnect safety holds (never dropping a live virtual controller mid-game).
         // - Tier 2 (15 s hidden): release idle secondary WinUI windows/caches & trim working set even while gaming or on Store MSIX.
         // - Tier 1 (45 s continuously eligible & zero virtual output / HidHide): seamlessly hand off back to zero-WinUI HeadlessHost.
         if (!Testing)
         {
+            SyncRenderHeartbeatSubscription(anyVisibleWindow);
             var reclaimInput = CaptureIdleReclaimInput();
-            var action = idleReclaim.Evaluate(now, in reclaimInput);
-            if (action == IdleReclaimAction.ReclaimToHeadless)
+            bool canAutoRecover = !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild && IdleReclaimPolicy.CanRestartZeroDisconnect(in reclaimInput);
+            var healthAction = uiHealth.Evaluate(now, anyVisibleWindow, canAutoRecover);
+            if (healthAction == UiHealthAction.ConfirmedCorrupted)
             {
-                TryReclaimToHeadlessAsync();
+                HandleUiHealthConfirmedCorrupted(now);
             }
-            else if (action == IdleReclaimAction.TrimInProcess)
+            else if (healthAction == UiHealthAction.EnteredSuspectedStall)
             {
-                bool allowBlockingCompact = !reclaimInput.VirtualOutputActive
-                    && !reclaimInput.KeyboardSessionActive
-                    && !reclaimInput.UsbAudioBridgeActive
-                    && !reclaimInput.BtAudioActive;
-                TrimInProcessMemoryForIdle(allowBlockingCompact);
+                bool canRestart = !StoreEnv.IsPackaged && !StoreEnv.IsStoreBuild;
+                shell?.SetUiDegraded(true, canRestartUi: canRestart);
+                Log.Write(canRestart
+                    ? $"检测到 WinUI 窗口持续无渲染帧（疑似假死，已在托盘菜单提供「重启界面」）：{FormatUiDiagnosticContext()}"
+                    : $"检测到 WinUI 窗口持续无渲染帧（疑似假死，商店版请右键托盘退出重开）：{FormatUiDiagnosticContext()}");
+            }
+            else if (healthAction == UiHealthAction.TriggerAutoRecover)
+            {
+                TryRecoverUiProcessAsync(UiRecoveryKind.AutomaticSeamless, ResolveAutoRecoverOpenTarget());
+            }
+
+            if (!uiHealth.IsCorrupted)
+            {
+                var action = idleReclaim.Evaluate(now, in reclaimInput);
+                if (action == IdleReclaimAction.ReclaimToHeadless)
+                {
+                    TryReclaimToHeadlessAsync();
+                }
+                else if (action == IdleReclaimAction.TrimInProcess)
+                {
+                    bool allowBlockingCompact = !reclaimInput.VirtualOutputActive
+                        && !reclaimInput.KeyboardSessionActive
+                        && !reclaimInput.UsbAudioBridgeActive
+                        && !reclaimInput.BtAudioActive;
+                    TrimInProcessMemoryForIdle(allowBlockingCompact);
+                }
             }
         }
 
@@ -2987,6 +3363,13 @@ public partial class App : Application
         }
     }
 
+    bool IsRecoveryHardwareBusy() =>
+        headphoneCapBusy
+        || physicalMicBusy
+        || quickView?.IsHardwareOperationBusy == true
+        || engine?.IsBtIdleDisconnecting == true
+        || engine?.IsMemoryTrimActive == true;
+
     IdleReclaimInput CaptureIdleReclaimInput()
     {
         var s = CurrentStatusSnapshot;
@@ -3008,8 +3391,8 @@ public partial class App : Application
             TakeoverReserved: takeoverReserved,
             AnyWindowVisible: anyVisible,
             WindowPinned: Coordinator.IsPinned,
-            Busy: Busy,
-            HardwareOpBusy: headphoneCapBusy || physicalMicBusy || eng?.IsBtIdleDisconnecting == true || eng?.IsMemoryTrimActive == true,
+            Busy: Busy || restartConfirmPending,
+            HardwareOpBusy: IsRecoveryHardwareBusy(),
             ConfigDirty: dirty,
             DraftDirty: Draft.IsDirty,
             AppearanceSavePending: themeDue != 0,
@@ -3036,7 +3419,8 @@ public partial class App : Application
             GyroCalibrating: eng?.GyroCalibrating == true,
             ImpulseOrLoadTestActive: eng?.HasActiveImpulseOrLoadTest == true,
             GuideOpening: eng?.IsGuideOpening == true,
-            HasGameBoundProfileActive: hasGameBoundActive);
+            HasGameBoundProfileActive: hasGameBoundActive,
+            PreviewingProfile: PreviewingProfile);
     }
 
     internal void TrimInProcessMemoryForIdle(bool allowBlockingCompact)
@@ -3176,6 +3560,8 @@ public partial class App : Application
         EventWaitHandle? ready = null;
         EventWaitHandle? commit = null;
         EventWaitHandle? abort = null;
+        EventWaitHandle? commitAck = null;
+        Semaphore? decisionSlot = null;
         Process? child = null;
         bool engineReserved = false;
         bool committed = false;
@@ -3185,6 +3571,8 @@ public partial class App : Application
             ready = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(ticket));
             commit = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitName(ticket));
             abort = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimAbortName(ticket));
+            commitAck = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitAckName(ticket));
+            decisionSlot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(ticket));
 
             string userSid;
             using (var user = System.Security.Principal.WindowsIdentity.GetCurrent())
@@ -3203,7 +3591,7 @@ public partial class App : Application
                 capturedBtIdleElapsedMs);
             var readyHandle = ready;
 
-            var (spawned, childReady) = await Task.Run(() =>
+            var (spawned, childReady, childReadyAtMs) = await Task.Run(() =>
             {
                 var psi = new ProcessStartInfo(exePath, launchArgs)
                 {
@@ -3212,22 +3600,23 @@ public partial class App : Application
                     WorkingDirectory = AppContext.BaseDirectory
                 };
                 var proc = Process.Start(psi);
-                if (proc == null) return ((Process?)null, false);
+                if (proc == null) return ((Process?)null, false, 0L);
                 long deadline = Environment.TickCount64 + 8_000;
                 while (Environment.TickCount64 < deadline)
                 {
                     if (readyHandle.WaitOne(50))
-                        return (proc, !proc.HasExited);
+                        return (proc, !proc.HasExited, Environment.TickCount64);
                     if (proc.HasExited)
-                        return (proc, false);
+                        return (proc, false, 0L);
                 }
-                return (proc, readyHandle.WaitOne(0) && !proc.HasExited);
+                bool rdy = readyHandle.WaitOne(0) && !proc.HasExited;
+                return (proc, rdy, rdy ? Environment.TickCount64 : 0L);
             });
             child = spawned;
 
             if (!childReady || child == null || child.HasExited)
             {
-                try { abort.Set(); } catch { }
+                CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
                 long backoffMs = idleReclaim.RecordReclaimFailure(Environment.TickCount64);
                 Log.Write($"空闲内存回收未能启动静默宿主，已退避 {backoffMs / 1000}s 后再试");
                 return;
@@ -3235,7 +3624,7 @@ public partial class App : Application
 
             // Quiesce the engine thread under an exclusive reclaim reservation BEFORE final eligibility
             // & activityEpoch validation so no controller input, BT disconnect, or async trim can mutate
-            // btIdle state between final validation and commit.Set() / Quit().
+            // btIdle state between final validation and positively acknowledged commit.
             var engForQuiesce = engine;
             engineReserved = engForQuiesce == null || await Task.Run(() => engForQuiesce.TryQuiesceForReclaim(400));
             var finalCheck = CaptureIdleReclaimInput() with { ReclaimInProgress = false };
@@ -3260,27 +3649,36 @@ public partial class App : Application
                 btIdleStillMatches;
             if (!engineReserved || !transferStillMatches || !IdleReclaimPolicy.CanReclaimToHeadless(in finalCheck))
             {
-                try { abort.Set(); } catch { }
+                CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
                 idleReclaim.RecordReclaimAborted();
                 Log.Write("空闲内存回收交接前状态已变化或硬件操作进行中，已无感取消并保持当前实例");
                 return;
             }
 
-            if (child.HasExited)
+            // Execute positively acknowledged commit synchronously right after final validation (zero async
+            // dispatcher gap where pause/edits could mutate or a stalled WinUI dispatcher could delay Quit).
+            bool acked = CoreRuntime.TryCommitHandoff(
+                commit,
+                abort,
+                commitAck,
+                decisionSlot,
+                childReadyAtMs,
+                Environment.TickCount64,
+                () => !child.HasExited,
+                ackWaitMs: 1_500);
+            if (!acked)
             {
                 long backoffMs = idleReclaim.RecordReclaimFailure(Environment.TickCount64);
-                Log.Write($"空闲内存回收子进程提前退出，已退避 {backoffMs / 1000}s 后再试");
+                Log.Write($"空闲内存回收子进程未确认接管，已安全保持当前实例并退避 {backoffMs / 1000}s");
                 return;
             }
 
-            Log.Write("全部窗口空闲且无活跃虚拟输出，正在无感交接回零 WinUI 静默宿主以释放 WinUI/GPU 内存");
-            commit.Set();
             committed = true;
-            Quit();
+            try { Log.Write("全部窗口空闲且无活跃虚拟输出，正在无感交接回零 WinUI 静默宿主以释放 WinUI/GPU 内存"); } catch { }
         }
         catch (Exception ex)
         {
-            try { abort?.Set(); } catch { }
+            if (!committed) CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
             long backoffMs = idleReclaim.RecordReclaimFailure(Environment.TickCount64);
             Log.Write($"空闲内存回收异常（退避 {backoffMs / 1000}s）：{ex.GetType().Name}: {ex.Message}");
         }
@@ -3290,11 +3688,358 @@ public partial class App : Application
             try { ready?.Dispose(); } catch { }
             try { commit?.Dispose(); } catch { }
             try { abort?.Dispose(); } catch { }
+            try { commitAck?.Dispose(); } catch { }
+            try { decisionSlot?.Dispose(); } catch { }
             if (!committed)
             {
                 if (engineReserved) engine?.ReleaseReclaimReservation();
                 reclaimInProgress = false;
             }
         }
+        if (committed)
+            Quit(forceExitWatchdog: true);
+    }
+
+    enum UiRecoveryKind
+    {
+        AutomaticSeamless = 0,
+        UserSeamless = 1,
+        ExplicitDisruptive = 2
+    }
+
+    async void HandleManualRestartUiRequestAsync()
+    {
+        if (reclaimInProgress || restartConfirmPending || quitting || Testing) return;
+        if (StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+        {
+            NotifyUiDegradedIfDue(Environment.TickCount64, inGameVirtual: false);
+            return;
+        }
+        if (Busy || takeoverReserved || UpdateInstalling || Updating || IsRecoveryHardwareBusy())
+        {
+            shell?.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"),
+                L.T("当前有驱动安装、系统更新或硬件操作正在进行，请稍候完成后再重启界面。",
+                    "A driver install, update, or hardware operation is currently in progress; retry Restart UI shortly."));
+            return;
+        }
+
+        // Persist pending edits strictly BEFORE restarting; refuse on validation or write failure.
+        if (Draft.IsDirty)
+        {
+            bool savedDraft = false;
+            try { savedDraft = SaveDraft(); } catch { savedDraft = false; }
+            if (!savedDraft || Draft.IsDirty)
+            {
+                shell?.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"),
+                    L.T("当前有未保存或校验未通过的方案编辑，已取消重启界面以免丢失更改。",
+                        "Unsaved or invalid profile edits could not be saved; UI restart canceled to avoid data loss."));
+                return;
+            }
+        }
+        if (dirty)
+        {
+            try { Save(); } catch { }
+            if (dirty)
+            {
+                shell?.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"),
+                    L.T("配置保存失败，已取消重启界面以免丢失更改。",
+                        "Failed to save settings; UI restart canceled to avoid data loss."));
+                return;
+            }
+        }
+
+        long confirmGen = uiHealth.Generation;
+        var snapInput = CaptureIdleReclaimInput();
+        if (IdleReclaimPolicy.CanRestartZeroDisconnect(in snapInput))
+        {
+            TryRecoverUiProcessAsync(UiRecoveryKind.UserSeamless, CoreRuntime.RecoverOpenTarget.Quick);
+            return;
+        }
+
+        // Active virtual controller / HidHide / audio bridge / game-bound profile: require explicit Win32 confirmation.
+        restartConfirmPending = true;
+        int confirm;
+        try
+        {
+            confirm = await Task.Run(() => Shell.MessageBox(
+                0,
+                L.T("当前正处于虚拟手柄 / 隐藏实体手柄 / 音频桥接或游戏方案会话中。\n\n立即重启界面会导致游戏内手柄短暂重连（约 1-2 秒）。是否立即重启 DualFusion 界面？",
+                    "A virtual controller, HidHide cloak, audio bridge, or game profile session is currently active.\n\nRestarting the UI now will briefly reconnect the controller (~1-2 seconds). Restart DualFusion UI now?"),
+                L.T("确认重启 DualFusion 界面", "Confirm DualFusion UI Restart"),
+                0x40134)); // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST
+        }
+        finally
+        {
+            restartConfirmPending = false;
+        }
+        if (confirm != 6 || quitting) return;
+        if (!uiHealth.IsUserRecoveryStillValid(confirmGen))
+        {
+            Log.Write("等待确认期间界面渲染已恢复正常，已自动取消有感重启");
+            return;
+        }
+
+        TryRecoverUiProcessAsync(UiRecoveryKind.ExplicitDisruptive, CoreRuntime.RecoverOpenTarget.Quick);
+    }
+
+    async void TryRecoverUiProcessAsync(UiRecoveryKind kind, CoreRuntime.RecoverOpenTarget openTarget)
+    {
+        bool isAuto = kind == UiRecoveryKind.AutomaticSeamless;
+        bool isSeamless = kind != UiRecoveryKind.ExplicitDisruptive;
+
+        if (reclaimInProgress || restartConfirmPending || quitting || Testing || Busy || takeoverReserved || UpdateInstalling || Updating)
+        {
+            if (isAuto && !quitting && !Testing)
+                uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+            return;
+        }
+        if (StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
+        {
+            if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+            NotifyUiDegradedIfDue(Environment.TickCount64, inGameVirtual: false);
+            return;
+        }
+
+        long expectedHealthGen = uiHealth.Generation;
+        bool HealthValidForKind() => isAuto
+            ? uiHealth.IsRecoveryStillValid(expectedHealthGen)
+            : uiHealth.IsUserRecoveryStillValid(expectedHealthGen);
+
+        if (isSeamless)
+        {
+            var initial = CaptureIdleReclaimInput();
+            if (!HealthValidForKind() || !IdleReclaimPolicy.CanRestartZeroDisconnect(in initial))
+            {
+                if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+                return;
+            }
+        }
+        else
+        {
+            if (!HealthValidForKind() || IsRecoveryHardwareBusy() || Draft.IsDirty || dirty)
+            {
+                shell?.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"),
+                    L.T("当前状态已变化（界面已恢复、存在未保存更改或硬件操作），已取消重启界面。",
+                        "State changed (UI recovered, unsaved edits, or hardware operation active); UI restart canceled."));
+                return;
+            }
+        }
+
+        string? exePath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+        {
+            if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+            return;
+        }
+
+        bool capturedPaused = Paused;
+        bool capturedLowBat = lowBatteryNotified;
+        string capturedLowBatPath = lowBatteryDevicePath;
+        bool capturedBtIdleHas = false;
+        string capturedBtIdlePath = "";
+        long capturedBtIdleElapsedMs = 0;
+        long capturedBtIdleEpoch = 0;
+        // Only transfer Bluetooth idle elapsed time on seamless restarts validated under Engine quiescence;
+        // omit BT idle transfer on disruptive restarts so stale activity cannot trigger premature BT disconnect.
+        if (isSeamless && engine != null)
+        {
+            engine.CaptureBtIdleReclaimSnapshot(
+                Environment.TickCount64,
+                out capturedBtIdleHas,
+                out capturedBtIdlePath,
+                out capturedBtIdleElapsedMs,
+                out capturedBtIdleEpoch);
+        }
+
+        reclaimInProgress = true;
+        EventWaitHandle? ready = null;
+        EventWaitHandle? commit = null;
+        EventWaitHandle? abort = null;
+        EventWaitHandle? commitAck = null;
+        Semaphore? decisionSlot = null;
+        Process? child = null;
+        bool engineReserved = false;
+        bool committed = false;
+        try
+        {
+            var ticket = Guid.NewGuid();
+            ready = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimReadyName(ticket));
+            commit = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitName(ticket));
+            abort = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimAbortName(ticket));
+            commitAck = new EventWaitHandle(false, EventResetMode.ManualReset, CoreRuntime.ReclaimCommitAckName(ticket));
+            decisionSlot = new Semaphore(1, 1, CoreRuntime.ReclaimDecisionSlotName(ticket));
+
+            string userSid;
+            using (var user = System.Security.Principal.WindowsIdentity.GetCurrent())
+                userSid = user.User?.Value ?? "";
+            if (string.IsNullOrEmpty(userSid))
+                throw new InvalidOperationException("Missing current Windows user SID.");
+
+            string launchArgs = CoreRuntime.FormatRecoverArgs(
+                ticket,
+                Environment.ProcessId,
+                userSid,
+                capturedPaused,
+                openTarget,
+                capturedLowBat,
+                capturedLowBatPath,
+                isSeamless ? capturedBtIdlePath : null,
+                isSeamless ? capturedBtIdleElapsedMs : 0);
+            var readyHandle = ready;
+
+            var (spawned, childReady, childReadyAtMs) = await Task.Run(() =>
+            {
+                var psi = new ProcessStartInfo(exePath, launchArgs)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = AppContext.BaseDirectory
+                };
+                var proc = Process.Start(psi);
+                if (proc == null) return ((Process?)null, false, 0L);
+                long deadline = Environment.TickCount64 + 8_000;
+                while (Environment.TickCount64 < deadline)
+                {
+                    if (readyHandle.WaitOne(50))
+                        return (proc, !proc.HasExited, Environment.TickCount64);
+                    if (proc.HasExited)
+                        return (proc, false, 0L);
+                }
+                bool rdy = readyHandle.WaitOne(0) && !proc.HasExited;
+                return (proc, rdy, rdy ? Environment.TickCount64 : 0L);
+            });
+            child = spawned;
+
+            if (!childReady || child == null || child.HasExited)
+            {
+                CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
+                if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+                Log.Write($"界面恢复未能启动新实例 (kind={kind}, target={openTarget})");
+                if (!isAuto)
+                {
+                    shell?.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"),
+                        L.T("重启界面未能完成，请右键托盘点「退出」后手动重新打开 DualFusion。",
+                            "UI restart did not complete; right-click tray -> Exit and relaunch DualFusion."));
+                }
+                return;
+            }
+
+            if (quitting || Busy || restartConfirmPending || takeoverReserved || UpdateInstalling || Updating
+                || Draft.IsDirty || dirty || IsRecoveryHardwareBusy())
+            {
+                CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
+                if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+                Log.Write($"界面恢复交接前状态已变化（更新/接管/编辑/硬件操作），已安全取消 (kind={kind})");
+                return;
+            }
+
+            if (isSeamless)
+            {
+                if (!HealthValidForKind())
+                {
+                    CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
+                    Log.Write($"界面渲染管线已自恢复（gen={uiHealth.Generation} != {expectedHealthGen}），已取消进行中的重启");
+                    return;
+                }
+                var engForQuiesce = engine;
+                engineReserved = engForQuiesce == null || await Task.Run(() => engForQuiesce.TryQuiesceForReclaim(400));
+                var finalCheck = CaptureIdleReclaimInput() with { ReclaimInProgress = false };
+                bool btIdleStillMatches = true;
+                if (engine != null)
+                {
+                    engine.CaptureBtIdleReclaimSnapshot(
+                        Environment.TickCount64,
+                        out bool nowBtIdleHas,
+                        out string nowBtIdlePath,
+                        out _,
+                        out long nowBtIdleEpoch);
+                    btIdleStillMatches =
+                        nowBtIdleHas == capturedBtIdleHas &&
+                        nowBtIdleEpoch == capturedBtIdleEpoch &&
+                        string.Equals(nowBtIdlePath, capturedBtIdlePath, StringComparison.OrdinalIgnoreCase);
+                }
+                bool transferStillMatches =
+                    Paused == capturedPaused &&
+                    lowBatteryNotified == capturedLowBat &&
+                    string.Equals(lowBatteryDevicePath, capturedLowBatPath, StringComparison.OrdinalIgnoreCase) &&
+                    btIdleStillMatches;
+                if (!engineReserved || !transferStillMatches || !HealthValidForKind()
+                    || !IdleReclaimPolicy.CanRestartZeroDisconnect(in finalCheck))
+                {
+                    CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
+                    if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+                    Log.Write($"界面无感恢复交接前状态已变化，已安全取消并保留当前手柄会话 (kind={kind})");
+                    return;
+                }
+            }
+            else
+            {
+                // Explicit user-confirmed disruptive restart: lock out concurrent BT disconnect / async trim,
+                // revalidate pause/transfer/health/hardware state, and proceed straight to synchronous commit.
+                var engForReserve = engine;
+                engineReserved = engForReserve == null || engForReserve.TryAcquireReclaimReservation();
+                bool transferStillMatches =
+                    Paused == capturedPaused &&
+                    lowBatteryNotified == capturedLowBat &&
+                    string.Equals(lowBatteryDevicePath, capturedLowBatPath, StringComparison.OrdinalIgnoreCase);
+                if (!engineReserved || !transferStillMatches || !HealthValidForKind() || quitting || Busy
+                    || restartConfirmPending || takeoverReserved || UpdateInstalling || Updating
+                    || Draft.IsDirty || dirty || IsRecoveryHardwareBusy())
+                {
+                    CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
+                    Log.Write("手动重启界面交接前状态已变化或硬件操作进行中，已安全取消");
+                    return;
+                }
+            }
+
+            // Execute positively acknowledged commit synchronously right after final validation so no
+            // dispatcher continuation can mutate state (late frame / pause / edit) or stall before Quit().
+            bool acked = CoreRuntime.TryCommitHandoff(
+                commit,
+                abort,
+                commitAck,
+                decisionSlot,
+                childReadyAtMs,
+                Environment.TickCount64,
+                () => !child.HasExited,
+                ackWaitMs: 1_500);
+            if (!acked)
+            {
+                if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+                Log.Write($"界面恢复子进程未确认接管，已安全保持当前实例 (kind={kind}, target={openTarget})");
+                if (!isAuto)
+                {
+                    shell?.Notify(L.T("DualFusion · 界面恢复", "DualFusion · UI Recovery"),
+                        L.T("重启界面交接超时，当前实例保持运行；请重试或右键退出后重开。",
+                            "UI restart handoff timed out (current instance kept alive); retry or Exit and reopen."));
+                }
+                return;
+            }
+
+            committed = true;
+            try { Log.Write($"正在执行界面假死恢复交接 (kind={kind}, target={openTarget}, reason={uiHealth.LastReason})"); } catch { }
+        }
+        catch (Exception ex)
+        {
+            if (!committed) CoreRuntime.SignalAbortHandoff(abort, decisionSlot);
+            if (isAuto) uiHealth.RecordAutoRecoverOutcome(Environment.TickCount64, succeeded: false);
+            Log.Write($"界面恢复异常 (kind={kind})：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            try { child?.Dispose(); } catch { }
+            try { ready?.Dispose(); } catch { }
+            try { commit?.Dispose(); } catch { }
+            try { abort?.Dispose(); } catch { }
+            try { commitAck?.Dispose(); } catch { }
+            try { decisionSlot?.Dispose(); } catch { }
+            if (!committed)
+            {
+                if (engineReserved) engine?.ReleaseReclaimReservation();
+                reclaimInProgress = false;
+            }
+        }
+        if (committed)
+            Quit(forceExitWatchdog: true);
     }
 }

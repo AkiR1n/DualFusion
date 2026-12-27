@@ -44,6 +44,7 @@ internal sealed class HandoffState
     internal long BtDisconnectGraceUntilMs;
     internal long StartupElapsedMs;
     internal bool EngineStarted;
+    internal bool UiRecentlyRecovered;
 
     internal bool ShouldQuit;
     internal HandoffActionKind Action;
@@ -296,13 +297,26 @@ internal static class HeadlessHost
         return (sawQuit, sawTarget);
     }
 
+    internal sealed record RecoveryLaunchState(
+        bool Paused,
+        CoreRuntime.RecoverOpenTarget OpenTarget,
+        CoreRuntime.ReclaimTransferState Transfer);
+
     static SingleInstanceLease? preAcquiredLease;
+    static RecoveryLaunchState? preAcquiredRecovery;
 
     internal static SingleInstanceLease? TakePreAcquiredLease()
     {
         var lease = preAcquiredLease;
         preAcquiredLease = null;
         return lease;
+    }
+
+    internal static RecoveryLaunchState? TakePreAcquiredRecovery()
+    {
+        var state = preAcquiredRecovery;
+        preAcquiredRecovery = null;
+        return state;
     }
 
     internal static bool TryRun(string[] args, Stopwatch startupSw, out HandoffState? handoff)
@@ -317,18 +331,19 @@ internal static class HeadlessHost
 
         bool restart = mode == "--restart-admin";
         bool reclaim = mode == CoreRuntime.ReclaimHeadlessFlag;
-        if (reclaim && (CoreRuntime.IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild))
+        bool recoverUi = mode == CoreRuntime.RecoverUiFlag;
+        if ((reclaim || recoverUi) && (CoreRuntime.IsPackaged || StoreEnv.IsPackaged || StoreEnv.IsStoreBuild))
         {
             Environment.ExitCode = 0;
             handoff = null;
             return true;
         }
-        bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray")) || reclaim;
-        bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray")) || reclaim;
+        bool explicitBackground = mode is "--tray" or "--login" || (restart && args.Contains("--tray")) || reclaim || recoverUi;
+        bool forcedTray = mode == "--tray" || (restart && args.Contains("--tray")) || reclaim || recoverUi;
 
         SingleInstanceLease lease = default;
         // Ultra-fast duplicate-instance wake & authenticated elevated takeover (<20 ms, zero WinUI load!) for non-restart launches.
-        if (!restart && !reclaim)
+        if (!restart && !reclaim && !recoverUi)
         {
             lease = Shell.TryAcquireSingleInstance(allowTakeover: !explicitBackground);
             if (!lease.Acquired)
@@ -349,15 +364,15 @@ internal static class HeadlessHost
 
         var general = CoreRuntime.LoadGeneralOptions();
         bool needsOnboarding = general.OnboardingVersion < GeneralOptions.CurrentOnboardingVersion;
-        bool trayLaunch = reclaim || (!lease.TookOverFromStandard && !(needsOnboarding && mode != "--login") && CoreRuntime.StartInTray(mode, general.Silent, forcedTray));
-        bool firstLaunch = !reclaim && !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
-        if (!reclaim && (firstLaunch || (needsOnboarding && mode != "--login") || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch))
+        bool trayLaunch = reclaim || recoverUi || (!lease.TookOverFromStandard && !(needsOnboarding && mode != "--login") && CoreRuntime.StartInTray(mode, general.Silent, forcedTray));
+        bool firstLaunch = !reclaim && !recoverUi && !File.Exists(Settings.FileName) && !File.Exists(CoreRuntime.GeneralFile);
+        if (!reclaim && !recoverUi && (firstLaunch || (needsOnboarding && mode != "--login") || lease.TookOverFromStandard || (restart && (args.Contains("--permissions") || CoreRuntime.HasSetupFlags(args))) || !trayLaunch))
         {
             if (lease.Acquired) preAcquiredLease = lease;
             return false;
         }
 
-        // ---- Enter pure-Win32 Zero-WinUI silent tray mode ----
+        // ---- Enter pure-Win32 Zero-WinUI silent tray mode (or direct UI recovery launch) ----
         Mutex? mutex = lease.DesktopMutex;
         Mutex? elevatedMutex = lease.ElevatedMutex;
         Engine? engine = null;
@@ -369,19 +384,60 @@ internal static class HeadlessHost
         {
             bool reclaimPaused = false;
             CoreRuntime.ReclaimTransferState reclaimTransfer = default;
-            if (reclaim)
+            if (recoverUi)
             {
-                if (!CoreRuntime.AwaitReclaimPrevious(args, out reclaimPaused, out reclaimTransfer))
+                if (!CoreRuntime.AwaitRecoverPrevious(args, out reclaimPaused, out var recoverOpen, out reclaimTransfer, out var handoffLock))
                 {
                     Environment.ExitCode = 0;
                     handoff = null;
                     return true;
                 }
-                lease = Shell.TryAcquireSingleInstance(allowTakeover: false);
+                try
+                {
+                    lease = Shell.TryAcquireSingleInstance(allowTakeover: false, bypassHandoffLock: true);
+                }
+                finally
+                {
+                    CoreRuntime.ReleaseHandoffLock(ref handoffLock);
+                }
                 if (!lease.Acquired || lease.DesktopMutex == null)
                 {
                     lease.Dispose();
+                    Log.Write("界面恢复子进程未能接管单实例锁，已安全退出");
+                    Environment.ExitCode = 32;
+                    handoff = null;
+                    return true;
+                }
+                if (recoverOpen != CoreRuntime.RecoverOpenTarget.None)
+                {
+                    preAcquiredLease = lease;
+                    preAcquiredRecovery = new RecoveryLaunchState(reclaimPaused, recoverOpen, reclaimTransfer);
+                    return false;
+                }
+                mutex = lease.DesktopMutex;
+                elevatedMutex = lease.ElevatedMutex;
+            }
+            else if (reclaim)
+            {
+                if (!CoreRuntime.AwaitReclaimPrevious(args, out reclaimPaused, out reclaimTransfer, out var handoffLock))
+                {
                     Environment.ExitCode = 0;
+                    handoff = null;
+                    return true;
+                }
+                try
+                {
+                    lease = Shell.TryAcquireSingleInstance(allowTakeover: false, bypassHandoffLock: true);
+                }
+                finally
+                {
+                    CoreRuntime.ReleaseHandoffLock(ref handoffLock);
+                }
+                if (!lease.Acquired || lease.DesktopMutex == null)
+                {
+                    lease.Dispose();
+                    Log.Write("空闲内存回收子进程未能接管单实例锁，已安全退出");
+                    Environment.ExitCode = 32;
                     handoff = null;
                     return true;
                 }
@@ -405,13 +461,14 @@ internal static class HeadlessHost
             if (mutex == null) return false;
             Mutex ownedMutex = mutex;
 
+            bool seamlessTransfer = reclaim || recoverUi;
             bool paused = reclaimPaused || lease.InheritedPaused || ((trayLaunch || restart) && args.Contains("--paused"));
             bool? alwaysAdmin = CoreRuntime.LoadPermission();
             bool setup = trayLaunch && args.Contains("--setup-start");
             bool elevated = VirtualSense.Elevated;
-            bool permissionPending = !reclaim && setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild;
+            bool permissionPending = !seamlessTransfer && setup && alwaysAdmin == true && !elevated && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild;
 
-            if (!reclaim && CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged || StoreEnv.IsStoreBuild) &&
+            if (!seamlessTransfer && CoreRuntime.AutoRequest(alwaysAdmin, elevated, setup, CoreRuntime.IsPackaged || StoreEnv.IsStoreBuild) &&
                 CoreRuntime.TryRequestAdminSync(tray: true, paused))
             {
                 try { elevatedMutex?.Dispose(); } catch { }
@@ -420,7 +477,7 @@ internal static class HeadlessHost
                 return true;
             }
 
-            if (!reclaim && elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
+            if (!seamlessTransfer && elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
             {
                 string? selfExe = Environment.ProcessPath;
                 if (!string.IsNullOrEmpty(selfExe))
@@ -439,8 +496,8 @@ internal static class HeadlessHost
             Profile? lastHudActive = null;
             string focused = "";
             string recent = "";
-            bool lowBatteryNotified = reclaim && reclaimTransfer.LowBatteryNotified;
-            string lowBatteryDevicePath = reclaim && reclaimTransfer.LowBatteryNotified ? reclaimTransfer.LowBatteryDevicePath : "";
+            bool lowBatteryNotified = seamlessTransfer && reclaimTransfer.LowBatteryNotified;
+            string lowBatteryDevicePath = seamlessTransfer && reclaimTransfer.LowBatteryNotified ? reclaimTransfer.LowBatteryDevicePath : "";
             bool? lastTransportBt = null;
             long btDisconnectGraceUntilMs = 0;
             long pendingRadialEpoch = 0;
@@ -455,7 +512,7 @@ internal static class HeadlessHost
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
 
             engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, BtIdleDisconnectMinutes = general.BtIdleDisconnectMinutes, IsPaused = paused };
-            if (reclaim && reclaimTransfer.BtIdleElapsedMs > 0 && !string.IsNullOrEmpty(reclaimTransfer.BtIdleDevicePath))
+            if (seamlessTransfer && reclaimTransfer.BtIdleElapsedMs > 0 && !string.IsNullOrEmpty(reclaimTransfer.BtIdleDevicePath))
                 engine.SeedBtIdleTransfer(reclaimTransfer.BtIdleDevicePath, reclaimTransfer.BtIdleElapsedMs);
 
             var state = new HandoffState
@@ -473,7 +530,8 @@ internal static class HeadlessHost
                 PermissionPending = permissionPending,
                 Manage = manage,
                 Paused = paused,
-                StartupWarning = startupWarning
+                StartupWarning = startupWarning,
+                UiRecentlyRecovered = recoverUi
             };
 
             void RequestUiHandoff(HandoffActionKind action, CompanionRoute route = CompanionRoute.None, long radialEpoch = 0,
@@ -948,9 +1006,11 @@ internal static class HeadlessHost
             });
             SyncTray();
             shell.StartTimer(500);
-            Log.Write(reclaim
-                ? $"DualFusion {DebugReport.Version} 空闲内存回收已切回零 WinUI 静默宿主，管理员={elevated}，暂停={paused}，耗时={startupSw.ElapsedMilliseconds}ms"
-                : $"DualFusion {DebugReport.Version} 零 WinUI 静默启动完成，管理员={elevated}，OSBuild={Environment.OSVersion.Version.Build}，耗时={startupSw.ElapsedMilliseconds}ms");
+            Log.Write(recoverUi
+                ? $"DualFusion {DebugReport.Version} 界面异常自愈已切回零 WinUI 静默宿主，管理员={elevated}，暂停={paused}，耗时={startupSw.ElapsedMilliseconds}ms"
+                : reclaim
+                    ? $"DualFusion {DebugReport.Version} 空闲内存回收已切回零 WinUI 静默宿主，管理员={elevated}，暂停={paused}，耗时={startupSw.ElapsedMilliseconds}ms"
+                    : $"DualFusion {DebugReport.Version} 零 WinUI 静默启动完成，管理员={elevated}，OSBuild={Environment.OSVersion.Version.Build}，耗时={startupSw.ElapsedMilliseconds}ms");
 
             // Pure Win32 STA message pump — 0% CPU until event/timer/UI wake.
             RunMessagePump(() => takeoverGate.IsExited);
@@ -1002,7 +1062,7 @@ internal static class HeadlessHost
             try { engine?.Dispose(); } catch { }
             try { elevatedMutex?.Dispose(); } catch { }
             try { mutex?.Dispose(); } catch { }
-            if (reclaim)
+            if (reclaim || recoverUi)
             {
                 Environment.ExitCode = 1;
                 handoff = null;

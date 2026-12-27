@@ -1152,6 +1152,72 @@ public partial class App
                   "CompositionMotion.RunAnimationBatch ends/disposes cleanly on setup fault and completes subsequent batches");
         }
 
+        // Verify CompositionTarget.Rendering add/remove WinRT projections deterministically (guards ILLink Slim trimming),
+        // real DualCircleOrb fusion intro + watchdog + cleanup lifecycle, and live XAML frame delivery.
+        {
+            // 1) Deterministic subscribe + unsubscribe (zero swallowed exceptions — fails immediately if Slim trimmed remove_Rendering)
+            EventHandler<object> noopRender = (_, _) => { };
+            Microsoft.UI.Xaml.Media.CompositionTarget.Rendering += noopRender;
+            Microsoft.UI.Xaml.Media.CompositionTarget.Rendering -= noopRender;
+            Check(true, "CompositionTarget.Rendering add/remove WinRT projections succeed cleanly (Slim trimming parity)");
+
+            // 2) Controlled DualCircleOrb fusion intro composition + watchdog + cleanup lifecycle + overlay Hwnds
+            bool orbIntroLifecycleOk = quickView.Orb.RunFusionIntroLifecycleForSmoke();
+            Check(orbIntroLifecycleOk && radial != null && radial.Hwnd != 0 && hud != null && hud.Hwnd != 0,
+                  "DualCircleOrb.RunFusionIntroLifecycleForSmoke exercises composition intro + watchdog + cleanup and overlay Hwnds are valid");
+
+            // 3) Live rendering delivery probe against a controlled on-screen non-activating window (never offscreen -22000),
+            //    with explicit Task.WhenAny winner check and unswallowed unsubscribe cleanup.
+            var probeWindow = new Window { Title = "DualFusion Render Probe" };
+            var probeRoot = new Border
+            {
+                Width = 64,
+                Height = 64,
+                Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            };
+            probeWindow.Content = probeRoot;
+            try { probeWindow.AppWindow.IsShownInSwitchers = false; } catch (NotImplementedException) { }
+            probeWindow.AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(0, 0, 64, 64));
+
+            var renderTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<object>? onRender = null;
+            bool detachedInCallback = false;
+            onRender = (_, _) =>
+            {
+                if (!detachedInCallback && onRender != null)
+                {
+                    detachedInCallback = true;
+                    Microsoft.UI.Xaml.Media.CompositionTarget.Rendering -= onRender;
+                }
+                renderTcs.TrySetResult();
+            };
+            bool frameDelivered;
+            try
+            {
+                try
+                {
+                    Microsoft.UI.Xaml.Media.CompositionTarget.Rendering += onRender;
+                    probeWindow.AppWindow.Show(false);
+                    probeRoot.InvalidateArrange();
+                    var winner = await Task.WhenAny(renderTcs.Task, Task.Delay(2500));
+                    frameDelivered = winner == renderTcs.Task && renderTcs.Task.IsCompletedSuccessfully;
+                }
+                finally
+                {
+                    if (!detachedInCallback)
+                        Microsoft.UI.Xaml.Media.CompositionTarget.Rendering -= onRender;
+                }
+            }
+            finally
+            {
+                probeWindow.Close();
+            }
+            Check(frameDelivered,
+                  frameDelivered
+                      ? "CompositionTarget.Rendering delivered a live XAML frame on an on-screen probe window and unsubscribed cleanly"
+                      : "CompositionTarget.Rendering timed out after 2500ms waiting for a live XAML frame");
+        }
+
         // ---- High-Risk WinRT / CsWinRT Trimming Parity Checks (Wallpaper, Acrylic, ColorPicker, FileOpenPicker, MenuFlyout, ComboBox, XamlReader, DataPackage) ----
         {
             // 1) Wallpaper decoding (BitmapDecoder -> SoftwareBitmap -> CopyToBuffer -> Blur -> WriteableBitmap -> Extract)
