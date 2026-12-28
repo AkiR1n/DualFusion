@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace DualFusion;
 
@@ -134,10 +135,136 @@ internal static class CoreRuntime
     internal static string TriggerFile => Path.Combine(Settings.Folder, "adaptive-triggers.json");
     internal static string PermissionFile => Path.Combine(Settings.Folder, "startup-permission.txt");
 
-    internal static bool IsInstalled => !IsStoreBuild && !IsPackaged && !Settings.IsPortable && string.Equals(
-        Environment.ProcessPath,
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "DualFusion", "DualFusion.exe"),
-        StringComparison.OrdinalIgnoreCase);
+    internal const string UninstallRegistrySubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\DualFusion";
+
+    internal enum RegisteredInstallLocationState
+    {
+        Absent = 0,
+        Present = 1,
+        InvalidOrUnreadable = 2
+    }
+
+    internal static string DefaultInstallDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "DualFusion");
+
+    // Matches NSIS installer's supported path grammar: local drive-rooted non-root directory only
+    // (rejects relative paths, UNC/device paths, and bare volume roots such as "C:\").
+    internal static string? TryNormalizeDirectoryPath(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim().Trim('"').Trim();
+        if (trimmed.Length < 3 ||
+            !char.IsAsciiLetter(trimmed[0]) ||
+            trimmed[1] != ':' ||
+            (trimmed[2] != '\\' && trimmed[2] != '/'))
+            return null;
+        try
+        {
+            string full = Path.GetFullPath(trimmed);
+            string root = Path.GetPathRoot(full) ?? "";
+            if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch { return null; }
+    }
+
+    internal static RegisteredInstallLocationState ReadRegisteredInstallLocation(out string? value)
+    {
+        value = null;
+        if (IsStoreBuild || IsPackaged) return RegisteredInstallLocationState.Absent;
+        try
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+            using var key = baseKey.OpenSubKey(UninstallRegistrySubKey);
+            if (key == null) return RegisteredInstallLocationState.Absent;
+            bool hasValue = false;
+            foreach (string name in key.GetValueNames())
+            {
+                if (string.Equals(name, "InstallLocation", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasValue = true;
+                    break;
+                }
+            }
+            if (!hasValue) return RegisteredInstallLocationState.Absent;
+            var kind = key.GetValueKind("InstallLocation");
+            if (kind != RegistryValueKind.String && kind != RegistryValueKind.ExpandString)
+                return RegisteredInstallLocationState.InvalidOrUnreadable;
+            object? raw = key.GetValue("InstallLocation", null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (raw is string s && !string.IsNullOrWhiteSpace(s))
+            {
+                value = s;
+                return RegisteredInstallLocationState.Present;
+            }
+            return RegisteredInstallLocationState.InvalidOrUnreadable;
+        }
+        catch
+        {
+            return RegisteredInstallLocationState.InvalidOrUnreadable;
+        }
+    }
+
+    internal static bool IsInstalledAt(
+        string? processPath,
+        RegisteredInstallLocationState registeredState,
+        string? registeredInstallLocation,
+        string defaultInstallDir,
+        bool isStoreBuild,
+        bool isPackaged,
+        bool isPortable)
+    {
+        if (isStoreBuild || isPackaged || isPortable || string.IsNullOrWhiteSpace(processPath))
+            return false;
+        if (registeredState == RegisteredInstallLocationState.InvalidOrUnreadable)
+            return false;
+
+        string? procDir = TryNormalizeDirectoryPath(Path.GetDirectoryName(processPath));
+        string? procFile = Path.GetFileName(processPath);
+        if (procDir == null || !string.Equals(procFile, "DualFusion.exe", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string? expectedDir = registeredState == RegisteredInstallLocationState.Present
+            ? TryNormalizeDirectoryPath(registeredInstallLocation)
+            : TryNormalizeDirectoryPath(defaultInstallDir);
+        if (expectedDir == null) return false;
+
+        return string.Equals(procDir, expectedDir, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsInstalledAt(
+        string? processPath,
+        string? registeredInstallLocation,
+        string defaultInstallDir,
+        bool isStoreBuild,
+        bool isPackaged,
+        bool isPortable) =>
+        IsInstalledAt(
+            processPath,
+            string.IsNullOrWhiteSpace(registeredInstallLocation)
+                ? RegisteredInstallLocationState.Absent
+                : RegisteredInstallLocationState.Present,
+            registeredInstallLocation,
+            defaultInstallDir,
+            isStoreBuild,
+            isPackaged,
+            isPortable);
+
+    internal static bool IsInstalled
+    {
+        get
+        {
+            var state = ReadRegisteredInstallLocation(out string? registeredLocation);
+            return IsInstalledAt(
+                Environment.ProcessPath,
+                state,
+                registeredLocation,
+                DefaultInstallDir,
+                IsStoreBuild,
+                IsPackaged,
+                Settings.IsPortable);
+        }
+    }
 
     internal static bool CanConfigureStartup => !IsStoreBuild && !IsPackaged && (IsInstalled || Settings.IsPortable);
 

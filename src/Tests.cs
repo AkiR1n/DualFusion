@@ -1565,6 +1565,13 @@ static class Tests
                               "ElevatedStartupTask.ClassifyRegisteredTask distinguishes enabled, disabled, absent, and invalid task states");
                         Check(ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Present, TaskQueryOutcome.Disabled) == TaskQueryOutcome.Present &&
                               ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.Present) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Present, TaskQueryOutcome.StalePath) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.StalePath, TaskQueryOutcome.Present) == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.AccessDenied, TaskQueryOutcome.StalePath) == TaskQueryOutcome.AccessDenied &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Error, TaskQueryOutcome.StalePath) == TaskQueryOutcome.Error &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.StalePath, TaskQueryOutcome.Disabled) == TaskQueryOutcome.StalePath &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.StalePath) == TaskQueryOutcome.StalePath &&
+                              ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.StalePath, TaskQueryOutcome.Absent) == TaskQueryOutcome.StalePath &&
                               ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.AccessDenied, TaskQueryOutcome.Disabled) == TaskQueryOutcome.AccessDenied &&
                               ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Disabled, TaskQueryOutcome.AccessDenied) == TaskQueryOutcome.AccessDenied &&
                               ElevatedStartupTask.CombineOutcomes(TaskQueryOutcome.Error, TaskQueryOutcome.Disabled) == TaskQueryOutcome.Error &&
@@ -1575,6 +1582,7 @@ static class Tests
                               ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Present) == true &&
                               ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Absent) == false &&
                               ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Disabled) == false &&
+                              ElevatedStartupTask.ToActiveState(TaskQueryOutcome.StalePath) == false &&
                               ElevatedStartupTask.ToActiveState(TaskQueryOutcome.AccessDenied) == null &&
                               ElevatedStartupTask.ToActiveState(TaskQueryOutcome.Error) == null &&
                               ElevatedStartupTask.ShouldDeleteFolder(0, 0) &&
@@ -1814,6 +1822,48 @@ static class Tests
                               taskXml.Contains("<Arguments>--login</Arguments>", StringComparison.Ordinal) &&
                               taskXml.Contains(@"C:\Users\A&amp;B\DualFusion\DualFusion.exe", StringComparison.Ordinal),
                               "ElevatedStartupTask XML builds valid escaped HighestAvailable logon task");
+
+                        // Custom install path detection (CoreRuntime.IsInstalledAt) & relocated task XML path detection
+                        const string defaultInstallDir = @"C:\Users\Tester\AppData\Local\Programs\DualFusion";
+                        Check(CoreRuntime.TryNormalizeDirectoryPath(@"  ""D:\My Tools\DualFusion\""  ") == @"D:\My Tools\DualFusion" &&
+                              CoreRuntime.TryNormalizeDirectoryPath(@"D:/Games/DualFusion/") == @"D:\Games\DualFusion" &&
+                              CoreRuntime.TryNormalizeDirectoryPath(@"D:\") == null &&
+                              CoreRuntime.TryNormalizeDirectoryPath(@"\\server\share\DualFusion") == null &&
+                              CoreRuntime.TryNormalizeDirectoryPath(@"\\?\C:\DualFusion") == null &&
+                              CoreRuntime.TryNormalizeDirectoryPath(@"relative\DualFusion") == null &&
+                              CoreRuntime.TryNormalizeDirectoryPath("") == null,
+                              "CoreRuntime.TryNormalizeDirectoryPath normalizes local drive paths and rejects drive roots, UNC/device paths, and relative paths");
+                        Check(CoreRuntime.IsInstalledAt(@"D:\Tools\DualFusion\DualFusion.exe", @"D:\Tools\DualFusion", defaultInstallDir, false, false, false) &&
+                              CoreRuntime.IsInstalledAt(@"d:\tools\dualfusion\DualFusion.exe", @"D:\Tools\DualFusion\", defaultInstallDir, false, false, false) &&
+                              CoreRuntime.IsInstalledAt(@"D:\My Apps\DualFusion\DualFusion.exe", @"""D:\My Apps\DualFusion""", defaultInstallDir, false, false, false) &&
+                              !CoreRuntime.IsInstalledAt(defaultInstallDir + @"\DualFusion.exe", @"D:\Tools\DualFusion", defaultInstallDir, false, false, false) &&
+                              CoreRuntime.IsInstalledAt(defaultInstallDir + @"\DualFusion.exe", CoreRuntime.RegisteredInstallLocationState.Absent, null, defaultInstallDir, false, false, false) &&
+                              CoreRuntime.IsInstalledAt(defaultInstallDir + @"\DualFusion.exe", null, defaultInstallDir, false, false, false) &&
+                              !CoreRuntime.IsInstalledAt(defaultInstallDir + @"\DualFusion.exe", CoreRuntime.RegisteredInstallLocationState.InvalidOrUnreadable, null, defaultInstallDir, false, false, false) &&
+                              !CoreRuntime.IsInstalledAt(@"\\server\share\DualFusion\DualFusion.exe", @"\\server\share\DualFusion", defaultInstallDir, false, false, false) &&
+                              !CoreRuntime.IsInstalledAt(defaultInstallDir + @"\DualFusion.exe", @"relative\bad", defaultInstallDir, false, false, false) &&
+                              !CoreRuntime.IsInstalledAt(@"D:\DualFusion.exe", @"D:\", defaultInstallDir, false, false, false) &&
+                              !CoreRuntime.IsInstalledAt(@"D:\Tools\DualFusion\DualFusion.exe", @"D:\Tools\DualFusion", defaultInstallDir, true, false, false) &&
+                              !CoreRuntime.IsInstalledAt(@"D:\Tools\DualFusion\DualFusion.exe", @"D:\Tools\DualFusion", defaultInstallDir, false, true, false) &&
+                              !CoreRuntime.IsInstalledAt(@"D:\Tools\DualFusion\DualFusion.exe", @"D:\Tools\DualFusion", defaultInstallDir, false, false, true),
+                              "CoreRuntime.IsInstalledAt supports custom InstallLocation, fails closed on unreadable/invalid/UNC registration, prevents split-brain, and enforces Store/Portable guards");
+
+                        string customTaskXml = ElevatedStartupTask.BuildXml("S-1-5-21-1000", @"D:\My Tools\DualFusion\DualFusion.exe");
+                        Check(ElevatedStartupTask.TryExtractTaskCommand(taskXml) == @"C:\Users\A&B\DualFusion\DualFusion.exe" &&
+                              ElevatedStartupTask.TryExtractTaskCommand(customTaskXml) == @"D:\My Tools\DualFusion\DualFusion.exe" &&
+                              ElevatedStartupTask.TryExtractTaskCommand("<invalid") == null &&
+                              ElevatedStartupTask.TaskCommandMatchesExe(@"D:\My Tools\DualFusion\DualFusion.exe", @"d:\my tools\dualfusion\DualFusion.exe") &&
+                              !ElevatedStartupTask.TaskCommandMatchesExe(@"C:\Old\DualFusion\DualFusion.exe", @"D:\My Tools\DualFusion\DualFusion.exe") &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, true, customTaskXml, @"D:\My Tools\DualFusion\DualFusion.exe") == TaskQueryOutcome.Present &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, true, taskXml, @"D:\My Tools\DualFusion\DualFusion.exe") == TaskQueryOutcome.StalePath &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, false, taskXml, @"D:\My Tools\DualFusion\DualFusion.exe") == TaskQueryOutcome.Disabled &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, true, null, @"D:\My Tools\DualFusion\DualFusion.exe") == TaskQueryOutcome.Error &&
+                              ElevatedStartupTask.ClassifyRegisteredTask(true, true, "<broken", @"D:\My Tools\DualFusion\DualFusion.exe") == TaskQueryOutcome.Error &&
+                              ElevatedStartupTask.ShouldRunDelayedStartupMaintenance(7, 7, alwaysAdminNow: true) &&
+                              !ElevatedStartupTask.ShouldRunDelayedStartupMaintenance(7, 8, alwaysAdminNow: true) &&
+                              !ElevatedStartupTask.ShouldRunDelayedStartupMaintenance(7, 7, alwaysAdminNow: false) &&
+                              !ElevatedStartupTask.SyncStartupOnElevatedLaunch(@"D:\My Tools\DualFusion\DualFusion.exe", alwaysAdmin: false),
+                              "ElevatedStartupTask extracts escaped XML command, distinguishes matching vs stale vs indeterminate XML, and revalidates mutation generation and AlwaysAdmin");
 
                         // Legacy general.json defaults OnboardingVersion=0 (and v0.4.2 saved 1) so upgrading users see the 3-step OOBE once
                         var legacyGeneral = GeneralOptions.Parse("{\"Silent\":true,\"HudEnabled\":true}");

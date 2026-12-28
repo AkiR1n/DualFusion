@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Principal;
 using System.Text;
+using System.Xml;
 using Microsoft.Win32;
 
 namespace DualFusion;
@@ -15,7 +16,8 @@ internal enum TaskQueryOutcome
     Present = 1,
     AccessDenied = 2,
     Error = 3,
-    Disabled = 4
+    Disabled = 4,
+    StalePath = 5
 }
 
 // Official Windows Task Scheduler helper for GitHub desktop builds only.
@@ -39,6 +41,12 @@ internal static class ElevatedStartupTask
     static readonly object Gate = new();
     // 0 = unknown, 1 = confirmed absent or disabled (inactive), 2 = confirmed present and enabled
     static volatile int cachedState;
+    // Monotonic generation bumped inside Gate on every explicit startup/permission mutation so
+    // delayed background startup maintenance never overwrites a newer user toggle.
+    static long mutationGeneration;
+
+    internal static long CurrentMutationGeneration => System.Threading.Volatile.Read(ref mutationGeneration);
+    internal static long BumpMutationGeneration() { lock (Gate) return System.Threading.Interlocked.Increment(ref mutationGeneration); }
 
     static bool Allowed => !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged && CoreRuntime.IsInstalled;
 
@@ -138,6 +146,42 @@ internal static class ElevatedStartupTask
         };
     }
 
+    internal static string? TryExtractTaskCommand(string? taskXml)
+    {
+        if (string.IsNullOrWhiteSpace(taskXml)) return null;
+        try
+        {
+            var doc = new XmlDocument { XmlResolver = null };
+            doc.LoadXml(taskXml);
+            var commands = doc.GetElementsByTagName("Command");
+            for (int i = 0; i < commands.Count; i++)
+            {
+                var node = commands[i];
+                if (node?.ParentNode == null ||
+                    !string.Equals(node.ParentNode.LocalName, "Exec", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string? raw = node.InnerText?.Trim().Trim('"').Trim();
+                if (!string.IsNullOrWhiteSpace(raw)) return raw;
+            }
+            return null;
+        }
+        catch { return null; }
+    }
+
+    internal static bool TaskCommandMatchesExe(string? taskCommand, string? expectedExePath)
+    {
+        if (string.IsNullOrWhiteSpace(taskCommand) || string.IsNullOrWhiteSpace(expectedExePath))
+            return false;
+        try
+        {
+            string a = taskCommand.Trim().Trim('"').Trim();
+            string b = expectedExePath.Trim().Trim('"').Trim();
+            if (!Path.IsPathFullyQualified(a) || !Path.IsPathFullyQualified(b)) return false;
+            return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     internal static TaskQueryOutcome ClassifyRegisteredTask(bool taskExists, object? enabledValue)
     {
         if (!taskExists) return TaskQueryOutcome.Absent;
@@ -150,6 +194,20 @@ internal static class ElevatedStartupTask
         };
     }
 
+    internal static TaskQueryOutcome ClassifyRegisteredTask(bool taskExists, object? enabledValue, string? taskXml, string? expectedExePath)
+    {
+        var baseOutcome = ClassifyRegisteredTask(taskExists, enabledValue);
+        if (baseOutcome == TaskQueryOutcome.Present && !string.IsNullOrWhiteSpace(expectedExePath))
+        {
+            string? cmd = TryExtractTaskCommand(taskXml);
+            if (string.IsNullOrWhiteSpace(cmd))
+                return TaskQueryOutcome.Error;
+            if (!TaskCommandMatchesExe(cmd, expectedExePath))
+                return TaskQueryOutcome.StalePath;
+        }
+        return baseOutcome;
+    }
+
     internal static TaskQueryOutcome CombineOutcomes(TaskQueryOutcome primary, TaskQueryOutcome legacy)
     {
         if (primary == TaskQueryOutcome.Present || legacy == TaskQueryOutcome.Present)
@@ -158,6 +216,8 @@ internal static class ElevatedStartupTask
             return TaskQueryOutcome.AccessDenied;
         if (primary == TaskQueryOutcome.Error || legacy == TaskQueryOutcome.Error)
             return TaskQueryOutcome.Error;
+        if (primary == TaskQueryOutcome.StalePath || legacy == TaskQueryOutcome.StalePath)
+            return TaskQueryOutcome.StalePath;
         if (primary == TaskQueryOutcome.Disabled || legacy == TaskQueryOutcome.Disabled)
             return TaskQueryOutcome.Disabled;
         return TaskQueryOutcome.Absent;
@@ -166,7 +226,7 @@ internal static class ElevatedStartupTask
     internal static bool? ToActiveState(TaskQueryOutcome outcome) => outcome switch
     {
         TaskQueryOutcome.Present => true,
-        TaskQueryOutcome.Absent or TaskQueryOutcome.Disabled => false,
+        TaskQueryOutcome.Absent or TaskQueryOutcome.Disabled or TaskQueryOutcome.StalePath => false,
         _ => null
     };
 
@@ -191,7 +251,7 @@ internal static class ElevatedStartupTask
         return svc;
     }
 
-    static TaskQueryOutcome QuerySingleTask(object folder, string leafName)
+    static TaskQueryOutcome QuerySingleTask(object folder, string leafName, string? expectedExePath = null)
     {
         object? task = null;
         try
@@ -199,7 +259,10 @@ internal static class ElevatedStartupTask
             task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, [leafName]);
             if (task == null) return TaskQueryOutcome.Absent;
             object? enabled = task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
-            return ClassifyRegisteredTask(taskExists: true, enabled);
+            string? xml = null;
+            if (!string.IsNullOrWhiteSpace(expectedExePath))
+                xml = task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null) as string;
+            return ClassifyRegisteredTask(taskExists: true, enabled, xml, expectedExePath);
         }
         catch (Exception ex)
         {
@@ -253,9 +316,10 @@ internal static class ElevatedStartupTask
         }
     }
 
-    internal static TaskQueryOutcome QueryDetailed()
+    internal static TaskQueryOutcome QueryDetailed(string? expectedExePath = null)
     {
         if (!Allowed) return TaskQueryOutcome.Absent;
+        string? targetExe = string.IsNullOrWhiteSpace(expectedExePath) ? Environment.ProcessPath : expectedExePath;
         lock (Gate)
         {
             object? svc = null;
@@ -277,13 +341,13 @@ internal static class ElevatedStartupTask
                 if (folder == null) { cachedState = 1; return TaskQueryOutcome.Absent; }
 
                 string leaf = CurrentLeafName();
-                var primary = QuerySingleTask(folder, leaf);
+                var primary = QuerySingleTask(folder, leaf, targetExe);
                 if (primary == TaskQueryOutcome.Present) { cachedState = 2; return TaskQueryOutcome.Present; }
 
-                var legacy = leaf != LegacyLeafName ? QuerySingleTask(folder, LegacyLeafName) : TaskQueryOutcome.Absent;
+                var legacy = leaf != LegacyLeafName ? QuerySingleTask(folder, LegacyLeafName, targetExe) : TaskQueryOutcome.Absent;
                 var combined = CombineOutcomes(primary, legacy);
                 if (combined == TaskQueryOutcome.Present) cachedState = 2;
-                else if (combined is TaskQueryOutcome.Absent or TaskQueryOutcome.Disabled) cachedState = 1;
+                else if (combined is TaskQueryOutcome.Absent or TaskQueryOutcome.Disabled or TaskQueryOutcome.StalePath) cachedState = 1;
                 return combined;
             }
             catch (Exception ex)
@@ -298,7 +362,7 @@ internal static class ElevatedStartupTask
         }
     }
 
-    // Distinguishes confirmed enabled presence (true), confirmed absent/disabled state (false), and access-denied/query failure (null).
+    // Distinguishes confirmed enabled presence (true), confirmed absent/disabled/stale state (false), and access-denied/query failure (null).
     internal static bool? QueryState() => ToActiveState(QueryDetailed());
 
     internal static bool Exists() => QueryDetailed() == TaskQueryOutcome.Present;
@@ -422,6 +486,7 @@ internal static class ElevatedStartupTask
 
         lock (Gate)
         {
+            System.Threading.Interlocked.Increment(ref mutationGeneration);
             using var run = Registry.CurrentUser.CreateSubKey(RunKey);
             VerifyRunOwnership(run, command);
 
@@ -434,12 +499,14 @@ internal static class ElevatedStartupTask
                 }
                 if (Allowed)
                 {
-                    var taskState = QueryDetailed();
+                    var taskState = QueryDetailed(exePath);
                     if (alwaysAdmin && taskState == TaskQueryOutcome.Present)
                     {
                         run.DeleteValue(LoginName, false);
                         return;
                     }
+                    if (alwaysAdmin && taskState == TaskQueryOutcome.StalePath)
+                        throw new IOException(L.T("现有管理员开机任务指向旧安装路径，更新需要管理员权限，请先提权重启。", "The existing elevated startup task points to a previous install path. Relaunch as Administrator to update it."));
                     if (taskState != TaskQueryOutcome.Absent && !Delete())
                     {
                         if (!alwaysAdmin)
@@ -472,6 +539,7 @@ internal static class ElevatedStartupTask
         if (!Allowed || !CoreRuntime.IsInstalled) return;
         lock (Gate)
         {
+            System.Threading.Interlocked.Increment(ref mutationGeneration);
             var taskState = QueryDetailed();
             if (!alwaysAdmin)
             {
@@ -498,22 +566,60 @@ internal static class ElevatedStartupTask
         }
     }
 
-    // Serialized one-time migration from HKCU\Run -> SID-scoped elevated task when already elevated & installed.
-    internal static void TryMigrateRegistryRunToTask(string exePath)
+    // Pure guard predicate for delayed startup maintenance (unit-testable without live Task Scheduler).
+    internal static bool ShouldRunDelayedStartupMaintenance(long expectedMutationGen, long currentMutationGen, bool alwaysAdminNow) =>
+        expectedMutationGen == currentMutationGen && alwaysAdminNow;
+
+    // Serialized startup maintenance on elevated launch (strictly gated on matching mutationGeneration
+    // AND live alwaysAdmin preference revalidated INSIDE Gate so a delayed worker can never override
+    // a concurrent Disable-AlwaysAdmin or Toggle-Login transition):
+    // 1) Migrates HKCU\Run -> SID-scoped elevated task;
+    // 2) Repairs an enabled elevated task whose <Command> points to a relocated previous install path.
+    // Returns true if an elevated startup task was created or updated.
+    internal static bool SyncStartupOnElevatedLaunch(string exePath, long expectedMutationGen, Func<bool> isAlwaysAdminStillEnabled)
     {
-        if (!Allowed || !VirtualSense.Elevated || !CoreRuntime.IsInstalled || string.IsNullOrWhiteSpace(exePath)) return;
+        if (!Allowed || !VirtualSense.Elevated || !CoreRuntime.IsInstalled ||
+            string.IsNullOrWhiteSpace(exePath) || isAlwaysAdminStillEnabled == null)
+            return false;
         lock (Gate)
         {
+            if (!ShouldRunDelayedStartupMaintenance(expectedMutationGen, System.Threading.Volatile.Read(ref mutationGeneration), isAlwaysAdminStillEnabled()))
+                return false;
+
+            bool updated = false;
             try
             {
                 using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
                 string expected = LoginCommand(exePath);
-                if (!string.Equals(run?.GetValue(LoginName) as string, expected, StringComparison.OrdinalIgnoreCase))
-                    return;
-                if (Install(exePath))
+                if (string.Equals(run?.GetValue(LoginName) as string, expected, StringComparison.OrdinalIgnoreCase) &&
+                    Install(exePath))
+                {
                     run?.DeleteValue(LoginName, false);
+                    updated = true;
+                }
             }
             catch (Exception ex) { Log.Write("迁移开机启动任务：" + ex.Message); }
+
+            try
+            {
+                if (!updated &&
+                    ShouldRunDelayedStartupMaintenance(expectedMutationGen, System.Threading.Volatile.Read(ref mutationGeneration), isAlwaysAdminStillEnabled()) &&
+                    QueryDetailed(exePath) == TaskQueryOutcome.StalePath &&
+                    Install(exePath))
+                {
+                    Log.Write("已同步管理员开机启动任务路径");
+                    updated = true;
+                }
+            }
+            catch (Exception ex) { Log.Write("同步开机启动任务路径：" + ex.Message); }
+            return updated;
         }
     }
+
+    internal static bool SyncStartupOnElevatedLaunch(string exePath, bool alwaysAdmin) =>
+        alwaysAdmin && SyncStartupOnElevatedLaunch(exePath, CurrentMutationGeneration, () => true);
+
+    // Serialized one-time migration from HKCU\Run -> SID-scoped elevated task when already elevated & installed.
+    internal static bool TryMigrateRegistryRunToTask(string exePath) =>
+        SyncStartupOnElevatedLaunch(exePath, CurrentMutationGeneration, () => true);
 }
