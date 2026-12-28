@@ -690,6 +690,7 @@ public partial class App : Application
         HeadlessHost.RecoveryLaunchState? recoveryLaunch = null;
         try
         {
+            bool shouldSyncElevatedStartup = false;
             if (initialHandoff != null)
             {
                 // Phase 3 seamless handoff from zero-WinUI HeadlessHost: adopt all live resources without disconnecting controller!
@@ -793,12 +794,7 @@ public partial class App : Application
                     bool storeIsolated = StoreEnv.IsPackaged || StoreEnv.IsStoreBuild;
                     permissionPending = setup && AlwaysAdmin == true && !elevated && !storeIsolated;
                     if (recoveryLaunch == null && AutoRequest(AlwaysAdmin, elevated, setup, storeIsolated) && await RequestAdminAsync(trayLaunch)) return;
-                    if (recoveryLaunch == null && elevated && AlwaysAdmin == true && !storeIsolated && CoreRuntime.IsInstalled)
-                    {
-                        string? selfExe = Environment.ProcessPath;
-                        if (!string.IsNullOrEmpty(selfExe))
-                            _ = Task.Run(() => ElevatedStartupTask.TryMigrateRegistryRunToTask(selfExe));
-                    }
+                    shouldSyncElevatedStartup = recoveryLaunch == null && !setup && elevated && AlwaysAdmin == true && !storeIsolated && CoreRuntime.IsInstalled;
                     bool recovered = await Task.Run(() => Takeover.Recover());
                     if (!recovered)
                     {
@@ -823,6 +819,29 @@ public partial class App : Application
 
             // Phase 2: Create ONLY primary quickWindow eagerly; companionWindow (Dashboard) is created lazily on first open!
             quickWindow = CreateQuickWindow();
+            if (shouldSyncElevatedStartup && Environment.ProcessPath is { Length: > 0 } selfExeForStartup)
+            {
+                int epoch = System.Threading.Volatile.Read(ref loginMutationEpoch);
+                long startupGen = ElevatedStartupTask.CurrentMutationGeneration;
+                var dq = quickWindow.DispatcherQueue;
+                _ = Task.Run(() =>
+                {
+                    if (ElevatedStartupTask.SyncStartupOnElevatedLaunch(
+                            selfExeForStartup,
+                            startupGen,
+                            () => !quitting && AlwaysAdmin == true && System.Threading.Volatile.Read(ref loginMutationEpoch) == epoch))
+                    {
+                        TryEnqueueUi(dq, () =>
+                        {
+                            if (!quitting && !StartAtLogin && System.Threading.Volatile.Read(ref loginMutationEpoch) == epoch)
+                            {
+                                StartAtLogin = true;
+                                companion?.SyncLoginToggle();
+                            }
+                        }, "SyncLoginTask");
+                    }
+                });
+            }
             Coordinator = new TrayCoordinator(quickWindow, EnsureCompanionWindow, SafeUi)
             {
                 IsModalBusy = () => Busy,

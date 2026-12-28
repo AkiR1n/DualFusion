@@ -477,13 +477,6 @@ internal static class HeadlessHost
                 return true;
             }
 
-            if (!seamlessTransfer && elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
-            {
-                string? selfExe = Environment.ProcessPath;
-                if (!string.IsNullOrEmpty(selfExe))
-                    ThreadPool.QueueUserWorkItem(_ => ElevatedStartupTask.TryMigrateRegistryRunToTask(selfExe));
-            }
-
             bool recovered = Takeover.Recover();
             string startupWarning = recovered ? "" : L.T("无法恢复 HidHide 规则，请关闭 HidHide 配置器后重试。", "Failed to restore HidHide rules. Close HidHide Client and retry.");
             if (!recovered) Log.Write("启动警告：" + startupWarning);
@@ -507,6 +500,16 @@ internal static class HeadlessHost
             Tuple<string, string, int>? pendingMicHud = null;
             Tuple<string, int>? pendingBtIdleHud = null;
             var takeoverGate = new HeadlessTakeoverGate();
+            if (!seamlessTransfer && !setup && elevated && alwaysAdmin == true && !CoreRuntime.IsPackaged && !StoreEnv.IsStoreBuild && CoreRuntime.IsInstalled)
+            {
+                string? selfExe = Environment.ProcessPath;
+                long startupGen = ElevatedStartupTask.CurrentMutationGeneration;
+                if (!string.IsNullOrEmpty(selfExe))
+                    ThreadPool.QueueUserWorkItem(_ => ElevatedStartupTask.SyncStartupOnElevatedLaunch(
+                        selfExe,
+                        startupGen,
+                        () => !takeoverGate.IsExited && CoreRuntime.LoadPermission() == true));
+            }
             bool wantQuit = false;
             var trayTipSync = new TrayTipHostSync();
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;

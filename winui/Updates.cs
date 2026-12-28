@@ -307,10 +307,13 @@ public partial class App
         if(now-quietSince>=30000)_=RunUpdate(true,true);
     }
     static string FormatExitCode(int code)=>code switch{
-        80=>L.T("安装目录非标准安装 (代码 80)，请从「发布」手动安装一次","Non-standard install folder (code 80); run installer from Releases once"),
+        5=>L.T("安装目录无写入权限 (代码 5)，请以管理员运行或从「发布」重新选择安装目录","No write permission to install folder (code 5); run as admin or reinstall to a writable folder"),
+        80=>L.T("安装目录无效或已被其他文件占用 (代码 80)，请从「发布」手动安装一次","Install folder is invalid or occupied by other files (code 80); run installer from Releases once"),
         32=>L.T("旧版本未能自动退出 (代码 32)，请退出后重试","Previous instance did not exit (code 32); quit and retry"),
         740=>L.T("需要管理员权限完成安装 (代码 740)","Administrator elevation required (code 740)"),
+        1010=>L.T("开机自启动注册表项同步失败 (代码 1010)，请检查安全软件拦截或查看 setup.log","Login startup registry sync failed (code 1010); check security software or setup.log"),
         1618=>L.T("已有安装程序在运行 (代码 1618)，请稍候","Another installer is already running (code 1618)"),
+        1627=>L.T("开机启动任务或安装注册信息同步/回滚失败 (代码 1627)，请查看 setup.log","Startup task or registration sync/rollback failed (code 1627); check setup.log"),
         1638=>L.T("已安装更新版本，跳过降级 (代码 1638)","Newer version already installed (code 1638)"),
         1460=>L.T("新版本启动确认超时 (代码 1460)，请查看托盘","New version startup timed out (code 1460)"),
         _=>L.F("本次安装未完成 (代码 {0})，请查看 setup.log","Install did not finish (code {0}); check setup.log",code)

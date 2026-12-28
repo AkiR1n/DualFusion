@@ -164,6 +164,11 @@ public partial class App
             StartInTray("--login", true, false) && StartInTray("", true, false) &&
             StartInTray("--tray", false, true) && !StartInTray("--restart-admin", true, false), "independent login and tray flags");
         Check(LoginCommand(@"C:\Apps Folder\DualFusion.exe") == "\"C:\\Apps Folder\\DualFusion.exe\" --login", "quoted login command");
+        Check(CoreRuntime.IsInstalledAt(@"D:\Custom Dir\DualFusion\DualFusion.exe", @"D:\Custom Dir\DualFusion\", @"C:\Users\Test\AppData\Local\Programs\DualFusion", false, false, false) &&
+              !CoreRuntime.IsInstalledAt(@"C:\Users\Test\AppData\Local\Programs\DualFusion\DualFusion.exe", @"D:\Custom Dir\DualFusion", @"C:\Users\Test\AppData\Local\Programs\DualFusion", false, false, false) &&
+              !CoreRuntime.IsInstalledAt(@"C:\Users\Test\AppData\Local\Programs\DualFusion\DualFusion.exe", CoreRuntime.RegisteredInstallLocationState.InvalidOrUnreadable, null, @"C:\Users\Test\AppData\Local\Programs\DualFusion", false, false, false) &&
+              !CoreRuntime.IsInstalledAt(@"\\server\share\DualFusion\DualFusion.exe", @"\\server\share\DualFusion", @"C:\Users\Test\AppData\Local\Programs\DualFusion", false, false, false),
+              "custom install location detection parity");
         Check(Bound(0) && !Bound(1) && General.Bindings[0].ToString() == "Ctrl + Alt + F12", "default global shortcuts");
         Check(ChangeShortcut(1, new(3, 123)) != "" && !Bound(1) && Bound(0), "reject duplicate shortcuts");
         Check(ChangeShortcut(1, new(4, 65)) != "" && ChangeShortcut(1, new(1, 115)) != "" && !Bound(1), "reject unsafe shortcuts");

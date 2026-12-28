@@ -144,11 +144,16 @@ public partial class App
             StartAtLogin=hasRun || (CoreRuntime.IsInstalled && ElevatedStartupTask.CachedExists);
             if(CoreRuntime.IsInstalled){
                 int epoch=System.Threading.Volatile.Read(ref loginMutationEpoch);
+                var dq=Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
                 _ = Task.Run(()=>{
                     bool hasTask=ElevatedStartupTask.Exists();
-                    if(hasTask && !StartAtLogin && System.Threading.Volatile.Read(ref loginMutationEpoch)==epoch){
-                        StartAtLogin=true;
-                        TryEnqueueUi(quickWindow?.DispatcherQueue,()=>companion?.SyncLoginToggle(),"SyncLoginTask");
+                    if(hasTask){
+                        TryEnqueueUi(dq ?? quickWindow?.DispatcherQueue,()=>{
+                            if(!StartAtLogin && System.Threading.Volatile.Read(ref loginMutationEpoch)==epoch){
+                                StartAtLogin=true;
+                                companion?.SyncLoginToggle();
+                            }
+                        },"SyncLoginTask");
                     }
                 });
             }
