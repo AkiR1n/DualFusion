@@ -222,9 +222,23 @@ public partial class App
         companion.SilentToggle.IsOn = false;
 
         var pickerDialog = companion.ShortcutDialog(0);
-        var opened = pickerDialog.ShowAsync(); await Capture(pickerDialog, "shortcut");
-        Check(pickerDialog.IsPrimaryButtonEnabled && pickerDialog.IsSecondaryButtonEnabled, "hotkey recorder dialog");
-        pickerDialog.Hide(); await opened;
+        var opened = pickerDialog.ShowAsync();
+        try
+        {
+            await Capture(pickerDialog, "shortcut");
+            Check(pickerDialog.IsPrimaryButtonEnabled && pickerDialog.IsSecondaryButtonEnabled, "hotkey recorder dialog");
+            var dlgRecBtn = (pickerDialog.Content as StackPanel)?.Children.OfType<Button>().FirstOrDefault();
+            Check(dlgRecBtn != null, "hotkey recorder dialog exposes recorder button");
+            Click(dlgRecBtn!);
+            for (int w = 0; w < 100 && !Engine.IsKeyboardCaptureActive; w++) await Task.Delay(15);
+            Check(Engine.IsKeyboardCaptureActive, "hotkey recorder dialog enters Engine.IsKeyboardCaptureActive when recording");
+        }
+        finally
+        {
+            pickerDialog.Hide();
+            await opened;
+        }
+        Check(!Engine.IsKeyboardCaptureActive, "hotkey recorder dialog releases Engine.IsKeyboardCaptureActive on close");
         Click(companion.BackBtn); await Task.Delay(150);
         Check(!Coordinator.IsCompanionVisible, "back closes companion popout");
 
@@ -424,13 +438,214 @@ public partial class App
                 quickView.Render(demoInput with { Mode = OutputMode.DS4, Xbox = false, Note = "DS4 · 已连接" }, "");
                 await Capture(quickView, "tray-ds4-dark");
 
-                // Keyboard state (Primary + Keyboard Mapping Popout)
-                Mode(OutputMode.Keyboard); Save();
-                quickView.Render(demoInput with { Mode = OutputMode.Keyboard, Xbox = false, Note = "键盘" }, "");
-                await Capture(quickView, "tray-keyboard-dark");
-                OpenCompanion(CompanionRoute.KeyboardMapping, toggleIfSame: false);
-                await Capture(companion, "companion-keyboard-dark");
-                Coordinator.CloseCompanion();
+                // Keyboard state (Primary + Keyboard Mapping Popout + real Flyout Win / Alt+Tab / ModifierBar & capture guard)
+                static async Task WaitUntilAsync(Func<bool> predicate, string label, int timeoutMs = 1500)
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (!predicate() && sw.ElapsedMilliseconds < timeoutMs)
+                        await Task.Delay(15);
+                    if (!predicate())
+                        throw new TimeoutException($"Timed out waiting for {label} after {timeoutMs}ms");
+                }
+                static async Task ShowFlyoutAsync(Flyout flyout, FrameworkElement anchor, string label)
+                {
+                    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    EventHandler<object>? onOpen = null;
+                    onOpen = (_, _) => tcs.TrySetResult();
+                    flyout.Opened += onOpen;
+                    try
+                    {
+                        flyout.ShowAt(anchor);
+                        await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                    }
+                    catch (TimeoutException)
+                    {
+                        throw new TimeoutException($"Timed out waiting for {label} Opened");
+                    }
+                    finally
+                    {
+                        flyout.Opened -= onOpen;
+                    }
+                }
+                static async Task HideFlyoutAsync(Flyout flyout, string label)
+                {
+                    if (!flyout.IsOpen) return;
+                    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    EventHandler<object>? onClose = null;
+                    onClose = (_, _) => tcs.TrySetResult();
+                    flyout.Closed += onClose;
+                    try
+                    {
+                        flyout.Hide();
+                        await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                    }
+                    catch (TimeoutException)
+                    {
+                        throw new TimeoutException($"Timed out waiting for {label} Closed");
+                    }
+                    finally
+                    {
+                        flyout.Closed -= onClose;
+                    }
+                }
+                static void ToggleClick(Microsoft.UI.Xaml.Controls.Primitives.ToggleButton toggle)
+                {
+                    var peer = new Microsoft.UI.Xaml.Automation.Peers.ToggleButtonAutomationPeer(toggle);
+                    ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer).Toggle();
+                }
+
+                var savedKbKeys = (int[])Edited.KeyboardKeys.Clone();
+                try
+                {
+                    Mode(OutputMode.Keyboard);
+                    Edited.KeyboardKeys[8] = 91;                           // Create -> Win
+                    Edited.KeyboardKeys[10] = KeyboardOutput.PresetAltTab; // L1 -> Alt+Tab
+                    Save();
+                    Draft.Bind(Edited);
+                    quickView.Render(demoInput with { Mode = OutputMode.Keyboard, Xbox = false, Note = "键盘" }, "");
+                    await Capture(quickView, "tray-keyboard-dark");
+                    OpenCompanion(CompanionRoute.KeyboardMapping, toggleIfSame: false);
+                    await Task.Delay(80);
+                    Check(HotkeyBox.NormalizeVirtualKey(Windows.System.VirtualKey.LeftWindows) == 91 &&
+                          HotkeyBox.NormalizeVirtualKey(Windows.System.VirtualKey.RightWindows) == 91,
+                          "HotkeyBox normalizes Left/Right Windows keys to VK_LWIN (91)");
+                    {
+                        var rows = companion.MappingTiles?.Children.OfType<Grid>().ToArray() ?? [];
+                        var createBtn = rows.Length > 8 ? rows[8].Children.OfType<Button>().FirstOrDefault() : null;
+                        var l1Btn = rows.Length > 10 ? rows[10].Children.OfType<Button>().FirstOrDefault() : null;
+                        string createText = (createBtn?.Content as TextBlock)?.Text ?? "";
+                        string l1Text = (l1Btn?.Content as TextBlock)?.Text ?? "";
+                        Check(createText == "Win" && l1Text == "Alt+Tab",
+                              $"KeyboardMapping displays seeded Create='Win' and L1='Alt+Tab' (got '{createText}', '{l1Text}')");
+
+                        var l1Flyout = l1Btn?.Flyout as Flyout;
+                        Check(l1Btn != null && l1Flyout != null, "KeyboardMapping L1 keycap exposes picker Flyout");
+                        try
+                        {
+                            await ShowFlyoutAsync(l1Flyout!, l1Btn!, "KeyboardMapping L1 Flyout");
+                            var flyoutStack = l1Flyout!.Content as StackPanel;
+                            var capBtn = flyoutStack?.Children.OfType<Button>().FirstOrDefault();
+                            var grids = flyoutStack?.Children.OfType<Grid>().ToArray() ?? [];
+                            var presetGrid = grids.Length > 0 ? grids[0] : null;
+                            var modRoot = grids.Length > 1 ? grids[1] : null;
+                            var modPills = modRoot?.Children.OfType<Grid>().FirstOrDefault()?.Children.OfType<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>().ToArray() ?? [];
+                            var keyScroll = flyoutStack?.Children.OfType<ScrollViewer>().FirstOrDefault();
+                            var keyGrid = keyScroll?.Content as Grid;
+
+                            bool hasPresetsAndWin = presetGrid != null &&
+                                presetGrid.Children.OfType<Button>().Any(b => b.Tag is int code && code == KeyboardOutput.PresetAltTab) &&
+                                presetGrid.Children.OfType<Button>().Any(b => b.Tag is int code && code == KeyboardOutput.PresetWinTab) &&
+                                keyGrid != null &&
+                                keyGrid.Children.OfType<Button>().Any(b => b.Tag is int vk && vk == 91);
+                            Check(capBtn != null && hasPresetsAndWin && modPills.Length == 4,
+                                  "KeyboardMapping Flyout exposes capture button, Alt+Tab/Win+Tab presets, 4 real modifier toggles, and scrollable Win key grid");
+
+                            // Real ModifierBar state synced from L1 = Alt+Tab: only Alt (index 2) is checked
+                            Check(modPills[0].IsChecked != true && modPills[1].IsChecked != true &&
+                                  modPills[2].IsChecked == true && modPills[3].IsChecked != true,
+                                  "KeyboardMapping real ModifierBar syncs Alt toggle from existing Alt+Tab binding");
+
+                            // Toggle Alt OFF, Win ON, and click real Tab (9) tile -> commits Win+Tab to Draft.Working
+                            ToggleClick(modPills[2]); // Alt OFF
+                            ToggleClick(modPills[3]); // Win ON
+                            var tabTile = keyGrid!.Children.OfType<Button>().First(b => b.Tag is int vk && vk == 9);
+                            var closeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            EventHandler<object>? onPickClose = null;
+                            onPickClose = (_, _) => closeTcs.TrySetResult();
+                            l1Flyout.Closed += onPickClose;
+                            try
+                            {
+                                Click(tabTile);
+                                await closeTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                            }
+                            catch (TimeoutException)
+                            {
+                                throw new TimeoutException("Timed out waiting for KeyboardMapping Flyout close after clicking Tab tile");
+                            }
+                            finally
+                            {
+                                l1Flyout.Closed -= onPickClose;
+                            }
+                            Check(Draft.Working.KeyboardKeys[10] == KeyboardOutput.PresetWinTab,
+                                  "Clicking real ModifierBar Win + Tab tile binds Win+Tab to Draft.Working");
+
+                            // Mutate Draft.Working.KeyboardKeys[10] to a DIFFERENT combo while closed, then reopen to prove SetFromCode actually resyncs!
+                            Draft.Working.KeyboardKeys[10] = KeyboardOutput.Pack(27, ctrl: true, shift: true); // Ctrl+Shift+Esc
+                            await ShowFlyoutAsync(l1Flyout, l1Btn!, "KeyboardMapping L1 Flyout reopen");
+                            Check(modPills[0].IsChecked == true && modPills[1].IsChecked == true &&
+                                  modPills[2].IsChecked != true && modPills[3].IsChecked != true,
+                                  "Reopening KeyboardMapping Flyout resyncs real ModifierBar from Ctrl+Shift+Esc (Ctrl+Shift ON, Alt+Win OFF)");
+                            Click(capBtn!);
+                            await WaitUntilAsync(() => Engine.IsKeyboardCaptureActive, "KeyboardMapping capture active");
+                            bool capGuardEntered = Engine.IsKeyboardCaptureActive;
+                            await HideFlyoutAsync(l1Flyout, "KeyboardMapping L1 Flyout");
+                            await WaitUntilAsync(() => !Engine.IsKeyboardCaptureActive, "KeyboardMapping capture released");
+                            bool capGuardReleased = !Engine.IsKeyboardCaptureActive;
+                            Check(capGuardEntered && capGuardReleased,
+                                  "KeyboardMapping capture button enters Engine.IsKeyboardCaptureActive and releases cleanly on Flyout close");
+                        }
+                        finally
+                        {
+                            await HideFlyoutAsync(l1Flyout!, "KeyboardMapping L1 Flyout cleanup");
+                        }
+                    }
+                    await Capture(companion, "companion-keyboard-dark");
+                    DiscardDraft();
+                    Coordinator.CloseCompanion();
+
+                    // Also exercise real KeyPicker Hybrid tab Flyout (Mapping mode) for Win / Alt+Tab / ModifierBar / capture guard
+                    Mode(OutputMode.XInput);
+                    Save();
+                    Draft.Bind(Edited);
+                    OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+                    await Task.Delay(80);
+                    var mapRow = companion.MappingTiles?.Children.OfType<Grid>().FirstOrDefault();
+                    var mapBtn = mapRow?.Children.OfType<Button>().FirstOrDefault();
+                    var mapFlyout = mapBtn?.Flyout as Flyout;
+                    Check(mapBtn != null && mapFlyout != null, "Mapping KeyPicker exposes Flyout");
+                    try
+                    {
+                        await ShowFlyoutAsync(mapFlyout!, mapBtn!, "KeyPicker Flyout");
+                        var rootStack = mapFlyout!.Content as StackPanel;
+                        var topBar = rootStack?.Children.OfType<Grid>().FirstOrDefault();
+                        var tabBtns = topBar?.Children.OfType<StackPanel>().FirstOrDefault()?.Children.OfType<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>().ToArray() ?? [];
+                        Check(tabBtns.Length == 2, "KeyPicker exposes Gamepad and Key/Combo tabs");
+                        ToggleClick(tabBtns[1]); // switch to Key/Combo tab
+                        await Task.Delay(30);
+                        var hybridStack = rootStack?.Children.OfType<StackPanel>().FirstOrDefault();
+                        var hCapBtn = hybridStack?.Children.OfType<Button>().FirstOrDefault();
+                        var hGrids = hybridStack?.Children.OfType<Grid>().ToArray() ?? [];
+                        var hPresetGrid = hGrids.Length > 0 ? hGrids[0] : null;
+                        var hModPills = hGrids.Length > 1 ? hGrids[1].Children.OfType<Grid>().FirstOrDefault()?.Children.OfType<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>().ToArray() ?? [] : [];
+                        var hQuickGrid = hGrids.Length > 2 ? hGrids[2] : null;
+                        bool hHasWinAndAltTab = hPresetGrid != null &&
+                            hPresetGrid.Children.OfType<Button>().Any(b => b.Tag is int c && c == KeyboardOutput.PresetAltTab) &&
+                            hQuickGrid != null &&
+                            hQuickGrid.Children.OfType<Button>().Any(b => b.Tag is int v && v == 91) &&
+                            hModPills.Length == 4;
+                        Check(hCapBtn != null && hHasWinAndAltTab,
+                              "KeyPicker Hybrid tab exposes capture button, Alt+Tab preset, 4 modifier toggles, and Win tile");
+                        Click(hCapBtn!);
+                        await WaitUntilAsync(() => Engine.IsKeyboardCaptureActive, "KeyPicker capture active");
+                        bool hCapEntered = Engine.IsKeyboardCaptureActive;
+                        await HideFlyoutAsync(mapFlyout, "KeyPicker Flyout");
+                        await WaitUntilAsync(() => !Engine.IsKeyboardCaptureActive, "KeyPicker capture released");
+                        Check(hCapEntered && !Engine.IsKeyboardCaptureActive,
+                              "KeyPicker Hybrid capture button enters and releases Engine.IsKeyboardCaptureActive cleanly");
+                    }
+                    finally
+                    {
+                        await HideFlyoutAsync(mapFlyout!, "KeyPicker Flyout cleanup");
+                    }
+                    Coordinator.CloseCompanion();
+                }
+                finally
+                {
+                    Array.Copy(savedKbKeys, Edited.KeyboardKeys, savedKbKeys.Length);
+                    Mode(OutputMode.Keyboard);
+                    Save();
+                    Draft.Bind(Edited);
+                }
 
                 // Paused state (two orbs turn muted gray and pull apart cleanly; Direct preserves hollow ring + center dot!)
                 Paused = true;
