@@ -1226,6 +1226,97 @@ sealed class Engine : IDisposable
         return (allowKb, allowMouse);
     }
 
+    // Atomically injects a player LED restore (to lastGamePlayerLeds or 0x00) into direct02Pending
+    // under direct02Gate ONLY if the game has not already queued a newer player LED command (0x10).
+    // When allowNonZeroRestore is false (Bluetooth startup LIGHT_OUT incomplete) and the actual selected
+    // mask under the lock is non-zero, returns false without mutating pending47 so caller defers handoff.
+    internal static bool TryQueueDirect02PlayerLedRestoreLocked(
+        Span<byte> pending47,
+        ref bool hasPending,
+        int lastGamePlayerLeds,
+        bool allowNonZeroRestore,
+        out int restoredMask,
+        out bool injected)
+    {
+        if (hasPending && (pending47[1] & 0x10) != 0)
+        {
+            int pendingMask = pending47[43] & 0x1F;
+            if (!allowNonZeroRestore && pendingMask > 0)
+            {
+                restoredMask = pendingMask;
+                injected = false;
+                return false;
+            }
+            restoredMask = pendingMask;
+            injected = false;
+            return true;
+        }
+        int candidate = lastGamePlayerLeds >= 0 ? (lastGamePlayerLeds & 0x1F) : 0;
+        if (!allowNonZeroRestore && candidate > 0)
+        {
+            restoredMask = candidate;
+            injected = false;
+            return false;
+        }
+        Span<byte> restoreBody = stackalloc byte[47];
+        restoreBody.Clear();
+        restoreBody[1] = 0x10;
+        restoreBody[43] = (byte)candidate;
+        if (!hasPending) pending47.Clear();
+        BluetoothPacer.MergeStateBody47(pending47, restoreBody);
+        hasPending = true;
+        restoredMask = candidate;
+        injected = true;
+        return true;
+    }
+
+    // Pure zero-alloc decision for standalone Bluetooth startup LIGHT_OUT gate (independent of
+    // shared feedbackError/feedback so an LED init failure never suppresses motor stops or trigger restore).
+    internal static bool ShouldAttemptBtStartupLightbarInit(
+        bool btLightbarInitDone,
+        bool wantCustomLightbar,
+        bool wantPlayerLedEnable,
+        bool startupReady,
+        long nowMs,
+        long nextRetryMs) =>
+        !btLightbarInitDone && (wantCustomLightbar || wantPlayerLedEnable) && startupReady && (nextRetryMs == 0 || nowMs >= nextRetryMs);
+
+    // Defer disable handoff until BOTH:
+    // (1) any pending Light -> Default RELEASE_LEDS write completes (lit && lightSetting == 0), AND
+    // (2) Bluetooth startup LIGHT_OUT initialization has completed before restoring a non-zero game mask.
+    internal static bool ShouldDeferPlayerLedDisableHandoff(
+        bool lit,
+        int lightSetting,
+        bool btLightbarInitDone = true,
+        bool hasPendingNonZeroRestore = false) =>
+        (lit && lightSetting == 0) || (!btLightbarInitDone && hasPendingNonZeroRestore);
+
+    internal static bool NeedsPlayerLedDisableHandoff(bool enabled, bool ownsHardware, bool suppressedGamePlayerLed) =>
+        !enabled && (ownsHardware || suppressedGamePlayerLed);
+
+    internal static bool NeedsLightbarReleaseForHandoff(
+        bool lit,
+        int lightSetting,
+        bool enabled,
+        bool ownsHardware,
+        bool suppressedGamePlayerLed) =>
+        lit && lightSetting == 0 && NeedsPlayerLedDisableHandoff(enabled, ownsHardware, suppressedGamePlayerLed);
+
+    internal static bool ShouldRefreshBtPacerConfig(
+        bool pendingMicLed,
+        bool change,
+        bool loadChanged,
+        bool holdPlayerLedOverride,
+        bool prevPlayerLedOverrideActive) =>
+        pendingMicLed || change || loadChanged || holdPlayerLedOverride != prevPlayerLedOverrideActive;
+
+    internal static int ResolveResetPlayerLeds(
+        bool ownsPlayerLed,
+        bool playerLedTouched,
+        bool direct02TouchedLight,
+        bool btHadTouchedLight) =>
+        (ownsPlayerLed || playerLedTouched || direct02TouchedLight || btHadTouchedLight) ? 0 : -1;
+
     internal void CaptureDanglingInputs(KeyboardOutput? ko, MouseOutput? mo)
     {
         if (ko != null && ko.HasHeldKeys)
@@ -2671,6 +2762,40 @@ sealed class Engine : IDisposable
         if (!bt) btIdle.Reset();
         bool btIdleExit = false;
         int kbSeq = 0;
+        var kbOutBuf = new byte[bt ? 78 : 48];
+        var kbPlayerLed = new PlayerLedBatteryController();
+        bool kbBtLightbarInitDone = !bt;
+        void UpdateKeyboardPlayerLed(bool full, uint sensorTimestamp, int stableBat, bool stableChg, bool batFull, long wallNow)
+        {
+            int desired = kbPlayerLed.Evaluate(p.PlayerLedBattery, devGen, stableBat, stableChg, batFull, wallNow);
+            if (desired < 0) return;
+            if (!kbBtLightbarInitDone && p.PlayerLedBattery)
+            {
+                bool startupReady = !full || sensorTimestamp >= 10_200_000u || kbClock.ElapsedMilliseconds >= 3500;
+                if (!startupReady) return;
+                try
+                {
+                    int initLen = Reports.WriteTo(kbOutBuf, bt: true, kbSeq++, p, 0, light: false, triggers: false, vibration: false, lightbarSetupOut: true);
+                    stream.Write(kbOutBuf, initLen);
+                    kbBtLightbarInitDone = true;
+                }
+                catch
+                {
+                    kbPlayerLed.MarkWriteFailed(wallNow);
+                    return;
+                }
+            }
+            try
+            {
+                int n = Reports.WriteTo(kbOutBuf, bt, kbSeq++, p, 0, light: false, triggers: false, vibration: false, playerLeds: desired);
+                stream.Write(kbOutBuf, n);
+                kbPlayerLed.MarkWritten(desired, p.PlayerLedBattery);
+            }
+            catch
+            {
+                kbPlayerLed.MarkWriteFailed(wallNow);
+            }
+        }
         rawReceiver.SetTargetPath(d.DevicePath);
         bool useRawInput=false,loggedRawSwitch=false;
         long lastRawRxTick=0,lastPresentCheck=0;
@@ -2771,6 +2896,7 @@ sealed class Engine : IDisposable
             long now=Environment.TickCount64;
             var (kbStableBat,kbStableChg)=batteryStabilizer.Observe(devGen,frame.Full,frame.Battery,frame.Charging,now);
             var kbEta=chargeEta.Observe(devGen,model,true,frame.Full && kbStableBat>=0,kbStableBat,kbStableChg,frame.BatteryFull,now);
+            UpdateKeyboardPlayerLed(frame.Full,frame.SensorTimestamp,kbStableBat,kbStableChg,frame.BatteryFull,now);
             lastKbValidFrameTick=now;
             kbKeySilentZeroed=false;
             kbMouseSilentZeroed=false;
@@ -3067,6 +3193,15 @@ sealed class Engine : IDisposable
             mouse.Reset();
             CaptureDanglingInputs(keys, mouse);
             Report(null);
+            if (kbPlayerLed.OwnsHardware && !btIdleExit && !stream.IsBtWriteTransportFaulted && Reports.IsDevicePresent(d.DevicePath))
+            {
+                try
+                {
+                    int n = Reports.WriteTo(kbOutBuf, bt, kbSeq++, new(), 0, light: false, triggers: false, vibration: false, playerLeds: 0);
+                    stream.Write(kbOutBuf, n);
+                }
+                catch { }
+            }
         }
         return btIdleReq;
     }
@@ -3132,6 +3267,9 @@ sealed class Engine : IDisposable
         int direct02Retries = 0;
         bool direct02RetryExhaustedLogged = false;
         bool direct02TouchedTriggers = false, direct02TouchedLight = false, direct02TouchedMotors = false;
+        int direct02LastGamePlayerLeds = -1;
+        bool direct02SuppressedGamePlayerLed = false;
+        bool direct02PlayerLedDropped = false;
         bool usbLegacyRumbleLatched = false;
         bool btDirectRumbleLatched = false;
         bool skipResetDeviceWrites = false;
@@ -3166,6 +3304,10 @@ sealed class Engine : IDisposable
                     return;
                 }
                 if (!direct02HasPending) Array.Clear(direct02Pending);
+                if ((body47[1] & 0x10) != 0 && body47.Length > 43)
+                    Volatile.Write(ref direct02LastGamePlayerLeds, body47[43] & 0x1F);
+                else if ((body47[1] & 0x08) != 0)
+                    Volatile.Write(ref direct02LastGamePlayerLeds, -1);
                 BluetoothPacer.MergeStateBody47(direct02Pending, body47);
                 direct02HasPending = true;
                 if ((body47[0] & 0x03) != 0 || (body47.Length > 38 && (body47[38] & 0x04) != 0))
@@ -3197,7 +3339,12 @@ sealed class Engine : IDisposable
         Frame? lastFrame=null;
         int? lastStableBat=null;
         bool? lastStableChg=null;
+        bool lastBatFull=false;
         ChargeEtaEstimate lastChargeEta=ChargeEtaEstimate.None;
+        var playerLedCtrl=new PlayerLedBatteryController();
+        bool playerLedTouched=false;
+        bool btPlayerLedOverrideActive=false;
+        int seenPlayerLedDropGen=0;
         int seq=0,motors=0,rate=0,count=0,calN=0,invalid=0;
         double pitch=0,yaw=0;
         var clock=Stopwatch.StartNew();
@@ -3207,6 +3354,7 @@ sealed class Engine : IDisposable
         string EffectiveWarning()=>warning!=""?warning:filterWarning!=""?filterWarning:btAudioWarning;
         bool lit=false,resist=false,feedbackError=false,loadTestActive=false,impulseTestActive=false;
         bool btLightbarInitDone=!bt;
+        long btLightbarInitNextRetryMs=0;
         bool pendingImpulse=false,hwImpulseActive=false;
         int lastImpL=0,lastImpR=0;
         long lastImpulseTestRev=0;
@@ -3400,12 +3548,19 @@ sealed class Engine : IDisposable
             if(got02){
                 bool overrideTrig=fbProfile.HasResistance || fbProfile.Adaptive!=null || wantLoadTest;
                 bool overrideLed=fbProfile.Light!=0;
+                bool overridePlayerLed=fbProfile.PlayerLedBattery || playerLedCtrl.OwnsHardware || direct02SuppressedGamePlayerLed;
+                if (overridePlayerLed)
+                {
+                    if ((direct02Scratch[1] & 0x10) != 0) direct02SuppressedGamePlayerLed = true;
+                    else if ((direct02Scratch[1] & 0x08) != 0) direct02SuppressedGamePlayerLed = false;
+                }
                 bool keepMicLed=Volatile.Read(ref desiredMicLed)>=0;
                 bool hadGameRumble = (direct02Scratch[0] & 0x03) != 0 || (direct02Scratch[38] & 0x04) != 0;
                 bool preparedOk = Reports.TryPrepareUsbPassthroughBody47(direct02Prepared,direct02Scratch,fbProfile.Rumble,
                     overrideTriggers:overrideTrig,overrideLight:overrideLed,
                     suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed,
-                    voiceCoilActive:usbVoiceCoil,allowMotorStop:direct02TouchedMotors);
+                    voiceCoilActive:usbVoiceCoil,allowMotorStop:direct02TouchedMotors,
+                    overridePlayerLeds:overridePlayerLed);
                 if(preparedOk){
                     bool sentRumbleFlag = (direct02Prepared[0]&0x03)!=0 || (direct02Prepared[38]&0x04)!=0;
                     bool sendingNonZeroMotors = sentRumbleFlag && (direct02Prepared[2]!=0 || direct02Prepared[3]!=0);
@@ -3474,9 +3629,12 @@ sealed class Engine : IDisposable
                                 if(direct02Retries<5){
                                     direct02Retries++;
                                     BluetoothPacer.RequeueFailedState47(direct02Pending,ref direct02HasPending,direct02Scratch);
-                                }else if(!direct02RetryExhaustedLogged){
-                                    direct02RetryExhaustedLogged=true;
-                                    logExhaust=true;
+                                }else{
+                                    if((direct02Scratch[1]&0x10)!=0) direct02PlayerLedDropped=true;
+                                    if(!direct02RetryExhaustedLogged){
+                                        direct02RetryExhaustedLogged=true;
+                                        logExhaust=true;
+                                    }
                                 }
                             }
                         }
@@ -3620,12 +3778,13 @@ sealed class Engine : IDisposable
                 lastFailedRestoreMs = okMain ? 0 : wallNow;
             }
         }
-        bool Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false)
+        bool Write(Profile p,int next,bool led,bool triggers,bool vib,bool micLed=false,bool micMuted=false,int playerLeds=-1)
         {
             try{
                 int n=Reports.WriteTo(outBuf,bt,seq++,p,next,led,triggers,vib,micLed,micMuted,
                     useVibrationV2: stream.UseVibrationV2,
-                    legacyHalfAmplitude: stream.UseLegacyHalfRumble);
+                    legacyHalfAmplitude: stream.UseLegacyHalfRumble,
+                    playerLeds: playerLeds);
                 if(btPacer!=null)btPacer.EnqueueCustomState31(outBuf.AsSpan(0,n));
                 else stream.Write(outBuf,n);
                 if(vib){
@@ -3703,15 +3862,17 @@ sealed class Engine : IDisposable
                 btPacer=null;
             }
             bool clearLed = lit || direct02TouchedLight || btHadTouchedLight;
+            int resetPlayerLeds = ResolveResetPlayerLeds(playerLedCtrl.OwnsHardware, playerLedTouched, direct02TouchedLight, btHadTouchedLight);
+            bool clearPlayerLed = resetPlayerLeds >= 0;
             bool clearTrigNow = clearTrig || btHadTouchedTriggers;
             bool clearVib = motors!=0 || direct02TouchedMotors || btHadClassicRumble;
-            bool needAnyCleanup = clearLed || clearTrigNow || clearVib || (!bt && usbLegacyRumbleLatched);
+            bool needAnyCleanup = clearLed || clearPlayerLed || clearTrigNow || clearVib || (!bt && usbLegacyRumbleLatched);
             bool deviceStillPresent = !skipResetDeviceWrites && !pacerTimedOut && (!resetOnlyIfActiveCleanup || needAnyCleanup) && Reports.IsDevicePresent(d.DevicePath);
             if(deviceStillPresent){
-                if(clearLed || clearTrigNow || clearVib){
-                    if(!Write(new(),0,clearLed,clearTrigNow,clearVib)){
+                if(clearLed || clearPlayerLed || clearTrigNow || clearVib){
+                    if(!Write(new(),0,clearLed,clearTrigNow,clearVib,playerLeds:resetPlayerLeds)){
                         Thread.Sleep(50);
-                        Write(new(),0,clearLed,clearTrigNow,clearVib);
+                        Write(new(),0,clearLed,clearTrigNow,clearVib,playerLeds:resetPlayerLeds);
                     }
                 }
                 if(!bt && usbLegacyRumbleLatched){
@@ -3725,6 +3886,13 @@ sealed class Engine : IDisposable
             }
             btDirectRumbleLatched=false;
             direct02TouchedLight = direct02TouchedTriggers = direct02TouchedMotors = false;
+            direct02SuppressedGamePlayerLed = false;
+            direct02PlayerLedDropped = false;
+            lock (direct02Gate) { Volatile.Write(ref direct02LastGamePlayerLeds, -1); }
+            playerLedTouched = false;
+            btPlayerLedOverrideActive = false;
+            seenPlayerLedDropGen = 0;
+            playerLedCtrl.Reset();
             if(target!=null){
                 try{target.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 target=null;
@@ -3988,6 +4156,7 @@ sealed class Engine : IDisposable
                 var (sBat, sChg) = batteryStabilizer.Observe(devGen, f.Full, f.Battery, f.Charging, wallNow);
                 lastStableBat = sBat;
                 lastStableChg = sChg;
+                lastBatFull = f.Full && f.BatteryFull;
                 lastChargeEta = chargeEta.Observe(devGen, model, true, f.Full && sBat >= 0, sBat, sChg, f.BatteryFull, wallNow);
                 if (bt)
                 {
@@ -4066,12 +4235,27 @@ sealed class Engine : IDisposable
                             try { audio.Apply(effective); }
                             catch (Exception e) { warning = L.T("音频：", "Audio: ") + e.Message; Log.Write(e.Message); }
                         }
-                        if (effective.Rumble != last.Rumble || effective.Light != last.Light)
+                        if (effective.Rumble != last.Rumble || effective.Light != last.Light || effective.PlayerLedBattery != last.PlayerLedBattery)
                             pendingFeedback = true;
                         bool liveOverTrig = effective.HasResistance || effective.Adaptive != null;
                         bool liveOverLight = effective.Light != 0;
                         bool liveKeepMicLed = Volatile.Read(ref desiredMicLed) >= 0;
-                        btPacer?.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1, liveOverTrig, liveOverLight, liveKeepMicLed);
+                        bool liveDeferForLightReset = ShouldDeferPlayerLedDisableHandoff(lit, effective.Light);
+                        if (btPacer != null &&
+                            NeedsPlayerLedDisableHandoff(effective.PlayerLedBattery, playerLedCtrl.OwnsHardware, btPacer.HasSuppressedGamePlayerLed) &&
+                            !liveDeferForLightReset && !playerLedCtrl.IsInCooldown(wallNow) &&
+                            btPacer.TryDisablePlayerLedOverrideAndRestore(allowNonZeroRestore: btLightbarInitDone, out int restored))
+                        {
+                            playerLedCtrl.MarkWritten(restored, whileEnabled: false);
+                            playerLedTouched = true;
+                            btPlayerLedOverrideActive = false;
+                        }
+                        bool liveHoldPlayerLedOverride = effective.PlayerLedBattery || playerLedCtrl.OwnsHardware || (btPacer?.HasSuppressedGamePlayerLed == true);
+                        if (btPacer != null)
+                        {
+                            btPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1, liveOverTrig, liveOverLight, liveKeepMicLed, liveHoldPlayerLedOverride);
+                            btPlayerLedOverrideActive = liveHoldPlayerLedOverride;
+                        }
                         usbBridge?.SetRumblePct(effective.Rumble);
                         last = desired;
                     }
@@ -4110,14 +4294,16 @@ sealed class Engine : IDisposable
                                             if(bt){
                                                 createdPacer = new BluetoothPacer(stream, createdVs.UsbAudio);
                                                 // Configure overrides BEFORE subscribing so initial game 0x02 packets cannot slip through unmasked.
-                                                createdPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1, initOverTrig, initOverLight, initKeepMicLed);
+                                                createdPacer.UpdateConfig(effective, filter.Active, Volatile.Read(ref desiredMicLed) == 1, initOverTrig, initOverLight, initKeepMicLed, effective.PlayerLedBattery);
+                                                btPlayerLedOverrideActive = effective.PlayerLedBattery;
                                                 createdVs.FullOutputReceived += createdPacer.EnqueueStatePassthrough;
                                                 subscribedBtPacer = true;
                                                 Log.Write($"蓝牙复合 {desired.ModeName} 已启动（Opus={(createdPacer.IsOpusAvailable ? "ON" : "OFF")}）");
                                             }else{
                                                 createdBridge = new UsbAudioBridge(createdVs.UsbAudio);
                                                 createdBridge.SetRumblePct(effective.Rumble);
-                                                lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); }
+                                                lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); Volatile.Write(ref direct02LastGamePlayerLeds, -1); }
+                                                direct02SuppressedGamePlayerLed = false;
                                                 direct02LoggedFirst = 0;
                                                 direct02Active = true;
                                                 createdVs.FullOutputReceived += EnqueueDirect02;
@@ -4127,7 +4313,8 @@ sealed class Engine : IDisposable
                                         }
                                         else
                                         {
-                                            lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); }
+                                            lock (direct02Gate) { direct02HasPending = false; direct02RestoreHapticsRequested = false; Array.Clear(direct02Pending); Volatile.Write(ref direct02LastGamePlayerLeds, -1); }
+                                            direct02SuppressedGamePlayerLed = false;
                                             direct02LoggedFirst = 0;
                                             direct02Active = true;
                                             createdVs.FullOutputReceived += EnqueueDirect02;
@@ -4542,6 +4729,7 @@ sealed class Engine : IDisposable
                             bool triggers=needStopImp || (pendingFeedback && (p.HasResistance || resist || p.Adaptive!=null));
                             bool okStop = Write(p,0,led,triggers,motors!=0);
                             if(okStop){
+                                if(led && p.Light==0 && p.PlayerLedBattery)playerLedCtrl.InvalidateAfterLedReset(wallNow);
                                 if(needStopImp){hwImpulseActive=false;impulseTestActive=false;loadTestActive=false;lastImpulseTestRev=0;pendingImpulse=false;}
                                 if(pendingFeedback){feedback=now;if(allowLed)pendingFeedback=false;}
                             }else if(needStopImp){
@@ -4761,11 +4949,42 @@ sealed class Engine : IDisposable
                         pendingImpulse = true;
                     }
                     bool fbChange=change || pendingFeedback || loadChanged || (!nativePassthroughNow && p.Xbox && impulseTestChanged);
+                    bool deferDirect02ForLightReset = ShouldDeferPlayerLedDisableHandoff(lit, fbProfile.Light);
+                    if (direct02Active &&
+                        NeedsPlayerLedDisableHandoff(fbProfile.PlayerLedBattery, playerLedCtrl.OwnsHardware, direct02SuppressedGamePlayerLed) &&
+                        !deferDirect02ForLightReset && !playerLedCtrl.IsInCooldown(wallNow))
+                    {
+                        bool d02Committed;
+                        int restoredMask;
+                        lock (direct02Gate)
+                        {
+                            d02Committed = TryQueueDirect02PlayerLedRestoreLocked(
+                                direct02Pending, ref direct02HasPending, direct02LastGamePlayerLeds,
+                                allowNonZeroRestore: btLightbarInitDone, out restoredMask, out bool injected);
+                            if (injected) { direct02Retries = 0; direct02RetryExhaustedLogged = false; }
+                        }
+                        if (d02Committed)
+                        {
+                            direct02SuppressedGamePlayerLed = false;
+                            playerLedCtrl.MarkWritten(restoredMask, whileEnabled: false);
+                            playerLedTouched = true;
+                        }
+                    }
                     FlushDirect02(now, fbProfile, wantLoadTest, isTestPulse);
+                    if (direct02PlayerLedDropped)
+                    {
+                        direct02PlayerLedDropped = false;
+                        playerLedCtrl.InvalidateOnDeliveryDrop(wallNow, fbProfile.PlayerLedBattery, rearmDisableRestore: playerLedTouched);
+                    }
                     int minFbGap=bt?16:6;
                     if(fbChange || now-feedback>=minFbGap){
                         bool nativePassthrough=btPacer!=null || direct02Active;
-                        bool led=fbChange && (fbProfile.Light!=0 || lit);
+                        bool passthroughSuppressedGameLed = btPacer != null ? btPacer.HasSuppressedGamePlayerLed : (direct02Active && direct02SuppressedGamePlayerLed);
+                        bool needPassthroughDisableHandoff = nativePassthrough &&
+                            NeedsPlayerLedDisableHandoff(fbProfile.PlayerLedBattery, playerLedCtrl.OwnsHardware, passthroughSuppressedGameLed);
+                        bool needLightbarReleaseForHandoff = nativePassthrough &&
+                            NeedsLightbarReleaseForHandoff(lit, fbProfile.Light, fbProfile.PlayerLedBattery, playerLedCtrl.OwnsHardware, passthroughSuppressedGameLed);
+                        bool led=(fbChange || needLightbarReleaseForHandoff) && (fbProfile.Light!=0 || lit);
                         // In native DS5/DSE passthrough mode (BT composite or wired USB HIDMaestro), game adaptive triggers
                         // flow directly via 0x02 passthrough; only write DualFusion triggers when manual override/load test
                         // is active or just disabled (resist==true).
@@ -4780,71 +4999,140 @@ sealed class Engine : IDisposable
                             : (motors!=next || (next!=0 && (fbChange || now-feedback>200)));
                         int desiredLed = Volatile.Read(ref desiredMicLed);
                         bool sendMicLed = (!bt || btPacer!=null) && pendingMicLed && desiredLed >= 0;
-                        if(btPacer!=null && (pendingMicLed || change || loadChanged))
-                            btPacer.UpdateConfig(p, filter.Active, desiredLed == 1,
-                                overrideTriggers: fbProfile.HasResistance || fbProfile.Adaptive != null || wantLoadTest,
-                                overrideLight: fbProfile.Light != 0,
-                                suppressGameMicLed: desiredLed >= 0);
+                        bool deferForLightReset = ShouldDeferPlayerLedDisableHandoff(lit, fbProfile.Light);
+                        if (btPacer != null)
+                        {
+                            int curDropGen = btPacer.PlayerLedDropGen;
+                            if (curDropGen != seenPlayerLedDropGen)
+                            {
+                                seenPlayerLedDropGen = curDropGen;
+                                playerLedCtrl.InvalidateOnDeliveryDrop(wallNow, fbProfile.PlayerLedBattery, rearmDisableRestore: playerLedTouched);
+                            }
+                            if (NeedsPlayerLedDisableHandoff(fbProfile.PlayerLedBattery, playerLedCtrl.OwnsHardware, btPacer.HasSuppressedGamePlayerLed) &&
+                                !deferForLightReset && !playerLedCtrl.IsInCooldown(wallNow) &&
+                                btPacer.TryDisablePlayerLedOverrideAndRestore(allowNonZeroRestore: btLightbarInitDone, out int restored))
+                            {
+                                playerLedCtrl.MarkWritten(restored, whileEnabled: false);
+                                playerLedTouched = true;
+                                btPlayerLedOverrideActive = false;
+                            }
+                            bool btHoldPlayerLedOverride = fbProfile.PlayerLedBattery || playerLedCtrl.OwnsHardware || btPacer.HasSuppressedGamePlayerLed;
+                            if (ShouldRefreshBtPacerConfig(pendingMicLed, change, loadChanged, btHoldPlayerLedOverride, btPlayerLedOverrideActive))
+                            {
+                                btPacer.UpdateConfig(p, filter.Active, desiredLed == 1,
+                                    overrideTriggers: fbProfile.HasResistance || fbProfile.Adaptive != null || wantLoadTest,
+                                    overrideLight: fbProfile.Light != 0,
+                                    suppressGameMicLed: desiredLed >= 0,
+                                    overridePlayerLeds: btHoldPlayerLedOverride);
+                                btPlayerLedOverrideActive = btHoldPlayerLedOverride;
+                            }
+                        }
+                        // Re-evaluate post-handoff eligibility in case btPacer just completed restore on this tick.
+                        passthroughSuppressedGameLed = btPacer != null ? btPacer.HasSuppressedGamePlayerLed : (direct02Active && direct02SuppressedGamePlayerLed);
+                        needPassthroughDisableHandoff = nativePassthrough &&
+                            NeedsPlayerLedDisableHandoff(fbProfile.PlayerLedBattery, playerLedCtrl.OwnsHardware, passthroughSuppressedGameLed);
+                        bool hasPendingNonZeroRestore = btPacer != null
+                            ? btPacer.LastGamePlayerLeds > 0
+                            : (direct02Active && Volatile.Read(ref direct02LastGamePlayerLeds) > 0);
+                        // In passthrough modes (btPacer / direct02), atomic disable restore is exclusively owned by
+                        // DisablePlayerLedOverrideAndRestore / QueueDirect02PlayerLedRestoreLocked so Write() never
+                        // clobbers a cached/newer game player LED mask during simultaneous Light->Default teardown.
+                        bool passthroughOwnsDisable = !fbProfile.PlayerLedBattery && (btPacer != null || direct02Active);
+                        int desiredPlayerLed = passthroughOwnsDisable
+                            ? -1
+                            : playerLedCtrl.Evaluate(
+                                fbProfile.PlayerLedBattery, devGen,
+                                lastStableBat ?? -1, lastStableChg ?? false, lastBatFull,
+                                wallNow, restoreMaskOnDisable: 0);
                         // Per Linux hid-playstation.c & SDL3 SDL_hidapi_ps5.c: once BT startup LED animation completes
                         // (sensor_timestamp >= 10,200,000 ticks ~= 3.4s, or fallback after 3.5s), send one-shot LIGHT_OUT (0x02)
-                        // as its own packet BEFORE sending custom RGB colors on Bluetooth so firmware never ignores them.
-                        // When btPacer is active, wait until btPacer physically succeeds writing standalone LIGHT_OUT before sending RGB.
+                        // as its own packet BEFORE sending custom RGB colors or player LEDs (including deferred non-zero
+                        // disable restores) on Bluetooth so firmware never ignores them.
+                        // When btPacer is active, wait until btPacer physically succeeds writing standalone LIGHT_OUT before sending LEDs.
                         bool awaitingBtLightbarInit = false;
-                        if (!btLightbarInitDone && fbProfile.Light != 0)
+                        bool wantPlayerLedEnable = fbProfile.PlayerLedBattery && desiredPlayerLed >= 0;
+                        bool wantBtInitForDisableRestore = needPassthroughDisableHandoff && hasPendingNonZeroRestore;
+                        if (!btLightbarInitDone && (fbProfile.Light != 0 || wantPlayerLedEnable || wantBtInitForDisableRestore))
                         {
                             bool startupReady = !f.Full || f.SensorTimestamp >= 10_200_000u || now >= 3500;
-                            if (!startupReady)
+                            if (btPacer != null)
                             {
-                                led = false;
-                            }
-                            else if (btPacer != null)
-                            {
-                                if (btPacer.IsLightbarInitSent)
+                                if (!startupReady)
+                                {
+                                    if (fbProfile.Light != 0) led = false;
+                                    desiredPlayerLed = -1;
+                                }
+                                else if (btPacer.IsLightbarInitSent)
                                 {
                                     btLightbarInitDone = true;
                                     pendingFeedback = true;
-                                    led = true;
+                                    if (fbProfile.Light != 0) led = true;
                                 }
                                 else
                                 {
                                     btPacer.RequestLightbarInit();
                                     awaitingBtLightbarInit = true;
-                                    led = false;
+                                    if (fbProfile.Light != 0) led = false;
+                                    desiredPlayerLed = -1;
                                 }
                             }
-                            else if (!feedbackError || now - feedback > 1000)
+                            else if (ShouldAttemptBtStartupLightbarInit(btLightbarInitDone, fbProfile.Light != 0, wantPlayerLedEnable || wantBtInitForDisableRestore, startupReady, now, btLightbarInitNextRetryMs))
                             {
                                 try
                                 {
-                                    var initPkt = Reports.MakeLightbarInit(true, seq++);
-                                    stream.Write(initPkt);
+                                    int initLen = Reports.WriteTo(outBuf, bt: true, seq++, fbProfile, 0, light: false, triggers: false, vibration: false, lightbarSetupOut: true);
+                                    stream.Write(outBuf, initLen);
                                     btLightbarInitDone = true;
+                                    btLightbarInitNextRetryMs = 0;
                                     pendingFeedback = true;
-                                    led = true;
+                                    if (fbProfile.Light != 0) led = true;
                                 }
-                                catch { led = false; }
+                                catch
+                                {
+                                    btLightbarInitNextRetryMs = now + 1000;
+                                    if (fbProfile.Light != 0) led = false;
+                                    desiredPlayerLed = -1;
+                                }
                             }
                             else
                             {
-                                led = false;
+                                if (fbProfile.Light != 0) led = false;
+                                desiredPlayerLed = -1;
                             }
                         }
-                        if((led || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
-                            bool wroteOk = Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1);
+                        // Never combine RELEASE_LEDS (0x08) with a non-zero player LED mask in the same packet;
+                        // let RELEASE_LEDS run alone first and re-apply player LEDs cleanly after RELEASE_LEDS completes.
+                        // (BluetoothPacer also structurally enforces this split on wire delivery under backpressure/retries.)
+                        int sendPlayerLed = (led && fbProfile.Light == 0 && desiredPlayerLed > 0) ? -1 : desiredPlayerLed;
+                        bool sendPlayerLedNow = sendPlayerLed >= 0;
+                        if((led || sendPlayerLedNow || triggers || vib || sendMicLed) && (!feedbackError || now-feedback>1000)){
+                            bool wroteOk = Write(fbProfile,next,led,triggers,vib,sendMicLed,desiredLed==1,sendPlayerLed);
                             if(wroteOk){
+                                if(sendPlayerLedNow){
+                                    playerLedCtrl.MarkWritten(sendPlayerLed,fbProfile.PlayerLedBattery);
+                                    if(sendPlayerLed != 0) playerLedTouched = true;
+                                    else if(!fbProfile.PlayerLedBattery) playerLedTouched = false;
+                                }
+                                if(led && fbProfile.Light==0 && (fbProfile.PlayerLedBattery || desiredPlayerLed > 0))playerLedCtrl.InvalidateAfterLedReset(wallNow);
                                 if(zeroRumbleNow)direct02TouchedMotors=false;
                                 if(triggers){
                                     hwImpulseActive = useImpulse && (lastImpL > 0 || lastImpR > 0);
                                     pendingImpulse = false;
                                 }
-                                pendingFeedback=awaitingBtLightbarInit;
+                                bool needPostReleaseHandoff = led && fbProfile.Light == 0 &&
+                                    NeedsPlayerLedDisableHandoff(fbProfile.PlayerLedBattery, playerLedCtrl.OwnsHardware,
+                                        btPacer != null ? btPacer.HasSuppressedGamePlayerLed : (direct02Active && direct02SuppressedGamePlayerLed));
+                                pendingFeedback=awaitingBtLightbarInit || needPostReleaseHandoff;
                                 pendingMicLed=false;
+                            }else{
+                                if(sendPlayerLedNow)playerLedCtrl.MarkWriteFailed(wallNow);
+                                if(needLightbarReleaseForHandoff)pendingFeedback=true;
                             }
                             feedback=now;
-                        }else if(awaitingBtLightbarInit){
+                        }else if(awaitingBtLightbarInit || needLightbarReleaseForHandoff){
                             pendingFeedback=true;
-                            feedback=now;
-                        }else if(!led && !triggers && !vib && !sendMicLed){
+                            if(awaitingBtLightbarInit)feedback=now;
+                        }else if(!led && !sendPlayerLedNow && !triggers && !vib && !sendMicLed && !wantBtInitForDisableRestore){
                             pendingFeedback=false;
                         }
                     }

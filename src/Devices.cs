@@ -22,7 +22,7 @@ static class Reports
         foreach(byte b in bytes)Add(b);
         return ~c;
     }
-    public static int WriteTo(Span<byte> data,bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false,bool useVibrationV2=false,bool legacyHalfAmplitude=false,bool lightbarSetupOut=false)
+    public static int WriteTo(Span<byte> data,bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false,bool useVibrationV2=false,bool legacyHalfAmplitude=false,bool lightbarSetupOut=false,int playerLeds=-1)
     {
         int len=bt?78:48;
         data[..len].Clear();
@@ -81,14 +81,18 @@ static class Reports
                 b[44]=(byte)r;b[45]=(byte)g;b[46]=(byte)blue;
             }
         }
+        if(playerLeds>=0){
+            b[1]|=0x10;
+            b[43]=(byte)(playerLeds & 0x1F);
+        }
         if(bt)BinaryPrimitives.WriteUInt32LittleEndian(data.Slice(74,4),Crc(0xa2,data[..74]));
         return len;
     }
 
-    public static byte[] Make(bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false,bool useVibrationV2=false,bool legacyHalfAmplitude=false,bool lightbarSetupOut=false)
+    public static byte[] Make(bool bt,int seq,Profile p,int motors,bool light,bool triggers,bool vibration,bool micLed=false,bool micMuted=false,bool useVibrationV2=false,bool legacyHalfAmplitude=false,bool lightbarSetupOut=false,int playerLeds=-1)
     {
         byte[] data=new byte[bt?78:48];
-        WriteTo(data,bt,seq,p,motors,light,triggers,vibration,micLed,micMuted,useVibrationV2,legacyHalfAmplitude,lightbarSetupOut);
+        WriteTo(data,bt,seq,p,motors,light,triggers,vibration,micLed,micMuted,useVibrationV2,legacyHalfAmplitude,lightbarSetupOut,playerLeds);
         return data;
     }
 
@@ -127,7 +131,8 @@ static class Reports
         bool overrideLight = false,
         bool suppressGameRumble = false,
         bool suppressGameMicLed = false,
-        bool allowMotorStop = false)
+        bool allowMotorStop = false,
+        bool overridePlayerLeds = false)
     {
         dst47.Clear();
         int copyLen = Math.Min(47, usbBody47.Length);
@@ -171,6 +176,11 @@ static class Reports
             dst47[1] = (byte)(dst47[1] & ~0x0C);
             dst47[38] = (byte)(dst47[38] & ~0x03);
         }
+        if (overridePlayerLeds)
+        {
+            dst47[1] = (byte)(dst47[1] & ~0x18);
+            dst47[43] = 0;
+        }
         if (suppressGameMicLed)
             dst47[1] = (byte)(dst47[1] & ~0x01);
         // In BT composite audio mode, DualFusion owns BT audio routing & DAC volume; don't let USB 0x02 reset BT audio flags.
@@ -201,7 +211,8 @@ static class Reports
         bool suppressGameRumble = false,
         bool suppressGameMicLed = false,
         bool voiceCoilActive = false,
-        bool allowMotorStop = false)
+        bool allowMotorStop = false,
+        bool overridePlayerLeds = false)
     {
         dst47.Clear();
         if (usbBody47.Length < 4) return false;
@@ -237,6 +248,11 @@ static class Reports
         {
             dst47[1] = (byte)(dst47[1] & ~0x0C);
             dst47[38] = (byte)(dst47[38] & ~0x03);
+        }
+        if (overridePlayerLeds)
+        {
+            dst47[1] = (byte)(dst47[1] & ~0x18);
+            dst47[43] = 0;
         }
         if (suppressGameMicLed)
             dst47[1] = (byte)(dst47[1] & ~0x01);

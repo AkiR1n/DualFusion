@@ -175,7 +175,11 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool cfgHidHideActive;
     volatile bool cfgOverrideTriggers;
     volatile bool cfgOverrideLight;
+    volatile bool cfgOverridePlayerLeds;
     volatile bool cfgSuppressGameMicLed;
+    volatile int lastGamePlayerLeds = -1;
+    volatile bool suppressedGamePlayerLed;
+    int playerLedDropGen;
     volatile bool audioStreaming;
     volatile bool micStreaming;
     volatile int hostSpeakerPct = 85;
@@ -238,6 +242,9 @@ internal sealed class BluetoothPacer : IDisposable
     public bool HasActiveClassicRumble => classicRumbleLatched;
     public bool HasTouchedTriggers => touchedTriggers;
     public bool HasTouchedLight => touchedLight;
+    public int LastGamePlayerLeds => lastGamePlayerLeds;
+    public bool HasSuppressedGamePlayerLed => suppressedGamePlayerLed;
+    public int PlayerLedDropGen => Volatile.Read(ref playerLedDropGen);
     public bool DisposeJoinTimedOut => disposeJoinTimedOut;
     internal bool IsWorkerExited => !pacerThread.IsAlive;
     public bool IsLightbarInitSent => lightbarInitSent;
@@ -400,7 +407,7 @@ internal sealed class BluetoothPacer : IDisposable
         SignalWake();
     }
 
-    public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted, bool overrideTriggers = false, bool overrideLight = false, bool suppressGameMicLed = false)
+    public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted, bool overrideTriggers = false, bool overrideLight = false, bool suppressGameMicLed = false, bool overridePlayerLeds = false)
     {
         bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted || cfgAllowBtMic != p.AllowBtMic;
         bool needZeroClassicRumble = false;
@@ -428,6 +435,7 @@ internal sealed class BluetoothPacer : IDisposable
             cfgHidHideActive = hidHideActive;
             cfgOverrideTriggers = overrideTriggers;
             cfgOverrideLight = overrideLight;
+            cfgOverridePlayerLeds = overridePlayerLeds;
             cfgSuppressGameMicLed = suppressGameMicLed;
             hasLastPassthrough = false;
         }
@@ -441,6 +449,82 @@ internal sealed class BluetoothPacer : IDisposable
             SignalWake();
         }
     }
+
+    // Atomically disables player LED override and queues a restore to the latest game-requested
+    // player LED mask (or 0x00 if none) under the same stateGate lock so a newer game 0x10 packet
+    // arriving right after disable can never be overwritten by a stale cached mask.
+    // When allowNonZeroRestore is false (Bluetooth startup LIGHT_OUT not yet completed) and the
+    // selected mask is non-zero, preserves override/suppression untouched and returns false so caller
+    // defers handoff until LIGHT_OUT succeeds (eliminating any snapshot-to-lock TOCTOU).
+    public bool TryDisablePlayerLedOverrideAndRestore(bool allowNonZeroRestore, out int restoredMask)
+    {
+        lock (stateGate)
+        {
+            // Defensive guard: if override was already cleared and a newer game 0x10 is pending, never overwrite it.
+            if (!cfgOverridePlayerLeds && hasPendingState && (pendingBody47[1] & 0x10) != 0)
+            {
+                int pendingMask = pendingBody47[43] & 0x1F;
+                if (!allowNonZeroRestore && pendingMask > 0)
+                {
+                    restoredMask = pendingMask;
+                    return false;
+                }
+                suppressedGamePlayerLed = false;
+                restoredMask = pendingMask;
+                return true;
+            }
+            int candidate = lastGamePlayerLeds >= 0 ? lastGamePlayerLeds : 0;
+            if (!allowNonZeroRestore && candidate > 0)
+            {
+                restoredMask = candidate;
+                return false;
+            }
+            cfgOverridePlayerLeds = false;
+            suppressedGamePlayerLed = false;
+            hasLastPassthrough = false;
+            Span<byte> restoreBody = stackalloc byte[47];
+            restoreBody.Clear();
+            restoreBody[1] = 0x10;
+            restoreBody[43] = (byte)candidate;
+            if (!hasPendingState) Array.Clear(pendingBody47);
+            MergeStateBody47(pendingBody47, restoreBody);
+            hasPendingState = true;
+            stateRetryCount = 0;
+            loggedStateRetryExhausted = false;
+            touchedLight = true;
+            restoredMask = candidate;
+        }
+        SignalWake();
+        return true;
+    }
+
+    // DualSense firmware can discard non-zero player LEDs (0x10) when combined with RELEASE_LEDS (0x08)
+    // in the same output packet. Split any combined (0x08 + non-zero 0x10) body into RELEASE_LEDS first
+    // (txBody47) and standalone player LEDs second (deferred47) so physical ordering holds under retries/backpressure.
+    internal static bool SplitReleaseLedsAndNonZeroPlayerLed(Span<byte> txBody47, Span<byte> deferred47)
+    {
+        deferred47.Clear();
+        if (txBody47.Length < 44) return false;
+        if ((txBody47[1] & 0x08) != 0 && (txBody47[1] & 0x10) != 0 && (txBody47[43] & 0x1F) != 0)
+        {
+            deferred47[1] = 0x10;
+            deferred47[43] = (byte)(txBody47[43] & 0x1F);
+            txBody47[1] = (byte)(txBody47[1] & ~0x10);
+            txBody47[43] = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // Only pure RGB lightbar updates (0x04, optionally with 0x40 motor_power_reduction) are safe for lossy
+    // async streaming; player LEDs (0x10) MUST use synchronous delivery so updates are never silently lost.
+    internal static bool IsCosmeticRgbOnlyState47(ReadOnlySpan<byte> body47) =>
+        body47.Length >= 47 && body47[0] == 0 && (body47[1] & ~0x44) == 0 && body47[38] == 0;
+
+    // Pure cosmetic RGB (0x04) or player-LED-only (0x10) updates can defer by one 10.67 ms tick from an even
+    // 0x39 audio carrier tick to the quiet odd tick, where player LEDs still transmit via SafeWriteSync.
+    internal static bool ShouldDeferToOddTick47(ReadOnlySpan<byte> body47) =>
+        body47.Length >= 47 && body47[0] == 0 && (body47[1] & ~0x54) == 0 && body47[38] == 0;
 
     // Losslessly merges an incoming 47-byte common state body into an accumulated pending body so back-to-back
     // USB 0x02 packets (e.g., adaptive trigger command followed 2 ms later by LED/rumble packet) NEVER drop triggers,
@@ -464,6 +548,14 @@ internal sealed class BluetoothPacer : IDisposable
         {
             target47[0] |= f0;
             target47[38] |= f2;
+        }
+        // Newer RELEASE_LEDS (0x08) without an explicit player-LED mask (0x10) supersedes any older
+        // pending or deferred player LED mask so a later game release never resurrects a stale mask,
+        // while preserving older 0x08 -> newer 0x10 ordering for SplitReleaseLedsAndNonZeroPlayerLed.
+        if ((f1 & 0x08) != 0 && (f1 & 0x10) == 0)
+        {
+            target47[1] = (byte)(target47[1] & ~0x10);
+            target47[43] = 0;
         }
         target47[1] |= f1;
         if ((f0 & 0x04) != 0 && incoming47.Length >= 21) incoming47.Slice(10, 11).CopyTo(target47.Slice(10, 11));
@@ -544,6 +636,16 @@ internal sealed class BluetoothPacer : IDisposable
             {
                 classicRumbleModeLatched = true;
             }
+            if ((usbBody47[1] & 0x10) != 0 && usbBody47.Length > 43)
+            {
+                lastGamePlayerLeds = usbBody47[43] & 0x1F;
+                if (cfgOverridePlayerLeds) suppressedGamePlayerLed = true;
+            }
+            else if ((usbBody47[1] & 0x08) != 0)
+            {
+                lastGamePlayerLeds = -1;
+                if (cfgOverridePlayerLeds) suppressedGamePlayerLed = false;
+            }
             // Allow (0,0) motor stops whenever classic rumble is latched OR 4ch voice-coil haptics are NOT active
             // (so speaker-only games like Days Gone never strip motor stops while ZZZ's active 4ch haptics still strip idle zeros).
             bool allowStop = classicRumbleLatched || !hapticsCoilActive;
@@ -553,7 +655,8 @@ internal sealed class BluetoothPacer : IDisposable
                 overrideTriggers: cfgOverrideTriggers,
                 overrideLight: cfgOverrideLight,
                 suppressGameMicLed: cfgSuppressGameMicLed,
-                allowMotorStop: allowStop);
+                allowMotorStop: allowStop,
+                overridePlayerLeds: cfgOverridePlayerLeds);
             if (prepared[0] != 0 || prepared[1] != 0 || prepared[38] != 0)
             {
                 // If only cosmetic RGB (bytes 44..46) changed while ownership/triggers/other flags are already applied
@@ -1042,6 +1145,7 @@ internal sealed class BluetoothPacer : IDisposable
         bool batchFrame0Headset = false;
         int audioPacketCounter = 0;
         var scratch47 = new byte[47];
+        var deferredPlayer47 = new byte[47];
         WaitHandle[] idleWaits = [stop, wakeEvent];
         WaitHandle[]? tickWaits = waitTimer != null ? [stop, waitTimer] : null;
         bool idleSleep = false;
@@ -1464,6 +1568,10 @@ internal sealed class BluetoothPacer : IDisposable
                 }
             }
 
+            // Enforce physical packet separation between RELEASE_LEDS (0x08) and non-zero player LEDs (0x10):
+            // send RELEASE_LEDS first and requeue player LEDs underneath any newer state only once 0x08 succeeds.
+            bool hasDeferredPlayerLed = hasState && SplitReleaseLedsAndNonZeroPlayerLed(tickState47, deferredPlayer47);
+
             void HandleStateWriteOutcome(WriteOutcome outcome)
             {
                 if (!hasState) return;
@@ -1489,6 +1597,8 @@ internal sealed class BluetoothPacer : IDisposable
                         {
                             classicRumbleLatched = false;
                         }
+                        if (hasDeferredPlayerLed && outcome == WriteOutcome.Ok && !disposed)
+                            RequeueFailedState47(pendingBody47, ref hasPendingState, deferredPlayer47);
                     }
                 }
                 else if (outcome == WriteOutcome.Busy && !disposed)
@@ -1497,6 +1607,8 @@ internal sealed class BluetoothPacer : IDisposable
                     // stripping stale classic/enhanced rumble if a newer restore arrived while in flight.
                     lock (stateGate)
                     {
+                        if (hasDeferredPlayerLed)
+                            MergeStateBody47(tickState47, deferredPlayer47);
                         if (restoreGen != drainedRestoreGen && Reports.IsClassicRumbleCommand(tickState47))
                         {
                             tickState47[0] = (byte)(tickState47[0] & ~0x03);
@@ -1514,6 +1626,8 @@ internal sealed class BluetoothPacer : IDisposable
                     lock (stateGate)
                     {
                         hasLastPassthrough = false;
+                        if (hasDeferredPlayerLed)
+                            MergeStateBody47(tickState47, deferredPlayer47);
                         if (restoreGen != drainedRestoreGen && Reports.IsClassicRumbleCommand(tickState47))
                         {
                             tickState47[0] = (byte)(tickState47[0] & ~0x03);
@@ -1531,6 +1645,7 @@ internal sealed class BluetoothPacer : IDisposable
                             else
                             {
                                 if (stateWasVoiceCoilInit) voiceCoilActive = false;
+                                if ((tickState47[1] & 0x10) != 0) Interlocked.Increment(ref playerLedDropGen);
                                 if (!loggedStateRetryExhausted)
                                 {
                                     loggedStateRetryExhausted = true;
@@ -1548,7 +1663,8 @@ internal sealed class BluetoothPacer : IDisposable
             // Active audio+haptics uses Sony's official 547-byte batched Report 0x39 (2 frames / 21.333 ms = 46.875 pkt/s),
             // halving Windows hidbth radio rate & bandwidth (410 -> 205 kbps) with zero wasted pad bytes and zero 0x90 layout mutation.
             // State updates (0x31) ride in the quiet 10.67 ms odd-tick gap between 0x39 carriers (matches DS5_Bridge output_scheduler).
-            bool stateNeedsSync = hasState && !(tickState47[0] == 0 && (tickState47[1] & ~0x44) == 0 && tickState47[38] == 0);
+            bool stateNeedsSync = hasState && !IsCosmeticRgbOnlyState47(tickState47);
+            bool deferEvenToOdd = hasState && !hasDeferredPlayerLed && ShouldDeferToOddTick47(tickState47);
             bool useAudioReport39 = wantAudio && (audioHoldTicks > 0 || duplexMic) && !audioSuppressed;
             if (!wantAudio || (audioHoldTicks == 0 && !duplexMic))
                 streamBackoff.RecordAudio39Inactive();
@@ -1565,7 +1681,7 @@ internal sealed class BluetoothPacer : IDisposable
                         Buffer.BlockCopy(opus200, 0, batchOpus0, 0, opus200.Length);
                         hasBatchFrame0 = true;
                         batchFrame0Headset = isHeadset;
-                        // Odd tick (no 0x39 emitted): ideal quiet slot for pending 0x31 state (urgent or throttled RGB).
+                        // Odd tick (no 0x39 emitted): ideal quiet slot for pending 0x31 state (sync for player LEDs/urgent, async for RGB).
                         if (hasState)
                         {
                             Array.Clear(txBuf);
@@ -1586,9 +1702,9 @@ internal sealed class BluetoothPacer : IDisposable
                     bool audioSuppressedAfterState = false;
                     if (hasState)
                     {
-                        if (stateNeedsSync)
+                        if (!deferEvenToOdd)
                         {
-                            // Urgent state (triggers/rumble/voice-coil init): send 0x31 BEFORE 0x39 so 0x39 stays async in the pool.
+                            // Urgent state (triggers/rumble/voice-coil init/RELEASE_LEDS): send 0x31 BEFORE 0x39 so 0x39 stays async in the pool.
                             Array.Clear(txBuf);
                             int nextSeq = seqBt;
                             Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
@@ -1610,8 +1726,8 @@ internal sealed class BluetoothPacer : IDisposable
                         }
                         else
                         {
-                            // Cosmetic RGB-only update: merge underneath pending state for the next odd tick (10.67 ms later)
-                            // so it never collides with 0x39 AND never drops if a concurrent trigger update arrived.
+                            // Cosmetic RGB or standalone player-LED update: merge underneath pending state for the next odd tick
+                            // (10.67 ms later) so it never collides with 0x39 AND still delivers synchronously on the odd tick for 0x10.
                             lock (stateGate)
                             {
                                 RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);

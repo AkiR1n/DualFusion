@@ -302,6 +302,8 @@ public sealed partial class Dashboard : UserControl
             AxisView = null;
             MappingTiles = null;
             SwipeToggle = null;
+            PlayerLedBatteryToggle = null;
+            FeelLightingRowCountForSmoke = 0;
             lastComponents = null;
             EditorPending = true;
             return;

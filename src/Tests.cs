@@ -6371,6 +6371,431 @@ static class Tests
                           hapIndependent && hapSub3 && hapHit1s && hapCooldownAuthoritative && hapClearedAfterDeadline,
                           "BluetoothPacer.BtStreamBackoffPolicy enforces authoritative cooldowns (late Ok/Failed ignored during suppression), 4s->8s->15s escalation, uninterrupted 10s reset, Busy neutrality, and independent 1000ms 0x32 backoff");
                 }
+
+                // Player LED (5 white LEDs) Battery indicator: mapping, BatteryStabilizer debounce, charging pulse,
+                // USB & BT report encoding, game passthrough priority, JSON source-gen backward compat, and C-tier draft sync
+                {
+                    // 1) Exact 1..5 LED bucket mapping (5-bit mask 0x01..0x1F)
+                    bool mapOk = PlayerLedBatteryController.LevelForBattery(-1) == 0 &&
+                                 PlayerLedBatteryController.ComputeMask(-1, false, false, true) == -1 &&
+                                 PlayerLedBatteryController.ComputeMask(0, false, false, true) == 0x01 &&
+                                 PlayerLedBatteryController.ComputeMask(5, false, false, true) == 0x01 &&
+                                 PlayerLedBatteryController.ComputeMask(15, false, false, true) == 0x01 &&
+                                 PlayerLedBatteryController.ComputeMask(20, false, false, true) == 0x01 &&
+                                 PlayerLedBatteryController.ComputeMask(21, false, false, true) == 0x03 &&
+                                 PlayerLedBatteryController.ComputeMask(35, false, false, true) == 0x03 &&
+                                 PlayerLedBatteryController.ComputeMask(40, false, false, true) == 0x03 &&
+                                 PlayerLedBatteryController.ComputeMask(41, false, false, true) == 0x07 &&
+                                 PlayerLedBatteryController.ComputeMask(55, false, false, true) == 0x07 &&
+                                 PlayerLedBatteryController.ComputeMask(60, false, false, true) == 0x07 &&
+                                 PlayerLedBatteryController.ComputeMask(61, false, false, true) == 0x0F &&
+                                 PlayerLedBatteryController.ComputeMask(75, false, false, true) == 0x0F &&
+                                 PlayerLedBatteryController.ComputeMask(80, false, false, true) == 0x0F &&
+                                 PlayerLedBatteryController.ComputeMask(81, false, false, true) == 0x1F &&
+                                 PlayerLedBatteryController.ComputeMask(85, false, false, true) == 0x1F &&
+                                 PlayerLedBatteryController.ComputeMask(95, false, false, true) == 0x1F &&
+                                 PlayerLedBatteryController.ComputeMask(100, false, true, true) == 0x1F &&
+                                 // Charging pulses top LED (level-1 solid + level blinking); Full locks solid 0x1F
+                                 PlayerLedBatteryController.ComputeMask(5, true, false, true) == 0x01 &&
+                                 PlayerLedBatteryController.ComputeMask(5, true, false, false) == 0x00 &&
+                                 PlayerLedBatteryController.ComputeMask(65, true, false, true) == 0x0F &&
+                                 PlayerLedBatteryController.ComputeMask(65, true, false, false) == 0x07 &&
+                                 PlayerLedBatteryController.ComputeMask(85, true, false, true) == 0x1F &&
+                                 PlayerLedBatteryController.ComputeMask(85, true, false, false) == 0x0F &&
+                                 PlayerLedBatteryController.ComputeMask(100, true, true, false) == 0x1F;
+                    Check(mapOk, "PlayerLedBatteryController maps stabilized battery 0..100% cleanly to 1..5 LEDs (0x01..0x1F) with top-bar charging pulse and steady Full");
+
+                    // 2) End-to-end BatteryStabilizer + PlayerLedBatteryController state machine
+                    var stabLed = new BatteryStabilizer();
+                    var ledCtrl = new PlayerLedBatteryController();
+                    // Disabled by default -> no writes
+                    bool offNoop = ledCtrl.Evaluate(false, 1, 75, false, false, 1000) == -1 && !ledCtrl.OwnsHardware;
+                    // First valid reading at 75% discharging -> 0x0F immediately; duplicate ticks emit nothing
+                    var (b0, c0) = stabLed.Observe(1, true, 75, false, 1000);
+                    int m0 = ledCtrl.Evaluate(true, 1, b0, c0, false, 1000);
+                    ledCtrl.MarkWritten(m0, true);
+                    int mDup = ledCtrl.Evaluate(true, 1, b0, c0, false, 1200);
+                    // Transient 75% -> 85% flicker (<4s) is debounced by BatteryStabilizer -> zero LED flicker
+                    var (bJit, cJit) = stabLed.Observe(1, true, 85, false, 3000);
+                    int mJit = ledCtrl.Evaluate(true, 1, bJit, cJit, false, 3000);
+                    // Sustained 85% (>=4s) commits -> 5 LEDs (0x1F)
+                    var (b5, c5) = stabLed.Observe(1, true, 85, false, 7000);
+                    int m5 = ledCtrl.Evaluate(true, 1, b5, c5, false, 7000);
+                    ledCtrl.MarkWritten(m5, true);
+                    // Plugging in charger while steady 0x1F -> starts on low half-cycle (0x0F) immediately, then toggles 0x1F at +900ms
+                    int mChg0 = ledCtrl.Evaluate(true, 1, 85, true, false, 8000);
+                    ledCtrl.MarkWritten(mChg0, true);
+                    int mChgMid = ledCtrl.Evaluate(true, 1, 85, true, false, 8899);
+                    int mChg1 = ledCtrl.Evaluate(true, 1, 85, true, false, 8900);
+                    ledCtrl.MarkWritten(mChg1, true);
+                    int mChg2 = ledCtrl.Evaluate(true, 1, 85, true, false, 9800);
+                    ledCtrl.MarkWritten(mChg2, true);
+                    // BatteryFull locks solid 0x1F immediately and stops pulsing
+                    int mFull = ledCtrl.Evaluate(true, 1, 100, false, true, 9900);
+                    ledCtrl.MarkWritten(mFull, true);
+                    int mFullSteady = ledCtrl.Evaluate(true, 1, 100, false, true, 12000);
+                    // Write failure backs off 1000ms, then retries cleanly; InvalidateAfterLedReset waits 40ms then re-applies
+                    ledCtrl.InvalidateAfterLedReset(12000);
+                    int mWaitReset = ledCtrl.Evaluate(true, 1, 100, false, true, 12039);
+                    int mAfterReset = ledCtrl.Evaluate(true, 1, 100, false, true, 12040);
+                    ledCtrl.MarkWriteFailed(12040);
+                    int mDuringBackoff = ledCtrl.Evaluate(true, 1, 100, false, true, 13039);
+                    int mAfterBackoff = ledCtrl.Evaluate(true, 1, 100, false, true, 13040);
+                    ledCtrl.MarkWritten(mAfterBackoff, true);
+                    // Brief invalid (-1) reading preserves charging animation phase without flipping/resetting phase on recovery
+                    var phaseCtrl = new PlayerLedBatteryController();
+                    int ph0 = phaseCtrl.Evaluate(true, 1, 65, true, false, 1000); // high = 0x0F
+                    phaseCtrl.MarkWritten(ph0, true);
+                    int phDrop = phaseCtrl.Evaluate(true, 1, -1, false, false, 1400); // brief -1 -> no write, keep phase
+                    int phRecoverSameHalf = phaseCtrl.Evaluate(true, 1, 65, true, false, 1500); // still in [1000,1900) high half -> no flip!
+                    int phNextHalf = phaseCtrl.Evaluate(true, 1, 65, true, false, 1900); // crosses 900ms -> low = 0x07
+                    // DeviceGeneration change resets controller state cleanly and re-emits immediately
+                    int phNewGen = phaseCtrl.Evaluate(true, 2, 65, false, false, 1950);
+                    // Delivery drop re-arms disable restore after 1000ms cooldown
+                    var dropCtrl = new PlayerLedBatteryController();
+                    int d0 = dropCtrl.Evaluate(true, 1, 75, false, false, 1000);
+                    dropCtrl.MarkWritten(d0, true);
+                    dropCtrl.MarkWritten(0x04, whileEnabled: false);
+                    dropCtrl.InvalidateOnDeliveryDrop(2000, enabled: false, rearmDisableRestore: true);
+                    bool dropRearmedWithCooldown = dropCtrl.OwnsHardware && dropCtrl.IsInCooldown(2500) &&
+                                                   dropCtrl.Evaluate(false, 1, 75, false, false, 2999, restoreMaskOnDisable: 0x04) == -1 &&
+                                                   !dropCtrl.IsInCooldown(3000) &&
+                                                   dropCtrl.Evaluate(false, 1, 75, false, false, 3000, restoreMaskOnDisable: 0x04) == 0x04;
+                    // Missing reading (-1) does not clobber LEDs; disabling restores game mask (0x04) even if battery is -1
+                    int mUnknown = ledCtrl.Evaluate(true, 1, -1, false, false, 13100);
+                    int mDisableRestore = ledCtrl.Evaluate(false, 1, -1, false, false, 13200, restoreMaskOnDisable: 0x04);
+                    ledCtrl.MarkWritten(mDisableRestore, false);
+                    int mAfterDisable = ledCtrl.Evaluate(false, 1, 85, false, false, 13300, restoreMaskOnDisable: 0x04);
+                    Check(offNoop && m0 == 0x0F && mDup == -1 && mJit == -1 && m5 == 0x1F &&
+                          mChg0 == 0x0F && mChgMid == -1 && mChg1 == 0x1F && mChg2 == 0x0F &&
+                          mFull == 0x1F && mFullSteady == -1 &&
+                          mWaitReset == -1 && mAfterReset == 0x1F &&
+                          mDuringBackoff == -1 && mAfterBackoff == 0x1F &&
+                          ph0 == 0x0F && phDrop == -1 && phRecoverSameHalf == -1 && phNextHalf == 0x07 && phNewGen == 0x0F &&
+                          dropRearmedWithCooldown &&
+                          mUnknown == -1 && mDisableRestore == 0x04 && !ledCtrl.OwnsHardware && mAfterDisable == -1,
+                          "PlayerLedBatteryController debounces via BatteryStabilizer, pulses charging cleanly, preserves phase across brief -1, resets on devGen, backs off on write fail/drop/RELEASE_LEDS, and restores game mask on disable");
+
+                    // 3) USB (48B) & BT (78B + CRC32) HID output report encoding
+                    var usbLedPkt = Reports.Make(bt: false, seq: 0, new Profile(), 0, light: false, triggers: false, vibration: false, playerLeds: 0x1F);
+                    var btLedPkt = Reports.Make(bt: true, seq: 3, new Profile { Light = 1 }, 0, light: true, triggers: false, vibration: false, playerLeds: 0x0F);
+                    var defLedPkt = Reports.Make(bt: false, seq: 0, new Profile(), 0, light: false, triggers: false, vibration: false);
+                    uint btLedCrc = BinaryPrimitives.ReadUInt32LittleEndian(btLedPkt.AsSpan(74, 4));
+                    bool pktOk = usbLedPkt.Length == 48 && usbLedPkt[0] == 0x02 && usbLedPkt[2] == 0x10 && usbLedPkt[44] == 0x1F &&
+                                 btLedPkt.Length == 78 && btLedPkt[0] == 0x31 && btLedPkt[1] == 0x30 && btLedPkt[4] == 0x14 && btLedPkt[46] == 0x0F &&
+                                 btLedPkt[47] == 26 && btLedPkt[48] == 110 && btLedPkt[49] == 255 &&
+                                 btLedCrc == Reports.Crc(0xa2, btLedPkt.AsSpan(0, 74)) &&
+                                 defLedPkt[2] == 0x00 && defLedPkt[44] == 0x00;
+                    Check(pktOk, "Reports.Make encodes 5-bit player LED mask in USB 0x02 (body[43], valid_flag1=0x10) and BT 0x31 with valid 0xA2 CRC32 while leaving default packets untouched");
+
+                    // 4) Game passthrough priority (USB & BT): overridePlayerLeds strips game 0x10 & 0x08 while preserving game RGB lightbar
+                    var gameMixed = new byte[47];
+                    gameMixed[0] = 0x0C; // triggers
+                    gameMixed[1] = 0x1C; // RGB (0x04) + RELEASE_LEDS (0x08) + player LEDs (0x10)
+                    gameMixed[10] = 0x21; gameMixed[21] = 0x21;
+                    gameMixed[43] = 0x04; // Player 1 center LED
+                    gameMixed[44] = 0xAA; gameMixed[45] = 0x55; gameMixed[46] = 0xCC; // Game RGB
+                    var gameOnlyPlayer = new byte[47];
+                    gameOnlyPlayer[1] = 0x10;
+                    gameOnlyPlayer[43] = 0x0A;
+
+                    var usbOv = new byte[47];
+                    var btOv = new byte[47];
+                    var btOnlyPlayerOv = new byte[47];
+                    bool usbKeepRgb = Reports.TryPrepareUsbPassthroughBody47(usbOv, gameMixed, 100, overrideLight: false, overridePlayerLeds: true) &&
+                                      usbOv[0] == 0x0C && usbOv[1] == 0x04 && usbOv[43] == 0x00 &&
+                                      usbOv[44] == 0xAA && usbOv[45] == 0x55 && usbOv[46] == 0xCC;
+                    bool usbDropOnlyPlayer = !Reports.TryPrepareUsbPassthroughBody47(usbOv, gameOnlyPlayer, 100, overridePlayerLeds: true);
+                    Reports.PreparePassthroughBody47(btOv, gameMixed, 100, voiceCoilActive: true, overrideLight: false, overridePlayerLeds: true);
+                    bool btKeepRgb = btOv[0] == 0x0C && (btOv[1] & 0x1C) == 0x04 && (btOv[1] & 0x40) != 0 &&
+                                     btOv[43] == 0x00 && btOv[44] == 0xAA && btOv[45] == 0x55 && btOv[46] == 0xCC;
+                    Reports.PreparePassthroughBody47(btOnlyPlayerOv, gameOnlyPlayer, 100, voiceCoilActive: true, overridePlayerLeds: true);
+                    bool btDropOnlyPlayer = btOnlyPlayerOv[0] == 0 && btOnlyPlayerOv[1] == 0 && btOnlyPlayerOv[38] == 0 && btOnlyPlayerOv[43] == 0;
+                    Check(usbKeepRgb && usbDropOnlyPlayer && btKeepRgb && btDropOnlyPlayer,
+                          "USB & BT passthrough overridePlayerLeds strips game 0x10/0x08 without clobbering game RGB lightbar or resurrecting empty packets");
+
+                    // 4b) BT delivery sync classification, RELEASE_LEDS/player-LED structural split, atomic disable handoff,
+                    //     standalone BT init failure isolation, and restore-then-Reset cleanup invariants
+                    var rgbOnly47 = new byte[47]; rgbOnly47[1] = 0x44; rgbOnly47[44] = 0x11;
+                    var plOnly47 = new byte[47]; plOnly47[1] = 0x10; plOnly47[43] = 0x0F;
+                    var relAndPl47 = new byte[47]; relAndPl47[1] = 0x18; relAndPl47[38] = 0x02; relAndPl47[41] = 0x02; relAndPl47[43] = 0x0F;
+                    var relAndZeroPl47 = new byte[47]; relAndZeroPl47[1] = 0x18; relAndZeroPl47[43] = 0x00;
+                    var defSplit47 = new byte[47];
+                    bool syncClassOk = BluetoothPacer.IsCosmeticRgbOnlyState47(rgbOnly47) &&
+                                       BluetoothPacer.ShouldDeferToOddTick47(rgbOnly47) &&
+                                       !BluetoothPacer.IsCosmeticRgbOnlyState47(plOnly47) &&
+                                       BluetoothPacer.ShouldDeferToOddTick47(plOnly47) &&
+                                       !BluetoothPacer.IsCosmeticRgbOnlyState47(relAndPl47) &&
+                                       !BluetoothPacer.ShouldDeferToOddTick47(relAndPl47);
+                    bool splitNonZero = BluetoothPacer.SplitReleaseLedsAndNonZeroPlayerLed(relAndPl47, defSplit47) &&
+                                        relAndPl47[1] == 0x08 && relAndPl47[43] == 0x00 &&
+                                        defSplit47[1] == 0x10 && defSplit47[43] == 0x0F;
+                    // B1: Newer RELEASE_LEDS (0x08) without 0x10 MUST supersede older pending OR deferred player LED mask (no resurrection!),
+                    //     while older 0x08 -> newer 0x10 preserves both so SplitReleaseLedsAndNonZeroPlayerLed orders 0x08 then 0x10.
+                    var olderPl47 = new byte[47]; olderPl47[1] = 0x10; olderPl47[43] = 0x04;
+                    var newerRelOnly47 = new byte[47]; newerRelOnly47[1] = 0x08;
+                    BluetoothPacer.MergeStateBody47(olderPl47, newerRelOnly47);
+                    bool newerRelSupersedesOlderPl = olderPl47[1] == 0x08 && olderPl47[43] == 0x00;
+                    var olderRel47 = new byte[47]; olderRel47[1] = 0x08;
+                    var newerPl47 = new byte[47]; newerPl47[1] = 0x10; newerPl47[43] = 0x0F;
+                    BluetoothPacer.MergeStateBody47(olderRel47, newerPl47);
+                    bool olderRelThenNewerPlKept = olderRel47[1] == 0x18 && olderRel47[43] == 0x0F;
+                    var pendingRel47 = new byte[47]; pendingRel47[1] = 0x08;
+                    bool hasPendingRel = true;
+                    BluetoothPacer.RequeueFailedState47(pendingRel47, ref hasPendingRel, defSplit47);
+                    bool deferredSupersededByNewerRel = hasPendingRel && pendingRel47[1] == 0x08 && pendingRel47[43] == 0x00;
+                    // Requeue deferred underneath a newer player LED mask -> newer mask wins!
+                    var newerPending47 = new byte[47]; newerPending47[1] = 0x10; newerPending47[43] = 0x1F;
+                    bool hasNewerPending = true;
+                    BluetoothPacer.RequeueFailedState47(newerPending47, ref hasNewerPending, defSplit47);
+                    bool newerWinsAfterSplit = hasNewerPending && newerPending47[1] == 0x10 && newerPending47[43] == 0x1F;
+                    bool noSplitZero = !BluetoothPacer.SplitReleaseLedsAndNonZeroPlayerLed(relAndZeroPl47, defSplit47) &&
+                                       relAndZeroPl47[1] == 0x18;
+                    // Atomic direct02 restore handoff: never overwrites a newer pending game 0x10, restores cached 0x04 when empty,
+                    // and revalidates allowNonZeroRestore under direct02Gate so a 0x00 -> 0x04 race before BT LIGHT_OUT defers cleanly!
+                    var d02Pending = new byte[47];
+                    bool d02Has = false;
+                    bool d02DeferredPreInit = !Engine.TryQueueDirect02PlayerLedRestoreLocked(d02Pending, ref d02Has, lastGamePlayerLeds: 0x04, allowNonZeroRestore: false, out int rDef, out bool injDef) &&
+                                              !injDef && !d02Has && rDef == 0x04;
+                    bool d02ZeroAllowedPreInit = Engine.TryQueueDirect02PlayerLedRestoreLocked(d02Pending, ref d02Has, lastGamePlayerLeds: 0x00, allowNonZeroRestore: false, out int rZero, out bool injZero) &&
+                                                 injZero && d02Has && rZero == 0x00;
+                    Array.Clear(d02Pending); d02Has = false;
+                    bool d02CommittedEmpty = Engine.TryQueueDirect02PlayerLedRestoreLocked(d02Pending, ref d02Has, lastGamePlayerLeds: 0x04, allowNonZeroRestore: true, out int rEmpty, out bool inj1);
+                    bool restoreIntoEmptyOk = d02DeferredPreInit && d02ZeroAllowedPreInit && d02CommittedEmpty &&
+                                              inj1 && d02Has && rEmpty == 0x04 && d02Pending[1] == 0x10 && d02Pending[43] == 0x04;
+                    // Newer game 0x0A arrives before flush -> overwrites injected 0x04 via MergeStateBody47
+                    var newerGame02 = new byte[47]; newerGame02[1] = 0x10; newerGame02[43] = 0x0A;
+                    BluetoothPacer.MergeStateBody47(d02Pending, newerGame02);
+                    bool d02PendingPreInitDefer = !Engine.TryQueueDirect02PlayerLedRestoreLocked(d02Pending, ref d02Has, lastGamePlayerLeds: 0x04, allowNonZeroRestore: false, out int rPendDef, out bool injPendDef) &&
+                                                  !injPendDef && rPendDef == 0x0A;
+                    bool d02NewerOk = Engine.TryQueueDirect02PlayerLedRestoreLocked(d02Pending, ref d02Has, lastGamePlayerLeds: 0x04, allowNonZeroRestore: true, out int rNewerAlready, out bool inj2);
+                    bool newerGamePreserved = d02PendingPreInitDefer && d02NewerOk && !inj2 && rNewerAlready == 0x0A && d02Pending[43] == 0x0A;
+                    // Round 4 B1: Default-off BT passthrough with cached non-zero game mask MUST NOT repeatedly refresh UpdateConfig
+                    bool btRefreshClean = !Engine.ShouldRefreshBtPacerConfig(false, false, false, holdPlayerLedOverride: false, prevPlayerLedOverrideActive: false) &&
+                                          Engine.ShouldRefreshBtPacerConfig(false, false, false, holdPlayerLedOverride: false, prevPlayerLedOverrideActive: true) &&
+                                          Engine.ShouldRefreshBtPacerConfig(false, false, false, holdPlayerLedOverride: true, prevPlayerLedOverrideActive: false);
+                    // Standalone BT LIGHT_OUT init decision helper (zero-alloc, independent of shared feedbackError/feedback)
+                    bool initGateOk =
+                        !Engine.ShouldAttemptBtStartupLightbarInit(false, false, true, startupReady: false, 1000, 0) &&
+                        Engine.ShouldAttemptBtStartupLightbarInit(false, false, true, startupReady: true, 4000, 0) &&
+                        !Engine.ShouldAttemptBtStartupLightbarInit(false, false, true, startupReady: true, 4500, 5000) &&
+                        Engine.ShouldAttemptBtStartupLightbarInit(false, false, true, startupReady: true, 5000, 5000) &&
+                        !Engine.ShouldAttemptBtStartupLightbarInit(true, true, true, startupReady: true, 5000, 0);
+                    // B2 & B3 + Round 3 B1/B2:
+                    // - Failed direct release during a non-live profile switch keeps NeedsLightbarReleaseForHandoff armed
+                    //   so RELEASE_LEDS retries after 1000ms backoff and then hands off the restored game mask cleanly.
+                    // - Pre-init Bluetooth disable with a suppressed non-zero game mask defers handoff until LIGHT_OUT succeeds,
+                    //   and a newer game release-only 0x08 arriving during startup wait cancels the pending restoration!
+                    bool b2b3PolicyOk =
+                        Engine.ShouldDeferPlayerLedDisableHandoff(lit: true, lightSetting: 0) &&
+                        !Engine.ShouldDeferPlayerLedDisableHandoff(lit: false, lightSetting: 0) &&
+                        !Engine.ShouldDeferPlayerLedDisableHandoff(lit: true, lightSetting: 1) &&
+                        Engine.ShouldDeferPlayerLedDisableHandoff(lit: false, lightSetting: 0, btLightbarInitDone: false, hasPendingNonZeroRestore: true) &&
+                        !Engine.ShouldDeferPlayerLedDisableHandoff(lit: false, lightSetting: 0, btLightbarInitDone: false, hasPendingNonZeroRestore: false) &&
+                        !Engine.ShouldDeferPlayerLedDisableHandoff(lit: false, lightSetting: 0, btLightbarInitDone: true, hasPendingNonZeroRestore: true) &&
+                        Engine.NeedsPlayerLedDisableHandoff(enabled: false, ownsHardware: false, suppressedGamePlayerLed: true) &&
+                        Engine.NeedsPlayerLedDisableHandoff(enabled: false, ownsHardware: true, suppressedGamePlayerLed: false) &&
+                        !Engine.NeedsPlayerLedDisableHandoff(enabled: false, ownsHardware: false, suppressedGamePlayerLed: false) &&
+                        !Engine.NeedsPlayerLedDisableHandoff(enabled: true, ownsHardware: true, suppressedGamePlayerLed: true);
+
+                    // Multi-tick state-transition verification for Round 3 B1 (failed direct release -> backoff -> retry -> handoff)
+                    bool simLit = true, simOwns = true, simFbErr = false, simPendingFb = false;
+                    long simLastFb = -100;
+                    int simReleaseTries = 0;
+                    var simD02 = new byte[47];
+                    bool simD02Has = false;
+                    bool simHandoffDone = false;
+                    foreach (var (tickMs, isChange) in new (long, bool)[] { (0, true), (16, false), (500, false), (1001, false), (1017, false) })
+                    {
+                        bool deferNow = Engine.ShouldDeferPlayerLedDisableHandoff(simLit, 0, btLightbarInitDone: true, hasPendingNonZeroRestore: true);
+                        if (!simHandoffDone && Engine.NeedsPlayerLedDisableHandoff(false, simOwns, false) && !deferNow &&
+                            Engine.TryQueueDirect02PlayerLedRestoreLocked(simD02, ref simD02Has, 0x04, allowNonZeroRestore: true, out _, out _))
+                        {
+                            simOwns = false;
+                            simHandoffDone = true;
+                        }
+                        bool needRel = Engine.NeedsLightbarReleaseForHandoff(simLit, 0, false, simOwns, false);
+                        bool ledNow = (isChange || simPendingFb || needRel) && simLit;
+                        if (ledNow && (!simFbErr || tickMs - simLastFb > 1000))
+                        {
+                            simReleaseTries++;
+                            bool writeOk = simReleaseTries >= 2; // first release fails transiently, second succeeds after 1000ms
+                            simLastFb = tickMs;
+                            if (writeOk) { simLit = false; simFbErr = false; simPendingFb = true; }
+                            else { simFbErr = true; if (needRel) simPendingFb = true; }
+                        }
+                        else if (needRel)
+                        {
+                            simPendingFb = true;
+                        }
+                    }
+                    bool failedReleaseRecoveryOk = simReleaseTries == 2 && !simLit && simHandoffDone && simD02Has && simD02[1] == 0x10 && simD02[43] == 0x04;
+
+                    // Multi-tick state-transition verification for Round 3 B2 (BT startup disable -> defer until LIGHT_OUT -> restore, + cancel on game 0x08)
+                    bool btInitDone = false;
+                    long btRetry = 0;
+                    int btInitCount = 0;
+                    bool btSuppressed = true;
+                    int btCachedMask = 0x04;
+                    bool btDeferBeforeReady = Engine.ShouldDeferPlayerLedDisableHandoff(false, 0, btInitDone, btCachedMask > 0);
+                    bool btAttemptBeforeReady = Engine.ShouldAttemptBtStartupLightbarInit(btInitDone, false, btSuppressed && btCachedMask > 0, startupReady: false, 1500, btRetry);
+                    bool btAttemptAtReady = Engine.ShouldAttemptBtStartupLightbarInit(btInitDone, false, btSuppressed && btCachedMask > 0, startupReady: true, 3600, btRetry);
+                    if (btAttemptAtReady) { btInitCount++; btInitDone = true; }
+                    bool btCanRestoreAfterInit = !Engine.ShouldDeferPlayerLedDisableHandoff(false, 0, btInitDone, btCachedMask > 0) &&
+                                                 Engine.NeedsPlayerLedDisableHandoff(false, false, btSuppressed);
+                    // If game sends release-only 0x08 while still waiting for startup, pending restoration is cancelled
+                    bool btCancelOnGameRel = !Engine.NeedsPlayerLedDisableHandoff(false, false, suppressedGamePlayerLed: false) &&
+                                             !Engine.ShouldDeferPlayerLedDisableHandoff(false, 0, btLightbarInitDone: false, hasPendingNonZeroRestore: false);
+                    bool btPreInitRestoreOk = btDeferBeforeReady && !btAttemptBeforeReady && btAttemptAtReady && btInitCount == 1 && btCanRestoreAfterInit && btCancelOnGameRel;
+
+                    // Restore-then-Reset cleanup: even after OwnsHardware=false and direct02TouchedLight=false, playerLedTouched=true forces 0x00 clear on Reset
+                    bool resetCleanupOk = Engine.ResolveResetPlayerLeds(false, false, false, false) == -1 &&
+                                          Engine.ResolveResetPlayerLeds(false, true, false, false) == 0 &&
+                                          Engine.ResolveResetPlayerLeds(true, false, false, false) == 0 &&
+                                          Engine.ResolveResetPlayerLeds(false, false, true, false) == 0;
+                    Check(syncClassOk && splitNonZero && newerRelSupersedesOlderPl && olderRelThenNewerPlKept &&
+                          deferredSupersededByNewerRel && newerWinsAfterSplit && noSplitZero &&
+                          restoreIntoEmptyOk && newerGamePreserved && btRefreshClean && initGateOk && b2b3PolicyOk &&
+                          failedReleaseRecoveryOk && btPreInitRestoreOk && resetCleanupOk,
+                          "BT player LED sync policy, RELEASE_LEDS/0x10 precedence & split, atomic direct02 restore handoff, failed-release retry, pre-init BT LIGHT_OUT restore gate, and restore-then-Reset cleanup invariants hold");
+
+                    // 4c) Live BluetoothPacer named-pipe integration test:
+                    //     (a) combined RELEASE_LEDS (0x08) + non-zero player LEDs (0x10, 0x0F) emits 2 ordered packets on the wire (0x08 first, then 0x10=0x0F)
+                    //     (b) startup disable before any battery write restores suppressed game 0x04; back-to-back concurrent handoff + newer game 0x0A ends at 0x0A;
+                    //         newer game release-only 0x08 supersedes older 0x10 without resurrection
+                    //     (c) broken-pipe retry exhaustion on a 0x10 update increments PlayerLedDropGen
+                    {
+                        string pipeName = $"DualFusion-BtPacerPlayerLed-{Guid.NewGuid():N}";
+                        using var srv = new System.IO.Pipes.NamedPipeServerStream(pipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+                            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+                        var connTask = srv.WaitForConnectionAsync();
+                        using var cli = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                        Check(connTask.Wait(1500), "BtPacerPlayerLed pipe connected");
+                        using var btIs = new InputStream(cli, isBt: true, maxOutputReportLength: 547);
+                        using var pacer = new BluetoothPacer(btIs, null, new NoopOpusEncoder(), new NoopOpusDecoder());
+
+                        static bool ReadExactPacket(Stream s, byte[] buf, int count, int timeoutMs = 2000)
+                        {
+                            int off = 0;
+                            var deadline = Environment.TickCount64 + timeoutMs;
+                            while (off < count)
+                            {
+                                int rem = (int)Math.Max(1, deadline - Environment.TickCount64);
+                                var t = s.ReadAsync(buf, off, count - off);
+                                if (!t.Wait(rem))
+                                {
+                                    _ = t.ContinueWith(static x => _ = x.Exception, System.Threading.Tasks.TaskScheduler.Default);
+                                    return false;
+                                }
+                                int got = t.Result;
+                                if (got <= 0) return false;
+                                off += got;
+                            }
+                            return true;
+                        }
+
+                        // (a) Enqueue a combined 0x08 | 0x10 (0x0F) custom 0x31 -> must split on wire: pkt1=0x08(0x00), pkt2=0x10(0x0F)
+                        // Note: InputStream pads BT exclusive writes to MaxOutputReportLength (547 bytes).
+                        var combined31 = Reports.Make(bt: true, seq: 0, new Profile { Light = 0 }, 0, light: true, triggers: false, vibration: false, playerLeds: 0x0F);
+                        var rx1 = new byte[547];
+                        var rx2 = new byte[547];
+                        pacer.EnqueueCustomState31(combined31);
+                        bool gotSplit1 = ReadExactPacket(srv, rx1, 547);
+                        bool gotSplit2 = ReadExactPacket(srv, rx2, 547);
+                        bool wireSplitOk = gotSplit1 && gotSplit2 &&
+                                           rx1[0] == 0x31 && rx1[4] == 0x08 && rx1[46] == 0x00 &&
+                                           rx2[0] == 0x31 && rx2[4] == 0x10 && rx2[46] == 0x0F;
+
+                        // (b1) Disable during startup before any battery write + atomic TOCTOU revalidation under stateGate:
+                        //      overridePlayerLeds=true suppresses game 0x00 then game 0x04; calling TryDisable with
+                        //      allowNonZeroRestore=false MUST return false (preserving override & suppression, emitting nothing);
+                        //      once allowNonZeroRestore=true (after LIGHT_OUT), emits 0x04 and clears suppression!
+                        pacer.UpdateConfig(new Profile { PlayerLedBattery = true }, hidHideActive: true, micMuted: false, overridePlayerLeds: true);
+                        var game00 = new byte[47]; game00[1] = 0x10; game00[43] = 0x00;
+                        pacer.EnqueueStatePassthrough(game00);
+                        var game04 = new byte[47]; game04[1] = 0x10; game04[43] = 0x04;
+                        pacer.EnqueueStatePassthrough(game04);
+                        bool suppressed04 = pacer.HasSuppressedGamePlayerLed && pacer.LastGamePlayerLeds == 0x04;
+                        bool blockedPreInit = !pacer.TryDisablePlayerLedOverrideAndRestore(allowNonZeroRestore: false, out int preInitMask) &&
+                                              preInitMask == 0x04 && pacer.HasSuppressedGamePlayerLed;
+                        bool committedAfterInit = pacer.TryDisablePlayerLedOverrideAndRestore(allowNonZeroRestore: true, out int restoredMask);
+                        bool clearedSuppressed = !pacer.HasSuppressedGamePlayerLed;
+                        var rxRestore = new byte[547];
+                        bool gotRestore = ReadExactPacket(srv, rxRestore, 547);
+                        bool startupRestoreOk = suppressed04 && blockedPreInit && committedAfterInit && restoredMask == 0x04 && clearedSuppressed &&
+                                                gotRestore && rxRestore[0] == 0x31 && rxRestore[4] == 0x10 && rxRestore[46] == 0x04;
+
+                        // (b2) Back-to-back concurrent handoff race: override=true caches 0x04, disable+restore AND immediately submit
+                        //      newer game 0x0A WITHOUT waiting to read pipe -> either coalesced [0x0A] or ordered [0x04, 0x0A], final MUST be 0x0A!
+                        pacer.UpdateConfig(new Profile { PlayerLedBattery = true }, hidHideActive: true, micMuted: false, overridePlayerLeds: true);
+                        pacer.EnqueueStatePassthrough(game04);
+                        pacer.TryDisablePlayerLedOverrideAndRestore(allowNonZeroRestore: true, out _);
+                        var game0A = new byte[47]; game0A[1] = 0x10; game0A[43] = 0x0A;
+                        pacer.EnqueueStatePassthrough(game0A);
+                        var rxRace = new byte[547];
+                        bool raceFinal0A = false;
+                        for (int attempt = 0; attempt < 2; attempt++)
+                        {
+                            if (!ReadExactPacket(srv, rxRace, 547, timeoutMs: 1200)) break;
+                            if (rxRace[0] == 0x31 && rxRace[4] == 0x10 && rxRace[46] == 0x0A) { raceFinal0A = true; break; }
+                        }
+
+                        // (b3) Newer game release-only (0x08) arrives right after 0x10 -> emits 0x08 (b[43]==0x00) and never resurrects 0x0A
+                        var gameRel08 = new byte[47]; gameRel08[1] = 0x08;
+                        pacer.EnqueueStatePassthrough(gameRel08);
+                        var rxRel = new byte[547];
+                        bool gotRel = ReadExactPacket(srv, rxRel, 547);
+                        bool noExtraResurrect = !ReadExactPacket(srv, new byte[547], 547, timeoutMs: 80);
+                        bool gameRelOk = gotRel && rxRel[0] == 0x31 && rxRel[4] == 0x08 && rxRel[46] == 0x00 &&
+                                         pacer.LastGamePlayerLeds == -1 && noExtraResurrect;
+
+                        // (c) Break pipe -> enqueue 0x10 player LED update -> 5 retries exhaust -> PlayerLedDropGen increments
+                        int dropBefore = pacer.PlayerLedDropGen;
+                        srv.Disconnect();
+                        var drop31 = Reports.Make(bt: true, seq: 1, new Profile(), 0, light: false, triggers: false, vibration: false, playerLeds: 0x1F);
+                        pacer.EnqueueCustomState31(drop31);
+                        bool dropSignaled = SpinWait.SpinUntil(() => pacer.PlayerLedDropGen > dropBefore, 3000);
+                        Check(wireSplitOk && startupRestoreOk && raceFinal0A && gameRelOk && dropSignaled,
+                              $"Live BluetoothPacer pipe test verifies wire-ordered RELEASE_LEDS->0x10 split ({wireSplitOk}), startup suppressed restore ({startupRestoreOk}), concurrent newer-game race ({raceFinal0A}), game release no-resurrection ({gameRelOk}), and PlayerLedDropGen ({dropSignaled})");
+                    }
+
+                    // 5) JSON Source Generation backward compatibility (single profile + whole profiles.json) + C-tier live ProfileDraftSession sync
+                    var legacyProfile = Profile.FromSingleJson("{\"Mode\":1,\"Rumble\":75,\"Light\":2}");
+                    string tempProfilesJson = Path.Combine(Path.GetTempPath(), $"dualfusion-legacy-profiles-{Guid.NewGuid():N}.json");
+                    bool legacyFileOk = false;
+                    try
+                    {
+                        File.WriteAllText(tempProfilesJson, "{\"Auto\":true,\"KeepRunning\":false,\"Profiles\":[{\"Exe\":\"\",\"Mode\":1,\"Rumble\":80,\"Light\":1}]}");
+                        var loadedLegacy = Settings.Load(tempProfilesJson);
+                        legacyFileOk = loadedLegacy.Profiles.Count == 1 && !loadedLegacy.Profiles[0].PlayerLedBattery && loadedLegacy.Profiles[0].Light == 1;
+                        loadedLegacy.Profiles[0].PlayerLedBattery = true;
+                        loadedLegacy.Save(tempProfilesJson);
+                        var reloaded = Settings.Load(tempProfilesJson);
+                        legacyFileOk = legacyFileOk && reloaded.Profiles[0].PlayerLedBattery;
+                    }
+                    finally
+                    {
+                        try { File.Delete(tempProfilesJson); } catch { }
+                        try { File.Delete(tempProfilesJson + ".bak"); } catch { }
+                    }
+                    var ledProfile = new Profile { Mode = OutputMode.DS5, Light = 1, PlayerLedBattery = true };
+                    var rtProfile = Profile.FromSingleJson(ledProfile.ToSingleJson());
+                    var baseProf = new Profile { Mode = OutputMode.XInput, Left = 8, PlayerLedBattery = false };
+                    var ledOnlyDelta = baseProf.Copy() with { PlayerLedBattery = true };
+                    bool sameMapDiffContent = baseProf.SameMappingAs(ledOnlyDelta) && !baseProf.ContentEquals(ledOnlyDelta);
+                    var ledDraft = new ProfileDraftSession();
+                    ledDraft.Bind(baseProf);
+                    ledDraft.Working.Left = 14; // dirty B-tier edit
+                    baseProf.PlayerLedBattery = true; // C-tier live toggle
+                    ledDraft.SyncLiveFieldsFrom(baseProf);
+                    bool draftSyncOk = ledDraft.IsDirty && ledDraft.DirtyCount == 1 &&
+                                       ledDraft.Working.Left == 14 && ledDraft.Working.PlayerLedBattery && ledDraft.Baseline.PlayerLedBattery;
+                    ledDraft.Discard();
+                    bool discardPreservedLive = !ledDraft.IsDirty && ledDraft.Working.Left == 8 && ledDraft.Working.PlayerLedBattery;
+                    Check(!legacyProfile.PlayerLedBattery && legacyFileOk && rtProfile.PlayerLedBattery &&
+                          sameMapDiffContent && draftSyncOk && discardPreservedLive,
+                          "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
+                }
             }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
@@ -6599,6 +7024,21 @@ static class Tests
             return 0;
         }catch(Exception e){output.Add(e.ToString());return 1;}
         finally{File.WriteAllLines(Path.Combine(AppContext.BaseDirectory,"test-results.txt"),output);}
+    }
+
+    sealed class NoopOpusEncoder : IOpusFrameEncoder
+    {
+        public bool IsAvailable => false;
+        public string Version => "noop";
+        public int Encode48kStereo10ms(ReadOnlySpan<short> pcm480Stereo, Span<byte> out200) => 0;
+        public void Dispose() { }
+    }
+
+    sealed class NoopOpusDecoder : IOpusFrameDecoder
+    {
+        public bool IsAvailable => false;
+        public int Decode48kMono10ms(ReadOnlySpan<byte> opusPacket, Span<short> out480Mono) => 0;
+        public void Dispose() { }
     }
 
     sealed class TrackingByteArrayPool : ArrayPool<byte>
