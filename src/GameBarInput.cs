@@ -513,9 +513,12 @@ sealed class PassiveHidReader : IDisposable
     bool ioPending;
     string activePath = "";
     long backoffUntil;
+    int pendingDeferredStops;
 
     public bool IsActive => handle != null && !handle.IsInvalid;
     public string ActivePath => activePath;
+    public bool HasUnsettledStops => Volatile.Read(ref pendingDeferredStops) > 0;
+    public bool LastStopSettled => !HasUnsettledStops;
 
     public bool TryEnsure(string devicePath, bool isBluetooth, long nowTick)
     {
@@ -708,6 +711,8 @@ sealed class PassiveHidReader : IDisposable
         // Only release overlapped struct / pinned buffer / event once the kernel IRP is confirmed settled;
         // if a wedged driver ignored CancelIoEx past CancelWaitTimeoutMs, hand off ownership to a background
         // waiter so the Engine thread never blocks, kernel UAF is impossible, and memory is reclaimed once signaled.
+        // Track outstanding deferred waiters via pendingDeferredStops so repeated Stop() calls with handle==null
+        // never falsely overwrite an unsettled waiter back to settled.
         if (ioSettled)
         {
             if (overlappedPtr != 0)
@@ -730,6 +735,7 @@ sealed class PassiveHidReader : IDisposable
         else
         {
             Log.Write("被动 HID 读取取消超时，已转入后台等待释放避免引擎卡死");
+            Interlocked.Increment(ref pendingDeferredStops);
             nint deferredOv = overlappedPtr;
             GCHandle deferredPin = bufPin;
             SafeWaitHandle? deferredEv = ioEvent;
@@ -754,6 +760,7 @@ sealed class PassiveHidReader : IDisposable
                     if (deferredOv != 0) try { Marshal.FreeHGlobal(deferredOv); } catch { }
                     if (deferredPin.IsAllocated) try { deferredPin.Free(); } catch { }
                     if (deferredEv != null) try { deferredEv.Dispose(); } catch { }
+                    Interlocked.Decrement(ref pendingDeferredStops);
                 }
             });
         }

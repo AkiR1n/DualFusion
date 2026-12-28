@@ -333,14 +333,15 @@ sealed class Takeover : IDisposable
         try{expected=DeviceId(devicePath);}catch{return false;}
         return lease.Device.Equals(expected,StringComparison.OrdinalIgnoreCase) && Valid();
     }
-    public void Release(bool cycleOnRelease = false){
-        if(lease==null)return;
+    public bool Release(bool cycleOnRelease = false){
+        if(lease==null)return false;
         string devId=lease.Device;
         if(Recover(Environment.ProcessId)){
             lease=null;
             SteamAllowlisted=false;
             if(cycleOnRelease && VirtualSense.Elevated && !string.IsNullOrEmpty(devId))
-                Reports.CycleHidDevice(devId);
+                return Reports.CycleHidDevice(devId);
+            return false;
         }
         else throw new IOException(L.T("恢复失败，请关闭 HidHide 配置器后重连","Restore failed; close HidHide Client and reconnect"));
     }

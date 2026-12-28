@@ -239,6 +239,7 @@ internal sealed class BluetoothPacer : IDisposable
     public bool HasTouchedTriggers => touchedTriggers;
     public bool HasTouchedLight => touchedLight;
     public bool DisposeJoinTimedOut => disposeJoinTimedOut;
+    internal bool IsWorkerExited => !pacerThread.IsAlive;
     public bool IsLightbarInitSent => lightbarInitSent;
     public void RequestLightbarInit()
     {
@@ -788,13 +789,190 @@ internal sealed class BluetoothPacer : IDisposable
         hasPending = true;
     }
 
-    enum WriteOutcome { Ok, Busy, Failed }
-
-    WriteOutcome SafeWriteSync(byte[] data, int count, ref long counter)
+    // Pure streaming write backoff state machine for Bluetooth RF congestion resilience:
+    // - 4 consecutive 0x39 audio carrier failures -> exponential backoff (4s -> 8s -> 15s cap),
+    //   degrading to low-bandwidth 0x32 haptics / 0x31 state; resets back to 4s only after 10s of
+    //   continuous, uninterrupted confirmed 0x39 delivery (silence/idle gaps > 1s or Busy interrupt stability).
+    // - 4 consecutive 0x32/0x33 haptics failures -> 1000 ms short backoff while keeping 0x31 state writes available.
+    // - Busy (PoolFull) outcomes leave failure streaks neutral while interrupting the 10s stability window.
+    internal struct BtStreamBackoffPolicy
     {
+        public const int AudioFailThreshold = 4;
+        public const long AudioBackoffInitialMs = 4_000;
+        public const long AudioBackoffMaxMs = 15_000;
+        public const long AudioStableResetMs = 10_000;
+        public const long AudioStableMaxGapMs = 1_000;
+        public const int HapticsFailThreshold = 4;
+        public const long HapticsBackoffMs = 1_000;
+
+        int audioConsecutiveFails;
+        int audioBackoffLevel;
+        bool audioBackoffActive;
+        long audioBackoffUntilMs;
+        bool audioStableTracking;
+        long audioStableSinceMs;
+        long audioLastOkMs;
+
+        int hapticsConsecutiveFails;
+        bool hapticsBackoffActive;
+        long hapticsBackoffUntilMs;
+
+        public readonly int AudioBackoffLevel => audioBackoffLevel;
+        public readonly int AudioConsecutiveFails => audioConsecutiveFails;
+        public readonly int HapticsConsecutiveFails => hapticsConsecutiveFails;
+        public readonly bool IsAudioStableTracking => audioStableTracking;
+
+        public static long ComputeAudioBackoffMs(int level) =>
+            Math.Min(AudioBackoffMaxMs, AudioBackoffInitialMs << Math.Clamp(level, 0, 3));
+
+        public readonly bool IsAudioSuppressed(long nowMs) =>
+            audioBackoffActive && nowMs < audioBackoffUntilMs;
+
+        public readonly bool IsHaptics32Suppressed(long nowMs) =>
+            hapticsBackoffActive && nowMs < hapticsBackoffUntilMs;
+
+        public void RecordAudio39Busy()
+        {
+            // PoolFull congestion does not advance or reset failure streaks, but interrupts the uninterrupted
+            // stability window so prolonged congestion cannot reset exponential backoff escalation.
+            audioStableTracking = false;
+            audioStableSinceMs = 0;
+            audioLastOkMs = 0;
+        }
+
+        public void RecordAudio39Inactive()
+        {
+            // Silence / disabled audio / idle sleep interrupts the uninterrupted 10s streaming stability window.
+            audioStableTracking = false;
+            audioStableSinceMs = 0;
+            audioLastOkMs = 0;
+        }
+
+        public void RecordAudio39Ok(long nowMs)
+        {
+            // Active cooldown is authoritative until its deadline: a late in-flight completion from the
+            // pre-backoff streaming window must NOT cancel active suppression or start the 10s stability window.
+            if (IsAudioSuppressed(nowMs))
+                return;
+            audioConsecutiveFails = 0;
+            audioBackoffActive = false;
+            audioBackoffUntilMs = 0;
+            if (audioBackoffLevel <= 0)
+            {
+                audioStableTracking = false;
+                audioStableSinceMs = 0;
+                audioLastOkMs = 0;
+                return;
+            }
+            if (!audioStableTracking || nowMs < audioStableSinceMs || nowMs < audioLastOkMs || nowMs - audioLastOkMs > AudioStableMaxGapMs)
+            {
+                audioStableTracking = true;
+                audioStableSinceMs = nowMs;
+                audioLastOkMs = nowMs;
+                return;
+            }
+            audioLastOkMs = nowMs;
+            if (nowMs - audioStableSinceMs >= AudioStableResetMs)
+            {
+                audioBackoffLevel = 0;
+                audioStableTracking = false;
+                audioStableSinceMs = 0;
+                audioLastOkMs = 0;
+            }
+        }
+
+        public bool RecordAudio39Failed(long nowMs, out long backoffMs)
+        {
+            backoffMs = 0;
+            // Ignore late pre-backoff failures arriving during an active cooldown so they cannot
+            // prematurely advance the post-cooldown probe streak or escalate backoff levels.
+            if (IsAudioSuppressed(nowMs))
+                return false;
+            audioStableTracking = false;
+            audioStableSinceMs = 0;
+            audioLastOkMs = 0;
+            if (++audioConsecutiveFails < AudioFailThreshold)
+                return false;
+
+            backoffMs = ComputeAudioBackoffMs(audioBackoffLevel);
+            audioBackoffActive = true;
+            audioBackoffUntilMs = nowMs + backoffMs;
+            if (audioBackoffLevel < 2) audioBackoffLevel++;
+            audioConsecutiveFails = 0;
+            return true;
+        }
+
+        public void RecordHaptics32Ok(long nowMs)
+        {
+            // Active 1000 ms haptics cooldown is authoritative until its deadline.
+            if (IsHaptics32Suppressed(nowMs))
+                return;
+            hapticsConsecutiveFails = 0;
+            hapticsBackoffActive = false;
+            hapticsBackoffUntilMs = 0;
+        }
+
+        public bool RecordHaptics32Failed(long nowMs, out long backoffMs)
+        {
+            backoffMs = 0;
+            if (IsHaptics32Suppressed(nowMs))
+                return false;
+            if (++hapticsConsecutiveFails < HapticsFailThreshold)
+                return false;
+
+            backoffMs = HapticsBackoffMs;
+            hapticsBackoffActive = true;
+            hapticsBackoffUntilMs = nowMs + HapticsBackoffMs;
+            hapticsConsecutiveFails = 0;
+            return true;
+        }
+
+        // Applies confirmed asynchronous completion outcomes in strict chronological/submission order
+        // reaped from InputStream's overlapped write pool so consecutive-failure streaks are exact.
+        public void ApplyCompletions(
+            in InputStream.BtStreamCompletionBatch batch,
+            long nowMs,
+            out long enteredAudioBackoffMs,
+            out long enteredHapticsBackoffMs)
+        {
+            enteredAudioBackoffMs = 0;
+            enteredHapticsBackoffMs = 0;
+            for (int i = 0; i < batch.Count; i++)
+            {
+                switch (batch[i])
+                {
+                    case InputStream.BtCompletionKind.Audio39Ok:
+                        RecordAudio39Ok(nowMs);
+                        break;
+                    case InputStream.BtCompletionKind.Audio39Failed:
+                        if (RecordAudio39Failed(nowMs, out long ab))
+                            enteredAudioBackoffMs = ab;
+                        break;
+                    case InputStream.BtCompletionKind.Haptics32Ok:
+                        RecordHaptics32Ok(nowMs);
+                        break;
+                    case InputStream.BtCompletionKind.Haptics32Failed:
+                        if (RecordHaptics32Failed(nowMs, out long hb))
+                            enteredHapticsBackoffMs = hb;
+                        break;
+                }
+            }
+        }
+
+        public void Reset() => this = default;
+    }
+
+    static void QueuePacerLog(string msg) =>
+        ThreadPool.QueueUserWorkItem(static m => Log.Write((string)m!), msg);
+
+    enum WriteOutcome { Ok, Queued, Busy, FailedSync, FailedAsync }
+
+    WriteOutcome SafeWriteSync(byte[] data, int count, ref long counter, out InputStream.BtStreamCompletionBatch drainedCompletions)
+    {
+        drainedCompletions = default;
         try
         {
-            stream.Write(data, count);
+            stream.Write(data, count, out drainedCompletions);
             Interlocked.Increment(ref counter);
             return WriteOutcome.Ok;
         }
@@ -809,32 +987,36 @@ internal sealed class BluetoothPacer : IDisposable
             Interlocked.Increment(ref writeErrors);
             lastWriteError = $"{ex.GetType().Name}: {ex.Message} (id=0x{data[0]:X2} len={count})";
             if (Interlocked.Exchange(ref loggedFirstWriteErr, 1) == 0)
-                Log.Write("蓝牙起搏写入失败：" + lastWriteError);
+                QueuePacerLog("蓝牙起搏写入失败：" + lastWriteError);
             stop.WaitOne(8);
-            return WriteOutcome.Failed;
+            return WriteOutcome.FailedSync;
         }
     }
 
-    WriteOutcome SafeWriteStreaming(byte[] data, int count, ref long counter)
+    WriteOutcome SafeWriteStreaming(byte[] data, int count, ref long counter, out InputStream.BtStreamCompletionBatch completions)
     {
-        var res = stream.TrySubmitBtStreamingWrite(data, count, out string? err);
+        var res = stream.TrySubmitBtStreamingWrite(data, count, out string? err, out completions);
         switch (res)
         {
             case InputStream.BtStreamWriteResult.Queued:
                 Interlocked.Increment(ref counter);
-                return WriteOutcome.Ok;
+                return WriteOutcome.Queued;
             case InputStream.BtStreamWriteResult.PoolFull:
                 Interlocked.Increment(ref writeDrops);
                 return WriteOutcome.Busy;
             case InputStream.BtStreamWriteResult.FallbackSync:
-                return SafeWriteSync(data, count, ref counter);
+            {
+                var syncOutcome = SafeWriteSync(data, count, ref counter, out var syncDrained);
+                completions.AppendFrom(in syncDrained);
+                return syncOutcome;
+            }
             default:
                 Interlocked.Increment(ref writeErrors);
                 lastWriteError = $"{err ?? "BT async write failed"} (id=0x{data[0]:X2} len={count})";
                 if (Interlocked.Exchange(ref loggedFirstWriteErr, 1) == 0)
-                    Log.Write("蓝牙起搏写入失败：" + lastWriteError);
+                    QueuePacerLog("蓝牙起搏写入失败：" + lastWriteError);
                 stop.WaitOne(8);
-                return WriteOutcome.Failed;
+                return WriteOutcome.FailedAsync;
         }
     }
 
@@ -872,18 +1054,56 @@ internal sealed class BluetoothPacer : IDisposable
         bool hapFilterActive = false;
         bool audioPrimed = false;
         ResamplerState resamplerState = default;
+        BtStreamBackoffPolicy streamBackoff = default;
+        bool wasAudioSuppressed = false;
+        long lastAudioBackoffLoggedMs = -60_000;
+        long lastAudioBackoffDurMs = 0;
+        long lastHapticsBackoffLoggedMs = -15_000;
+
+        void MaybeLogAudioBackoff(long audioBackoffMs, long nowMs)
+        {
+            if (audioBackoffMs <= 0) return;
+            if (audioBackoffMs != lastAudioBackoffDurMs || nowMs - lastAudioBackoffLoggedMs >= 60_000)
+            {
+                lastAudioBackoffDurMs = audioBackoffMs;
+                lastAudioBackoffLoggedMs = nowMs;
+                QueuePacerLog($"蓝牙 0x39 音频连续写入失败，降级至低带宽触觉/状态模式并退避 {audioBackoffMs / 1000}s（{lastWriteError}）");
+            }
+        }
+
+        void MaybeLogHapticsBackoff(long hapBackoffMs, long nowMs)
+        {
+            if (hapBackoffMs <= 0) return;
+            if (nowMs - lastHapticsBackoffLoggedMs >= 15_000)
+            {
+                lastHapticsBackoffLoggedMs = nowMs;
+                QueuePacerLog($"蓝牙 0x32 触觉连续写入失败，短暂退避 {hapBackoffMs}ms（保持 0x31 状态输出）");
+            }
+        }
+
+        void ApplyStreamingCompletions(in InputStream.BtStreamCompletionBatch completions, long nowMs)
+        {
+            if (!completions.HasAny) return;
+            streamBackoff.ApplyCompletions(in completions, nowMs, out long audioBackoffMs, out long hapBackoffMs);
+            if (streamBackoff.AudioBackoffLevel == 0)
+                lastAudioBackoffDurMs = 0;
+            MaybeLogAudioBackoff(audioBackoffMs, nowMs);
+            MaybeLogHapticsBackoff(hapBackoffMs, nowMs);
+        }
 
         try
         {
             while (!stop.WaitOne(0))
             {
+            if (stream.IsBtWriteTransportFaulted)
+                break;
             if (idleSleep)
             {
-                int idleWaitMs = 5000;
+                int idleWaitMs = stream.HasPendingBtAsyncWrites ? 100 : 5000;
                 if (needLightbarInit)
                 {
                     long rem = Volatile.Read(ref lightbarInitNextRetryMs) - Environment.TickCount64;
-                    idleWaitMs = (int)Math.Clamp(rem, 1, 5000);
+                    idleWaitMs = Math.Min(idleWaitMs, (int)Math.Clamp(rem, 1, 5000));
                 }
                 if (WaitHandle.WaitAny(idleWaits, idleWaitMs) == 0) break;
                 idleSleep = false;
@@ -914,6 +1134,19 @@ internal sealed class BluetoothPacer : IDisposable
                 if (nextTick < now + minTickGap)
                     nextTick = now + tickStep;
             }
+            if (stream.IsBtWriteTransportFaulted)
+                break;
+            if (stream.TryDrainBtStreamingCompletions(out var polledCompletions, out string? polledErr))
+            {
+                if (polledErr != null)
+                {
+                    Interlocked.Increment(ref writeErrors);
+                    lastWriteError = polledErr;
+                    if (Interlocked.Exchange(ref loggedFirstWriteErr, 1) == 0)
+                        QueuePacerLog("蓝牙起搏写入失败：" + lastWriteError);
+                }
+                ApplyStreamingCompletions(in polledCompletions, Environment.TickCount64);
+            }
 
             // 0. If Bluetooth startup lightbar initialization (LIGHT_OUT) is pending, send it as its OWN standalone
             // 0x31 packet BEFORE draining/merging any pending RGB color updates, and only mark complete on physical WriteOutcome.Ok.
@@ -924,7 +1157,8 @@ internal sealed class BluetoothPacer : IDisposable
                 scratch47[41] = 0x02; // lightbar_setup: LIGHT_OUT (fade startup animation out)
                 int nextInitSeq = seqBt;
                 int initLen = Reports.WriteBtState31(txBuf, nextInitSeq++, scratch47);
-                var initOutcome = SafeWriteSync(txBuf, initLen, ref packets31);
+                var initOutcome = SafeWriteSync(txBuf, initLen, ref packets31, out var initDrained);
+                if (initDrained.HasAny) ApplyStreamingCompletions(in initDrained, Environment.TickCount64);
                 if (initOutcome == WriteOutcome.Ok)
                 {
                     seqBt = nextInitSeq;
@@ -934,7 +1168,7 @@ internal sealed class BluetoothPacer : IDisposable
                         lightbarInitSent = true;
                     }
                 }
-                else if (initOutcome == WriteOutcome.Failed)
+                else if (initOutcome is WriteOutcome.FailedSync or WriteOutcome.FailedAsync)
                 {
                     Volatile.Write(ref lightbarInitNextRetryMs, Environment.TickCount64 + 1000);
                 }
@@ -1135,8 +1369,18 @@ internal sealed class BluetoothPacer : IDisposable
                 Array.Clear(hap64);
             }
 
-            // Implicit bandwidth switch: Effective Speaker == 0% => Haptics-only (0x32/0x33), > 0% => Audio+Haptics (0x36).
+            // Implicit bandwidth switch: Effective Speaker == 0% => Haptics-only (0x32/0x33), > 0% => Audio+Haptics (0x36/0x39).
             // When DualFusion slider is "Auto" (-1), follow Windows UAC speaker volume/mute seamlessly!
+            long tickNowMs = Environment.TickCount64;
+            bool audioSuppressed = streamBackoff.IsAudioSuppressed(tickNowMs);
+            if (wasAudioSuppressed && !audioSuppressed)
+            {
+                // Arm a 20 ms fade-in BEFORE resampling frame 0 when 0x39 audio resumes after a backoff cooldown.
+                resamplerState.HasHistory = false;
+                resamplerState.FadeInRemaining = AudioFadeInSamples;
+                resamplerState.FadeInTotal = AudioFadeInSamples;
+            }
+            wasAudioSuppressed = audioSuppressed;
             bool wantAudio = wantAudioPath && (gotAud || audioStreaming || audioHoldTicks > 0);
             bool audNonSilent = false;
             if (wantAudio && gotAud && audFrames > 0)
@@ -1227,7 +1471,7 @@ internal sealed class BluetoothPacer : IDisposable
                 bool stateWasAudioRestore = Reports.IsAudioHapticsRestore(tickState47);
                 bool stateWasMotorStop = stateWasClassicRumble && tickState47[2] == 0 && tickState47[3] == 0;
                 bool stateWasVoiceCoilInit = !stateWasClassicRumble && (tickState47[0] & 0xF0) == 0xF0;
-                if (outcome == WriteOutcome.Ok)
+                if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
                 {
                     lock (stateGate)
                     {
@@ -1305,7 +1549,9 @@ internal sealed class BluetoothPacer : IDisposable
             // halving Windows hidbth radio rate & bandwidth (410 -> 205 kbps) with zero wasted pad bytes and zero 0x90 layout mutation.
             // State updates (0x31) ride in the quiet 10.67 ms odd-tick gap between 0x39 carriers (matches DS5_Bridge output_scheduler).
             bool stateNeedsSync = hasState && !(tickState47[0] == 0 && (tickState47[1] & ~0x44) == 0 && tickState47[38] == 0);
-            bool useAudioReport39 = wantAudio && (audioHoldTicks > 0 || duplexMic);
+            bool useAudioReport39 = wantAudio && (audioHoldTicks > 0 || duplexMic) && !audioSuppressed;
+            if (!wantAudio || (audioHoldTicks == 0 && !duplexMic))
+                streamBackoff.RecordAudio39Inactive();
             if (useAudioReport39)
             {
                 silentTicks = 0;
@@ -1325,16 +1571,19 @@ internal sealed class BluetoothPacer : IDisposable
                             Array.Clear(txBuf);
                             int nextSeq = seqBt;
                             Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
+                            InputStream.BtStreamCompletionBatch stCompletions = default;
                             var stOutcome = stateNeedsSync
-                                ? SafeWriteSync(txBuf, btWriteLen, ref packets31)
-                                : SafeWriteStreaming(txBuf, btWriteLen, ref packets31);
-                            if (stOutcome == WriteOutcome.Ok) seqBt = nextSeq;
+                                ? SafeWriteSync(txBuf, btWriteLen, ref packets31, out stCompletions)
+                                : SafeWriteStreaming(txBuf, btWriteLen, ref packets31, out stCompletions);
+                            if (stCompletions.HasAny) ApplyStreamingCompletions(in stCompletions, Environment.TickCount64);
+                            if (stOutcome is WriteOutcome.Ok or WriteOutcome.Queued) seqBt = nextSeq;
                             HandleStateWriteOutcome(stOutcome);
                         }
                         continue;
                     }
 
                     hasBatchFrame0 = false;
+                    bool audioSuppressedAfterState = false;
                     if (hasState)
                     {
                         if (stateNeedsSync)
@@ -1343,9 +1592,21 @@ internal sealed class BluetoothPacer : IDisposable
                             Array.Clear(txBuf);
                             int nextSeq = seqBt;
                             Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
-                            var stOutcome = SafeWriteSync(txBuf, btWriteLen, ref packets31);
+                            var stOutcome = SafeWriteSync(txBuf, btWriteLen, ref packets31, out var stDrained);
+                            long afterStMs = Environment.TickCount64;
+                            if (stDrained.HasAny) ApplyStreamingCompletions(in stDrained, afterStMs);
                             if (stOutcome == WriteOutcome.Ok) seqBt = nextSeq;
                             HandleStateWriteOutcome(stOutcome);
+                            // Recheck 0x39 audio eligibility immediately after applying stDrained so a fourth audio
+                            // failure drained by urgent 0x31 suppresses 0x39 on the very same tick.
+                            if (streamBackoff.IsAudioSuppressed(afterStMs))
+                            {
+                                wasAudioSuppressed = true;
+                                hasState = false;
+                                stateNeedsSync = false;
+                                tickNowMs = afterStMs;
+                                audioSuppressedAfterState = true;
+                            }
                         }
                         else
                         {
@@ -1358,51 +1619,103 @@ internal sealed class BluetoothPacer : IDisposable
                         }
                     }
 
-                    int nextSeq39 = seqBt;
-                    int nextAudioCnt = audioPacketCounter;
-                    BuildReport39(txBuf, ref nextSeq39, ref nextAudioCnt, batchHap0, hap64, batchOpus0, opus200, isHeadset, duplexMic);
-                    var outcome = SafeWriteStreaming(txBuf, btWriteLen, ref packets39);
-                    if (outcome == WriteOutcome.Ok)
+                    if (!audioSuppressedAfterState)
                     {
-                        seqBt = nextSeq39;
-                        audioPacketCounter = nextAudioCnt;
+                        int nextSeq39 = seqBt;
+                        int nextAudioCnt = audioPacketCounter;
+                        BuildReport39(txBuf, ref nextSeq39, ref nextAudioCnt, batchHap0, hap64, batchOpus0, opus200, isHeadset, duplexMic);
+                        var outcome = SafeWriteStreaming(txBuf, btWriteLen, ref packets39, out var c39);
+                        long after39Ms = Environment.TickCount64;
+                        ApplyStreamingCompletions(in c39, after39Ms);
+                        if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
+                        {
+                            seqBt = nextSeq39;
+                            audioPacketCounter = nextAudioCnt;
+                            // Only confirmed synchronous delivery (FallbackSync -> Ok) advances 0x39 Ok immediately;
+                            // overlapped async Queued writes advance policy when their slot actually completes.
+                            if (outcome == WriteOutcome.Ok)
+                            {
+                                streamBackoff.RecordAudio39Ok(after39Ms);
+                                if (streamBackoff.AudioBackoffLevel == 0)
+                                    lastAudioBackoffDurMs = 0;
+                            }
+                        }
+                        else if (outcome == WriteOutcome.Busy)
+                        {
+                            streamBackoff.RecordAudio39Busy();
+                        }
+                        else if (outcome == WriteOutcome.FailedSync)
+                        {
+                            if (streamBackoff.RecordAudio39Failed(after39Ms, out long audioBackoffMs))
+                                MaybeLogAudioBackoff(audioBackoffMs, after39Ms);
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             hasBatchFrame0 = false;
 
-            if (hapNonSilent || hapHoldTicks > 0 || duplexMic)
+            bool haptics32Suppressed = streamBackoff.IsHaptics32Suppressed(tickNowMs);
+            if ((hapNonSilent || hapHoldTicks > 0 || duplexMic) && !haptics32Suppressed)
             {
                 silentTicks = 0;
                 int nextSeq32 = seqBt;
+                // 0x32 (haptics-only) and 0x33 (state+haptics) intentionally share the 0x32 haptics backoff streak
+                // so persistent haptics failures back off 1000 ms while pending state falls through to standalone 0x31.
                 if (hasState)
                     BuildReport33WithState(txBuf, ref nextSeq32, tickState47, hap64, duplexMic);
                 else
                     BuildReport32(txBuf, ref nextSeq32, hap64, duplexMic);
+                InputStream.BtStreamCompletionBatch c32 = default;
                 var outcome = stateNeedsSync
-                    ? SafeWriteSync(txBuf, btWriteLen, ref packets32)
-                    : SafeWriteStreaming(txBuf, btWriteLen, ref packets32);
-                if (outcome == WriteOutcome.Ok) seqBt = nextSeq32;
+                    ? SafeWriteSync(txBuf, btWriteLen, ref packets32, out c32)
+                    : SafeWriteStreaming(txBuf, btWriteLen, ref packets32, out c32);
+                long after32Ms = Environment.TickCount64;
+                // Strictly apply earlier drained async completions BEFORE applying the newer synchronous 0x33 outcome (B3-R3b).
+                ApplyStreamingCompletions(in c32, after32Ms);
+                if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
+                {
+                    seqBt = nextSeq32;
+                    if (outcome == WriteOutcome.Ok)
+                        streamBackoff.RecordHaptics32Ok(after32Ms);
+                }
+                else if (outcome == WriteOutcome.FailedSync)
+                {
+                    if (streamBackoff.RecordHaptics32Failed(after32Ms, out long hapBackoffMs))
+                        MaybeLogHapticsBackoff(hapBackoffMs, after32Ms);
+                }
                 HandleStateWriteOutcome(outcome);
             }
             else if (hasState)
             {
                 int nextSeq31 = seqBt;
                 int stateLen = Reports.WriteBtState31(txBuf, nextSeq31++, tickState47);
-                var outcome = SafeWriteSync(txBuf, stateLen, ref packets31);
+                var outcome = SafeWriteSync(txBuf, stateLen, ref packets31, out var st31Drained);
+                if (st31Drained.HasAny) ApplyStreamingCompletions(in st31Drained, Environment.TickCount64);
                 if (outcome == WriteOutcome.Ok) seqBt = nextSeq31;
                 HandleStateWriteOutcome(outcome);
             }
-            else if (silentTicks < 12 && (packets32 > 0 || packets36 > 0 || packets39 > 0))
+            else if (!haptics32Suppressed && silentTicks < 12 && (packets32 > 0 || packets36 > 0 || packets39 > 0))
             {
                 // Trailing zero frames let voice coils settle cleanly before pausing BT traffic.
                 silentTicks++;
                 Array.Clear(hap64);
                 int nextSeqTail = seqBt;
                 BuildReport32(txBuf, ref nextSeqTail, hap64, duplexMic: false);
-                var tailOutcome = SafeWriteStreaming(txBuf, btWriteLen, ref packets32);
-                if (tailOutcome == WriteOutcome.Ok) seqBt = nextSeqTail;
+                var tailOutcome = SafeWriteStreaming(txBuf, btWriteLen, ref packets32, out var cTail);
+                long afterTailMs = Environment.TickCount64;
+                ApplyStreamingCompletions(in cTail, afterTailMs);
+                if (tailOutcome is WriteOutcome.Ok or WriteOutcome.Queued)
+                {
+                    seqBt = nextSeqTail;
+                    if (tailOutcome == WriteOutcome.Ok)
+                        streamBackoff.RecordHaptics32Ok(afterTailMs);
+                }
+                else if (tailOutcome == WriteOutcome.FailedSync)
+                {
+                    if (streamBackoff.RecordHaptics32Failed(afterTailMs, out long hapBackoffMs))
+                        MaybeLogHapticsBackoff(hapBackoffMs, afterTailMs);
+                }
             }
             else
             {
@@ -1427,6 +1740,7 @@ internal sealed class BluetoothPacer : IDisposable
                         audioPrimed = false;
                         resamplerState = default;
                         ringLevelMs = 0;
+                        streamBackoff.RecordAudio39Inactive();
                         idleSleep = true;
                     }
                 }

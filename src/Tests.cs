@@ -5312,6 +5312,753 @@ static class Tests
                       "Self-contained build keeps WindowsAppRuntimeGuard.EnsureInitialized as a zero-overhead no-op");
 #endif
             }
+            {
+                // Regression: wired USB DS5/DSE never falls back to XInput, device/generation-scoped WiredSonyFailureLatch,
+                // HidHide release hot-reload policy (including handlesSettled gating & CR=0x17 retry),
+                // InputStream retiring close bounded wait, per-slot async completion attribution, live 1500 ms BT terminal
+                // breaker (including overdue ordinary slots, exclusive cancel, pending exclusive write, and gate contention),
+                // and BluetoothPacer.BtStreamBackoffPolicy (including B3 async fault streak & B5 continuous stability window).
+
+                static (System.IO.Pipes.NamedPipeServerStream Server, InputStream Stream) MakeTestPipeInputStream(string tag, bool isBt = true)
+                {
+                    string name = $"DualFusion-{tag}-{Guid.NewGuid():N}";
+                    var srv = new System.IO.Pipes.NamedPipeServerStream(name, System.IO.Pipes.PipeDirection.InOut, 1,
+                        System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+                    var conn = srv.WaitForConnectionAsync();
+                    var fs = new FileStream(@"\\.\pipe\" + name, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                    if (!conn.Wait(1500)) { fs.Dispose(); srv.Dispose(); throw new TimeoutException("pipe connect timeout: " + tag); }
+                    return (srv, new InputStream(fs, isBt: isBt, maxOutputReportLength: isBt ? 547 : 64));
+                }
+
+                // 1) Engine.ShouldFallbackSonyToXInput matrix
+                bool wiredNeverFallback =
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: false, managed: true, vigemAvailable: true, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.DSE, isBluetooth: false, managed: true, vigemAvailable: true, filterActive: true);
+                bool btSonyPreserved =
+                    Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: true) &&
+                    Engine.ShouldFallbackSonyToXInput(OutputMode.DSE, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: true, managed: false, vigemAvailable: true, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: true, managed: true, vigemAvailable: false, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.DS5, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: false);
+                bool ds4Preserved =
+                    Engine.ShouldFallbackSonyToXInput(OutputMode.DS4, isBluetooth: false, managed: true, vigemAvailable: true, filterActive: true) &&
+                    Engine.ShouldFallbackSonyToXInput(OutputMode.DS4, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.DS4, isBluetooth: false, managed: true, vigemAvailable: true, filterActive: false);
+                bool nonSonyNever =
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.Direct, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.XInput, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: true) &&
+                    !Engine.ShouldFallbackSonyToXInput(OutputMode.Keyboard, isBluetooth: true, managed: true, vigemAvailable: true, filterActive: true);
+                Check(wiredNeverFallback && btSonyPreserved && ds4Preserved && nonSonyNever,
+                      "Engine.ShouldFallbackSonyToXInput forbids wired USB DS5/DSE XInput fallback while preserving BT DS5/DSE and DS4 fallback");
+
+                // 2) Engine.ShouldCycleHidOnRelease matrix (including B1 handlesSettled gate)
+                Check(Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.Direct, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false, wiredSonyRelease: false, handlesSettled: true) &&
+                      Engine.ShouldCycleHidOnRelease(isBluetooth: true, OutputMode.Direct, btIdleDisconnectRequested: false, hasPhysicalUsb: false, devicePresent: true, stopping: false, wiredSonyRelease: false, handlesSettled: true) &&
+                      Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.DS5, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false, wiredSonyRelease: true, handlesSettled: true) &&
+                      Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.DSE, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false, wiredSonyRelease: true, handlesSettled: true) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.Direct, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false, wiredSonyRelease: false, handlesSettled: false) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.DS5, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false, wiredSonyRelease: true, handlesSettled: false) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: true, OutputMode.Direct, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: true, OutputMode.Direct, btIdleDisconnectRequested: true, hasPhysicalUsb: false, devicePresent: true, stopping: false) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.Direct, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: false, stopping: false) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.Direct, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: true) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: true, OutputMode.DS5, btIdleDisconnectRequested: false, hasPhysicalUsb: false, devicePresent: true, stopping: false, wiredSonyRelease: true) &&
+                      !Engine.ShouldCycleHidOnRelease(isBluetooth: false, OutputMode.Keyboard, btIdleDisconnectRequested: false, hasPhysicalUsb: true, devicePresent: true, stopping: false, wiredSonyRelease: false),
+                      "Engine.ShouldCycleHidOnRelease gates cycling on confirmed handle closure and skips BT->USB preemption, BT idle, unplug, and shutdown");
+
+                // 2b) Engine.UnsettledCleanupTracker (B1-R3: per-path isolation, late close failure retention, clean task/pacer settlement)
+                {
+                    const string pA = @"\\?\hid#vid_054c&pid_0ce6&mi_03#ctrl-a#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                    const string pB = @"\\?\hid#vid_054c&pid_0ce6&mi_03#ctrl-b#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                    const string pC = @"\\?\hid#vid_054c&pid_0ce6&mi_03#ctrl-c#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                    var tracker = new Engine.UnsettledCleanupTracker();
+
+                    bool settledA = false, failedA = false, presentA = true;
+                    bool settledB = false, presentB = true;
+                    bool pacerExitedC = false;
+
+                    tracker.Record(pA, isSettled: () => settledA, hasFailure: () => failedA);
+                    tracker.Record(pB, isSettled: () => settledB);
+                    tracker.Record(pC, isSettled: () => pacerExitedC);
+
+                    // Recording Controller B MUST NOT overwrite Controller A's pending cleanup!
+                    bool bothUnsettled = tracker.HasUnsettled(pA, _ => presentA) &&
+                                         tracker.HasUnsettled(pB, _ => presentB) &&
+                                         tracker.HasUnsettled(pC, _ => true);
+
+                    // Controller B settling cleanly clears B while leaving A and C untouched
+                    settledB = true;
+                    bool bClearedAStillPending = !tracker.HasUnsettled(pB, _ => presentB) &&
+                                                 tracker.HasUnsettled(pA, _ => presentA) &&
+                                                 tracker.HasUnsettled(pC, _ => true);
+
+                    // Unjoined pacer worker exiting restores cycling eligibility for C
+                    pacerExitedC = true;
+                    bool cClearedOnExit = !tracker.HasUnsettled(pC, _ => true);
+
+                    // Late retiring close exception flips failedA BEFORE/WHEN task completes -> A MUST stay unsettled while present!
+                    failedA = true;
+                    settledA = true;
+                    bool lateFailRetainedWhilePresent = tracker.HasUnsettled(pA, _ => presentA);
+                    // Unplugging Controller A clears the sticky close-failure record
+                    presentA = false;
+                    bool lateFailClearedOnUnplug = !tracker.HasUnsettled(pA, _ => presentA);
+
+                    // B1-R4: Deterministic late-failure interleaving test (no timing-dependent threads):
+                    // Initial FailureChecks sees raceFail==false, then PendingChecks publishes raceFail=true right before
+                    // returning true (task completed). Post-completion FailureChecks MUST catch raceFail and retain the entry!
+                    const string pRace = @"\\?\hid#vid_054c&pid_0ce6&mi_03#ctrl-race#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                    bool raceFail = false, racePresent = true;
+                    tracker.Record(
+                        pRace,
+                        isSettled: () => { raceFail = true; return true; },
+                        hasFailure: () => raceFail);
+                    bool raceCaughtWhilePresent = tracker.HasUnsettled(pRace, _ => racePresent) &&
+                                                  tracker.HasUnsettled(pRace, _ => racePresent);
+                    // Prune retains failed live entry and removes absent/settled abandoned entries without leaking references
+                    const string pAbandoned = @"\\?\hid#vid_054c&pid_0ce6&mi_03#ctrl-gone#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                    tracker.Record(pAbandoned, isSettled: static () => false);
+                    tracker.Prune(path => path.Equals(pRace, StringComparison.OrdinalIgnoreCase) && racePresent);
+                    bool pruneKeptRaceRemovedGone = tracker.TrackedPathCount == 1 && tracker.HasUnsettled(pRace, _ => racePresent);
+                    racePresent = false;
+                    tracker.Prune(_ => false);
+                    bool pruneClearedAll = tracker.TrackedPathCount == 0;
+
+                    // Real InputStream integration via RecordStream: wedged retiring close settles cleanly once task finishes
+                    bool realStreamSettled;
+                    {
+                        var (srvT, isT) = MakeTestPipeInputStream("TrackerStream");
+                        using (srvT)
+                        {
+                            var tcsT = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                            isT.TrackRetiringCloseForTesting(tcsT.Task);
+                            isT.Dispose();
+                            tracker.RecordStream(pB, isT);
+                            bool beforeDone = tracker.HasUnsettled(pB, _ => true);
+                            tcsT.SetResult();
+                            bool afterDone = !tracker.HasUnsettled(pB, _ => true);
+                            realStreamSettled = beforeDone && afterDone;
+                        }
+                    }
+
+                    Check(bothUnsettled && bClearedAStillPending && cClearedOnExit &&
+                          lateFailRetainedWhilePresent && lateFailClearedOnUnplug &&
+                          raceCaughtWhilePresent && pruneKeptRaceRemovedGone && pruneClearedAll && realStreamSettled,
+                          "Engine.UnsettledCleanupTracker isolates per-device paths, closes the B1-R4 late-failure/completion race, prunes abandoned paths, and restores cycling on clean task/worker settlement");
+                }
+
+                // 3) Engine.WiredSonyFailureLatch (B2-R2 arrival timestamp + single-step grace fallback + controller swap/replug,
+                //    B6-R2 persistent pre-session startup failures & immediate ClearPreSessionFailures)
+                {
+                    var profA = new Profile { Mode = OutputMode.DS5 };
+                    var profB = new Profile { Mode = OutputMode.DS5 };
+                    const string pathA = @"\\?\hid#vid_054c&pid_0ce6&mi_03#a";
+                    const string pathB = @"\\?\hid#vid_054c&pid_0ce6&mi_03#b";
+
+                    Engine.WiredSonyFailureLatch latch = default;
+                    // Primary path: DEVPKEY_Device_LastArrivalDate (arrivalFileTime != 0)
+                    latch.Arm(profA, pathA, devGen: 1, "HIDMaestro error", arrivalFileTime: 100_000, deviceChangeEpoch: 10, nowMs: 1_000, actuallyCycled: true);
+                    bool matchSame = latch.MatchesOrInvalidate(false, profA, pathA, 1, currentArrivalFileTime: 100_000, currentEpoch: 10, nowMs: 1_100);
+                    // Unrelated USB WM_DEVICECHANGE or delayed self-cycle with unchanged arrivalFileTime stays latched!
+                    bool unrelatedEpochIgnored = latch.MatchesOrInvalidate(false, profA, pathA, 1, currentArrivalFileTime: 100_000, currentEpoch: 15, nowMs: 9_000) && latch.IsLatched;
+                    // Quick same-port replug EVEN INSIDE 1500ms self-cycle grace advances arrivalFileTime -> clears immediately!
+                    latch.Arm(profA, pathA, devGen: 1, "HIDMaestro error", arrivalFileTime: 100_000, deviceChangeEpoch: 10, nowMs: 1_000, actuallyCycled: true);
+                    bool quickSamePortReplugClears = !latch.MatchesOrInvalidate(false, profA, pathA, 1, currentArrivalFileTime: 100_500, currentEpoch: 12, nowMs: 1_500) && !latch.IsLatched;
+
+                    // Controller A -> Controller B swap immediately invalidates latch even within grace
+                    latch.Arm(profA, pathA, devGen: 1, "HIDMaestro error", arrivalFileTime: 100_000, deviceChangeEpoch: 10, nowMs: 1_000, actuallyCycled: true);
+                    bool swapClears = !latch.MatchesOrInvalidate(false, profA, pathB, 1, currentArrivalFileTime: 100_000, currentEpoch: 11, nowMs: 1_600) && !latch.IsLatched;
+
+                    // Fallback path (arrivalFileTime == 0): absorbs at most ONE single-step (+1) trailing self-cycle bump during grace,
+                    // while delta >= 2 (quick unplug+replug during grace!) or a second bump or post-grace bump immediately clears!
+                    latch.Arm(profA, pathA, devGen: 2, "HIDMaestro error", arrivalFileTime: 0, deviceChangeEpoch: 20, nowMs: 5_000, actuallyCycled: true);
+                    bool fallbackAbsorbOnce = latch.MatchesOrInvalidate(false, profA, pathA, 2, currentArrivalFileTime: 0, currentEpoch: 21, nowMs: 5_200) && latch.IsLatched;
+                    bool fallbackSecondBumpClears = !latch.MatchesOrInvalidate(false, profA, pathA, 2, currentArrivalFileTime: 0, currentEpoch: 22, nowMs: 5_400) && !latch.IsLatched;
+
+                    latch.Arm(profA, pathA, devGen: 3, "HIDMaestro error", arrivalFileTime: 0, deviceChangeEpoch: 30, nowMs: 10_000, actuallyCycled: true);
+                    bool fallbackDelta2DuringGraceClears = !latch.MatchesOrInvalidate(false, profA, pathA, 3, currentArrivalFileTime: 0, currentEpoch: 32, nowMs: 10_500) && !latch.IsLatched;
+
+                    latch.Arm(profA, pathA, devGen: 4, "HIDMaestro error", arrivalFileTime: 0, deviceChangeEpoch: 40, nowMs: 20_000, actuallyCycled: false);
+                    bool noCycleClearsImmediately = !latch.MatchesOrInvalidate(false, profA, pathA, 4, currentArrivalFileTime: 0, currentEpoch: 41, nowMs: 20_050) && !latch.IsLatched;
+
+                    latch.Arm(profA, pathA, devGen: 5, "HIDMaestro error", arrivalFileTime: 100_000, deviceChangeEpoch: 50, nowMs: 30_000, actuallyCycled: true);
+                    bool genProfileBtClear = !latch.MatchesOrInvalidate(false, profA, pathA, 6, currentArrivalFileTime: 100_000, currentEpoch: 50, nowMs: 30_100) && !latch.IsLatched;
+                    latch.Arm(profA, pathA, devGen: 5, "HIDMaestro error", arrivalFileTime: 100_000, deviceChangeEpoch: 50, nowMs: 30_000, actuallyCycled: true);
+                    genProfileBtClear &= !latch.MatchesOrInvalidate(false, profB, pathA, 5, currentArrivalFileTime: 100_000, currentEpoch: 50, nowMs: 30_100) && !latch.IsLatched;
+                    latch.Arm(profA, pathA, devGen: 5, "HIDMaestro error", arrivalFileTime: 100_000, deviceChangeEpoch: 50, nowMs: 30_000, actuallyCycled: true);
+                    genProfileBtClear &= !latch.MatchesOrInvalidate(true, profA, pathA, 5, currentArrivalFileTime: 100_000, currentEpoch: 50, nowMs: 30_100) && !latch.IsLatched;
+
+                    // B6-R2: Persistent pre-session failures (1 transient allowed, 2nd consecutive latches; ClearPreSessionFailures & unplug clear).
+                    bool pre1Transient = !latch.RecordPreSessionFailure(profA, pathA, 6, deviceStillPresent: true);
+                    latch.ClearPreSessionFailures(); // simulates target established before a later runtime exception
+                    bool preIsolatedAfterEstablish = !latch.RecordPreSessionFailure(profA, pathA, 6, deviceStillPresent: true);
+                    bool pre2Persistent = latch.RecordPreSessionFailure(profA, pathA, 6, deviceStillPresent: true);
+                    bool preUnplugClears = !latch.RecordPreSessionFailure(profA, pathA, 6, deviceStillPresent: false);
+                    bool preFreshAfterUnplug = !latch.RecordPreSessionFailure(profA, pathA, 6, deviceStillPresent: true);
+
+                    Check(matchSame && unrelatedEpochIgnored && quickSamePortReplugClears && swapClears &&
+                          fallbackAbsorbOnce && fallbackSecondBumpClears && fallbackDelta2DuringGraceClears &&
+                          noCycleClearsImmediately && genProfileBtClear &&
+                          pre1Transient && preIsolatedAfterEstablish && pre2Persistent && preUnplugClears && preFreshAfterUnplug,
+                          "Engine.WiredSonyFailureLatch uses LastArrivalDate + bounded fallback grace to catch quick same-port replugs, ignores unrelated USB events, and resets pre-session failures on establishment");
+                }
+
+                // 4) Reports.DisableDevNodeWithVetoRetry (CR_REMOVE_VETOED = 0x17 bounded single 120ms retry)
+                {
+                    int callsOk = 0, sleepsOk = 0;
+                    int crOk = Reports.DisableDevNodeWithVetoRetry(() => { callsOk++; return Reports.CrSuccess; }, _ => sleepsOk++);
+
+                    int callsRecover = 0, sleepMsRecover = 0, sleepsRecover = 0;
+                    int crRecover = Reports.DisableDevNodeWithVetoRetry(
+                        () => ++callsRecover == 1 ? Reports.CrRemoveVetoed : Reports.CrSuccess,
+                        ms => { sleepsRecover++; sleepMsRecover = ms; });
+
+                    int callsStillVeto = 0, sleepsStillVeto = 0;
+                    int crStillVeto = Reports.DisableDevNodeWithVetoRetry(
+                        () => { callsStillVeto++; return Reports.CrRemoveVetoed; },
+                        _ => sleepsStillVeto++);
+
+                    int callsOther = 0, sleepsOther = 0;
+                    int crOther = Reports.DisableDevNodeWithVetoRetry(
+                        () => { callsOther++; return 0x0D; },
+                        _ => sleepsOther++);
+
+                    Check(crOk == Reports.CrSuccess && callsOk == 1 && sleepsOk == 0 &&
+                          crRecover == Reports.CrSuccess && callsRecover == 2 && sleepsRecover == 1 && sleepMsRecover == Reports.CycleVetoRetryDelayMs &&
+                          crStillVeto == Reports.CrRemoveVetoed && callsStillVeto == 2 && sleepsStillVeto == 1 &&
+                          crOther == 0x0D && callsOther == 1 && sleepsOther == 0,
+                          "Reports.DisableDevNodeWithVetoRetry retries CR_REMOVE_VETOED (0x17) at most once after 120ms and skips retry on other CR codes");
+                }
+
+                // 5) InputStream retiring close settlement (B1-R2), ordered per-slot async completion attribution (B3-R2a/b/c),
+                //    shared-handle retirement path, and live 1500ms BT terminal breaker across all fault sources (B4)
+                {
+                    string faultMarker = "DualFusion-RetireBreaker-" + Guid.NewGuid().ToString("N");
+                    int unobserved = 0;
+                    EventHandler<System.Threading.Tasks.UnobservedTaskExceptionEventArgs> onUnobserved = (_, e) =>
+                    {
+                        if (e.Exception.ToString().Contains(faultMarker, StringComparison.Ordinal))
+                        {
+                            Interlocked.Increment(ref unobserved);
+                            e.SetObserved();
+                        }
+                    };
+                    System.Threading.Tasks.TaskScheduler.UnobservedTaskException += onUnobserved;
+                    try
+                    {
+                        // 5a) Dispose() deterministically awaits retiring close BEFORE returning (sampled immediately after Dispose!)
+                        bool closedBeforeReturn, settledOnClean;
+                        {
+                            var (srv1, is1) = MakeTestPipeInputStream("RetireClean");
+                            using (srv1)
+                            {
+                                using var workerStarted = new ManualResetEventSlim(false);
+                                using var allowFinish = new ManualResetEventSlim(false);
+                                int closeDoneFlag = 0;
+                                var retiringTask = System.Threading.Tasks.Task.Run(() =>
+                                {
+                                    workerStarted.Set();
+                                    allowFinish.Wait(1500);
+                                    Volatile.Write(ref closeDoneFlag, 1);
+                                });
+                                Check(workerStarted.Wait(1500), "InputStream retiring-close worker started");
+                                is1.TrackRetiringCloseForTesting(retiringTask);
+                                var releaseThread = new Thread(() => { Thread.Sleep(25); allowFinish.Set(); }) { IsBackground = true };
+                                releaseThread.Start();
+                                is1.Dispose();
+                                // Sample immediately on Dispose() return (BEFORE joining releaseThread!)
+                                closedBeforeReturn = Volatile.Read(ref closeDoneFlag) == 1;
+                                settledOnClean = is1.DisposeHandlesSettled && is1.UnsettledCleanupTask == null;
+                                Check(releaseThread.Join(1500), "InputStream retiring-close release thread joined");
+                            }
+                        }
+
+                        // 5b) Dispose() stays bounded on wedged retiring close, marks unsettled, and exposes UnsettledCleanupTask (B1-R2)
+                        bool stuckBounded, unsettledOnWedged, unsettledTaskExposed;
+                        {
+                            var (srv2, is2) = MakeTestPipeInputStream("RetireWedged");
+                            using (srv2)
+                            {
+                                var stuckCloseTcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is2.TrackRetiringCloseForTesting(stuckCloseTcs.Task);
+                                var stuckSw = Stopwatch.StartNew();
+                                is2.Dispose();
+                                stuckSw.Stop();
+                                stuckBounded = stuckSw.ElapsedMilliseconds < 2000;
+                                unsettledOnWedged = !is2.DisposeHandlesSettled;
+                                unsettledTaskExposed = is2.UnsettledCleanupTask != null && !is2.UnsettledCleanupTask.IsCompleted;
+                                stuckCloseTcs.SetException(new IOException(faultMarker + " late close fault"));
+                            }
+                        }
+
+                        // 5c) Shared-handle CancelStuckBtAsyncPoolLocked() retirement path over a real pipe (B1-R2 + B4 + B3-R3c)
+                        bool sharedRetireFlowOk;
+                        {
+                            string spName = $"DualFusion-SharedRetire-{Guid.NewGuid():N}";
+                            using var spSrv = new System.IO.Pipes.NamedPipeServerStream(spName, System.IO.Pipes.PipeDirection.InOut, 1,
+                                System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+                            var spConn = spSrv.WaitForConnectionAsync();
+                            var spFs = new FileStream(@"\\.\pipe\" + spName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                            Check(spConn.Wait(1500), "InputStream shared-retire pipe connected");
+                            var sharedIs = InputStream.CreateSharedAsyncForTesting(spFs, maxOutputReportLength: 547);
+                            bool activeBeforeRetire = sharedIs.IsBtAsyncPoolActive;
+                            var stuckSharedSlot = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                            var siblingLinked = System.Threading.Tasks.Task.Delay(Timeout.Infinite, sharedIs.GetActiveBtAsyncTokenForTesting());
+                            // Slot 0: overdue 0x39; Slot 1: CTS-linked sibling 0x39 (must be cancelled intentionally without charging a 2nd failure!);
+                            // Slot 2: already-completed 0x39 Ok prior to cancel (must be preserved in submission order!).
+                            sharedIs.SetActiveSlotForTesting(0, 0x39, stuckSharedSlot.Task, submitTick: 1_000);
+                            sharedIs.SetActiveSlotForTesting(1, 0x39, siblingLinked, submitTick: 1_020);
+                            sharedIs.SetActiveSlotForTesting(2, 0x39, System.Threading.Tasks.Task.CompletedTask, submitTick: 1_040);
+                            // At +250ms, live evaluator initiates shared retirement (closes oldStream off-thread, populates btRetiringDrain, records ONE 0x39 failure)
+                            bool cancelGraceOk = !sharedIs.EvaluateBtWriteTerminalFault(1_000 + InputStream.BtAsyncSlotStuckMs);
+                            bool hasExactOrderedOutcomes = sharedIs.TryDrainBtStreamingCompletions(out var shBatch, out _) &&
+                                                           shBatch.Count == 2 &&
+                                                           shBatch[0] == InputStream.BtCompletionKind.Audio39Failed &&
+                                                           shBatch[1] == InputStream.BtCompletionKind.Audio39Ok &&
+                                                           shBatch.CountOf(InputStream.BtCompletionKind.Audio39Failed) == 1;
+                            // Reading IsBtAsyncPoolActive stays pure read-only (now false because btAsyncStream retired) and does NOT trip fault before 1500ms grace
+                            bool inactiveAfterRetire = !sharedIs.IsBtAsyncPoolActive;
+                            bool stillBefore1500 = !sharedIs.EvaluateBtWriteTerminalFault(1_000 + InputStream.BtAsyncSlotStuckMs + InputStream.BtWriteTerminalStuckMs - 1);
+                            bool tripsAt1500 = sharedIs.EvaluateBtWriteTerminalFault(1_000 + InputStream.BtAsyncSlotStuckMs + InputStream.BtWriteTerminalStuckMs);
+                            stuckSharedSlot.SetResult();
+                            sharedIs.Dispose();
+                            sharedRetireFlowOk = activeBeforeRetire && cancelGraceOk && hasExactOrderedOutcomes &&
+                                                 inactiveAfterRetire && stillBefore1500 && tripsAt1500 && sharedIs.DisposeHandlesSettled;
+                        }
+
+                        // 5d) Live 1500ms BT terminal breaker: retiring drain, exclusive cancel, pending exclusive write,
+                        //     overdue ordinary active slot (B4 with full cancel grace), and non-blocking writeGate contention
+                        bool retiringReapedOk, retiringTripsAt1500, retiringSticky;
+                        bool exclCancelReapedOk, exclCancelTripsAt1500;
+                        bool pendingExclReapedOk, pendingExclTripsAt1500;
+                        bool ordinaryCompletedNoCancel, ordinaryGracePreserved, ordinaryTripsAfterGrace, ordinaryNoDoubleCount;
+                        bool contendedNonBlocking;
+                        {
+                            var (srv3, is3) = MakeTestPipeInputStream("BreakerRetiring");
+                            using (srv3)
+                            using (is3)
+                            {
+                                is3.SetRetiringDrainForTesting(System.Threading.Tasks.Task.CompletedTask, sinceTick: 1_000);
+                                retiringReapedOk = !is3.EvaluateBtWriteTerminalFault(5_000);
+
+                                var stuckDrain = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is3.SetRetiringDrainForTesting(stuckDrain.Task, sinceTick: 10_000);
+                                retiringTripsAt1500 = !is3.EvaluateBtWriteTerminalFault(10_000 + InputStream.BtWriteTerminalStuckMs - 1) &&
+                                                      is3.EvaluateBtWriteTerminalFault(10_000 + InputStream.BtWriteTerminalStuckMs);
+                                retiringSticky = is3.EvaluateBtWriteTerminalFault(10_000);
+                                stuckDrain.SetResult();
+                            }
+
+                            var (srv4, is4) = MakeTestPipeInputStream("BreakerExclCancel");
+                            using (srv4)
+                            using (is4)
+                            {
+                                is4.SetActiveSlotForTesting(0, 0x39, System.Threading.Tasks.Task.CompletedTask, submitTick: 1_000, cancelling: true, cancelSinceTick: 1_000);
+                                exclCancelReapedOk = !is4.EvaluateBtWriteTerminalFault(5_000);
+
+                                var stuckCancel = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is4.SetActiveSlotForTesting(0, 0x39, stuckCancel.Task, submitTick: 10_000, cancelling: true, cancelSinceTick: 10_000);
+                                exclCancelTripsAt1500 = !is4.EvaluateBtWriteTerminalFault(10_000 + InputStream.BtWriteTerminalStuckMs - 1) &&
+                                                        is4.EvaluateBtWriteTerminalFault(10_000 + InputStream.BtWriteTerminalStuckMs);
+                                stuckCancel.SetResult();
+                            }
+
+                            var (srv5, is5) = MakeTestPipeInputStream("BreakerPendingExcl");
+                            using (srv5)
+                            using (is5)
+                            {
+                                is5.SetPendingExclusiveWriteForTesting(System.Threading.Tasks.Task.CompletedTask, sinceTick: 1_000);
+                                pendingExclReapedOk = !is5.EvaluateBtWriteTerminalFault(5_000);
+
+                                var stuckExcl = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is5.SetPendingExclusiveWriteForTesting(stuckExcl.Task, sinceTick: 20_000);
+                                pendingExclTripsAt1500 = !is5.EvaluateBtWriteTerminalFault(20_000 + InputStream.BtWriteTerminalStuckMs - 1) &&
+                                                         is5.EvaluateBtWriteTerminalFault(20_000 + InputStream.BtWriteTerminalStuckMs);
+                                stuckExcl.SetResult();
+                            }
+
+                            // B4 + B3-R2c: Ordinary outstanding streaming slot + zero double-counting when cancelled slot later faults!
+                            var (srv6, is6) = MakeTestPipeInputStream("BreakerOrdinarySlot");
+                            using (srv6)
+                            using (is6)
+                            {
+                                is6.SetActiveSlotForTesting(0, 0x32, System.Threading.Tasks.Task.CompletedTask, submitTick: 1_000);
+                                ordinaryCompletedNoCancel = !is6.EvaluateBtWriteTerminalFault(5_000) && !is6.HasPendingBtAsyncWrites;
+                                is6.TryDrainBtStreamingCompletions(out _, out _);
+
+                                // First verify cancelled overdue slot that subsequently faults contributes AT MOST ONE failure (B3-R2c)
+                                var cancelThenFault = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is6.SetActiveSlotForTesting(0, 0x39, cancelThenFault.Task, submitTick: 20_000);
+                                bool startedCancel = !is6.EvaluateBtWriteTerminalFault(20_000 + InputStream.BtAsyncSlotStuckMs);
+                                // While cancelling, submitting 0x39 must NOT fabricate synthetic Audio39Failed entries!
+                                var pkt39Probe = new byte[547]; pkt39Probe[0] = 0x39;
+                                var whileCancellingRes = is6.TrySubmitBtStreamingWrite(pkt39Probe, pkt39Probe.Length, out _, out var cDuringCancel, nowTickOverride: 20_000 + InputStream.BtAsyncSlotStuckMs + 10);
+                                cancelThenFault.SetException(new IOException(faultMarker + " cancel-fault"));
+                                is6.TryDrainBtStreamingCompletions(out var cAfterFault, out _);
+                                ordinaryNoDoubleCount = startedCancel &&
+                                                        whileCancellingRes == InputStream.BtStreamWriteResult.Failed &&
+                                                        cDuringCancel.CountOf(InputStream.BtCompletionKind.Audio39Failed) == 1 &&
+                                                        cAfterFault.CountOf(InputStream.BtCompletionKind.Audio39Failed) == 0;
+
+                                // Now verify full 250ms -> 1500ms cancel grace -> terminal trip
+                                var wedgedSlot = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is6.SetActiveSlotForTesting(0, 0x32, wedgedSlot.Task, submitTick: 30_000);
+                                bool before250 = !is6.EvaluateBtWriteTerminalFault(30_000 + InputStream.BtAsyncSlotStuckMs - 1);
+                                bool at250StartsCancelOnly = !is6.EvaluateBtWriteTerminalFault(30_000 + InputStream.BtAsyncSlotStuckMs);
+                                bool beforeGraceEnd = !is6.EvaluateBtWriteTerminalFault(30_000 + InputStream.BtAsyncSlotStuckMs + InputStream.BtWriteTerminalStuckMs - 1);
+                                ordinaryGracePreserved = before250 && at250StartsCancelOnly && beforeGraceEnd;
+                                ordinaryTripsAfterGrace = is6.EvaluateBtWriteTerminalFault(30_000 + InputStream.BtAsyncSlotStuckMs + InputStream.BtWriteTerminalStuckMs);
+                                wedgedSlot.SetResult();
+                            }
+
+                            // Non-blocking behavior under writeGate contention
+                            var (srv7, is7) = MakeTestPipeInputStream("BreakerContention");
+                            using (srv7)
+                            using (is7)
+                            {
+                                var wedged = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is7.SetRetiringDrainForTesting(wedged.Task, sinceTick: 1_000);
+                                using var gateHeld = new ManualResetEventSlim(false);
+                                using var releaseGate = new ManualResetEventSlim(false);
+                                var holder = new Thread(() => is7.RunWithWriteGateHeldForTesting(() => { gateHeld.Set(); releaseGate.Wait(1500); })) { IsBackground = true };
+                                holder.Start();
+                                Check(gateHeld.Wait(1500), "InputStream writeGate holder acquired gate");
+                                bool duringHold = is7.EvaluateBtWriteTerminalFault(10_000);
+                                releaseGate.Set();
+                                bool holderJoined = holder.Join(1500);
+                                bool afterRelease = is7.EvaluateBtWriteTerminalFault(10_000);
+                                contendedNonBlocking = !duringHold && holderJoined && afterRelease;
+                                wedged.SetResult();
+                            }
+                        }
+
+                        // 5e) B3-R2a/b/c + B3-R3a/b: Ordered mixed batches, cross-poll submission ordering,
+                        //     sync 0x33 after earlier async 0x32, cross-report & previous exclusive write isolation,
+                        //     and alternating Queue -> async fault -> Reap reaching 4s backoff
+                        bool b3CrossReportClean, b3MixedOrderExact, b3CrossPollOrderExact, b3Sync33AfterAsync32Ok, b3PrevExclIsolated, b3AlternatingTriggersBackoff;
+                        {
+                            var (srv8, is8) = MakeTestPipeInputStream("AsyncAttr");
+                            using (srv8)
+                            using (is8)
+                            {
+                                // Faulted 0x39 reaped while submitting 0x32 -> attributed strictly to Audio39Failed (NOT Haptics32Failed!)
+                                is8.SetActiveSlotForTesting(0, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " 0x39 fault")), submitTick: 1_000);
+                                var pkt32 = new byte[547]; pkt32[0] = 0x32;
+                                var r32 = is8.TrySubmitBtStreamingWrite(pkt32, pkt32.Length, out _, out var c32, nowTickOverride: 1_020);
+                                b3CrossReportClean = r32 == InputStream.BtStreamWriteResult.Failed &&
+                                                     c32.CountOf(InputStream.BtCompletionKind.Audio39Failed) == 1 &&
+                                                     c32.CountOf(InputStream.BtCompletionKind.Haptics32Failed) == 0 &&
+                                                     c32.CountOf(InputStream.BtCompletionKind.Audio39Ok) == 0;
+
+                                // B3-R2a: Exact submission order preserved even when slot indices are reversed!
+                                // Submit seq order: slot 2 (Failed), slot 0 (Failed), slot 3 (Ok), slot 1 (Failed) -> streak MUST be 1, NOT 3!
+                                is8.SetActiveSlotForTesting(2, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " m1")), submitTick: 2_000);
+                                is8.SetActiveSlotForTesting(0, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " m2")), submitTick: 2_020);
+                                is8.SetActiveSlotForTesting(3, 0x39, System.Threading.Tasks.Task.CompletedTask, submitTick: 2_040);
+                                is8.SetActiveSlotForTesting(1, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " m4")), submitTick: 2_060);
+                                bool drainedMixed = is8.TryDrainBtStreamingCompletions(out var cMixed, out _);
+                                BluetoothPacer.BtStreamBackoffPolicy mixPol = default;
+                                mixPol.ApplyCompletions(in cMixed, 2_100, out long mixEntered, out _);
+                                int streakAfterMixed = mixPol.AudioConsecutiveFails;
+                                // Next 2 failures -> streak 3 (still NO backoff!)
+                                bool noEarlyBackoff = !mixPol.RecordAudio39Failed(2_120, out _) && !mixPol.RecordAudio39Failed(2_140, out _) &&
+                                                      mixPol.AudioConsecutiveFails == 3 && !mixPol.IsAudioSuppressed(2_140);
+                                // Inverse B3-R2a + B3-R2b: 3 prior fails + ordered batch [Failed, Ok] -> enters 4s backoff on #4 AND trailing Ok does NOT cancel it!
+                                is8.SetActiveSlotForTesting(1, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " m5")), submitTick: 2_160);
+                                is8.SetActiveSlotForTesting(0, 0x39, System.Threading.Tasks.Task.CompletedTask, submitTick: 2_180);
+                                is8.TryDrainBtStreamingCompletions(out var cInv, out _);
+                                mixPol.ApplyCompletions(in cInv, 2_200, out long invEntered, out _);
+                                b3MixedOrderExact = drainedMixed && cMixed.Count == 4 &&
+                                                    cMixed[0] == InputStream.BtCompletionKind.Audio39Failed &&
+                                                    cMixed[1] == InputStream.BtCompletionKind.Audio39Failed &&
+                                                    cMixed[2] == InputStream.BtCompletionKind.Audio39Ok &&
+                                                    cMixed[3] == InputStream.BtCompletionKind.Audio39Failed &&
+                                                    mixEntered == 0 && streakAfterMixed == 1 && noEarlyBackoff &&
+                                                    invEntered == 4_000 && mixPol.IsAudioSuppressed(2_200) && !mixPol.IsAudioStableTracking;
+
+                                // B3-R3a: Cross-poll submission ordering (newer slot finishes before older slot across separate polls!)
+                                // Case 1: 3 prior fails, Seq 4 (slot 0) pending, Seq 5 (slot 1) finishes Ok -> Poll 1 holds Seq 5;
+                                //         Seq 4 then faults -> Poll 2 flushes [Audio39Failed, Audio39Ok] -> enters 4s backoff!
+                                BluetoothPacer.BtStreamBackoffPolicy cpPol1 = default;
+                                for (int i = 0; i < 3; i++) cpPol1.RecordAudio39Failed(2_300 + i * 10, out _);
+                                var tcsSeq4Fail = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is8.SetActiveSlotForTesting(0, 0x39, tcsSeq4Fail.Task, submitTick: 2_330);
+                                is8.SetActiveSlotForTesting(1, 0x39, System.Threading.Tasks.Task.CompletedTask, submitTick: 2_340);
+                                bool poll1Held = !is8.TryDrainBtStreamingCompletions(out var cpB1, out _) && !cpB1.HasAny;
+                                cpPol1.ApplyCompletions(in cpB1, 2_350, out _, out _);
+                                bool streakPreserved = cpPol1.AudioConsecutiveFails == 3;
+                                tcsSeq4Fail.SetException(new IOException(faultMarker + " cp-seq4-fail"));
+                                bool poll2Flushed = is8.TryDrainBtStreamingCompletions(out var cpB2, out _) &&
+                                                    cpB2.Count == 2 &&
+                                                    cpB2[0] == InputStream.BtCompletionKind.Audio39Failed &&
+                                                    cpB2[1] == InputStream.BtCompletionKind.Audio39Ok;
+                                cpPol1.ApplyCompletions(in cpB2, 2_360, out long cp1Backoff, out _);
+                                bool cpCase1Ok = poll1Held && streakPreserved && poll2Flushed &&
+                                                 cp1Backoff == 4_000 && cpPol1.IsAudioSuppressed(2_360) && !cpPol1.IsAudioStableTracking;
+
+                                // Case 2 (reverse): 3 prior fails, older Seq N (slot 0) pending Ok, newer Seq N+1 (slot 1) already faulted ->
+                                //         Poll 1 holds Seq N+1 Failed (empty completions batch -> NO premature backoff);
+                                //         older Seq N completes Ok -> Poll 2 flushes [Audio39Ok, Audio39Failed] -> streak 1, NO false backoff!
+                                BluetoothPacer.BtStreamBackoffPolicy cpPol2 = default;
+                                for (int i = 0; i < 3; i++) cpPol2.RecordAudio39Failed(2_400 + i * 10, out _);
+                                var tcsOlderOk = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                is8.SetActiveSlotForTesting(0, 0x39, tcsOlderOk.Task, submitTick: 2_430);
+                                is8.SetActiveSlotForTesting(1, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " cp-newer-fail")), submitTick: 2_440);
+                                is8.TryDrainBtStreamingCompletions(out var cpRev1, out _);
+                                cpPol2.ApplyCompletions(in cpRev1, 2_450, out long cpRev1Backoff, out _);
+                                bool cpRev1Held = !cpRev1.HasAny && cpRev1Backoff == 0 && !cpPol2.IsAudioSuppressed(2_450) && cpPol2.AudioConsecutiveFails == 3;
+                                tcsOlderOk.SetResult();
+                                bool cpRev2Flushed = is8.TryDrainBtStreamingCompletions(out var cpRev2, out _) &&
+                                                     cpRev2.Count == 2 &&
+                                                     cpRev2[0] == InputStream.BtCompletionKind.Audio39Ok &&
+                                                     cpRev2[1] == InputStream.BtCompletionKind.Audio39Failed;
+                                cpPol2.ApplyCompletions(in cpRev2, 2_460, out long cpRev2Backoff, out _);
+                                bool cpCase2Ok = cpRev1Held && cpRev2Flushed && cpRev2Backoff == 0 &&
+                                                 !cpPol2.IsAudioSuppressed(2_460) && cpPol2.AudioConsecutiveFails == 1;
+                                b3CrossPollOrderExact = cpCase1Ok && cpCase2Ok;
+
+                                // B3-R4: 17-event delayed-head regression (3 prior 0x32 fails + 1 pending older 0x32 + 16 newer Ok 0x32s,
+                                // then older 0x32 faults -> ALL 17 outcomes flush losslessly with Failed at index 0, entering 1000ms cooldown!)
+                                // AND exact BtReorderCapacity (28) bounded backpressure test (PoolFull even with free pool slots, zero eviction!).
+                                bool b3DelayedHead17Ok, b3CapacityBackpressureOk;
+                                {
+                                    BluetoothPacer.BtStreamBackoffPolicy h17Pol = default;
+                                    for (int i = 0; i < 3; i++) h17Pol.RecordHaptics32Failed(5_000 + i * 10, out _);
+                                    var tcsHead17 = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                    is8.SetActiveSlotForTesting(0, 0x32, tcsHead17.Task, submitTick: 5_030);
+                                    bool all16Held = true;
+                                    for (int k = 0; k < 16; k++)
+                                    {
+                                        is8.SetActiveSlotForTesting(1, 0x32, System.Threading.Tasks.Task.CompletedTask, submitTick: 5_040 + k * 10);
+                                        all16Held &= !is8.TryDrainBtStreamingCompletions(out var heldB, out _) && !heldB.HasAny;
+                                    }
+                                    tcsHead17.SetException(new IOException(faultMarker + " head17-fail"));
+                                    bool flushed17 = is8.TryDrainBtStreamingCompletions(out var b17, out _) &&
+                                                     b17.Count == 17 &&
+                                                     b17[0] == InputStream.BtCompletionKind.Haptics32Failed;
+                                    for (int k = 1; k < 17 && flushed17; k++)
+                                        flushed17 &= b17[k] == InputStream.BtCompletionKind.Haptics32Ok;
+                                    h17Pol.ApplyCompletions(in b17, 5_220, out _, out long h17Backoff);
+                                    b3DelayedHead17Ok = all16Held && flushed17 &&
+                                                        h17Backoff == BluetoothPacer.BtStreamBackoffPolicy.HapticsBackoffMs &&
+                                                        h17Pol.IsHaptics32Suppressed(5_220);
+
+                                    // Capacity-boundary backpressure: 1 pending head + (BtReorderCapacity - 1) buffered newer completions ->
+                                    // next TrySubmitBtStreamingWrite MUST return PoolFull (even with 3 free pool slots!), preserving all 28 outcomes losslessly.
+                                    var (srvCap, isCap) = MakeTestPipeInputStream("ReorderCap");
+                                    using (srvCap)
+                                    using (isCap)
+                                    {
+                                        var pkt39Cap = new byte[547]; pkt39Cap[0] = 0x39;
+                                        var tcsCapHead = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                        isCap.SetActiveSlotForTesting(0, 0x39, tcsCapHead.Task, submitTick: 10_000);
+                                        bool allCapHeld = true;
+                                        for (int k = 0; k < InputStream.BtReorderCapacity - 1; k++)
+                                        {
+                                            isCap.SetActiveSlotForTesting(1, 0x39, System.Threading.Tasks.Task.CompletedTask, submitTick: 10_001 + k);
+                                            allCapHeld &= !isCap.TryDrainBtStreamingCompletions(out var hb, out _) && !hb.HasAny;
+                                        }
+                                        // Still <250ms, slots 1..3 are free, yet reorderCount + undecidedSlots + 1 > BtReorderCapacity -> PoolFull!
+                                        var bpRes = isCap.TrySubmitBtStreamingWrite(pkt39Cap, pkt39Cap.Length, out _, out var bpBatch, nowTickOverride: 10_100);
+                                        tcsCapHead.SetException(new IOException(faultMarker + " cap-head-fail"));
+                                        bool capFlushed = isCap.TryDrainBtStreamingCompletions(out var capBatch, out _) &&
+                                                          capBatch.Count == InputStream.BtReorderCapacity &&
+                                                          capBatch[0] == InputStream.BtCompletionKind.Audio39Failed;
+                                        for (int k = 1; k < InputStream.BtReorderCapacity && capFlushed; k++)
+                                            capFlushed &= capBatch[k] == InputStream.BtCompletionKind.Audio39Ok;
+                                        // Once drained, backpressure lifts cleanly and a new submission queues normally.
+                                        var afterDrainRes = isCap.TrySubmitBtStreamingWrite(pkt39Cap, pkt39Cap.Length, out _, out _, nowTickOverride: 10_120);
+                                        b3CapacityBackpressureOk = allCapHeld &&
+                                                                   bpRes == InputStream.BtStreamWriteResult.PoolFull && !bpBatch.HasAny &&
+                                                                   capFlushed && afterDrainRes == InputStream.BtStreamWriteResult.Queued;
+                                    }
+                                }
+                                b3CrossPollOrderExact &= b3DelayedHead17Ok && b3CapacityBackpressureOk;
+
+                                // B3-R3b: Real InputStream.Write(pkt33, len, out drained) surfaces earlier async 0x32 completions
+                                // strictly BEFORE applying the newer synchronous 0x33 outcome (both on Ok AND on thrown IOException!).
+                                {
+                                    var pkt33 = new byte[547]; pkt33[0] = 0x33;
+
+                                    // Case A: 3 prior 0x32 fails + earlier faulted async 0x32 + sync 0x33 succeeds on live pipe ->
+                                    //         drained [Haptics32Failed] enters 1000ms cooldown; trailing sync Ok ignored during cooldown!
+                                    var (srvSyncA, isSyncA) = MakeTestPipeInputStream("Sync33AfterFail32");
+                                    bool syncCaseA;
+                                    using (srvSyncA)
+                                    using (isSyncA)
+                                    {
+                                        BluetoothPacer.BtStreamBackoffPolicy sPolA = default;
+                                        for (int i = 0; i < 3; i++) sPolA.RecordHaptics32Failed(1_000 + i * 10, out _);
+                                        isSyncA.SetActiveSlotForTesting(0, 0x32, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " async32-fail")), submitTick: 1_030);
+                                        var drainReadA = srvSyncA.ReadAsync(new byte[547], 0, 547);
+                                        isSyncA.Write(pkt33, pkt33.Length, out var drainedA);
+                                        Check(drainReadA.Wait(1500), "Sync33AfterFail32 pipe server drained 0x33 packet");
+                                        sPolA.ApplyCompletions(in drainedA, 1_040, out _, out long hapBackoffA);
+                                        sPolA.RecordHaptics32Ok(1_040);
+                                        syncCaseA = drainedA.Count == 1 && drainedA[0] == InputStream.BtCompletionKind.Haptics32Failed &&
+                                                    hapBackoffA == BluetoothPacer.BtStreamBackoffPolicy.HapticsBackoffMs &&
+                                                    sPolA.IsHaptics32Suppressed(1_040);
+                                    }
+
+                                    // Case B: 3 prior 0x32 fails + earlier succeeded async 0x32 + sync 0x33 throws IOException (broken pipe) ->
+                                    //         finally still outputs drained [Haptics32Ok] resetting streak to 0; sync Failed sets streak to 1 (NO false 1000ms backoff!).
+                                    var (srvSyncB, isSyncB) = MakeTestPipeInputStream("Sync33FailAfterOk32");
+                                    bool syncCaseB;
+                                    using (srvSyncB)
+                                    using (isSyncB)
+                                    {
+                                        BluetoothPacer.BtStreamBackoffPolicy sPolB = default;
+                                        for (int i = 0; i < 3; i++) sPolB.RecordHaptics32Failed(2_000 + i * 10, out _);
+                                        isSyncB.SetActiveSlotForTesting(0, 0x32, System.Threading.Tasks.Task.CompletedTask, submitTick: 2_030);
+                                        srvSyncB.Dispose(); // Force real IOException on sync 0x33 WriteAsync
+                                        bool threwIo = false;
+                                        InputStream.BtStreamCompletionBatch drainedB = default;
+                                        try { isSyncB.Write(pkt33, pkt33.Length, out drainedB); }
+                                        catch (IOException) { threwIo = true; }
+                                        sPolB.ApplyCompletions(in drainedB, 2_040, out _, out long drainedBackoffB);
+                                        bool syncFailedHitBackoff = sPolB.RecordHaptics32Failed(2_040, out _);
+                                        syncCaseB = threwIo && drainedB.Count == 1 && drainedB[0] == InputStream.BtCompletionKind.Haptics32Ok &&
+                                                    drainedBackoffB == 0 && !syncFailedHitBackoff &&
+                                                    !sPolB.IsHaptics32Suppressed(2_040) && sPolB.HapticsConsecutiveFails == 1;
+                                    }
+                                    b3Sync33AfterAsync32Ok = syncCaseA && syncCaseB;
+                                }
+
+                                // B3-R2c: Previous faulted exclusive sync write MUST NOT charge reqReportId (0x39)
+                                var pkt39 = new byte[547]; pkt39[0] = 0x39;
+                                is8.SetPendingExclusiveWriteForTesting(System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " prev-excl")), sinceTick: 2_500);
+                                var rPrev = is8.TrySubmitBtStreamingWrite(pkt39, pkt39.Length, out _, out var cPrev, nowTickOverride: 2_520);
+                                b3PrevExclIsolated = rPrev == InputStream.BtStreamWriteResult.Failed && !cPrev.HasAny;
+
+                                // Alternating Queue (Queued must NOT emit Audio39Ok or reset streak) -> async fault -> Reap 4 times reaches 4s backoff
+                                BluetoothPacer.BtStreamBackoffPolicy asyncPol = default;
+                                long enteredBackoff = 0;
+                                bool queuedNeverResetStreak = true;
+                                for (int attempt = 0; attempt < 4; attempt++)
+                                {
+                                    long submitT = 3_000 + attempt * 50;
+                                    int streakBefore = asyncPol.AudioConsecutiveFails;
+                                    var qRes = is8.TrySubmitBtStreamingWrite(pkt39, pkt39.Length, out _, out var qBatch, nowTickOverride: submitT);
+                                    asyncPol.ApplyCompletions(in qBatch, submitT, out _, out _);
+                                    queuedNeverResetStreak &= qRes == InputStream.BtStreamWriteResult.Queued &&
+                                                              qBatch.CountOf(InputStream.BtCompletionKind.Audio39Ok) == 0 &&
+                                                              asyncPol.AudioConsecutiveFails == streakBefore;
+                                    is8.SetActiveSlotForTesting(0, 0x39, System.Threading.Tasks.Task.FromException(new IOException(faultMarker + " repeat")), submitTick: submitT);
+                                    var rRes = is8.TrySubmitBtStreamingWrite(pkt39, pkt39.Length, out _, out var rBatch, nowTickOverride: submitT + 20);
+                                    if (rRes == InputStream.BtStreamWriteResult.Failed)
+                                        asyncPol.ApplyCompletions(in rBatch, submitT + 20, out enteredBackoff, out _);
+                                }
+                                b3AlternatingTriggersBackoff = queuedNeverResetStreak &&
+                                                               enteredBackoff == BluetoothPacer.BtStreamBackoffPolicy.AudioBackoffInitialMs &&
+                                                               asyncPol.IsAudioSuppressed(3_200);
+                            }
+                        }
+
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+                        Check(closedBeforeReturn && settledOnClean && stuckBounded && unsettledOnWedged && unsettledTaskExposed &&
+                              sharedRetireFlowOk &&
+                              retiringReapedOk && retiringTripsAt1500 && retiringSticky &&
+                              exclCancelReapedOk && exclCancelTripsAt1500 &&
+                              pendingExclReapedOk && pendingExclTripsAt1500 &&
+                              ordinaryCompletedNoCancel && ordinaryGracePreserved && ordinaryTripsAfterGrace && ordinaryNoDoubleCount &&
+                              contendedNonBlocking &&
+                              b3CrossReportClean && b3MixedOrderExact && b3CrossPollOrderExact && b3Sync33AfterAsync32Ok &&
+                              b3PrevExclIsolated && b3AlternatingTriggersBackoff &&
+                              Volatile.Read(ref unobserved) == 0,
+                              $"InputStream retiring close settlement ({closedBeforeReturn}/{settledOnClean}/{unsettledOnWedged}), shared retire ({sharedRetireFlowOk}), live 1500ms breaker across all paths, and ordered per-slot async attribution ({b3CrossPollOrderExact}/{b3Sync33AfterAsync32Ok}) verified (unobserved={Volatile.Read(ref unobserved)})");
+                    }
+                    finally
+                    {
+                        System.Threading.Tasks.TaskScheduler.UnobservedTaskException -= onUnobserved;
+                    }
+                }
+
+                // 6) BluetoothPacer.BtStreamBackoffPolicy state machine (B3-R2b authoritative cooldowns + B5 continuous stability & Busy neutrality)
+                {
+                    BluetoothPacer.BtStreamBackoffPolicy pol = default;
+                    bool initClean = !pol.IsAudioSuppressed(0) && !pol.IsHaptics32Suppressed(0) && pol.AudioBackoffLevel == 0;
+
+                    // 3 fails + 1 ok + 3 fails -> never suppresses 0x39
+                    bool subThreshold = true;
+                    for (int i = 0; i < 3; i++) subThreshold &= !pol.RecordAudio39Failed(100 + i * 20, out _);
+                    pol.RecordAudio39Ok(200);
+                    for (int i = 0; i < 3; i++) subThreshold &= !pol.RecordAudio39Failed(220 + i * 20, out _);
+                    subThreshold &= !pol.IsAudioSuppressed(280);
+
+                    // Busy is neutral on failure streak -> next fail is #4 -> 4s backoff!
+                    pol.RecordAudio39Busy();
+                    bool hit4sAfterBusy = pol.RecordAudio39Failed(1_000, out long b1) && b1 == 4_000 &&
+                                          pol.IsAudioSuppressed(1_000) && pol.IsAudioSuppressed(4_999) && !pol.IsAudioSuppressed(5_000) &&
+                                          pol.AudioBackoffLevel == 1;
+
+                    // B3-R2b: Late in-flight 0x39 Ok OR Failed during active 4s cooldown MUST NOT cancel suppression, start stability, or advance streak/level!
+                    pol.RecordAudio39Ok(1_050);
+                    pol.RecordAudio39Failed(1_070, out long lateFailDuringCooldown);
+                    bool audioCooldownAuthoritative = pol.IsAudioSuppressed(4_999) && !pol.IsAudioStableTracking &&
+                                                      pol.AudioConsecutiveFails == 0 && pol.AudioBackoffLevel == 1 && lateFailDuringCooldown == 0;
+
+                    // B5: 1 Ok after cooldown followed by 10s silence gap (>1000ms) + 1 Ok does NOT reset backoff level!
+                    pol.RecordAudio39Ok(5_000);
+                    pol.RecordAudio39Ok(15_500);
+                    bool silenceGapNoReset = pol.AudioBackoffLevel == 1;
+
+                    // B5: Busy interrupts active stability window without resetting or triggering failures
+                    for (long t = 16_000; t <= 24_000; t += 500) pol.RecordAudio39Ok(t);
+                    bool stillBefore10s = pol.AudioBackoffLevel == 1;
+                    pol.RecordAudio39Busy();
+                    bool busyInterrupted = !pol.IsAudioStableTracking && pol.AudioConsecutiveFails == 0;
+                    pol.RecordAudio39Ok(24_500);
+                    pol.RecordAudio39Ok(25_500);
+                    bool busyPreventedReset = pol.AudioBackoffLevel == 1;
+
+                    // Escalation: 4 fails from level 1 -> 8s (level 2), then 4 fails -> 15s cap, then 4 fails -> still 15s cap
+                    bool hit8s = false, hit15s = false, hit15sCap = false;
+                    long b2 = 0, b3 = 0, b4 = 0;
+                    for (int i = 0; i < 4; i++) hit8s = pol.RecordAudio39Failed(26_000 + i * 20, out b2);
+                    for (int i = 0; i < 4; i++) hit15s = pol.RecordAudio39Failed(40_000 + i * 20, out b3);
+                    for (int i = 0; i < 4; i++) hit15sCap = pol.RecordAudio39Failed(60_000 + i * 20, out b4);
+                    bool escalationOk = hit8s && b2 == 8_000 &&
+                                        hit15s && b3 == 15_000 &&
+                                        hit15sCap && b4 == 15_000 &&
+                                        pol.IsAudioSuppressed(75_059) && !pol.IsAudioSuppressed(75_060) &&
+                                        pol.AudioBackoffLevel == 2;
+
+                    // Continuous uninterrupted 10s Ok (every 500ms <= 1000ms) resets level back to 0 (4s next)
+                    pol.RecordAudio39Ok(80_000);
+                    for (long t = 80_500; t <= 89_500; t += 500) pol.RecordAudio39Ok(t);
+                    bool notResetAt9500 = pol.AudioBackoffLevel == 2;
+                    pol.RecordAudio39Ok(90_000);
+                    bool resetAt10000 = pol.AudioBackoffLevel == 0;
+                    bool backTo4s = false;
+                    long b5 = 0;
+                    for (int i = 0; i < 4; i++) backTo4s = pol.RecordAudio39Failed(92_000 + i * 20, out b5);
+                    backTo4s = backTo4s && b5 == 4_000;
+
+                    // 0x32 haptics short backoff (4 consecutive fails -> 1000ms), authoritative until deadline (B3-R2b), independent from 0x39
+                    bool hapIndependent = !pol.IsHaptics32Suppressed(92_100) && pol.IsAudioSuppressed(92_100);
+                    bool hapSub3 = !pol.RecordHaptics32Failed(93_000, out _) &&
+                                   !pol.RecordHaptics32Failed(93_010, out _) &&
+                                   !pol.RecordHaptics32Failed(93_020, out _) &&
+                                   !pol.IsHaptics32Suppressed(93_020);
+                    bool hapHit1s = pol.RecordHaptics32Failed(93_030, out long bh) && bh == 1_000 &&
+                                    pol.IsHaptics32Suppressed(93_030) && pol.IsHaptics32Suppressed(94_029) &&
+                                    !pol.IsHaptics32Suppressed(94_030);
+                    // Late 0x32 Ok during active 1000ms cooldown MUST NOT cancel suppression!
+                    pol.RecordHaptics32Ok(93_500);
+                    bool hapCooldownAuthoritative = pol.IsHaptics32Suppressed(93_500) && pol.IsHaptics32Suppressed(94_029);
+                    // Ok after cooldown expiry clears cleanly without affecting active 0x39 backoff!
+                    pol.RecordHaptics32Ok(94_030);
+                    bool hapClearedAfterDeadline = !pol.IsHaptics32Suppressed(94_030) && pol.HapticsConsecutiveFails == 0 && pol.IsAudioSuppressed(94_030);
+
+                    Check(initClean && subThreshold && hit4sAfterBusy && audioCooldownAuthoritative &&
+                          silenceGapNoReset && stillBefore10s && busyInterrupted && busyPreventedReset && escalationOk &&
+                          notResetAt9500 && resetAt10000 && backTo4s &&
+                          hapIndependent && hapSub3 && hapHit1s && hapCooldownAuthoritative && hapClearedAfterDeadline,
+                          "BluetoothPacer.BtStreamBackoffPolicy enforces authoritative cooldowns (late Ok/Failed ignored during suppression), 4s->8s->15s escalation, uninterrupted 10s reset, Busy neutrality, and independent 1000ms 0x32 backoff");
+                }
+            }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
                 int before = Native.Count();
