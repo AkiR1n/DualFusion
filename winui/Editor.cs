@@ -62,6 +62,8 @@ public sealed partial class Dashboard
     KeyVisual Key(string name) => icons.TryGetValue(name, out var icon) ? icon : icons[name] = new(name);
     internal Grid? MappingTiles;
     internal ToggleSwitch? SwipeToggle;
+    internal ToggleSwitch? PlayerLedBatteryToggle;
+    internal int FeelLightingRowCountForSmoke { get; private set; }
 
     static void Describe(FrameworkElement view, string text)
     {
@@ -1560,7 +1562,7 @@ public sealed partial class Dashboard
         CheckUpdate = null; InstallUpdate = null; updateText = null; AutoUpdate = null; UpdateChannel = null; DebugExport = null;
         LoginToggle = null; SilentToggle = null; AdminToggle = null; HudToggle = null; TrayScrollToggle = null; swatch = null;
         Array.Clear(BindingButtons);
-        MappingTiles = null; SwipeToggle = null; AxisView = null;
+        MappingTiles = null; SwipeToggle = null; PlayerLedBatteryToggle = null; FeelLightingRowCountForSmoke = 0; AxisView = null;
         sourceBadges.Clear();
         AdaptiveSwitch = GlobalOverride = null; TriggerScope = null; EffectMode = new PageComboBox[2];
         Page.Children.Clear();
@@ -1729,6 +1731,24 @@ public sealed partial class Dashboard
             };
             var lightRow = MakeInlineRow("\uE793", L.T("灯条颜色", "Lightbar"), null, lightChoice, compact: true);
 
+            var playerLedBatterySwitch = PlayerLedBatteryToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = p.PlayerLedBattery, HorizontalAlignment = HorizontalAlignment.Right };
+            Describe(playerLedBatterySwitch, L.T("玩家指示灯显示电量", "Player LED battery"));
+            playerLedBatterySwitch.Toggled += (_, _) =>
+            {
+                if (syncing) return;
+                p.PlayerLedBattery = playerLedBatterySwitch.IsOn;
+                app.ChangeLive();
+            };
+            var playerLedRow = MakeInlineRow(
+                "\uE858",
+                L.T("玩家指示灯显示电量", "Player LED battery"),
+                L.T("1~5 颗白灯显示电量 · 充电闪烁 · 优先于游戏", "1–5 LEDs show battery · pulses charging · overrides games"),
+                playerLedBatterySwitch,
+                compact: true);
+            ToolTipService.SetToolTip(playerLedRow, L.T(
+                "触控板下方 5 颗白色玩家灯按稳定电量分 5 档显示（1~5 颗，81%–100% 亮 5 颗）；充电时当前档位呼吸闪烁，充满常亮；开启后将接管游戏自带玩家灯",
+                "Maps stabilized battery into 5 bars (1–5 white player LEDs below the touchpad; 81%–100% lights all 5); pulses the top bar while charging, steady when full; overrides game player LEDs"));
+
             var autoMuteSwitch = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = p.MuteMic, HorizontalAlignment = HorizontalAlignment.Right };
             autoMuteSwitch.Toggled += (_, _) =>
             {
@@ -1767,11 +1787,15 @@ public sealed partial class Dashboard
                 var btMicRow = MakeInlineRow("\uE720", L.T("允许蓝牙无线麦", "Wireless BT Mic"),
                     L.T("需启用 HidHide；录音时按需唤醒 0xD4 上行", "Requires HidHide; wakes 0xD4 uplink on demand"), btMicToggle, compact: true);
 
-                Page.Children.Add(SettingsGroupCard(lightRow, btRouteRow, btMicRow, muteRow));
+                FrameworkElement[] btLightingRows = [lightRow, playerLedRow, btRouteRow, btMicRow, muteRow];
+                FeelLightingRowCountForSmoke = btLightingRows.Length;
+                Page.Children.Add(SettingsGroupCard(btLightingRows));
             }
             else
             {
-                Page.Children.Add(SettingsGroupCard(lightRow, muteRow));
+                FrameworkElement[] lightingRows = [lightRow, playerLedRow, muteRow];
+                FeelLightingRowCountForSmoke = lightingRows.Length;
+                Page.Children.Add(SettingsGroupCard(lightingRows));
             }
 
             // Section 2: Touchpad Mouse Feel (only shown when Touchpad Mouse is enabled; master toggle lives on QuickFlyout)

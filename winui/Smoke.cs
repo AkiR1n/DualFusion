@@ -975,8 +975,57 @@ public partial class App
 
             OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
             await Task.Delay(120);
-            Check(companion.Route == CompanionRoute.Feel && Edited.TouchSwipe && !Edited.TouchMouse, "Feel page renders cleanly with Touchpad Swipes active (mouse feel card hidden) & Xbox One Impulse Triggers");
+            Check(companion.Route == CompanionRoute.Feel && Edited.TouchSwipe && !Edited.TouchMouse &&
+                  companion.FeelLightingRowCountForSmoke == 3 &&
+                  companion.PlayerLedBatteryToggle != null && !companion.PlayerLedBatteryToggle.IsOn && !Edited.PlayerLedBattery,
+                  "Feel page renders 3-row Lighting+Mic card cleanly with Touchpad Swipes active (mouse feel card hidden), Xbox One Impulse Triggers, and Player LED battery toggle defaulting off");
+            // Verify C-tier live Player LED battery toggle syncs immediately without dirtying or clobbering B-tier drafts
+            Draft.Working.Left = 19;
+            companion.PlayerLedBatteryToggle!.IsOn = true;
+            await Task.Delay(40);
+            Check(Edited.PlayerLedBattery && Draft.Working.PlayerLedBattery && Draft.Baseline.PlayerLedBattery && Draft.Working.Left == 19 && Draft.IsDirty,
+                  "Player LED battery toggle applies live (C-tier) without clobbering dirty B-tier draft");
             await Capture(companion, "companion-feel-v043-dark");
+            DiscardDraft();
+            Check(Edited.PlayerLedBattery && !Draft.IsDirty, "discarding dirty draft preserves committed live Player LED battery setting");
+            // Verify English & Light theme + BT Composite DS5 Feel page render cleanly with Player LED battery toggle
+            var prevBtModeFeel = Edited.BluetoothMode;
+            try
+            {
+                SaveGeneral(General with { Language = AppLanguage.EnUs });
+                SetTheme(false, save: false);
+                Mode(OutputMode.DS5, bluetoothOverride: true);
+                smokeStatusOverride = Demo with
+                {
+                    Mode = OutputMode.DS5,
+                    Xbox = false,
+                    Managed = true,
+                    Note = "DS5 · Bluetooth",
+                    Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                };
+                quickView.Render(CurrentStatusSnapshot, "");
+                OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
+                await Task.Delay(100);
+                Check(CurrentTransportIsBt && ModeOf(Edited) == OutputMode.DS5 &&
+                      companion.FeelLightingRowCountForSmoke == 5 &&
+                      companion.PlayerLedBatteryToggle != null && companion.PlayerLedBatteryToggle.IsOn &&
+                      companion.PlayerLedBatteryToggle.ActualWidth > 0 && companion.PlayerLedBatteryToggle.ActualHeight > 0 &&
+                      quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0 &&
+                      quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                      quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0 &&
+                      quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5,
+                      $"BT Composite DS5 Feel page renders 5-row Lighting+BT Audio card (rows={companion.FeelLightingRowCountForSmoke}) with Player LED toggle in en-US Light while QuickFlyout preserves 392x496 DIP ({quickView.ActualWidth:F0}x{quickView.ActualHeight:F0})");
+                companion.PlayerLedBatteryToggle!.IsOn = false;
+                await Task.Delay(40);
+                Check(!Edited.PlayerLedBattery && !Draft.IsDirty, "Player LED battery toggle turns back off cleanly in BT Composite DS5 mode");
+            }
+            finally
+            {
+                smokeStatusOverride = null;
+                Edited.BluetoothMode = prevBtModeFeel;
+                SetTheme(true, save: false);
+                SaveGeneral(General with { Language = AppLanguage.System });
+            }
 
             Mode(OutputMode.Keyboard);
             Draft.Bind(Edited);

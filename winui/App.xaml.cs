@@ -170,7 +170,8 @@ public partial class App : Application
     Profile? lastHudActive;
     readonly TrayTipHostSync trayTipSync = new();
 
-    internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? Demo : new Status());
+    Status? smokeStatusOverride;
+    internal Status CurrentStatusSnapshot => engine?.Current ?? (Testing ? (smokeStatusOverride ?? Demo) : new Status());
     internal bool CurrentTransportIsBt
     {
         get

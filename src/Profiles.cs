@@ -312,6 +312,7 @@ sealed record Profile
     public int Smooth { get; set; } = 20;
     public int Rumble { get; set; } = 80;
     public int Light { get; set; }
+    public bool PlayerLedBattery { get; set; }
     public int Resistance { get; set; }
     public int Speaker { get; set; } = -1;
     public bool MuteMic { get; set; }
@@ -376,7 +377,7 @@ sealed record Profile
         other != null
         && Exe == other.Exe && Name == other.Name && Mode == other.Mode && BluetoothMode == other.BluetoothMode
         && Exclusive == other.Exclusive && WhileRunning == other.WhileRunning
-        && Rumble == other.Rumble && Light == other.Light && Speaker == other.Speaker && MuteMic == other.MuteMic
+        && Rumble == other.Rumble && Light == other.Light && PlayerLedBattery == other.PlayerLedBattery && Speaker == other.Speaker && MuteMic == other.MuteMic
         && BtAudio == other.BtAudio && AllowBtMic == other.AllowBtMic
         && SameMappingAs(other);
     [System.Text.Json.Serialization.JsonIgnore]

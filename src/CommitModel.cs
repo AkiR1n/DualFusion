@@ -256,7 +256,7 @@ internal sealed class ProfileDraftSession
     public bool IsDirty => DirtyCount > 0;
 
     // Merge ONLY modified B-tier fields onto latestCommitted, preserving concurrent C-tier live values
-    // (Rumble, Light, Speaker, MuteMic, Mode, Name, Exe, WhileRunning).
+    // (Rumble, Light, PlayerLedBattery, Speaker, MuteMic, Mode, Name, Exe, WhileRunning).
     public void MergeInto(Profile target)
     {
         if (Working.Guide != Baseline.Guide) target.Guide = Working.Guide;
@@ -337,6 +337,7 @@ internal sealed class ProfileDraftSession
         dst.BluetoothMode = src.BluetoothMode;
         dst.Rumble = src.Rumble;
         dst.Light = src.Light;
+        dst.PlayerLedBattery = src.PlayerLedBattery;
         dst.Speaker = src.Speaker;
         dst.MuteMic = src.MuteMic;
         dst.BtAudio = src.BtAudio;
@@ -422,6 +423,7 @@ internal sealed class ProfileDraftSession
         Baseline.BluetoothMode = Working.BluetoothMode = committed.BluetoothMode;
         Baseline.Rumble = Working.Rumble = committed.Rumble;
         Baseline.Light = Working.Light = committed.Light;
+        Baseline.PlayerLedBattery = Working.PlayerLedBattery = committed.PlayerLedBattery;
         Baseline.Speaker = Working.Speaker = committed.Speaker;
         Baseline.MuteMic = Working.MuteMic = committed.MuteMic;
         Baseline.BtAudio = Working.BtAudio = committed.BtAudio;
