@@ -841,7 +841,284 @@ sealed class Engine : IDisposable
 
     string error="";
     Profile? failedExclusive;
+    WiredSonyFailureLatch wiredSonyLatch;
     volatile bool gipFailedPersistent;
+
+    // Device-, generation-, and arrival-timestamp-scoped latch preventing infinite HidHide cloak/cycle loops
+    // when wired USB DS5/DSE repeatedly fails after prerequisites pass (VirtualSense creation, persistent
+    // pre-session InputStream errors, or post-cloak re-acquisition timeouts), while immediately invalidating
+    // on controller swap, unplug/replug (including quick same-port replug via DEVPKEY_Device_LastArrivalDate),
+    // transport switch to BT, profile change, or explicit Restart.
+    internal struct WiredSonyFailureLatch
+    {
+        public const long SelfCycleGraceMs = 1_500;
+        public const int PersistentPreSessionThreshold = 2;
+
+        Profile? rawProfile;
+        string devicePath;
+        long deviceGeneration;
+        string error;
+        long armedArrivalFileTime;
+        int armedDeviceChangeEpoch;
+        int selfCycleEpochBudget;
+        long selfCycleGraceUntilMs;
+        int preSessionFailCount;
+        Profile? preSessionFailProfile;
+        string preSessionFailPath;
+        long preSessionFailGen;
+
+        public readonly bool IsLatched => rawProfile != null;
+        public readonly string Error => error ?? "";
+        public readonly bool HasArrivalEvidence => armedArrivalFileTime != 0;
+        public readonly long SelfCycleGraceUntilMs => selfCycleGraceUntilMs;
+
+        public void Clear() => this = default;
+
+        public void ClearPreSessionFailures()
+        {
+            preSessionFailCount = 0;
+            preSessionFailProfile = null;
+            preSessionFailPath = "";
+            preSessionFailGen = 0;
+        }
+
+        public void Arm(
+            Profile? raw,
+            string normalizedPath,
+            long devGen,
+            string err,
+            long arrivalFileTime,
+            int deviceChangeEpoch,
+            long nowMs,
+            bool actuallyCycled)
+        {
+            rawProfile = raw;
+            devicePath = normalizedPath ?? "";
+            deviceGeneration = devGen;
+            error = err ?? "";
+            armedArrivalFileTime = arrivalFileTime;
+            armedDeviceChangeEpoch = deviceChangeEpoch;
+            selfCycleEpochBudget = actuallyCycled ? 1 : 0;
+            selfCycleGraceUntilMs = actuallyCycled ? nowMs + SelfCycleGraceMs : 0;
+            ClearPreSessionFailures();
+        }
+
+        public bool MatchesOrInvalidate(
+            bool isBluetooth,
+            Profile raw,
+            string normalizedPath,
+            long devGen,
+            long currentArrivalFileTime,
+            int currentEpoch,
+            long nowMs)
+        {
+            if (rawProfile == null) return false;
+            if (isBluetooth ||
+                !ReferenceEquals(rawProfile, raw) ||
+                devGen != deviceGeneration ||
+                !string.Equals(devicePath, normalizedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                Clear();
+                return false;
+            }
+            // Primary ground truth: DEVPKEY_Device_LastArrivalDate advances on any genuine physical
+            // disconnect/reconnect (even a quick same-port replug inside the grace window) while staying
+            // unchanged across delayed self-cycle notifications and unrelated USB device events.
+            if (armedArrivalFileTime != 0 && currentArrivalFileTime != 0)
+            {
+                if (currentArrivalFileTime != armedArrivalFileTime)
+                {
+                    Clear();
+                    return false;
+                }
+                armedDeviceChangeEpoch = currentEpoch;
+                return true;
+            }
+            // Fallback when LastArrivalDate is unavailable: absorb at most ONE single-step (+1) trailing
+            // self-cycle epoch bump during the grace window; delta >= 2 (unplug+replug) or any second/post-grace
+            // epoch change immediately invalidates the latch. (Note: on systems without LastArrivalDate, if Windows
+            // coalesces a physical removal+arrival into a single WM_DEVICECHANGE inside the 1500 ms grace window,
+            // it cannot be distinguished from a self-cycle without a subsequent notification or Restart.)
+            if (currentEpoch != armedDeviceChangeEpoch)
+            {
+                int delta = unchecked(currentEpoch - armedDeviceChangeEpoch);
+                if (selfCycleEpochBudget > 0 && selfCycleGraceUntilMs != 0 && nowMs < selfCycleGraceUntilMs && delta == 1)
+                {
+                    selfCycleEpochBudget--;
+                    armedDeviceChangeEpoch = currentEpoch;
+                    return true;
+                }
+                Clear();
+                return false;
+            }
+            return true;
+        }
+
+        public bool RecordPreSessionFailure(Profile raw, string normalizedPath, long devGen, bool deviceStillPresent)
+        {
+            if (!deviceStillPresent)
+            {
+                Clear();
+                return false;
+            }
+            if (ReferenceEquals(preSessionFailProfile, raw) &&
+                preSessionFailGen == devGen &&
+                string.Equals(preSessionFailPath, normalizedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                preSessionFailCount++;
+            }
+            else
+            {
+                preSessionFailProfile = raw;
+                preSessionFailPath = normalizedPath ?? "";
+                preSessionFailGen = devGen;
+                preSessionFailCount = 1;
+            }
+            return preSessionFailCount >= PersistentPreSessionThreshold;
+        }
+
+        public readonly bool IsWithinSelfCycleGrace(long nowMs) =>
+            rawProfile != null && selfCycleGraceUntilMs != 0 && nowMs < selfCycleGraceUntilMs;
+    }
+
+    // Pure fallback policy for virtual Sony (DS5/DSE/DS4) startup/prerequisite failure:
+    // - Wired USB DS5/DSE NEVER falls back to XInput (the physical USB DualSense already provides full native
+    //   gyro, touchpad, adaptive triggers, and 4ch acoustic haptics in Direct mode; cloaking it to emulate Xbox 360
+    //   destroys native DualSense support in Steam and native games).
+    // - Bluetooth DS5/DSE and DS4 retain existing HidHide+ViGEmBus XInput safety fallback.
+    internal static bool ShouldFallbackSonyToXInput(
+        OutputMode mode,
+        bool isBluetooth,
+        bool managed,
+        bool vigemAvailable,
+        bool filterActive = true)
+    {
+        if (!managed || !vigemAvailable || !filterActive) return false;
+        return mode switch
+        {
+            OutputMode.DS5 or OutputMode.DSE => isBluetooth,
+            OutputMode.DS4 => true,
+            _ => false
+        };
+    }
+
+    // Per-device-path unsettled handle cleanup tracker (B1-R3 / B1-R4):
+    // Retains independent cleanup records keyed by normalized device path so switching between Controller A and B
+    // never drops A's outstanding handle closure, re-evaluates late close failures BOTH before and after observing
+    // pending task completion (closing the B1-R4 volatile-flag/IsCompleted interleaving race), prunes abandoned
+    // paths so old references are not retained indefinitely, and restores cycling eligibility once unjoined pacers exit.
+    internal sealed class UnsettledCleanupTracker
+    {
+        sealed class Entry
+        {
+            public readonly List<Func<bool>> PendingChecks = new();
+            public readonly List<Func<bool>> FailureChecks = new();
+        }
+
+        readonly Dictionary<string, Entry> byPath = new(StringComparer.OrdinalIgnoreCase);
+
+        internal int TrackedPathCount => byPath.Count;
+
+        public void Record(string normalizedPath, Func<bool>? isSettled, Func<bool>? hasFailure = null)
+        {
+            if (string.IsNullOrEmpty(normalizedPath)) return;
+            if (!byPath.TryGetValue(normalizedPath, out var entry))
+            {
+                entry = new Entry();
+                byPath[normalizedPath] = entry;
+            }
+            if (isSettled != null) entry.PendingChecks.Add(isSettled);
+            if (hasFailure != null) entry.FailureChecks.Add(hasFailure);
+        }
+
+        public void RecordStream(string normalizedPath, InputStream stream)
+        {
+            var task = stream.UnsettledCleanupTask;
+            bool missingTaskUnsettled = task == null && !stream.DisposeHandlesSettled;
+            Record(
+                normalizedPath,
+                isSettled: missingTaskUnsettled ? static () => false : () => task == null || task.IsCompleted,
+                hasFailure: () => missingTaskUnsettled || stream.HasDisposeCloseFailure);
+        }
+
+        public void RecordUnjoinedPacer(string normalizedPath, BluetoothPacer pacer) =>
+            Record(normalizedPath, isSettled: () => pacer.IsWorkerExited);
+
+        static bool IsEntryStillUnsettled(string normalizedPath, Entry entry, Func<string, bool> isDevicePresent)
+        {
+            if (!isDevicePresent(normalizedPath))
+                return false;
+            for (int i = 0; i < entry.FailureChecks.Count; i++)
+            {
+                if (entry.FailureChecks[i]())
+                    return true;
+            }
+            for (int i = entry.PendingChecks.Count - 1; i >= 0; i--)
+            {
+                if (entry.PendingChecks[i]())
+                    entry.PendingChecks.RemoveAt(i);
+            }
+            if (entry.PendingChecks.Count > 0)
+                return true;
+            // B1-R4: Re-check failure indicators AFTER observing every pending task completed.
+            // Cleanup workers publish disposeCloseFailed BEFORE completing the task, so this post-completion
+            // pass strictly closes the interleaving window where a close throws after the initial check above.
+            for (int i = 0; i < entry.FailureChecks.Count; i++)
+            {
+                if (entry.FailureChecks[i]())
+                    return true;
+            }
+            return false;
+        }
+
+        public bool HasUnsettled(string normalizedPath, Func<string, bool> isDevicePresent)
+        {
+            if (string.IsNullOrEmpty(normalizedPath) || !byPath.TryGetValue(normalizedPath, out var entry))
+                return false;
+            if (IsEntryStillUnsettled(normalizedPath, entry, isDevicePresent))
+                return true;
+            byPath.Remove(normalizedPath);
+            return false;
+        }
+
+        public void Prune(Func<string, bool> isDevicePresent, string? skipPath = null)
+        {
+            if (byPath.Count == 0) return;
+            List<string>? toRemove = null;
+            foreach (var kv in byPath)
+            {
+                if (!string.IsNullOrEmpty(skipPath) && kv.Key.Equals(skipPath, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!IsEntryStillUnsettled(kv.Key, kv.Value, isDevicePresent))
+                    (toRemove ??= new List<string>()).Add(kv.Key);
+            }
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                    byPath.Remove(toRemove[i]);
+            }
+        }
+    }
+
+    // Pure policy deciding whether HidHide Release should hot-reload (CM_Disable_DevNode/CM_Enable_DevNode)
+    // the physical HID collection AFTER InputStream/BluetoothPacer/PassiveHidReader have all confirmed handle closure.
+    // Never cycles when handle closure is unconfirmed (avoids CR_REMOVE_VETOED = 0x17 self-veto), or during
+    // BT->USB preemption, BT idle disconnect, unplug, or shutdown.
+    internal static bool ShouldCycleHidOnRelease(
+        bool isBluetooth,
+        OutputMode nextModeForTransport,
+        bool btIdleDisconnectRequested,
+        bool hasPhysicalUsb,
+        bool devicePresent,
+        bool stopping,
+        bool wiredSonyRelease = false,
+        bool handlesSettled = true)
+    {
+        if (stopping || btIdleDisconnectRequested || !devicePresent || !handlesSettled) return false;
+        if (isBluetooth && hasPhysicalUsb) return false;
+        if (nextModeForTransport == OutputMode.Direct) return true;
+        return wiredSonyRelease && !isBluetooth;
+    }
     readonly Takeover filter=new();
     readonly object danglingInputGate=new();
     readonly HashSet<int> danglingKeys=new();
@@ -1170,6 +1447,14 @@ sealed class Engine : IDisposable
         ApplyPendingBtIdleSeed(btIdle);
         SyncBtIdleSnapshot(btIdle);
         string lastSelectedPath = "";
+        var unsettledCleanups = new UnsettledCleanupTracker();
+
+        bool HasUnsettledCleanupFor(string devPath)
+        {
+            bool devUnsettled = unsettledCleanups.HasUnsettled(devPath, Reports.IsDevicePresent);
+            unsettledCleanups.Prune(Reports.IsDevicePresent, skipPath: devPath);
+            return !passiveHid.LastStopSettled || devUnsettled;
+        }
 
         void ExecuteBtIdleDisconnect(string model, string devicePath, ulong preResolvedMac, string preResolvedSource, int timeoutMinutes, bool callerHoldsOpGate = false)
         {
@@ -1239,15 +1524,16 @@ sealed class Engine : IDisposable
                     if (stop.WaitOne((int)Math.Min(waitMs, HasDanglingInputs ? 100 : 200))) break;
                     continue;
                 }
-                if(Restart){failedExclusive=null;gipFailedPersistent=false;}
+                if(Restart){failedExclusive=null;wiredSonyLatch.Clear();gipFailedPersistent=false;}
                 Restart=false;
                 var rawInitial=Desired;
                 var probe=Reports.ProbePhysical(lastSelectedPath);
                 var initial=rawInitial.ForTransport(probe.Bluetooth);
-                // Releasing virtual controllers already triggers DBT_DEVNODES_CHANGED; skipping CM_Disable_DevNode
-                // on release avoids the ~5.4s Windows PnP CR_REMOVE_VETOED (0x17) stall during Virtual -> Direct & USB preemption.
+                // Defensive cleanup of any stale HidHide lease on outer loop entry (non-cycling; intentional
+                // Direct/wired-Sony devnode cycling runs in the session outer finally after all handles close).
                 if(filter.Active)filter.Release(cycleOnRelease: false);
                 if(initial.Mode==OutputMode.Direct){
+                    wiredSonyLatch.Clear();
                     using var directAudio=new AudioGuard();
                     using var directKeys=new KeyboardOutput();
                     using var directMouse=new MouseOutput();
@@ -1944,7 +2230,16 @@ sealed class Engine : IDisposable
                 // Pre-check DS5/DSE prerequisites BEFORE HidHide cloaking or opening physical HID / sending BT EnableMotion(0x05).
                 // When prerequisites are missing and HidHide+ViGEmBus XInput fallback isn't viable, never hold the physical
                 // controller handle idle or force BT into 0x31 report mode (which breaks native games like Genshin).
-                void WaitPrerequisiteNotReady(HidDevice dev, bool isDevBt, Profile rawRef, Profile resolved, string? preErr)
+                // Returns true when the wait ended because the physical controller was unplugged.
+                bool WaitPrerequisiteNotReady(
+                    HidDevice dev,
+                    bool isDevBt,
+                    Profile rawRef,
+                    Profile resolved,
+                    string? preErr,
+                    bool periodicRecheck = true,
+                    int? initialSeenEpoch = null,
+                    long? wakeAtTickMs = null)
                 {
                     btIdle.Reset();
                     SyncBtIdleSnapshot(btIdle);
@@ -1961,19 +2256,24 @@ sealed class Engine : IDisposable
                         ProbedBluetooth = isDevBt,
                         DevicePath = prePath
                     };
-                    int seenEpoch = Volatile.Read(ref deviceChangeEpoch);
-                    long recheckAt = Environment.TickCount64 + 2500;
+                    int seenEpoch = initialSeenEpoch ?? Volatile.Read(ref deviceChangeEpoch);
+                    long recheckAt = periodicRecheck ? Environment.TickCount64 + 2500 : (wakeAtTickMs ?? long.MaxValue);
                     WaitHandle[] waitHandles = [stop, engineWake];
                     while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
                     {
                         if (IsReclaimQuiescePending) break;
-                        RetryDanglingInputs(Environment.TickCount64);
-                        if (WaitHandle.WaitAny(waitHandles, HasDanglingInputs ? 100 : 500) == 0) break;
+                        if (!Reports.IsDevicePresent(dev.DevicePath)) return true;
                         if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
                         if (isDevBt && Reports.HasPhysicalUsb()) break;
-                        if (!Reports.IsDevicePresent(dev.DevicePath)) break;
-                        if (Environment.TickCount64 >= recheckAt) break;
+                        long nowWait = Environment.TickCount64;
+                        if (nowWait >= recheckAt) break;
+                        RetryDanglingInputs(nowWait);
+                        int sleepCap = HasDanglingInputs ? 100 : 500;
+                        if (recheckAt != long.MaxValue)
+                            sleepCap = (int)Math.Clamp(recheckAt - nowWait, 1, sleepCap);
+                        if (WaitHandle.WaitAny(waitHandles, sleepCap) == 0) break;
                     }
+                    return false;
                 }
                 bool isSonyPre = initial.Mode is OutputMode.DS5 or OutputMode.DSE;
                 bool ds5PrereqOk = true;
@@ -1983,18 +2283,61 @@ sealed class Engine : IDisposable
                     bool wantCompPre = VirtualSense.IsUsbipAvailable();
                     ds5PrereqOk = VirtualSense.CheckPrerequisites(wantCompPre, out ds5PreErr, isBluetooth: devBt, isStoreBuild: StoreEnv.IsStoreBuild);
                 }
-                bool canFallbackXbox = initial.Managed && VirtualSense.IsVigemAvailable();
+                bool canFallbackXbox = isSonyPre && !ds5PrereqOk
+                    && ShouldFallbackSonyToXInput(
+                        initial.Mode,
+                        isBluetooth: devBt,
+                        managed: initial.Managed,
+                        vigemAvailable: devBt && initial.Managed && VirtualSense.IsVigemAvailable());
                 if (isSonyPre && !ds5PrereqOk && !canFallbackXbox)
                 {
                     WaitPrerequisiteNotReady(d, devBt, rawInitial, initial, ds5PreErr);
                     continue;
                 }
+                string preActivePath = Reports.NormalizeDevicePath(d.DevicePath);
+                if (!preActivePath.Equals(lastSelectedPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    lastSelectedPath = preActivePath;
+                    AdvanceDeviceGeneration();
+                }
+                long preDevGen = Interlocked.Read(ref deviceGenCounter);
+                if (isSonyPre && wiredSonyLatch.IsLatched)
+                {
+                    int observedEpoch = Volatile.Read(ref deviceChangeEpoch);
+                    long nowCheckMs = Environment.TickCount64;
+                    long curArrivalFt = Reports.TryGetDeviceLastArrivalFileTime(d.DevicePath);
+                    if (wiredSonyLatch.MatchesOrInvalidate(
+                            isBluetooth: devBt,
+                            raw: rawInitial,
+                            normalizedPath: preActivePath,
+                            devGen: preDevGen,
+                            currentArrivalFileTime: curArrivalFt,
+                            currentEpoch: observedEpoch,
+                            nowMs: nowCheckMs))
+                    {
+                        long? graceWake = !wiredSonyLatch.HasArrivalEvidence && wiredSonyLatch.IsWithinSelfCycleGrace(nowCheckMs)
+                            ? wiredSonyLatch.SelfCycleGraceUntilMs
+                            : null;
+                        if (WaitPrerequisiteNotReady(d, devBt, rawInitial, initial, wiredSonyLatch.Error,
+                                periodicRecheck: false, initialSeenEpoch: observedEpoch, wakeAtTickMs: graceWake))
+                        {
+                            AdvanceDeviceGeneration();
+                            wiredSonyLatch.Clear();
+                        }
+                        continue;
+                    }
+                }
+                if (!isSonyPre || devBt)
+                    wiredSonyLatch.Clear();
                 string preFilterWarning = "";
                 bool transportSwitchedDuringCycle = false;
                 if(initial.Virtual && initial.Managed){
                     try{
                         string initialDevId = Takeover.DeviceId(d.DevicePath);
-                        if(!filter.Active)filter.Start(d.DevicePath, cycleHandle: true);
+                        bool allowAcquireCycle = !HasUnsettledCleanupFor(preActivePath);
+                        if (!allowAcquireCycle)
+                            Log.Write("检测到同一设备仍有未完全释放的 HID 句柄，本次接管跳过物理热重载以避免自否决");
+                        if(!filter.Active)filter.Start(d.DevicePath, cycleHandle: allowAcquireCycle);
                         if(filter.SteamAllowlisted)preFilterWarning=L.T("HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。","Steam is allowlisted in HidHide. Remove Steam in HidHide Client to prevent double input.");
                         // Re-acquire HidDevice after HID devnode hot-reload so InputStream binds to the fresh interface.
                         // Generous 1200 ms window covers slower Bluetooth HID re-enumeration as well as USB.
@@ -2005,9 +2348,60 @@ sealed class Engine : IDisposable
                         }
                         if(refreshed == null)
                         {
-                            // Failed to re-acquire the cycled HID interface: release stale lease and restart selection cleanly.
-                            filter.Release(cycleOnRelease: false);
-                            transportSwitchedDuringCycle = true;
+                            // Never record startup failures or physically cycle the devnode during shutdown (B6-R3).
+                            if (stop.WaitOne(0))
+                            {
+                                filter.Release(cycleOnRelease: false);
+                                transportSwitchedDuringCycle = true;
+                            }
+                            else
+                            {
+                                // Failed to re-acquire the cycled HID interface: distinguish genuine unplug from persistent
+                                // wired USB post-cloak re-enumeration timeout so we never infinite-cloak/cycle.
+                                bool stillPresent = Reports.IsDevicePresent(d.DevicePath);
+                                if (isSonyPre && !devBt && stillPresent &&
+                                    wiredSonyLatch.RecordPreSessionFailure(rawInitial, preActivePath, preDevGen, deviceStillPresent: true))
+                                {
+                                    bool releaseCycleAllowed = ShouldCycleHidOnRelease(
+                                        isBluetooth: false,
+                                        nextModeForTransport: initial.Mode,
+                                        btIdleDisconnectRequested: false,
+                                        hasPhysicalUsb: true,
+                                        devicePresent: stillPresent,
+                                        stopping: stop.WaitOne(0),
+                                        wiredSonyRelease: true,
+                                        handlesSettled: !HasUnsettledCleanupFor(preActivePath));
+                                    bool actuallyCycled = filter.Release(cycleOnRelease: releaseCycleAllowed);
+                                    if (actuallyCycled && !stop.WaitOne(0))
+                                    {
+                                        for (int attempt = 0; attempt < 10 && !stop.WaitOne(0); attempt++)
+                                        {
+                                            if (Reports.ProbePhysical().Connected) break;
+                                            if (stop.WaitOne(50)) break;
+                                        }
+                                    }
+                                    string reEnumMsg = L.F(
+                                        "{0} 接管后重新枚举超时，已释放实体手柄保持原生直连，请检查 HidHide 或驱动状态。",
+                                        "{0} HID re-enumeration timed out after cloaking; released physical controller for native Direct mode.",
+                                        initial.ModeName);
+                                    Log.Write("有线 USB " + reEnumMsg);
+                                    wiredSonyLatch.Arm(
+                                        rawInitial,
+                                        preActivePath,
+                                        preDevGen,
+                                        reEnumMsg,
+                                        Reports.TryGetDeviceLastArrivalFileTime(d.DevicePath),
+                                        Volatile.Read(ref deviceChangeEpoch),
+                                        Environment.TickCount64,
+                                        actuallyCycled);
+                                }
+                                else
+                                {
+                                    if (!stillPresent) wiredSonyLatch.ClearPreSessionFailures();
+                                    filter.Release(cycleOnRelease: false);
+                                }
+                                transportSwitchedDuringCycle = true;
+                            }
                         }
                         else
                         {
@@ -2018,6 +2412,7 @@ sealed class Engine : IDisposable
                             {
                                 // Transport or physical device identity changed/unverified mid-HidHide cycle (e.g., USB plugged in during BT cycle):
                                 // release the stale lease without cycling and restart device selection cleanly!
+                                wiredSonyLatch.ClearPreSessionFailures();
                                 filter.Release(cycleOnRelease: false);
                                 transportSwitchedDuringCycle = true;
                             }
@@ -2045,13 +2440,23 @@ sealed class Engine : IDisposable
                     lastSelectedPath = activePath;
                     AdvanceDeviceGeneration();
                 }
+                long activeDevGen = Interlocked.Read(ref deviceGenCounter);
                 bool request=initial.Virtual && initial.Exclusive && !ReferenceEquals(rawInitial, failedExclusive);
                 BtIdleDisconnectRequest btIdleReq = default;
+                InputStream? activeStream = null;
+                List<BluetoothPacer>? unjoinedPacers = null;
+                bool wiredSonyRelease = false;
+                bool wiredSonyEstablished = false;
+                Profile? wiredSonyFailProfile = null;
+                string? wiredSonyFailError = null;
+                bool actuallyCycledOnRelease = false;
                 try
                 {
-                    using (var s=new InputStream(d,request,true))
+                    try
                     {
-                        try{
+                        using (var s=new InputStream(d,request,true))
+                        {
+                            activeStream = s;
                             if(initial.Mode==OutputMode.Keyboard)
                             {
                                 activeKeyboardSession = true;
@@ -2061,20 +2466,97 @@ sealed class Engine : IDisposable
                             else
                             {
                                 activeVirtualSession = true;
-                                try { Session(d,s,request,rawReceiver,btIdle,out btIdleReq,preFilterWarning); }
+                                try
+                                {
+                                    Session(d, s, request, rawReceiver, btIdle,
+                                        out btIdleReq, out wiredSonyRelease, out wiredSonyEstablished,
+                                        out wiredSonyFailProfile, out wiredSonyFailError, out unjoinedPacers,
+                                        preFilterWarning);
+                                }
                                 finally { activeVirtualSession = false; }
                             }
-                        }finally{
-                            rawReceiver.Stop();
-                            passiveHid.Stop();
-                            // Never cycle a disappearing Bluetooth HID devnode on BT->USB preemption, BT idle disconnect, or after physical unplug:
-                            // CM_Disable_DevNode on a dying BT devnode can stall PnP for 5+ seconds or deadlock!
-                            bool goingDirect = !btIdleReq.Requested
-                                && Desired.ForTransport(devBt).Mode == OutputMode.Direct
-                                && !(devBt && Reports.HasPhysicalUsb())
-                                && Reports.IsDevicePresent(d.DevicePath);
-                            try{ObserveInput?.Invoke(new(null));}finally{filter.Release(cycleOnRelease: goingDirect);}
                         }
+                    }
+                    catch (Exception startEx) when (isSonyPre && !devBt && !wiredSonyEstablished && !wiredSonyRelease && !stop.WaitOne(0))
+                    {
+                        bool stillPresent = Reports.IsDevicePresent(d.DevicePath);
+                        if (wiredSonyLatch.RecordPreSessionFailure(rawInitial, activePath, activeDevGen, stillPresent))
+                        {
+                            wiredSonyRelease = true;
+                            wiredSonyFailProfile = rawInitial;
+                            wiredSonyFailError = startEx is IOException && !string.IsNullOrWhiteSpace(startEx.Message)
+                                ? startEx.Message
+                                : L.F("{0} 启动失败，已释放实体手柄保持原生直连 · {1}",
+                                      "{0} failed to start; released physical controller for native Direct mode · {1}",
+                                      initial.ModeName, startEx.GetType().Name);
+                            Log.Write($"有线 USB {initial.ModeName} 连续启动失败，释放实体手柄保持原生直连：{startEx.Message}");
+                        }
+                        else
+                        {
+                            throw;
+                        }
+                    }
+                    finally
+                    {
+                        // All physical HID handles (InputStream + retiring BT async close + detached feature ioctls,
+                        // BluetoothPacer, RawInput, PassiveHidReader) MUST be confirmed closed BEFORE
+                        // filter.Release(cycleOnRelease: true) calls CM_Disable_DevNode, otherwise DualFusion.exe
+                        // self-vetoes PnP (CR_REMOVE_VETOED = 0x17 / Event 225).
+                        rawReceiver.Stop();
+                        passiveHid.Stop();
+                        if (activeStream != null && !activeStream.DisposeHandlesSettled)
+                            unsettledCleanups.RecordStream(activePath, activeStream);
+                        if (unjoinedPacers != null)
+                        {
+                            for (int i = 0; i < unjoinedPacers.Count; i++)
+                                unsettledCleanups.RecordUnjoinedPacer(activePath, unjoinedPacers[i]);
+                        }
+                        bool allHandlesSettled = !HasUnsettledCleanupFor(activePath);
+                        bool cycleOnRelease = false;
+                        if (filter.Active && !stop.WaitOne(0) && !btIdleReq.Requested)
+                        {
+                            var nextMode = Desired.ForTransport(devBt).Mode;
+                            if (nextMode == OutputMode.Direct || (wiredSonyRelease && !devBt))
+                            {
+                                bool hasPhysicalUsb = devBt && Reports.HasPhysicalUsb();
+                                bool devicePresent = Reports.IsDevicePresent(d.DevicePath);
+                                if (!allHandlesSettled && ShouldCycleHidOnRelease(devBt, nextMode, btIdleReq.Requested, hasPhysicalUsb, devicePresent, stopping: false, wiredSonyRelease: wiredSonyRelease, handlesSettled: true))
+                                    Log.Write("检测到未完全释放的 HID 句柄，已恢复 HidHide 规则并跳过物理热重载以避免自否决");
+                                cycleOnRelease = ShouldCycleHidOnRelease(
+                                    isBluetooth: devBt,
+                                    nextModeForTransport: nextMode,
+                                    btIdleDisconnectRequested: btIdleReq.Requested,
+                                    hasPhysicalUsb: hasPhysicalUsb,
+                                    devicePresent: devicePresent,
+                                    stopping: false,
+                                    wiredSonyRelease: wiredSonyRelease,
+                                    handlesSettled: allHandlesSettled);
+                            }
+                        }
+                        try { ObserveInput?.Invoke(new(null)); }
+                        finally { actuallyCycledOnRelease = filter.Release(cycleOnRelease: cycleOnRelease); }
+                    }
+                    if (wiredSonyRelease && actuallyCycledOnRelease && !stop.WaitOne(0))
+                    {
+                        // Wait briefly for Windows PnP to recreate the cycled USB HID interface so the next iteration
+                        // enters WaitPrerequisiteNotReady cleanly instead of briefly flashing "Waiting for DualSense".
+                        for (int attempt = 0; attempt < 10 && !stop.WaitOne(0); attempt++)
+                        {
+                            if (Reports.ProbePhysical().Connected) break;
+                            if (stop.WaitOne(50)) break;
+                        }
+                    }
+                    if (wiredSonyFailProfile != null)
+                    {
+                        wiredSonyLatch.Arm(
+                            wiredSonyFailProfile,
+                            activePath,
+                            activeDevGen,
+                            wiredSonyFailError ?? "",
+                            Reports.TryGetDeviceLastArrivalFileTime(d.DevicePath),
+                            Volatile.Read(ref deviceChangeEpoch),
+                            Environment.TickCount64,
+                            actuallyCycledOnRelease);
                     }
                     if (btIdleReq.Requested)
                     {
@@ -2093,6 +2575,11 @@ sealed class Engine : IDisposable
                 btIdle.Reset();
                 SyncBtIdleSnapshot(btIdle);
                 NotifyRadialDisconnect();
+                if (wiredSonyLatch.IsLatched && !wiredSonyLatch.IsWithinSelfCycleGrace(Environment.TickCount64) && !Reports.ProbePhysical().Connected)
+                {
+                    AdvanceDeviceGeneration();
+                    wiredSonyLatch.Clear();
+                }
                 if(error!=e.Message){error=e.Message;Log.Write(error);}
                 Current=new(Note:e.Message){Authoritative=true};
                 var failed=Desired;
@@ -2518,9 +3005,27 @@ sealed class Engine : IDisposable
         return btIdleReq;
     }
 
-    void Session(HidDevice d,InputStream stream,bool request,GameBarInput rawReceiver,BtIdleTracker btIdle,out BtIdleDisconnectRequest btIdleReq,string initialFilterWarning="")
+    void Session(
+        HidDevice d,
+        InputStream stream,
+        bool request,
+        GameBarInput rawReceiver,
+        BtIdleTracker btIdle,
+        out BtIdleDisconnectRequest btIdleReq,
+        out bool wiredSonyRelease,
+        out bool wiredSonyEstablished,
+        out Profile? wiredSonyFailProfile,
+        out string? wiredSonyFailError,
+        out List<BluetoothPacer>? unjoinedPacers,
+        string initialFilterWarning="")
     {
         btIdleReq = default;
+        wiredSonyRelease = false;
+        wiredSonyEstablished = false;
+        wiredSonyFailProfile = null;
+        wiredSonyFailError = null;
+        unjoinedPacers = null;
+        List<BluetoothPacer>? sessionUnjoinedPacers = null;
         var model=d.ProductID==0x0df2?"DualSense Edge":"DualSense";
         int size=d.GetMaxInputReportLength();
         var raw=new byte[size];
@@ -3119,6 +3624,7 @@ sealed class Engine : IDisposable
                 activeBtPacer=null;
                 try{btPacer.Dispose();}catch(Exception e){Log.Write(e.Message);}
                 pacerTimedOut = btPacer.DisposeJoinTimedOut;
+                if(pacerTimedOut) (sessionUnjoinedPacers ??= new()).Add(btPacer);
                 btHadClassicRumble = btPacer.HasActiveClassicRumble;
                 btHadTouchedTriggers = btPacer.HasTouchedTriggers;
                 btHadTouchedLight = btPacer.HasTouchedLight;
@@ -3557,6 +4063,11 @@ sealed class Engine : IDisposable
                                         }
                                         // Commit transaction atomically only after controller + audio bridge/pacer are ready.
                                         target = createdVs;
+                                        if (!bt)
+                                        {
+                                            wiredSonyEstablished = true;
+                                            wiredSonyLatch.ClearPreSessionFailures();
+                                        }
                                         SyncActiveImpulseTarget();
                                         btPacer = createdPacer;
                                         activeBtPacer = createdPacer;
@@ -3574,7 +4085,11 @@ sealed class Engine : IDisposable
                                         if (subscribedBtPacer && createdVs != null && createdPacer != null)
                                             try { createdVs.FullOutputReceived -= createdPacer.EnqueueStatePassthrough; } catch { }
                                         try { createdBridge?.Dispose(); } catch { }
-                                        try { createdPacer?.Dispose(); } catch { }
+                                        if (createdPacer != null)
+                                        {
+                                            try { createdPacer.Dispose(); } catch { }
+                                            if (createdPacer.DisposeJoinTimedOut) (sessionUnjoinedPacers ??= new()).Add(createdPacer);
+                                        }
                                         try { createdVs?.Dispose(); } catch { }
                                         throw;
                                     }
@@ -3846,7 +4361,13 @@ sealed class Engine : IDisposable
                                     SyncActiveImpulseTarget();
                                 }
                             }catch(Exception e){
-                                bool canSafeFallback = desired.Managed && !desired.Xbox && filter.Active && VirtualSense.IsVigemAvailable();
+                                bool mayNeedVigem = desired.Managed && filter.Active && (desired.Mode == OutputMode.DS4 || (isSonyOut && bt));
+                                bool canSafeFallback = ShouldFallbackSonyToXInput(
+                                    desired.Mode,
+                                    isBluetooth: bt,
+                                    managed: desired.Managed,
+                                    vigemAvailable: mayNeedVigem && VirtualSense.IsVigemAvailable(),
+                                    filterActive: filter.Active);
                                 if(canSafeFallback){
                                     Log.Write(desired.ModeName+" 回退 XInput："+e.Message);
                                     try
@@ -3859,6 +4380,20 @@ sealed class Engine : IDisposable
                                         Log.Write(desired.ModeName+" 回退 XInput 失败："+fbEx.Message);
                                         warning = e is IOException ? e.Message : L.F("{0} 启动失败且回退 XInput 失败：{1}", "{0} failed and XInput fallback failed: {1}", desired.ModeName, fbEx.Message);
                                     }
+                                }else if(isSonyOut && !bt){
+                                    warning = e is IOException && !string.IsNullOrWhiteSpace(e.Message)
+                                        ? e.Message
+                                        : L.F("{0} 启动失败，已释放实体手柄保持原生直连，请检查 {1} · {2}",
+                                              "{0} failed; released physical controller for native Direct mode — check {1} · {2}",
+                                              desired.ModeName, wantComposite ? "USB/IP" : "HIDMaestro", e.GetType().Name);
+                                    Log.Write($"有线 USB {desired.ModeName} 不可用，释放实体手柄保持原生直连：{e.Message}");
+                                    if(e is not IOException) Log.Write(e.ToString());
+                                    wiredSonyRelease = true;
+                                    if(prereqOk){
+                                        wiredSonyFailProfile = lastRawDesired;
+                                        wiredSonyFailError = warning;
+                                    }
+                                    return;
                                 }else{
                                     warning=e is IOException?e.Message:L.F("{0} 启动失败，请检查 {1} · {2}","{0} failed to start; check {1} · {2}",
                                         desired.ModeName, desired.Mode is OutputMode.DS4 or OutputMode.XInput?"ViGEmBus":"HIDMaestro", e.GetType().Name);
@@ -4275,6 +4810,6 @@ sealed class Engine : IDisposable
                     ui = now;
                 }
             }
-        }finally{if(pendingVirtualShortcutSuppress || mapper.HasSuppressedShortcuts)Volatile.Write(ref pendingRecoverySuppress,1);Interlocked.Exchange(ref PulseUntil,0);pendingImpulseTest=null;Interlocked.Exchange(ref activeXboxSessionGen,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();CaptureDanglingInputs(hybridKeys,mouse);Reset();}
+        }finally{if(pendingVirtualShortcutSuppress || mapper.HasSuppressedShortcuts)Volatile.Write(ref pendingRecoverySuppress,1);Interlocked.Exchange(ref PulseUntil,0);pendingImpulseTest=null;Interlocked.Exchange(ref activeXboxSessionGen,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();CaptureDanglingInputs(hybridKeys,mouse);Reset();unjoinedPacers=sessionUnjoinedPacers;}
     }
 }
