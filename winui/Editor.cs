@@ -91,8 +91,9 @@ public sealed partial class Dashboard
         var grid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
         grid.ColumnDefinitions.Add(new());
         grid.ColumnDefinitions.Add(new());
-        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        int rowCount = (presets.Length + 1) / 2;
+        for (int r = 0; r < rowCount; r++)
+            grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
         for (int i = 0; i < presets.Length; i++)
         {
             var preset = presets[i];
@@ -186,9 +187,10 @@ public sealed partial class Dashboard
         Display(index, modified);
         var rootPanel = new StackPanel { Spacing = 8, Padding = new(10), CornerRadius = new(8) };
         var panel = new Grid { ColumnSpacing = 6, RowSpacing = 6 };
-        var hybridPanel = new StackPanel { Spacing = 6, Visibility = Visibility.Collapsed };
+        var hybridPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed };
         var hybridGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
         Grid? presetStrip = null;
+        HotkeyBox.ModifierBar? hybridModBar = null;
         var flyout = new Flyout
         {
             Content = rootPanel,
@@ -279,12 +281,25 @@ public sealed partial class Dashboard
 
                 if (allowHybrid)
                 {
+                    void RefreshHybridTiles()
+                    {
+                        int cur = getHybrid!();
+                        foreach (Button kTile in hybridGrid.Children)
+                        {
+                            int tileVk = (int)kTile.Tag;
+                            bool sel = cur > 0 && tileVk > 0 && hybridModBar!.ApplyToKey(tileVk) == cur;
+                            kTile.BorderThickness = new(sel ? 2 : 1);
+                            if (sel) kTile.BorderBrush = new SolidColorBrush(app.Accent);
+                            else kTile.ClearValue(Control.BorderBrushProperty);
+                        }
+                    }
+
                     var captureBtn = HotkeyBox.CreateKeyboardCaptureButton(vk =>
                     {
                         pendingHybridVk = vk;
                         pendingPick = 0;
                         flyout.Hide();
-                    });
+                    }, hostFlyout: flyout);
                     hybridPanel.Children.Add(captureBtn);
 
                     presetStrip = BuildShortcutPresetStrip(getHybrid!(), app.Accent, code =>
@@ -295,7 +310,17 @@ public sealed partial class Dashboard
                     });
                     hybridPanel.Children.Add(presetStrip);
 
-                    int[] quickVks = [1, 2, 4, 32, 13, 27, 9, 8, 16, 17, 18, 44, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 123, 0];
+                    var modBar = hybridModBar = new HotkeyBox.ModifierBar(app.Accent, RefreshHybridTiles);
+                    hybridPanel.Children.Add(modBar.Root);
+
+                    int[] quickVks =
+                    [
+                        1, 2, 4, 32, 13, 27,
+                        9, 8, 16, 17, 18, 91,
+                        44, 46, 112, 113, 114, 115,
+                        116, 117, 118, 119, 120, 121,
+                        122, 123, 'D', 'E', 'G', 0
+                    ];
                     const int kCols = 6;
                     for (int c = 0; c < kCols; c++) hybridGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                     for (int i = 0; i < quickVks.Length; i++)
@@ -310,8 +335,9 @@ public sealed partial class Dashboard
                         };
                         kTile.Click += (_, _) =>
                         {
-                            pendingHybridVk = vk;
-                            if (vk > 0) pendingPick = 0;
+                            int bound = modBar.ApplyToKey(vk);
+                            pendingHybridVk = bound;
+                            if (bound > 0) pendingPick = 0;
                             flyout.Hide();
                         };
                         Grid.SetRow(kTile, i / kCols); Grid.SetColumn(kTile, i % kCols);
@@ -327,6 +353,7 @@ public sealed partial class Dashboard
             {
                 SwitchTab(curHybrid > 0);
                 if (turboBtn != null && allowTurbo) turboBtn.IsChecked = (turboProfile!.TurboMask & (1 << turboSource)) != 0;
+                hybridModBar?.SetFromCode(curHybrid, app.Accent);
                 if (presetStrip != null)
                 {
                     foreach (Button pBtn in presetStrip.Children)
@@ -339,7 +366,8 @@ public sealed partial class Dashboard
                 }
                 foreach (Button kTile in hybridGrid.Children)
                 {
-                    bool sel = curHybrid > 0 && (int)kTile.Tag == curHybrid;
+                    int tileVk = (int)kTile.Tag;
+                    bool sel = curHybrid > 0 && tileVk > 0 && (hybridModBar?.ApplyToKey(tileVk) ?? tileVk) == curHybrid;
                     kTile.BorderThickness = new(sel ? 2 : 1);
                     if (sel) kTile.BorderBrush = new SolidColorBrush(app.Accent);
                     else kTile.ClearValue(Control.BorderBrushProperty);
@@ -782,8 +810,8 @@ public sealed partial class Dashboard
             "Desktop Preset: L-Stick Rotary Dial · R-Stick Mouse · ×/R2 LMB · ○/L2 RMB · R3 MMB."));
 
         SettingsSection(Page, L.T("按键与鼠标键映射", "Button & Mouse Bindings"));
-        Hint(Page, L.T("点击右侧键帽，可直接按键盘录入或从网格选择（顶部含鼠标键）。",
-            "Click any keycap to capture a key or pick from the grid (mouse buttons at top)."));
+        Hint(Page, L.T("点击右侧键帽，可按键盘录入，或通过预设与修饰键勾选组合（支持 Win、Alt+Tab 等系统热键）。",
+            "Click any keycap to capture a key, or use presets and modifier toggles (supports Win, Alt+Tab, and system shortcuts)."));
         var grid = MappingTiles = new Grid { ColumnSpacing = 14, RowSpacing = 9 };
         Page.Children.Add(grid);
         for (int i = 0; i < Profile.Sources.Length; i++)
@@ -809,9 +837,10 @@ public sealed partial class Dashboard
                 else button.ClearValue(Control.BorderBrushProperty);
             }
             Display();
-            var container = new StackPanel { Spacing = 8, Padding = new(10), CornerRadius = new(8) };
+            var container = new StackPanel { Spacing = 8, Padding = new(10), CornerRadius = new(8), MaxWidth = 424 };
             var choices = new Grid { RowSpacing = 4, ColumnSpacing = 4 };
             Grid? kbPresetStrip = null;
+            HotkeyBox.ModifierBar? kbModBar = null;
             var flyout = new Flyout
             {
                 Content = container,
@@ -821,6 +850,18 @@ public sealed partial class Dashboard
                 }
             };
             button.Flyout = flyout;
+            void RefreshKbTiles()
+            {
+                int cur = p.KeyboardKeys[source];
+                foreach (Button tile in choices.Children)
+                {
+                    int tileVk = (int)tile.Tag;
+                    bool selected = (cur == 0 && tileVk == 0) || (cur > 0 && tileVk > 0 && (kbModBar?.ApplyToKey(tileVk) ?? tileVk) == cur);
+                    tile.BorderThickness = new(selected ? 2 : 1);
+                    if (selected) tile.BorderBrush = new SolidColorBrush(app.Accent);
+                    else tile.ClearValue(Control.BorderBrushProperty);
+                }
+            }
             flyout.Opening += (_, _) =>
             {
                 container.RequestedTheme = ActualTheme;
@@ -833,7 +874,7 @@ public sealed partial class Dashboard
                         flyout.Hide();
                         if (syncing || p.KeyboardKeys[source] == vk) return;
                         p.KeyboardKeys[source] = vk; Display(); MarkDraftDirty();
-                    });
+                    }, hostFlyout: flyout);
                     container.Children.Add(captureBtn);
                     kbPresetStrip = BuildShortcutPresetStrip(p.KeyboardKeys[source], app.Accent, code =>
                     {
@@ -842,6 +883,8 @@ public sealed partial class Dashboard
                         p.KeyboardKeys[source] = code; Display(); MarkDraftDirty();
                     });
                     container.Children.Add(kbPresetStrip);
+                    var modBar = kbModBar = new HotkeyBox.ModifierBar(app.Accent, RefreshKbTiles);
+                    container.Children.Add(modBar.Root);
                     const int cols = 8;
                     for (int col = 0; col < cols; col++) choices.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                     foreach (var entry in KeyboardOutput.Labels)
@@ -851,14 +894,22 @@ public sealed partial class Dashboard
                         var tile = new Button { Content = entry.Value, Tag = key, Width = 46, Height = 31, Padding = new(0), FontSize = 11.5, CornerRadius = new(4) };
                         tile.Click += (_, _) =>
                         {
+                            int bound = modBar.ApplyToKey(key);
                             flyout.Hide();
-                            if (syncing || p.KeyboardKeys[source] == key) return;
-                            p.KeyboardKeys[source] = key; Display(); MarkDraftDirty();
+                            if (syncing || p.KeyboardKeys[source] == bound) return;
+                            p.KeyboardKeys[source] = bound; Display(); MarkDraftDirty();
                         };
                         Grid.SetRow(tile, n / cols); Grid.SetColumn(tile, n % cols); choices.Children.Add(tile);
                     }
-                    container.Children.Add(choices);
+                    container.Children.Add(new ScrollViewer
+                    {
+                        MaxHeight = 330,
+                        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                        Content = choices
+                    });
                 }
+                kbModBar?.SetFromCode(p.KeyboardKeys[source], app.Accent);
                 if (kbPresetStrip != null)
                 {
                     foreach (Button pBtn in kbPresetStrip.Children)
@@ -869,13 +920,7 @@ public sealed partial class Dashboard
                         else pBtn.ClearValue(Control.BorderBrushProperty);
                     }
                 }
-                foreach (Button tile in choices.Children)
-                {
-                    bool selected = (int)tile.Tag == p.KeyboardKeys[source];
-                    tile.BorderThickness = new(selected ? 2 : 1);
-                    if (selected) tile.BorderBrush = new SolidColorBrush(app.Accent);
-                    else tile.ClearValue(Control.BorderBrushProperty);
-                }
+                RefreshKbTiles();
             };
             MapRow(grid, source, label, button);
         }

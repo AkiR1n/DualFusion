@@ -1131,20 +1131,39 @@ sealed class Engine : IDisposable
     internal bool HasPendingRecoverySuppress => Volatile.Read(ref pendingRecoverySuppress) != 0;
     internal bool ConsumePendingRecoverySuppress() => Interlocked.Exchange(ref pendingRecoverySuppress, 0) != 0;
 
+    static int keyboardCaptureDepth;
+    internal static bool IsKeyboardCaptureActive => Volatile.Read(ref keyboardCaptureDepth) > 0;
+    internal static IDisposable EnterKeyboardCapture()
+    {
+        Interlocked.Increment(ref keyboardCaptureDepth);
+        return new KeyboardCaptureScope();
+    }
+    sealed class KeyboardCaptureScope : IDisposable
+    {
+        int disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) == 0)
+                Interlocked.Decrement(ref keyboardCaptureDepth);
+        }
+    }
+
     internal static bool TryResetPendingKey(
         KeyboardOutput keys,
         long nowMs,
-        ref long nextRetryMs)
+        ref long nextRetryMs,
+        bool preserveMouseArm = false)
     {
         // Always disarm logical state & combo latches immediately even while physical SendInput release is backed off.
-        keys.Disarm();
+        if (preserveMouseArm) keys.DisarmKeysOnly();
+        else keys.Disarm();
         if (!keys.HasHeldKeys)
         {
             nextRetryMs = 0;
             return true;
         }
         if (nowMs < nextRetryMs) return false;
-        bool clear = keys.Reset() && !keys.HasHeldKeys;
+        bool clear = (preserveMouseArm ? keys.ResetKeysOnly() : keys.Reset()) && !keys.HasHeldKeys;
         nextRetryMs = clear ? 0 : nowMs + 100;
         return clear;
     }
@@ -1165,13 +1184,44 @@ sealed class Engine : IDisposable
         return clear;
     }
 
+    internal static bool ShouldSuppressSelfKeyboard(
+        bool captureActive,
+        bool diagnosticsRequested,
+        bool isSelfForeground)
+        => captureActive || (diagnosticsRequested && isSelfForeground);
+
+    internal static bool ShouldSuppressSelfKeyboard(
+        bool captureActive,
+        bool diagnosticsRequested,
+        Func<bool> isSelfForeground)
+        => captureActive || (diagnosticsRequested && isSelfForeground());
+
+    bool IsSelfKeyboardSuppressed() =>
+        ShouldSuppressSelfKeyboard(
+            IsKeyboardCaptureActive,
+            DiagnosticsRequested,
+            static () => Native.RawForegroundPid() == Environment.ProcessId);
+
+    internal static bool IsKeyboardForegroundMatched(
+        string exeFilter,
+        int foregroundPid,
+        int selfPid,
+        Func<int, string> resolveImagePath)
+    {
+        if (foregroundPid <= 0) return false;
+        if (exeFilter.Length == 0) return true;
+        if (foregroundPid == selfPid) return false;
+        return exeFilter.Equals(resolveImagePath(foregroundPid), StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static (bool allowKb, bool allowMouse) KeyboardWatchdogEligibility(
         string exeFilter,
         bool matched,
         bool suppressed,
-        bool hasDangling)
+        bool hasDangling,
+        bool suppressSelfKeys = false)
     {
-        bool allowKb = matched && !suppressed && !hasDangling;
+        bool allowKb = matched && !suppressed && !hasDangling && !suppressSelfKeys;
         bool allowMouse = !suppressed && !hasDangling && (exeFilter.Length == 0 || matched);
         return (allowKb, allowMouse);
     }
@@ -1770,7 +1820,7 @@ sealed class Engine : IDisposable
                                 bool batchDanglingClear = RetryDanglingInputs(frameWall, directKeys, directMouse);
                                 double frameDt = firstShortcutInBatch && realGapSec > 0.1 ? realGapSec : perFrameDt;
                                 firstShortcutInBatch = false;
-                                if (radialSup || radialOpen || radialOpening || GameBarFocused || !batchDanglingClear)
+                                if (radialSup || radialOpen || radialOpening || GameBarFocused || !batchDanglingClear || IsSelfKeyboardSuppressed())
                                 {
                                     ResetDirectInputs(preserveFingerLock: true, nowTick: frameWall, suppressHeldOnResume: true);
                                 }
@@ -1958,7 +2008,7 @@ sealed class Engine : IDisposable
                         bool wantShortcuts = WantShortcuts();
                         bool wantBtIdle = WantBtIdle();
                         bool needPassive = wantRadial || wantTelem || wantMute || wantShortcuts || wantBtIdle;
-                        bool suppressDirect = !wantShortcuts || radialOpen || radialOpening || GameBarFocused || !danglingClear;
+                        bool suppressDirect = !wantShortcuts || radialOpen || radialOpening || GameBarFocused || !danglingClear || IsSelfKeyboardSuppressed();
                         bool directSilent = (directKeys.HasHeldKeys || directMouse.HasButtons || directMapper.HasActiveTransientPulse) &&
                                             lastDirectRealFrameTick > 0 && tick - lastDirectRealFrameTick >= 250;
                         if (suppressDirect || directSilent)
@@ -2643,6 +2693,7 @@ sealed class Engine : IDisposable
         var raw=new byte[d.GetMaxInputReportLength()];
         string model=d.ProductID==0x0df2?"DualSense Edge":"DualSense";
         long start=Environment.TickCount64,ui=start-40;
+        int selfPid=Environment.ProcessId;
         int pid=-1,count=0,rate=0;
         bool matched=false;
         bool wasRadialSuppressed=false;
@@ -2653,35 +2704,39 @@ sealed class Engine : IDisposable
         long nextKbKeyRetry=0;
         long nextKbMouseRetry=0;
         void CheckKeyboardIdleOrFocusLoss(long tickNow){
-            int foreground=Native.ForegroundPid();
+            int foreground=Native.RawForegroundPid();
             bool focusChanged=pid!=foreground;
             if(focusChanged){
                 pid=foreground;
-                matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
+                matched=IsKeyboardForegroundMatched(p.Exe,pid,selfPid,Native.ImagePath);
             }
             bool suppressAll=GameBarFocused || radialOpen || radialOpening;
-            var (kbAllowedNow,mouseAllowedNow)=KeyboardWatchdogEligibility(p.Exe,matched,suppressAll,HasDanglingInputs);
+            bool suppressSelfKb=ShouldSuppressSelfKeyboard(IsKeyboardCaptureActive,DiagnosticsRequested,pid!=0 && pid==selfPid);
+            var (kbAllowedNow,mouseAllowedNow)=KeyboardWatchdogEligibility(p.Exe,matched,suppressAll,HasDanglingInputs,suppressSelfKb);
             bool silent=tickNow-lastKbValidFrameTick>=(bt?220:120);
+            bool preserveMouseArm=!focusChanged && !silent && mouseAllowedNow;
             if(focusChanged || !kbAllowedNow || silent){
                 if(!kbKeySilentZeroed || focusChanged){
                     kbKeySilentZeroed=true;
                     nextKbKeyRetry=0;
-                    if(keys.HasHeldKeys)TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry);
+                    if(keys.HasHeldKeys)TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry,preserveMouseArm);
+                    else if(preserveMouseArm)keys.DisarmKeysOnly();
                     else keys.Reset();
                     Report(null);
                 }else if(keys.HasHeldKeys){
-                    TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry);
+                    TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry,preserveMouseArm);
                 }
             }else if(kbKeySilentZeroed && keys.HasHeldKeys){
-                TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry);
+                TryResetPendingKey(keys,tickNow,ref nextKbKeyRetry,preserveMouseArm);
             }
             if(focusChanged || !mouseAllowedNow || silent){
                 if(!kbMouseSilentZeroed || focusChanged){
                     kbMouseSilentZeroed=true;
                     nextKbMouseRetry=0;
+                    keys.DisarmMouseOnly();
                     if(mouse.HasButtons)TryResetPendingMouse(mouse,tickNow,ref nextKbMouseRetry);
                     stickMouse.Reset();
-                    touchMapper.ResetTransientState();
+                    touchMapper.ResetTransientState(preserveFingerLock: false, suppressHeldOnResume: true);
                 }else if(mouse.HasButtons){
                     TryResetPendingMouse(mouse,tickNow,ref nextKbMouseRetry);
                 }
@@ -2763,36 +2818,40 @@ sealed class Engine : IDisposable
                 if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
                 stickMouse.Reset();
-                touchMapper=new Mapper();
+                touchMapper.ResetTransientState(preserveFingerLock: false, suppressHeldOnResume: true);
             }
-            int foreground=Native.ForegroundPid();
+            int foreground=Native.RawForegroundPid();
             if(pid!=foreground){
                 if(!keys.Reset())throw new IOException(L.T("键盘松开失败","Failed to release keys"));
                 mouse.Reset();
                 stickMouse.Reset();
-                touchMapper.ResetTransientState();
+                touchMapper.ResetTransientState(preserveFingerLock: false, suppressHeldOnResume: true);
                 pid=foreground;
-                matched=pid!=0 && (p.Exe=="" || p.Exe.Equals(Native.ImagePath(pid),StringComparison.OrdinalIgnoreCase));
+                matched=IsKeyboardForegroundMatched(p.Exe,pid,selfPid,Native.ImagePath);
             }
             bool danglingClear=RetryDanglingInputs(now,keys,mouse);
-            bool allowed=matched && !GameBarFocused && danglingClear;
-            bool ok=keys.Submit(guarded,p,allowed,out byte kbMouseButtons);
-            bool mouseAllowed=!GameBarFocused && (p.Exe=="" || matched) && danglingClear;
-            if(mouseAllowed){
+            bool isSelfFg=pid!=0 && pid==selfPid;
+            bool capturingSelf=IsKeyboardCaptureActive;
+            bool testingSelf=isSelfFg && DiagnosticsRequested;
+            bool suppressSelfKb=ShouldSuppressSelfKeyboard(capturingSelf,DiagnosticsRequested,isSelfFg);
+            var (allowKb,mouseAllowed)=KeyboardWatchdogEligibility(p.Exe,matched,GameBarFocused,!danglingClear,suppressSelfKb);
+            bool focusReady=matched && !GameBarFocused && danglingClear;
+            bool ok=keys.Submit(guarded,p,allowKb,mouseAllowed,out byte kbMouseButtons);
+            if(ok && mouseAllowed){
                 nextKbMouseRetry=0;
                 var ptr=p.TouchMouse?touchMapper.ApplyPointerOnly(guarded,p,kbElapsed):default;
                 stickMouse.Apply(guarded,p,kbElapsed,out int sdx,out int sdy,out int swy,out int swx);
                 mouse.Submit(ptr.DX+sdx,ptr.DY+sdy,ptr.WheelY+swy,ptr.WheelX+swx,(byte)(ptr.MouseButtons|kbMouseButtons));
-            }else{
+            }else if(!mouseAllowed){
                 if(mouse.HasButtons)TryResetPendingMouse(mouse,now,ref nextKbMouseRetry);
                 stickMouse.Reset();
-                touchMapper.ResetTransientState();
+                touchMapper.ResetTransientState(preserveFingerLock: false, suppressHeldOnResume: true);
             }
             if(rxQpc!=0){
                 double us=(Stopwatch.GetTimestamp()-rxQpc)*1_000_000.0/Stopwatch.Frequency;
                 Telemetry.Record(frame,rxQpc,us);
             }
-            Report(guarded,!allowed,received);
+            Report(guarded,!focusReady,received);
             if(!ok)throw new IOException(L.T("Windows 未接受键盘输入，请检查目标程序","Windows rejected keyboard input; check the target window"));
             if (TelemetryRequested || DiagnosticsRequested)
             {
@@ -2806,7 +2865,14 @@ sealed class Engine : IDisposable
             int uiStep = TelemetryRequested || DiagnosticsRequested ? 32 : 500;
             if (now - ui >= uiStep)
             {
-                Current = new(model, allowed ? L.T("键盘", "Keyboard") : L.T("键盘 · 等待前台", "Keyboard · Waiting for focus"), guarded, Rate: rate, Name: p.Title, Warning: audioWarning, Mode: OutputMode.Keyboard) { WaitingForeground = !allowed, DeviceGeneration = devGen, DevicePath = devPath, StabilizedBattery = kbStableBat, StabilizedCharging = kbStableChg, ChargeEta = kbEta };
+                string kbNote = !focusReady
+                    ? L.T("键盘 · 等待前台", "Keyboard · Waiting for focus")
+                    : capturingSelf
+                        ? L.T("键盘 · 录入中", "Keyboard · Capturing")
+                        : testingSelf
+                            ? L.T("键盘 · 测试中", "Keyboard · Testing")
+                            : L.T("键盘", "Keyboard");
+                Current = new(model, kbNote, guarded, Rate: rate, Name: p.Title, Warning: audioWarning, Mode: OutputMode.Keyboard) { WaitingForeground = !focusReady, DeviceGeneration = devGen, DevicePath = devPath, StabilizedBattery = kbStableBat, StabilizedCharging = kbStableChg, ChargeEta = kbEta };
                 ui = now;
             }
         }
@@ -2862,7 +2928,7 @@ sealed class Engine : IDisposable
                     long chTick = Environment.TickCount64;
                     bool kOk = keys.Reset();
                     bool mOk = mouse.Reset();
-                    touchMapper = new Mapper();
+                    touchMapper.ResetTransientState(preserveFingerLock: false, suppressHeldOnResume: true);
                     stickMouse.Reset();
                     if (!kOk || keys.HasHeldKeys)
                     {
@@ -3297,6 +3363,12 @@ sealed class Engine : IDisposable
             {
                 if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, tickNow, ref nextVirtualKeyRetry);
                 if (mouse.HasButtons) TryResetPendingMouse(mouse, tickNow, ref nextVirtualMouseRetry);
+            }
+            else if (IsSelfKeyboardSuppressed())
+            {
+                mapper.ArmKeyboardShortcutSuppressionOnResume();
+                if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, tickNow, ref nextVirtualKeyRetry, preserveMouseArm: true);
+                else hybridKeys.DisarmKeysOnly();
             }
         }
         void FlushDirect02(long nowMs, Profile fbProfile, bool wantLoadTest, bool isTestPulse)
@@ -4416,8 +4488,11 @@ sealed class Engine : IDisposable
                             try{audio.Apply(effective);}catch(Exception e){warning+=L.T(" 音频："," Audio: ")+e.Message;Log.Write(e.Message);}
                         }
                         usbBridge?.SetRumblePct(effective.Rumble);
-                        if (mapper.HasSuppressedShortcuts) pendingVirtualShortcutSuppress = true;
+                        bool carryUniversal = mapper.HasSuppressedUniversalShortcuts;
+                        bool carryKeyboard = mapper.HasSuppressedKeyboardShortcuts;
+                        if (carryUniversal) pendingVirtualShortcutSuppress = true;
                         mapper=new Mapper{PitchBias=mapper.PitchBias,YawBias=mapper.YawBias};
+                        if (carryKeyboard) mapper.ArmKeyboardShortcutSuppressionOnResume();
                         mouse.Reset();
                         hybridKeys.Reset();
                         last=desired;
@@ -4527,6 +4602,7 @@ sealed class Engine : IDisposable
                 }
                 bool virtualDanglingClear = RetryDanglingInputs(wallNow, hybridKeys, mouse);
                 bool suppressVirtualShortcuts = bar || GameBarFocused || !virtualDanglingClear;
+                bool suppressVirtualKb = IsSelfKeyboardSuppressed();
                 if (suppressVirtualShortcuts)
                 {
                     pendingVirtualShortcutSuppress = true;
@@ -4537,7 +4613,7 @@ sealed class Engine : IDisposable
                     pendingVirtualShortcutSuppress = false;
                 }
                 double elapsed=(ticks-prev)/(double)Stopwatch.Frequency;
-                var mapped=bar?barMapper.Apply(guarded,navigation,elapsed,touchSuppressed):mapper.Apply(guarded,p,elapsed,touchSuppressed,suppressShortcuts:suppressVirtualShortcuts);
+                var mapped=bar?barMapper.Apply(guarded,navigation,elapsed,touchSuppressed):mapper.Apply(guarded,p,elapsed,touchSuppressed,suppressShortcuts:suppressVirtualShortcuts,suppressKeyboardShortcuts:suppressVirtualKb);
                 prev=ticks;
                 bool touch=false;
                 if(target!=null){
@@ -4596,11 +4672,12 @@ sealed class Engine : IDisposable
                     }
                     if(open && virtualDanglingClear)GuideSwitch.Open();
                     byte hybridMouse=0;
+                    bool hybridKeyOk=true;
                     if(!suppressVirtualShortcuts && p.HasHybridKeys)
                     {
                         nextVirtualKeyRetry = 0;
-                        bool hkOk = hybridKeys.SubmitCodes(mapper.ActiveKeyCodes, true, out hybridMouse);
-                        if (!hkOk && wallNow - lastHybridKeyFailLog >= 5000)
+                        hybridKeyOk = hybridKeys.SubmitCodes(mapper.ActiveKeyCodes, allowKeys: !suppressVirtualKb, allowMouseButtons: true, out hybridMouse);
+                        if (!hybridKeyOk && wallNow - lastHybridKeyFailLog >= 5000)
                         {
                             lastHybridKeyFailLog = wallNow;
                             Log.Write("快捷键发送被系统拦截（目标窗口可能高于当前权限）");
@@ -4608,15 +4685,16 @@ sealed class Engine : IDisposable
                     }
                     else if (hybridKeys.HasHeldKeys)
                     {
-                        TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
+                        hybridKeyOk = TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
                     }
                     else
                     {
                         hybridKeys.Reset();
                     }
-                    byte combinedMouse=(byte)(mapped.MouseButtons | hybridMouse);
-                    bool hasMouseEvent=mapped.DX!=0 || mapped.DY!=0 || mapped.WheelY!=0 || mapped.WheelX!=0 || combinedMouse!=0;
-                    if(!suppressVirtualShortcuts)
+                    bool allowVirtualMouse = !suppressVirtualShortcuts && hybridKeyOk;
+                    byte combinedMouse = allowVirtualMouse ? (byte)(mapped.MouseButtons | hybridMouse) : (byte)0;
+                    bool hasMouseEvent = allowVirtualMouse && (mapped.DX!=0 || mapped.DY!=0 || mapped.WheelY!=0 || mapped.WheelX!=0 || combinedMouse!=0);
+                    if(allowVirtualMouse)
                     {
                         nextVirtualMouseRetry = 0;
                         mouse.Submit(mapped.DX,mapped.DY,mapped.WheelY,mapped.WheelX,combinedMouse);

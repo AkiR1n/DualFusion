@@ -2359,10 +2359,14 @@ static class Native
         n=buffer.Capacity;
         return QueryFullProcessImageName(h,0,buffer,ref n)?buffer.ToString():"";
     }
-    public static int ForegroundPid(){
+    public static int RawForegroundPid(){
         var hwnd=GetForegroundWindow();
-        if(hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out int id)==0 || id==Environment.ProcessId)return 0;
+        if(hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out int id)==0 || id<=0)return 0;
         return id;
+    }
+    public static int ForegroundPid(){
+        int id=RawForegroundPid();
+        return id==Environment.ProcessId?0:id;
     }
     public static string WindowImagePath(nint hwnd){
         if(hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out int id)==0 || id==Environment.ProcessId)return "";

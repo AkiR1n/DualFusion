@@ -2123,22 +2123,335 @@ static class Tests
                         }
 
                         // Keyboard-mode idle watchdog eligibility matches live ProcessFrame (global profile allows pointer even when ForegroundPid == 0,
-                        // and dangling-release barrier blocks both keyboard and mouse until cleared).
+                        // allows DualFusion self-window clicks & keys unless hotkey capture or hardware diagnostics suppress keyboard keys,
+                        // keeps app-scoped profiles isolated from DualFusion itself, and enforces dangling-release barrier).
                         var (kbUnmGlobal, msUnmGlobal) = Engine.KeyboardWatchdogEligibility("", matched: false, suppressed: false, hasDangling: false);
                         var (kbUnmScoped, msUnmScoped) = Engine.KeyboardWatchdogEligibility("game.exe", matched: false, suppressed: false, hasDangling: false);
                         var (kbDang, msDang) = Engine.KeyboardWatchdogEligibility("", matched: true, suppressed: false, hasDangling: true);
-                        Check(!kbUnmGlobal && msUnmGlobal && !kbUnmScoped && !msUnmScoped && !kbDang && !msDang,
-                              "Engine.KeyboardWatchdogEligibility preserves global TouchMouse drags and enforces dangling-release barrier");
+                        var (kbSelfNorm, msSelfNorm) = Engine.KeyboardWatchdogEligibility("", matched: true, suppressed: false, hasDangling: false, suppressSelfKeys: false);
+                        var (kbSelfCap, msSelfCap) = Engine.KeyboardWatchdogEligibility("", matched: true, suppressed: false, hasDangling: false, suppressSelfKeys: true);
+                        bool resolveCalledForSelf = false;
+                        bool matchGlobalSelf = Engine.IsKeyboardForegroundMatched("", 4242, 4242, _ => { resolveCalledForSelf = true; return @"C:\DualFusion.exe"; });
+                        bool matchGlobalNone = Engine.IsKeyboardForegroundMatched("", 0, 4242, _ => @"C:\DualFusion.exe");
+                        bool matchGlobalExt = Engine.IsKeyboardForegroundMatched("", 9001, 4242, _ => @"C:\Windows\explorer.exe");
+                        bool matchScopedSelf = Engine.IsKeyboardForegroundMatched(@"C:\Games\Game.exe", 4242, 4242, _ => { resolveCalledForSelf = true; return @"C:\Games\Game.exe"; });
+                        bool matchScopedHit = Engine.IsKeyboardForegroundMatched(@"C:\Games\Game.exe", 9001, 4242, _ => @"c:\games\game.exe");
+                        bool matchScopedMiss = Engine.IsKeyboardForegroundMatched(@"C:\Games\Game.exe", 9002, 4242, _ => @"C:\Windows\notepad.exe");
+                        Check(!kbUnmGlobal && msUnmGlobal && !kbUnmScoped && !msUnmScoped && !kbDang && !msDang &&
+                              kbSelfNorm && msSelfNorm && !kbSelfCap && msSelfCap &&
+                              matchGlobalSelf && !matchGlobalNone && matchGlobalExt &&
+                              !matchScopedSelf && !resolveCalledForSelf && matchScopedHit && !matchScopedMiss,
+                              "Engine keyboard foreground matching & watchdog eligibility keep global UI clicks/keys live while guarding capture/diagnostics and app-scoped isolation");
 
-                        // v0.4.3 / v0.5.0 Phase 1: Bit-packed keyboard combo shortcuts, rising-edge atomic firing, Chords, all-layer shortcuts & Direct mode evaluator
+                        // Lock-free Engine keyboard capture ref-count guard (nested + idempotent double-dispose)
+                        // and shared ShouldSuppressSelfKeyboard predicate (zero native probe when idle, guards Hardware Test only when self foreground)
+                        {
+                            Check(!Engine.IsKeyboardCaptureActive, "Engine.IsKeyboardCaptureActive defaults to false");
+                            var cap1 = Engine.EnterKeyboardCapture();
+                            var cap2 = Engine.EnterKeyboardCapture();
+                            bool activeNested = Engine.IsKeyboardCaptureActive;
+                            cap1.Dispose();
+                            cap1.Dispose(); // double-dispose must NOT decrement twice
+                            bool stillActiveAfterDoubleDispose = Engine.IsKeyboardCaptureActive;
+                            cap2.Dispose();
+                            int fgProbes = 0;
+                            bool supIdle = Engine.ShouldSuppressSelfKeyboard(false, false, () => { fgProbes++; return true; });
+                            bool supCap = Engine.ShouldSuppressSelfKeyboard(true, false, () => { fgProbes++; return false; });
+                            int fgProbesBeforeDiag = fgProbes;
+                            bool supDiagSelf = Engine.ShouldSuppressSelfKeyboard(false, true, () => { fgProbes++; return true; });
+                            bool supDiagExt = Engine.ShouldSuppressSelfKeyboard(false, true, () => { fgProbes++; return false; });
+                            Check(activeNested && stillActiveAfterDoubleDispose && !Engine.IsKeyboardCaptureActive &&
+                                  !supIdle && supCap && fgProbesBeforeDiag == 0 && supDiagSelf && !supDiagExt && fgProbes == 2,
+                                  "Engine.EnterKeyboardCapture and ShouldSuppressSelfKeyboard guard capture/Hardware Test with zero idle probes");
+                        }
+
+                        // Independent keyboard vs mouse-button gating, digital stick neutral rearming, bare Win hold, Alt+Tab & owned-key FireCombo
+                        {
+                            var kbSelfProf = new Profile { Mode = OutputMode.Keyboard };
+                            kbSelfProf.ApplyDesktopKeyboardPreset();
+                            kbSelfProf.KeyboardKeys[8] = 91;                           // Create -> Win
+                            kbSelfProf.KeyboardKeys[10] = KeyboardOutput.PresetAltTab; // L1 -> Alt+Tab
+                            var fZero = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                            var emitted = new List<(int vk, bool down)>();
+                            using var koSplit = new KeyboardOutput((vk, dn) => { emitted.Add((vk, dn)); return true; });
+
+                            // After Reset() (focus transition into DualFusion), held Cross (LMB) must stay blocked until released
+                            koSplit.Submit(fZero with { Bits = 1 << 1 }, kbSelfProf, allowKeys: true, allowMouseButtons: true, out byte blockedLmb);
+                            koSplit.Submit(fZero, kbSelfProf, allowKeys: true, allowMouseButtons: true, out byte clearLmb);
+                            koSplit.Submit(fZero with { Bits = (1 << 1) | (1 << 0) }, kbSelfProf, allowKeys: true, allowMouseButtons: true, out byte bothLmb);
+                            bool spaceDownSent = emitted.Count == 1 && emitted[0] == (32, true) && koSplit.IsKeyHeld(32);
+
+                            // Entering capture/diagnostics (allowKeys=false, allowMouseButtons=true): Space releases immediately while LMB stays live
+                            bool capStepOk = koSplit.Submit(fZero with { Bits = (1 << 1) | (1 << 0) }, kbSelfProf, allowKeys: false, allowMouseButtons: true, out byte capLmb);
+                            bool spaceReleasedDuringCap = emitted.Count == 2 && emitted[1] == (32, false) && !koSplit.HasHeldKeys;
+
+                            // Leaving capture while Space is still held: Space MUST stay disarmed/blocked until released, while LMB remains uninterrupted
+                            koSplit.Submit(fZero with { Bits = (1 << 1) | (1 << 0) }, kbSelfProf, allowKeys: true, allowMouseButtons: true, out byte resumeLmb);
+                            bool noSpaceReplay = emitted.Count == 2 && !koSplit.HasHeldKeys;
+                            koSplit.Submit(fZero with { Bits = 1 << 1 }, kbSelfProf, allowKeys: true, allowMouseButtons: true, out byte holdLmbOnly);
+                            koSplit.Submit(fZero with { Bits = (1 << 1) | (1 << 0) }, kbSelfProf, allowKeys: true, allowMouseButtons: true, out byte freshSpaceLmb);
+                            bool freshSpaceFired = emitted.Count == 3 && emitted[2] == (32, true);
+
+                            // Bare Win (91) continuous hold & Alt+Tab rising-edge atomic chord
+                            emitted.Clear();
+                            koSplit.Submit(fZero, kbSelfProf, true, true, out _);
+                            emitted.Clear();
+                            koSplit.Submit(fZero with { Bits = 1 << 8 }, kbSelfProf, true, true, out _);
+                            koSplit.Submit(fZero with { Bits = 1 << 8 }, kbSelfProf, true, true, out _); // hold does not re-send down
+                            koSplit.Submit(fZero, kbSelfProf, true, true, out _);
+                            bool winHoldOk = emitted.Count == 2 && emitted[0] == (91, true) && emitted[1] == (91, false);
+
+                            emitted.Clear();
+                            koSplit.Submit(fZero with { Bits = 1 << 10 }, kbSelfProf, true, true, out _);
+                            koSplit.Submit(fZero with { Bits = 1 << 10 }, kbSelfProf, true, true, out _); // held does not re-fire
+                            koSplit.Reset(); // simulated focus switch after Alt+Tab
+                            koSplit.Submit(fZero with { Bits = 1 << 10 }, kbSelfProf, true, true, out _); // still held across switch -> must NOT double-bounce!
+                            bool altTabOk = emitted.Count == 4 &&
+                                emitted[0] == (18, true) && emitted[1] == (9, true) &&
+                                emitted[2] == (9, false) && emitted[3] == (18, false);
+
+                            // Digital stick WASD/Arrows neutral rearming across Reset() and capture (L-stick held blocked while R-stick stays live)
+                            var stickProf = new Profile { Mode = OutputMode.Keyboard, KeyboardLeftStick = StickKeyboardMode.Wasd, KeyboardRightStick = StickKeyboardMode.Arrows };
+                            stickProf.KeyboardKeys[1] = 1; // Cross -> LMB
+                            var stickEv = new List<(int vk, bool down)>();
+                            using var koStick = new KeyboardOutput((vk, dn) => { stickEv.Add((vk, dn)); return true; });
+                            koStick.Submit(fZero, stickProf, true, true, out _);
+                            koStick.Submit(fZero with { LY = 10 }, stickProf, true, true, out _); // W down
+                            koStick.Reset(); // simulated focus change while L-stick stays pushed forward
+                            stickEv.Clear();
+                            koStick.Submit(fZero with { LY = 10 }, stickProf, true, true, out _); // still deflected -> blocked
+                            koStick.Submit(fZero with { LX = 245, LY = 10, RX = 245 }, stickProf, true, true, out _); // L-stick still deflected (blocked), R-stick newly pushed -> Right Arrow!
+                            bool rStickUnblocked = stickEv.Count == 1 && stickEv[0] == (39, true) && !koStick.IsKeyHeld('W') && !koStick.IsKeyHeld('D');
+                            koStick.Submit(fZero with { RX = 245 }, stickProf, true, true, out _); // L-stick returns inside threshold
+                            koStick.Submit(fZero with { LY = 10, RX = 245 }, stickProf, true, true, out _); // fresh L-stick push -> W fires
+                            bool lStickRearmed = stickEv.Count == 2 && stickEv[1] == ('W', true);
+                            // Capture (allowKeys=false, allowMouseButtons=true) releases W & blocks replay until L-stick centers while keeping LMB live
+                            koStick.Submit(fZero with { LY = 10, Bits = 1 << 1 }, stickProf, allowKeys: false, allowMouseButtons: true, out byte stickCapMb);
+                            stickEv.Clear();
+                            koStick.Submit(fZero with { LY = 10, Bits = 1 << 1 }, stickProf, allowKeys: true, allowMouseButtons: true, out byte stickResMb);
+                            bool stickNoReplayAfterCap = stickCapMb == 1 && stickResMb == 1 && stickEv.Count == 0 && !koStick.HasHeldKeys;
+
+                            // Owned primary key + combo (held D + Win+D, held Tab + Alt+Tab, held Win + Win+Tab, plus partial-failure ownership safety)
+                            var ownedComboEv = new List<(int vk, bool down)>();
+                            using var koOwnedCombo = new KeyboardOutput((vk, dn) => { ownedComboEv.Add((vk, dn)); return true; });
+                            int cWinD = KeyboardOutput.Pack('D', win: true);
+                            int cAltTab = KeyboardOutput.PresetAltTab;
+                            int cWinTab = KeyboardOutput.PresetWinTab;
+                            int[] noCodes = Array.Empty<int>();
+                            koOwnedCombo.SubmitCodes(noCodes, true, true, out _);
+                            koOwnedCombo.SubmitCodes((int[])['D'], true, true, out _);
+                            ownedComboEv.Clear();
+                            koOwnedCombo.SubmitCodes((int[])['D', cWinD], true, true, out _); // must send Win↓, D↓, Win↑ (NOT bare Win↓ Win↑!) and keep D held
+                            bool heldDWinDOk = ownedComboEv.Count == 3 &&
+                                ownedComboEv[0] == (91, true) && ownedComboEv[1] == ('D', true) && ownedComboEv[2] == (91, false) &&
+                                koOwnedCombo.IsKeyHeld('D');
+                            koOwnedCombo.SubmitCodes(noCodes, true, true, out _);
+                            koOwnedCombo.SubmitCodes((int[])[9], true, true, out _);
+                            ownedComboEv.Clear();
+                            koOwnedCombo.SubmitCodes((int[])[9, cAltTab], true, true, out _); // Alt↓, Tab↓, Alt↑ while preserving Tab
+                            bool heldTabAltTabOk = ownedComboEv.Count == 3 &&
+                                ownedComboEv[0] == (18, true) && ownedComboEv[1] == (9, true) && ownedComboEv[2] == (18, false) &&
+                                koOwnedCombo.IsKeyHeld(9);
+                            koOwnedCombo.SubmitCodes(noCodes, true, true, out _);
+                            koOwnedCombo.SubmitCodes((int[])[91], true, true, out _);
+                            ownedComboEv.Clear();
+                            koOwnedCombo.SubmitCodes((int[])[91, cWinTab], true, true, out _); // Tab↓, Tab↑ while preserving Win
+                            bool heldWinWinTabOk = ownedComboEv.Count == 2 &&
+                                ownedComboEv[0] == (9, true) && ownedComboEv[1] == (9, false) &&
+                                koOwnedCombo.IsKeyHeld(91);
+                            koOwnedCombo.SubmitCodes(noCodes, true, true, out _);
+
+                            // Partial failure during held D + Win+D (Win↑ fails on step 3): never release pre-owned D, retain only Win for retry
+                            int partialStep = 0;
+                            var partialEv = new List<(int vk, bool down)>();
+                            using var koOwnedFail = new KeyboardOutput((vk, dn) =>
+                            {
+                                if (partialStep > 0)
+                                {
+                                    partialStep++;
+                                    if (partialStep is 4 or 5) return false; // fail Win↑ and its immediate retry
+                                }
+                                partialEv.Add((vk, dn));
+                                return true;
+                            });
+                            koOwnedFail.SubmitCodes(noCodes, true, true, out _);
+                            koOwnedFail.SubmitCodes((int[])['D'], true, true, out _);
+                            partialEv.Clear();
+                            partialStep = 1;
+                            bool ownedPartialOk = koOwnedFail.SubmitCodes((int[])['D', cWinD], true, true, out _);
+                            bool dNotPrematurelyReleased = !ownedPartialOk && koOwnedFail.IsKeyHeld('D') && koOwnedFail.IsKeyHeld(91) &&
+                                !partialEv.Contains(('D', false));
+                            partialStep = 0;
+                            koOwnedFail.Reset();
+
+                            // SubmitCodes independent gating (Virtual/Direct hybrid keys during capture)
+                            var hybridEv = new List<(int vk, bool down)>();
+                            using var koHybridSplit = new KeyboardOutput((vk, dn) => { hybridEv.Add((vk, dn)); return true; });
+                            int[] lmbAndSpace = [1, 32];
+                            koHybridSplit.SubmitCodes(noCodes, allowKeys: true, allowMouseButtons: true, out _);
+                            koHybridSplit.SubmitCodes(lmbAndSpace, allowKeys: true, allowMouseButtons: true, out byte hMb1);
+                            koHybridSplit.SubmitCodes(lmbAndSpace, allowKeys: false, allowMouseButtons: true, out byte hMbCap);
+                            koHybridSplit.SubmitCodes(lmbAndSpace, allowKeys: true, allowMouseButtons: true, out byte hMbResume);
+                            bool hybridSplitOk = hMb1 == 1 && hMbCap == 1 && hMbResume == 1 &&
+                                hybridEv.Count == 2 && hybridEv[0] == (32, true) && hybridEv[1] == (32, false);
+
+                            // Failed release while allowKeys=false must zero mouseButtons and return false (even with simultaneous touchpad click)
+                            bool failRelease = false;
+                            using var koFail = new KeyboardOutput((_, dn) => dn || !failRelease);
+                            koFail.Submit(fZero, kbSelfProf, true, true, out _);
+                            koFail.Submit(fZero with { Bits = (1 << 1) | (1 << 0) }, kbSelfProf, true, true, out _);
+                            failRelease = true;
+                            bool failCapOk = koFail.Submit(fZero with { Bits = (1 << 1) | (1 << 0) | (1 << 17) }, kbSelfProf, allowKeys: false, allowMouseButtons: true, out byte failCapMb);
+                            failRelease = false;
+                            koFail.Reset();
+
+                            // Touchpad physical click held across Keyboard-mode focus reset must NOT replay on ApplyPointerOnly
+                            var ptrMapper = new Mapper();
+                            ptrMapper.ResetTransientState(preserveFingerLock: false, suppressHeldOnResume: true);
+                            var ptrHeldAfterReset = ptrMapper.ApplyPointerOnly(fZero with { Bits = 1 << 17, Finger = 1, TouchX = 500, TouchY = 500 }, kbSelfProf, 0.008);
+                            var ptrReleased = ptrMapper.ApplyPointerOnly(fZero, kbSelfProf, 0.008);
+                            var ptrFreshClick = ptrMapper.ApplyPointerOnly(fZero with { Bits = 1 << 17, Finger = 2, TouchX = 500, TouchY = 500 }, kbSelfProf, 0.008);
+                            bool ptrNoReplay = ptrHeldAfterReset.MouseButtons == 0 && ptrReleased.MouseButtons == 0 && ptrFreshClick.MouseButtons == 1;
+
+                            // Virtual-mode Mapper.Apply suppressKeyboardShortcuts + ArmKeyboardShortcutSuppressionOnResume:
+                            // blocks deferred tap/hold/swipe replay after capture while keeping mixed LMB/RMB, TouchMouse, and gamepad destinations live!
+                            var vCapProf = new Profile { Mode = OutputMode.XInput, HoldMs = 400, TouchMouse = true };
+                            vCapProf.HybridKeys[8] = KeyboardOutput.PresetAltTab;            // Create short -> Alt+Tab
+                            vCapProf.HoldHybridKeys[8] = KeyboardOutput.Pack(115, alt: true); // Create hold -> Alt+F4
+                            vCapProf.HybridKeys[1] = 1;                                      // Cross short -> LMB
+                            vCapProf.HoldHybridKeys[1] = KeyboardOutput.Pack(115, alt: true); // Cross hold -> Alt+F4 (mixed: LMB tap must stay live!)
+                            vCapProf.HoldHybridKeys[0] = 91;                                 // Square short -> Gamepad X (0x4000), Square hold -> Win (mixed: X tap must stay live!)
+                            vCapProf.HybridKeys[2] = KeyboardOutput.PresetAltTab;            // Circle short -> Alt+Tab, Circle hold -> RMB (mixed: RMB hold must stay live!)
+                            vCapProf.HoldHybridKeys[2] = 2;
+                            vCapProf.HybridKeys[3] = 91;                                     // Triangle short -> Win, Triangle hold -> Gamepad A (0x1000) (mixed: A hold must stay live!)
+                            vCapProf.Hold[3] = 1;
+                            var vCapMap = new Mapper();
+                            // Verify pure non-hold Gamepad + mixed tap/hold preservation during capture
+                            var vOutCapPress = vCapMap.Apply(fZero with { Bits = (1 << 8) | (1 << 1) | (1 << 0) }, vCapProf, 0.05, suppressKeyboardShortcuts: true);
+                            var vOutCapRelease = vCapMap.Apply(fZero with { Bits = 1 << 8 }, vCapProf, 0.05, suppressKeyboardShortcuts: true);
+                            bool vCapPreservesMixedTaps = (vOutCapRelease.Buttons & 0x4000) != 0 && // Square XInput X tap preserved!
+                                vCapMap.ActiveKeyCodes.Count == 1 && vCapMap.ActiveKeyCodes[0] == 1; // Cross LMB tap preserved!
+                            // Capture ends while Create is STILL held below HoldMs -> release Create -> ZERO Alt+Tab / Alt+F4 replay!
+                            vCapMap.Apply(fZero with { Bits = 1 << 8 }, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            vCapMap.Apply(fZero, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            bool vNoDeferredTapReplay = vCapMap.ActiveKeyCodes.Count == 0;
+                            // Fresh Create press + release after lifting fires Alt+Tab cleanly
+                            vCapMap.Apply(fZero with { Bits = 1 << 8 }, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            vCapMap.Apply(fZero, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            bool vFreshTapFires = vCapMap.ActiveKeyCodes.Count == 1 && vCapMap.ActiveKeyCodes[0] == KeyboardOutput.PresetAltTab;
+                            // Mixed keyboard-tap + mouse/gamepad-hold during capture: RMB hold (Circle) & Gamepad A hold (Triangle) MUST fire, while short Alt+Tab/Win stay suppressed!
+                            vCapMap.Apply(fZero, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            vCapMap.Apply(fZero with { Bits = (1 << 2) | (1 << 3) }, vCapProf, 0.15, suppressKeyboardShortcuts: true);
+                            var vOutMixedHold = vCapMap.Apply(fZero with { Bits = (1 << 2) | (1 << 3) }, vCapProf, 0.30, suppressKeyboardShortcuts: true);
+                            bool vMixedHoldsLive = (vOutMixedHold.Buttons & 0x1000) != 0 && // Triangle hold -> Gamepad A (0x1000)
+                                vCapMap.ActiveKeyCodes.Count == 1 && vCapMap.ActiveKeyCodes[0] == 2; // Circle hold -> RMB (2)
+                            // Mixed keyboard-hold (Cross hold=Alt+F4, Square hold=Win) suppressed past HoldMs during capture and after capture ends before release!
+                            vCapMap.Apply(fZero, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            vCapMap.Apply(fZero with { Bits = (1 << 1) | (1 << 0) }, vCapProf, 0.25, suppressKeyboardShortcuts: true);
+                            var vOutKbHoldBlocked = vCapMap.Apply(fZero with { Bits = (1 << 1) | (1 << 0) }, vCapProf, 0.25, suppressKeyboardShortcuts: false);
+                            bool vMixedKbHoldsSuppressed = vCapMap.ActiveKeyCodes.Count == 0 && (vOutKbHoldBlocked.Buttons & 0x4000) == 0;
+                            vCapMap.Apply(fZero, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            // Capture triggered during idle silence via ArmKeyboardShortcutSuppressionOnResume aborts mid-hold keyboard tap cleanly
+                            vCapMap.Apply(fZero with { Bits = 1 << 8 }, vCapProf, 0.05, suppressKeyboardShortcuts: false); // mid-hold
+                            vCapMap.ArmKeyboardShortcutSuppressionOnResume();
+                            vCapMap.Apply(fZero with { Bits = 1 << 8 }, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            vCapMap.Apply(fZero, vCapProf, 0.05, suppressKeyboardShortcuts: false);
+                            bool vIdleArmAbortsDeferredTap = vCapMap.ActiveKeyCodes.Count == 0;
+                            // Mixed-direction TouchSwipe (Up=Win+D, Down=LMB, Left=Gamepad X):
+                            // Down (LMB) and Left (Gamepad X) stay live during capture, while Up (Win+D) is blocked during capture and until finger lifts!
+                            var vSwProf = new Profile { Mode = OutputMode.XInput, TouchMouse = false, TouchSwipe = true };
+                            vSwProf.TouchSwipeKeys[0] = cWinD;  // Up -> Win+D (keyboard)
+                            vSwProf.TouchSwipeKeys[1] = 1;      // Down -> LMB (mouse)
+                            vSwProf.TouchSwipeTargets[2] = 3;   // Left -> Gamepad X (0x4000)
+                            var vSwMap = new Mapper();
+                            // Down -> LMB during capture works!
+                            vSwMap.Apply(fZero with { Finger = 5, TouchX = 960, TouchY = 300 }, vSwProf, 0.01, suppressKeyboardShortcuts: true);
+                            vSwMap.Apply(fZero with { Finger = 5, TouchX = 960, TouchY = 620 }, vSwProf, 0.01, suppressKeyboardShortcuts: true);
+                            bool vSwipeMouseLive = vSwMap.ActiveKeyCodes.Count == 1 && vSwMap.ActiveKeyCodes[0] == 1;
+                            vSwMap.Apply(fZero, vSwProf, 0.06, suppressKeyboardShortcuts: true);
+                            // Left -> Gamepad X during capture works!
+                            vSwMap.Apply(fZero with { Finger = 6, TouchX = 960, TouchY = 500 }, vSwProf, 0.01, suppressKeyboardShortcuts: true);
+                            var vSwLeftOut = vSwMap.Apply(fZero with { Finger = 6, TouchX = 600, TouchY = 500 }, vSwProf, 0.01, suppressKeyboardShortcuts: true);
+                            bool vSwipePadLive = (vSwLeftOut.Buttons & 0x4000) != 0;
+                            vSwMap.Apply(fZero, vSwProf, 0.15, suppressKeyboardShortcuts: true);
+                            // Up -> Win+D started during capture stays locked across mapper replacement until finger lifts!
+                            vSwMap.Apply(fZero with { Finger = 7, TouchX = 960, TouchY = 720 }, vSwProf, 0.01, suppressKeyboardShortcuts: true);
+                            vSwMap.Apply(fZero with { Finger = 7, TouchX = 960, TouchY = 680 }, vSwProf, 0.01, suppressKeyboardShortcuts: false); // capture ended, finger still down
+                            bool vSwipeCarriesKbOnly = vSwMap.HasSuppressedKeyboardShortcuts && vSwMap.HasSuppressedShortcuts && !vSwMap.HasSuppressedUniversalShortcuts;
+                            var vSwReplacement = new Mapper();
+                            if (vSwMap.HasSuppressedKeyboardShortcuts) vSwReplacement.ArmKeyboardShortcutSuppressionOnResume();
+                            vSwReplacement.Apply(fZero with { Finger = 7, TouchX = 960, TouchY = 660 }, vSwProf, 0.01, suppressKeyboardShortcuts: false);
+                            vSwReplacement.Apply(fZero with { Finger = 7, TouchX = 960, TouchY = 320 }, vSwProf, 0.01, suppressKeyboardShortcuts: false);
+                            bool vSwipeKbLockedAcrossReplace = vSwReplacement.ActiveKeyCodes.Count == 0;
+                            vSwReplacement.Apply(fZero, vSwProf, 0.01, suppressKeyboardShortcuts: false); // lift-off clears lock
+                            vSwReplacement.Apply(fZero with { Finger = 8, TouchX = 960, TouchY = 720 }, vSwProf, 0.01, suppressKeyboardShortcuts: false);
+                            vSwReplacement.Apply(fZero with { Finger = 8, TouchX = 960, TouchY = 360 }, vSwProf, 0.01, suppressKeyboardShortcuts: false);
+                            bool vSwipeKbFreshWorks = vSwReplacement.ActiveKeyCodes.Count == 1 && vSwReplacement.ActiveKeyCodes[0] == cWinD;
+
+                            Check(blockedLmb == 0 && clearLmb == 0 && bothLmb == 1 && spaceDownSent &&
+                                  capStepOk && capLmb == 1 && spaceReleasedDuringCap &&
+                                  resumeLmb == 1 && noSpaceReplay && holdLmbOnly == 1 && freshSpaceLmb == 1 && freshSpaceFired,
+                                  "KeyboardOutput supports independent key/mouse gating and neutral rearming across focus and capture");
+                            Check(winHoldOk && altTabOk,
+                                  "KeyboardOutput emits bare Win (91) continuous hold and non-bouncing atomic Alt+Tab");
+                            Check(rStickUnblocked && lStickRearmed && stickNoReplayAfterCap,
+                                  "KeyboardOutput enforces independent per-stick WASD/Arrow neutral rearming across focus changes and capture");
+                            Check(heldDWinDOk && heldTabAltTabOk && heldWinWinTabOk && dNotPrematurelyReleased,
+                                  "KeyboardOutput.FireCombo preserves continuously owned primary keys (Win+D, Alt+Tab, Win+Tab) including partial failure recovery");
+                            Check(hybridSplitOk && !failCapOk && failCapMb == 0 && ptrNoReplay,
+                                  "KeyboardOutput.SubmitCodes split gating, failed-release mouse zeroing, and ApplyPointerOnly physical-click suppression");
+                            Check(vOutCapPress.Buttons == 0 && vCapPreservesMixedTaps && vNoDeferredTapReplay && vFreshTapFires &&
+                                  vMixedHoldsLive && vMixedKbHoldsSuppressed && vIdleArmAbortsDeferredTap,
+                                  "Mapper.Apply suppresses Virtual keyboard tap/hold replay while preserving mixed mouse/gamepad tap & hold destinations");
+                            Check(vSwipeMouseLive && vSwipePadLive && vSwipeCarriesKbOnly && vSwipeKbLockedAcrossReplace && vSwipeKbFreshWorks,
+                                  "Mapper mixed-direction TouchSwipe keeps mouse/gamepad swipes live and carries keyboard swipe lock across mapper replacement");
+                        }
+
+                        // v0.4.3 / v0.5.0 Phase 1 + Win / Alt+Tab / System shortcuts: Bit-packed combos, validation, formatting, scan flags & JSON round-trip
                         int nvidia = KeyboardOutput.Pack(121, alt: true); // Alt+F10
                         int winShot = KeyboardOutput.Pack(44, alt: true, win: true); // Win+Alt+PrtScn
+                        int altTab = KeyboardOutput.Pack(9, alt: true); // Alt+Tab
+                        int winTab = KeyboardOutput.Pack(9, win: true); // Win+Tab
+                        int winD = KeyboardOutput.Pack('D', win: true); // Win+D
+                        int altF4 = KeyboardOutput.Pack(115, alt: true); // Alt+F4
+                        int taskMgr = KeyboardOutput.Pack(27, ctrl: true, shift: true); // Ctrl+Shift+Esc
+                        var winDownInput = KeyboardOutput.MakeInput(91, true);
+                        var winUpInput = KeyboardOutput.MakeInput(91, false);
                         Check(nvidia == KeyboardOutput.PresetNvidiaReplay && winShot == KeyboardOutput.PresetWinScreenshot &&
-                              KeyboardOutput.IsCombo(nvidia) && !KeyboardOutput.IsCombo(123) &&
+                              altTab == KeyboardOutput.PresetAltTab && winTab == KeyboardOutput.PresetWinTab &&
+                              KeyboardOutput.IsCombo(nvidia) && KeyboardOutput.IsCombo(altTab) && KeyboardOutput.IsCombo(winTab) &&
+                              !KeyboardOutput.IsCombo(123) && !KeyboardOutput.IsCombo(91) &&
+                              KeyboardOutput.IsValidBinding(91) && KeyboardOutput.Labels.ContainsKey(91) &&
+                              !KeyboardOutput.IsValidBinding(KeyboardOutput.ModCtrl | 91) && // no modifier+Win
+                              !KeyboardOutput.IsValidBinding(92) &&
                               KeyboardOutput.IsValidBinding(nvidia) && KeyboardOutput.IsValidBinding(winShot) &&
+                              KeyboardOutput.IsValidBinding(altTab) && KeyboardOutput.IsValidBinding(winTab) &&
+                              KeyboardOutput.IsValidBinding(winD) && KeyboardOutput.IsValidBinding(altF4) && KeyboardOutput.IsValidBinding(taskMgr) &&
                               !KeyboardOutput.IsValidBinding(KeyboardOutput.ModAlt | 1) && // no modifier+mouse
+                              KeyboardOutput.Format(91) == "Win" && KeyboardOutput.ShortFormat(91) == "Win" &&
+                              KeyboardOutput.Format(altTab) == "Alt+Tab" && KeyboardOutput.ShortFormat(altTab) == "Alt+Tab" &&
+                              KeyboardOutput.Format(winTab) == "Win+Tab" && KeyboardOutput.ShortFormat(winTab) == "Win+Tab" &&
+                              KeyboardOutput.Format(winD) == "Win+D" && KeyboardOutput.Format(altF4) == "Alt+F4" &&
+                              KeyboardOutput.Format(taskMgr) == "Ctrl+Shift+Esc" &&
+                              KeyboardOutput.Presets.Any(pr => pr.Code == KeyboardOutput.PresetAltTab) &&
+                              KeyboardOutput.Presets.Any(pr => pr.Code == KeyboardOutput.PresetWinTab) &&
+                              winDownInput.Flags == 0x0001u && winUpInput.Flags == 0x0003u &&
                               KeyboardOutput.Format(nvidia) == "Alt+F10" && KeyboardOutput.Format(winShot) == "Alt+Win+PrtScn",
-                              "KeyboardOutput packs, validates, and formats combo shortcuts safely");
+                              "KeyboardOutput packs, validates, encodes extended Win scan flags, and formats Win/Alt+Tab/system combos safely");
+
+                        {
+                            var sysProf = new Profile { Mode = OutputMode.Keyboard };
+                            sysProf.KeyboardKeys[8] = 91;
+                            sysProf.KeyboardKeys[10] = altTab;
+                            sysProf.HybridKeys[11] = winTab;
+                            sysProf.Chords.Add(new ChordBinding(12, 13, 0, winD));
+                            sysProf.TouchSwipeKeys[0] = altF4;
+                            var sysRt = Profile.FromSingleJson(sysProf.ToSingleJson());
+                            Check(sysRt.KeyboardKeys[8] == 91 && sysRt.KeyboardKeys[10] == altTab &&
+                                  sysRt.HybridKeys[11] == winTab && sysRt.Chords.Count == 1 && sysRt.Chords[0].TargetKey == winD &&
+                                  sysRt.TouchSwipeKeys[0] == altF4,
+                                  "Profile validates and JSON round-trips Win, Alt+Tab, Win+Tab, Win+D, and Alt+F4 bindings");
+                        }
 
                         var comboEvents = new List<(int vk, bool down)>();
                         int[] singleNvidia = [nvidia];

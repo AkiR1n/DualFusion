@@ -22,7 +22,9 @@ sealed class KeyboardOutput : IDisposable
     public const int ModWin = 0x0800;
     public const int ModMask = ModCtrl | ModShift | ModAlt | ModWin;
 
-    // One-click built-in shortcut presets (Share screenshot / NVIDIA Instant Replay / Game Bar)
+    // One-click built-in shortcut presets (Task switching / Share screenshot / NVIDIA Instant Replay / Game Bar)
+    public const int PresetAltTab = ModAlt | 9;                        // Alt + Tab
+    public const int PresetWinTab = ModWin | 9;                        // Win + Tab
     public const int PresetSteamScreenshot = 123;                      // F12
     public const int PresetWinScreenshot = ModWin | ModAlt | 44;       // Win + Alt + PrtScn
     public const int PresetNvidiaReplay = ModAlt | 121;                // Alt + F10
@@ -89,6 +91,8 @@ sealed class KeyboardOutput : IDisposable
     }
     public static (int Code, string Label, string Desc)[] Presets =>
     [
+        (PresetAltTab, L.T("切换窗口 (Alt+Tab)", "Switch Window (Alt+Tab)"), "Alt+Tab"),
+        (PresetWinTab, L.T("任务视图 (Win+Tab)", "Task View (Win+Tab)"), "Win+Tab"),
         (PresetSteamScreenshot, L.T("Steam 截图 (F12)", "Steam Screenshot (F12)"), "F12"),
         (PresetWinScreenshot, L.T("系统截图 (Win+Alt+PrtScn)", "Windows Shot (Win+Alt+PrtScn)"), "Win+Alt+PrtScn"),
         (PresetNvidiaReplay, L.T("NVIDIA 即时回放 (Alt+F10)", "NVIDIA Replay (Alt+F10)"), "Alt+F10"),
@@ -96,7 +100,7 @@ sealed class KeyboardOutput : IDisposable
     ];
     static Dictionary<int,string> Names(bool en){
         var names=new Dictionary<int,string>{{0,en?"Unbound":"未绑定"},{1,en?"LMB":"左键"},{2,en?"RMB":"右键"},{4,en?"MMB":"中键"},{32,en?"Space":"空格"},{13,"Enter"},{27,"Esc"},{9,"Tab"},{8,en?"Bksp":"退格"},
-            {16,"Shift"},{17,"Ctrl"},{18,"Alt"},{37,"←"},{38,"↑"},{40,"↓"},{39,"→"},
+            {16,"Shift"},{17,"Ctrl"},{18,"Alt"},{91,"Win"},{37,"←"},{38,"↑"},{40,"↓"},{39,"→"},
             {36,"Home"},{35,"End"},{33,"PgUp"},{34,"PgDn"},{44,"PrtScn"},{45,"Ins"},{46,"Del"},
             {173,en?"Mute":"静音"},{174,en?"Vol-":"音量-"},{175,en?"Vol+":"音量+"},{179,en?"Play":"播放"}};
         for(int k='A';k<='Z';k++)names[k]=((char)k).ToString();
@@ -116,7 +120,12 @@ sealed class KeyboardOutput : IDisposable
     readonly List<int> release=new();
     readonly List<int> scratchCodes=new(16);
     int blocked;
+    int blockedMouseBits;
+    byte blockedMouseMask;
+    bool blockedLeftStick;
+    bool blockedRightStick;
     bool armed;
+    bool mouseArmed;
     public bool HasHeldKeys => held.Count > 0;
     internal bool IsKeyHeld(int vk) => held.Contains(vk);
     internal void DrainHeldKeys(ICollection<int> dest)
@@ -124,12 +133,7 @@ sealed class KeyboardOutput : IDisposable
         if (held.Count == 0) return;
         foreach (int vk in held) dest.Add(vk);
         held.Clear();
-        armed = false;
-        blocked = 0;
-        blockedCodes.Clear();
-        wanted.Clear();
-        wantedCombos.Clear();
-        latchedCombos.Clear();
+        Disarm();
     }
     internal static bool TryReleaseKey(int vk, Func<int, bool, bool>? writer = null)
         => writer != null ? writer(vk, false) : Write(vk, false);
@@ -137,6 +141,14 @@ sealed class KeyboardOutput : IDisposable
     bool SendSingle(int key,bool down)=>customSend!=null?customSend(key,down):Write(key,down);
     internal static bool PastThreshold(byte value,int dead)=>value>dead*255/100;
     internal static bool IsMouseKey(int vk)=>vk is 1 or 2 or 4;
+
+    static bool IsStickDigitalActive(byte rawX,byte rawY,int deadPct,StickKeyboardMode mode){
+        if(mode is not (StickKeyboardMode.Wasd or StickKeyboardMode.Arrows))return false;
+        double nx=(rawX-127.5)/127.5,ny=(rawY-127.5)/127.5;
+        double mag=Math.Sqrt(nx*nx+ny*ny);
+        double thresh=Math.Clamp(Math.Max(0.28,deadPct*0.01+0.14),0.20,0.75);
+        return mag>=thresh;
+    }
 
     static void AddStickDigitalKeys(byte rawX,byte rawY,int deadPct,StickKeyboardMode mode,HashSet<int> dest){
         if(mode is not (StickKeyboardMode.Wasd or StickKeyboardMode.Arrows))return;
@@ -152,34 +164,74 @@ sealed class KeyboardOutput : IDisposable
         else if(nx>cut)dest.Add(wasd?'D':39);
     }
 
-    public bool Submit(Frame frame,Profile profile,bool allowed)=>Submit(frame,profile,allowed,out _);
+    public bool Submit(Frame frame,Profile profile,bool allowed)=>Submit(frame,profile,allowed,allowed,out _);
 
-    public bool Submit(Frame frame,Profile profile,bool allowed,out byte mouseButtons){
+    public bool Submit(Frame frame,Profile profile,bool allowed,out byte mouseButtons)=>Submit(frame,profile,allowed,allowed,out mouseButtons);
+
+    public bool Submit(Frame frame,Profile profile,bool allowKeys,bool allowMouseButtons,out byte mouseButtons){
         mouseButtons=0;
-        if(!allowed || profile.Mode!=OutputMode.Keyboard)return Reset();
-        int bits=frame.Bits;
-        if(!PastThreshold(frame.LT,profile.Trigger))bits&=~(1<<14);
-        if(!PastThreshold(frame.RT,profile.Trigger))bits&=~(1<<15);
-        if(!armed){blocked=bits;armed=true;}
-        blocked&=bits;
-        bits&=~blocked;
+        if((!allowKeys && !allowMouseButtons) || profile.Mode!=OutputMode.Keyboard)return Reset();
+        int rawBits=frame.Bits;
+        if(!PastThreshold(frame.LT,profile.Trigger))rawBits&=~(1<<14);
+        if(!PastThreshold(frame.RT,profile.Trigger))rawBits&=~(1<<15);
+
+        if(allowMouseButtons){
+            if(!mouseArmed){blockedMouseBits=rawBits;mouseArmed=true;}
+            blockedMouseBits&=rawBits;
+            int mbits=rawBits&~blockedMouseBits;
+            while(mbits!=0){
+                int i=System.Numerics.BitOperations.TrailingZeroCount((uint)mbits);
+                mbits&=mbits-1;
+                if(i<profile.KeyboardKeys.Length){
+                    int code=profile.KeyboardKeys[i];
+                    if(code==1)mouseButtons|=1;
+                    else if(code==2)mouseButtons|=2;
+                    else if(code==4)mouseButtons|=4;
+                }
+            }
+        }else{
+            mouseArmed=false;
+            blockedMouseBits=0;
+            blockedMouseMask=0;
+        }
+
+        if(!allowKeys){
+            bool released=ResetKeysOnly();
+            if(!released)mouseButtons=0;
+            return released;
+        }
+
+        if(!armed){
+            blocked=rawBits;
+            blockedLeftStick=IsStickDigitalActive(frame.LX,frame.LY,profile.Left,profile.KeyboardLeftStick);
+            blockedRightStick=IsStickDigitalActive(frame.RX,frame.RY,profile.Right,profile.KeyboardRightStick);
+            armed=true;
+        }else{
+            if(blockedLeftStick && !IsStickDigitalActive(frame.LX,frame.LY,profile.Left,profile.KeyboardLeftStick))
+                blockedLeftStick=false;
+            if(blockedRightStick && !IsStickDigitalActive(frame.RX,frame.RY,profile.Right,profile.KeyboardRightStick))
+                blockedRightStick=false;
+        }
+        blocked&=rawBits;
+        int kbits=rawBits&~blocked;
         wanted.Clear();
         wantedCombos.Clear();
-        while(bits!=0){
-            int i=System.Numerics.BitOperations.TrailingZeroCount((uint)bits);
-            bits&=bits-1;
+        while(kbits!=0){
+            int i=System.Numerics.BitOperations.TrailingZeroCount((uint)kbits);
+            kbits&=kbits-1;
             if(i<profile.KeyboardKeys.Length){
                 int code=profile.KeyboardKeys[i];
-                if(code==1)mouseButtons|=1;
-                else if(code==2)mouseButtons|=2;
-                else if(code==4)mouseButtons|=4;
-                else if(IsCombo(code))wantedCombos.Add(code);
+                if(code is 1 or 2 or 4)continue;
+                if(IsCombo(code))wantedCombos.Add(code);
                 else if(code>0)wanted.Add(code);
             }
         }
-        AddStickDigitalKeys(frame.LX,frame.LY,profile.Left,profile.KeyboardLeftStick,wanted);
-        AddStickDigitalKeys(frame.RX,frame.RY,profile.Right,profile.KeyboardRightStick,wanted);
-        return CommitWanted();
+        if(!blockedLeftStick)
+            AddStickDigitalKeys(frame.LX,frame.LY,profile.Left,profile.KeyboardLeftStick,wanted);
+        if(!blockedRightStick)
+            AddStickDigitalKeys(frame.RX,frame.RY,profile.Right,profile.KeyboardRightStick,wanted);
+        if(!CommitWanted()){mouseButtons=0;return false;}
+        return true;
     }
 
     // Hybrid per-key keyboard/mouse emission while in Virtual Gamepad modes (Xbox / DS4 / DS5 / DSE).
@@ -187,7 +239,7 @@ sealed class KeyboardOutput : IDisposable
         mouseButtons=0;
         if(!allowed || !profile.HasHybridKeys)return Reset();
         int bits=activeSourceBits;
-        if(!armed){blocked=bits;armed=true;}
+        if(!armed){blocked=bits;armed=true;mouseArmed=true;blockedMouseMask=0;}
         blocked&=bits;
         bits&=~blocked;
         scratchCodes.Clear();
@@ -197,21 +249,57 @@ sealed class KeyboardOutput : IDisposable
             if(i<profile.HybridKeys.Length && profile.HybridKeys[i]>0)
                 scratchCodes.Add(profile.HybridKeys[i]);
         }
-        return SubmitCodes(scratchCodes, allowed: true, out mouseButtons);
+        return SubmitCodes(scratchCodes, allowKeys: true, allowMouseButtons: true, out mouseButtons);
     }
 
     // Unified code emitter for Normal/Shift/Hold hybrid shortcuts, 2-key Chords, Touchpad Swipes, and Direct-mode shortcuts.
     // Preserves neutral rearming after Reset() so keys/combos already held across focus or radial transitions never replay.
     public bool SubmitCodes(IReadOnlyList<int> activeCodes, bool allowed, out byte mouseButtons)
+        => SubmitCodes(activeCodes, allowed, allowed, out mouseButtons);
+
+    public bool SubmitCodes(IReadOnlyList<int> activeCodes, bool allowKeys, bool allowMouseButtons, out byte mouseButtons)
     {
         mouseButtons = 0;
-        if (!allowed) return Reset();
+        if (!allowKeys && !allowMouseButtons) return Reset();
+
+        byte rawMouseMask = 0;
         currentCodes.Clear();
         for (int i = 0; i < activeCodes.Count; i++)
         {
             int code = activeCodes[i];
-            if (code > 0) currentCodes.Add(code);
+            if (code == 1) rawMouseMask |= 1;
+            else if (code == 2) rawMouseMask |= 2;
+            else if (code == 4) rawMouseMask |= 4;
+            else if (code > 0) currentCodes.Add(code);
         }
+
+        if (allowMouseButtons)
+        {
+            if (!mouseArmed)
+            {
+                blockedMouseMask = rawMouseMask;
+                mouseArmed = true;
+            }
+            else if (blockedMouseMask != 0)
+            {
+                blockedMouseMask &= rawMouseMask;
+            }
+            mouseButtons = (byte)(rawMouseMask & ~blockedMouseMask);
+        }
+        else
+        {
+            mouseArmed = false;
+            blockedMouseBits = 0;
+            blockedMouseMask = 0;
+        }
+
+        if (!allowKeys)
+        {
+            bool released = ResetKeysOnly();
+            if (!released) mouseButtons = 0;
+            return released;
+        }
+
         if (!armed)
         {
             blockedCodes.Clear();
@@ -228,13 +316,15 @@ sealed class KeyboardOutput : IDisposable
         foreach (int code in currentCodes)
         {
             if (blockedCodes.Contains(code)) continue;
-            if (code == 1) mouseButtons |= 1;
-            else if (code == 2) mouseButtons |= 2;
-            else if (code == 4) mouseButtons |= 4;
-            else if (IsCombo(code)) wantedCombos.Add(code);
+            if (IsCombo(code)) wantedCombos.Add(code);
             else if (code > 0) wanted.Add(code);
         }
-        return CommitWanted();
+        if (!CommitWanted())
+        {
+            mouseButtons = 0;
+            return false;
+        }
+        return true;
     }
 
     bool CommitWanted()
@@ -281,17 +371,18 @@ sealed class KeyboardOutput : IDisposable
         }
         bool mainAlreadyHeld = held.Contains(vk);
 
-        int total = ownModCount * 2 + (mainAlreadyHeld ? 0 : 2);
+        // When the primary key is already continuously owned (e.g., holding D via WASD while pressing Win+D,
+        // or holding Tab while pressing Alt+Tab), emit a primary key-down inside the modifier chord and omit
+        // its key-up so Windows sees the full chord instead of a bare Win/Alt tap while preserving ownership.
+        int total = ownModCount * 2 + (mainAlreadyHeld ? 1 : 2);
         if (total == 0) return true;
 
         var seq = new (int Vk, bool Down)[total];
         int idx = 0;
         for (int i = 0; i < ownModCount; i++) seq[idx++] = (ownMods[i], true);
+        seq[idx++] = (vk, true);
         if (!mainAlreadyHeld)
-        {
-            seq[idx++] = (vk, true);
             seq[idx++] = (vk, false);
-        }
         for (int i = ownModCount - 1; i >= 0; i--) seq[idx++] = (ownMods[i], false);
 
         int sent = 0;
@@ -318,13 +409,20 @@ sealed class KeyboardOutput : IDisposable
             return true;
         }
 
-        // Partial/failed injection (e.g., UIPI): track any key left physically down in `held` and retry immediate release
-        // so Reset()/Dispose() can keep retrying and modifiers can NEVER remain permanently stuck.
+        // Partial/failed injection (e.g., UIPI): track ONLY newly pressed (non-pre-owned) keys left physically down
+        // so Reset()/Dispose() can keep retrying without ever prematurely releasing continuously owned keys in `held`.
         var dangling = new HashSet<int>();
         for (int i = 0; i < sent && i < seq.Length; i++)
         {
-            if (seq[i].Down) dangling.Add(seq[i].Vk);
-            else dangling.Remove(seq[i].Vk);
+            if (seq[i].Down)
+            {
+                if (!held.Contains(seq[i].Vk))
+                    dangling.Add(seq[i].Vk);
+            }
+            else
+            {
+                dangling.Remove(seq[i].Vk);
+            }
         }
         foreach (int stuckVk in dangling)
         {
@@ -340,14 +438,32 @@ sealed class KeyboardOutput : IDisposable
         foreach(int key in release)if(SendSingle(key,false)){held.Remove(key);Accepted?.Invoke(key,false);}
         return held.Count==0 || held.IsSubsetOf(wanted);
     }
-    internal void Disarm()
+    internal void DisarmKeysOnly()
     {
         armed = false;
         blocked = 0;
+        blockedLeftStick = false;
+        blockedRightStick = false;
         blockedCodes.Clear();
         wanted.Clear();
         wantedCombos.Clear();
         latchedCombos.Clear();
+    }
+    internal void DisarmMouseOnly()
+    {
+        mouseArmed = false;
+        blockedMouseBits = 0;
+        blockedMouseMask = 0;
+    }
+    internal void Disarm()
+    {
+        DisarmKeysOnly();
+        DisarmMouseOnly();
+    }
+    internal bool ResetKeysOnly()
+    {
+        DisarmKeysOnly();
+        return held.Count == 0 || ReleaseUnused();
     }
     public bool Reset(){
         Disarm();
