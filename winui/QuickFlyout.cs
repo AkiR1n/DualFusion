@@ -96,6 +96,8 @@ internal sealed partial class QuickFlyout : UserControl
     readonly FontIcon noticeBadgeIcon;
     readonly TextBlock noticeBadgeLabel;
     readonly Flyout noticeFlyout;
+    readonly StackPanel noticeFlyoutStack;
+    readonly StackPanel noticeBtnRow;
     readonly TextBlock noticeFlyoutBody;
     readonly Button noticeActionBtn;
     readonly Button noticeRecheckBtn;
@@ -232,9 +234,36 @@ internal sealed partial class QuickFlyout : UserControl
     internal bool IsHardwareOperationBusy => ocToggleBusy || audioTestBusy || micToggleBusy;
     internal Button NoticeBadgeBtnForSmoke => noticeBadgeBtn;
     internal Flyout NoticeFlyoutForSmoke => noticeFlyout;
+    internal StackPanel NoticeFlyoutStackForSmoke => noticeFlyoutStack;
+    internal StackPanel NoticeBtnRowForSmoke => noticeBtnRow;
     internal Button NoticeDismissBtnForSmoke => noticeDismissBtn;
+    internal Button NoticeRecheckBtnForSmoke => noticeRecheckBtn;
+    internal Button NoticeActionBtnForSmoke => noticeActionBtn;
     internal string NoticeBadgeTextForSmoke => noticeBadgeLabel.Text;
     internal bool IsSavedBadgeVisibleForSmoke => savedBadge.Visibility == Visibility.Visible;
+    internal double GetLayoutOverflowDipForSmoke()
+    {
+        UpdateLayout();
+        frameLayout.UpdateLayout();
+        double maxScroll = 0.0;
+        static void WalkScroll(DependencyObject root, ref double maxSv)
+        {
+            if (root is ScrollViewer sv)
+            {
+                if (sv.ScrollableHeight > maxSv) maxSv = sv.ScrollableHeight;
+                if (sv.ScrollableWidth > maxSv) maxSv = sv.ScrollableWidth;
+            }
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+                WalkScroll(VisualTreeHelper.GetChild(root, i), ref maxSv);
+        }
+        WalkScroll(this, ref maxScroll);
+        double w = ActualWidth > 0 ? ActualWidth : TrayCoordinator.PrimaryWidthDip;
+        double h = ActualHeight > 0 ? ActualHeight : TrayCoordinator.PrimaryBaseHeightDip;
+        double desiredOverY = Math.Max(0.0, frameLayout.DesiredSize.Height - h);
+        double desiredOverX = Math.Max(0.0, frameLayout.DesiredSize.Width - w);
+        return Math.Max(maxScroll, Math.Max(desiredOverY, desiredOverX));
+    }
     internal void ResetNoticeDismissal()
     {
         noticeDismiss.Reset();
@@ -583,7 +612,7 @@ internal sealed partial class QuickFlyout : UserControl
         noticeFlyoutBody = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 276,
+            MaxWidth = 280,
             FontSize = 12.5,
             LineHeight = 19
         };
@@ -640,21 +669,22 @@ internal sealed partial class QuickFlyout : UserControl
             savedBadge.Visibility = Visibility.Visible;
             lastStatusKey = default;
         };
-        var noticeBtnRow = new StackPanel
+        noticeBtnRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Right,
             Children = { noticeDismissBtn, noticeRecheckBtn, noticeActionBtn }
         };
+        noticeFlyoutStack = new StackPanel
+        {
+            Spacing = 10,
+            Children = { noticeFlyoutBody, noticeBtnRow }
+        };
         noticeFlyout = new Flyout
         {
             Placement = FlyoutPlacementMode.TopEdgeAlignedLeft,
-            Content = new StackPanel
-            {
-                Spacing = 10,
-                Children = { noticeFlyoutBody, noticeBtnRow }
-            }
+            Content = noticeFlyoutStack
         };
         noticeBadgeIcon = new FontIcon
         {
@@ -1325,8 +1355,8 @@ internal sealed partial class QuickFlyout : UserControl
         reconnectBtn = FooterGlyph("\uE72C", L.T("重连手柄", "Reconnect controller"), () =>
         {
             noticeDismiss.Reset();
-            app.ClearStartupWarning();
             lastStatusKey = default;
+            app.TryRecoverStartupWarningAsync();
             if (app.engine != null) app.engine.Restart = true;
             nextOcCheckTick = 0;
             nextAudioCheckTick = 0;

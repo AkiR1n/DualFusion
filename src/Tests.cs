@@ -6859,13 +6859,22 @@ static class Tests
                           !splitBtDs5.VirtualFor(false) && splitBtDs5.VirtualFor(true),
                           "WithFallbackMode restores manual Adaptive/Resistance when DS5 falls back to XInput, and VirtualFor resolves per-transport virtuality");
 
-                    // Pure-HID DS5 without optional USB/IP -> OptionalFeature (never "功能未就绪")
+                    // Pure-HID DS5 without optional USB/IP -> OptionalFeature (never "功能未就绪"),
+                    // while arbitrary USB/IP faults & compound pure-HID+audio faults MUST stay real faults (M1)
                     var pureHidBtZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
-                        Warning: "蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）",
+                        Warning: FooterNoticeEvaluator.PureHidBtZh,
                         CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
                         IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
                     var pureHidUsbEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
-                        Warning: "Wired DS5 speaker & 4ch haptics need USB/IP driver (Settings → Drivers), or use Direct mode",
+                        Warning: FooterNoticeEvaluator.PureHidUsbEn,
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var genericUsbipFault = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "USB/IP 驱动安装后未就绪，请检查设备管理器",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var compoundPureHidAudioFault = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidUsbZh + " 音频：实体声卡不可用",
                         CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
                         IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
                     // HidHide Steam allowlist / busy -> Generic (never "功能未就绪")
@@ -6912,19 +6921,49 @@ static class Tests
                         CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
                         IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
                     Check(pureHidBtZh.Kind == FooterNoticeKind.OptionalFeature && pureHidUsbEn.Kind == FooterNoticeKind.OptionalFeature &&
+                          genericUsbipFault.Kind == FooterNoticeKind.DriverSetup &&
+                          compoundPureHidAudioFault.Kind != FooterNoticeKind.OptionalFeature &&
                           steamAllowZh.Kind == FooterNoticeKind.Generic && hidBusyEn.Kind == FooterNoticeKind.Generic &&
                           pausedDs5.Kind == FooterNoticeKind.None && activeDs5.Kind == FooterNoticeKind.None &&
                           storeAdmin.Kind == FooterNoticeKind.StoreDs5Admin && desktopAdmin.Kind == FooterNoticeKind.DriverSetup &&
                           storeFallback.Kind == FooterNoticeKind.StoreDs5Admin && desktopFallback.Kind == FooterNoticeKind.DriverSetup &&
                           missingHidHide.Kind == FooterNoticeKind.DriverSetup &&
                           audioNotice.Kind == FooterNoticeKind.Audio && saveNotice.Kind == FooterNoticeKind.SaveError,
-                          "FooterNoticeEvaluator classifies pure-HID optional USB/IP, HidHide advisories, paused/active DS5, Store/Desktop admin prerequisites, audio, and save errors accurately");
+                          "FooterNoticeEvaluator strictly classifies exact pure-HID advisories vs real USB/IP & compound faults, HidHide advisories, paused/active DS5, Store/Desktop admin prerequisites, audio, and save errors");
 
-                    Check(FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", manageEnabled: true, managedActive: true) &&
-                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", manageEnabled: false, managedActive: false) &&
-                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", manageEnabled: true, managedActive: false) &&
-                          !FooterNoticeEvaluator.ShouldClearStartupWarning("", manageEnabled: true, managedActive: true),
-                          "ShouldClearStartupWarning clears stale HidHide startup warning once HidHide succeeds or cloaking is disabled");
+                    // B2: Never clear unrecovered HidHide startup warning when Manage is disabled or takeover is unverified;
+                    // clear ONLY on verified Takeover.Recover() or verified active cloaked session with empty FilterWarning.
+                    Check(!FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: false, outputActive: false, filterWarningEmpty: true) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: false, filterWarningEmpty: true) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: true, filterWarningEmpty: false) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: true, filterWarningEmpty: true) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: true, managedActive: false, outputActive: false, filterWarningEmpty: false) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("", recoveredByTakeover: true, managedActive: true, outputActive: true, filterWarningEmpty: true),
+                          "ShouldClearStartupWarning preserves unrecovered startup warning when cloaking is off or unverified, clearing only after explicit Takeover.Recover() or verified active cloaking");
+
+                    // B1: Real warning / filterWarning / btAudioWarning ALWAYS outrank pure-HID optional advisory,
+                    // and dismissing pure-HID optional advisory MUST NOT suppress a subsequent HidHide failure.
+                    string pureOpt = FooterNoticeEvaluator.PureHidBtZh;
+                    string hidFailMsg = "未接管 · HidHide 规则发生变化，请重新连接。";
+                    string audioFailMsg = "音频：实体声卡不可用";
+                    var b1State = new FooterNoticeDismissState();
+                    string effStep1 = FooterNoticeEvaluator.ResolveEffectiveWarning("", "", "", pureOpt);
+                    var decStep1 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep1, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    b1State.Dismiss(new FooterNoticeDismissKey(decStep1.Kind, decStep1.Message, OutputMode.DS5, true, 7));
+                    bool optDismissed = b1State.ReconcileAndCheckSuppressed(decStep1.Kind, decStep1.Message, OutputMode.DS5, true, 7);
+                    string effStep2 = FooterNoticeEvaluator.ResolveEffectiveWarning("", hidFailMsg, "", pureOpt);
+                    var decStep2 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep2, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    bool hidFailVisible = !b1State.ReconcileAndCheckSuppressed(decStep2.Kind, decStep2.Message, OutputMode.DS5, true, 7);
+                    string effStep3 = FooterNoticeEvaluator.ResolveEffectiveWarning(audioFailMsg, hidFailMsg, "", pureOpt);
+                    var decStep3 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep3, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    string effStep4 = FooterNoticeEvaluator.ResolveEffectiveWarning("", "", "", pureOpt);
+                    var decStep4 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep4, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    bool optReappearedAfterRecovery = !b1State.ReconcileAndCheckSuppressed(decStep4.Kind, decStep4.Message, OutputMode.DS5, true, 7);
+                    Check(effStep1 == pureOpt && decStep1.Kind == FooterNoticeKind.OptionalFeature && optDismissed &&
+                          effStep2 == hidFailMsg && decStep2.Kind == FooterNoticeKind.DriverSetup && hidFailVisible &&
+                          effStep3 == audioFailMsg && decStep3.Kind == FooterNoticeKind.Audio &&
+                          effStep4 == pureOpt && decStep4.Kind == FooterNoticeKind.OptionalFeature && optReappearedAfterRecovery,
+                          "Pure-HID optional advisory yields to real HidHide/audio faults and never masks real failures even after user dismissal");
 
                     var dismissState = new FooterNoticeDismissState();
                     var key1 = new FooterNoticeDismissKey(FooterNoticeKind.DriverSetup, "DS5 不可用，已切至 XInput。", OutputMode.DS5, true, 1);

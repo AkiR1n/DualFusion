@@ -241,7 +241,35 @@ public partial class App : Application
         if (shell != null) Tick();
     }
 
-    internal void ClearStartupWarning() => startupWarning = "";
+    int startupRecovering;
+    internal void TryRecoverStartupWarningAsync()
+    {
+        if (Testing || quitting || string.IsNullOrEmpty(startupWarning)) return;
+        if (Interlocked.CompareExchange(ref startupRecovering, 1, 0) != 0) return;
+        _ = Task.Run(() =>
+        {
+            bool recovered = false;
+            try { recovered = Takeover.Recover(); }
+            catch { }
+            finally { Volatile.Write(ref startupRecovering, 0); }
+            if (recovered && !quitting)
+            {
+                TryEnqueueUi(quickWindow?.DispatcherQueue, () =>
+                {
+                    if (FooterNoticeEvaluator.ShouldClearStartupWarning(
+                            startupWarning,
+                            recoveredByTakeover: true,
+                            managedActive: false,
+                            outputActive: false,
+                            filterWarningEmpty: false))
+                    {
+                        startupWarning = "";
+                        RefreshViews();
+                    }
+                }, "StartupRecover");
+            }
+        });
+    }
 
     internal void SetManage(bool value)
     {
@@ -251,7 +279,7 @@ public partial class App : Application
             Takeover.SavePreference(value);
         }
         Manage = value;
-        if (!value) startupWarning = "";
+        if (!value) TryRecoverStartupWarningAsync();
         Apply(true); RefreshViews(); companion?.BuildEditor();
     }
 
@@ -3368,7 +3396,13 @@ public partial class App : Application
 
         UpdateLog(comp && companion?.Route is CompanionRoute.Log or CompanionRoute.SettingsDebug);
         if (!Testing) ScheduleUpdates(now);
-        if (FooterNoticeEvaluator.ShouldClearStartupWarning(startupWarning, Manage, s.Managed))
+        bool outputActiveNow = !Paused && s.Connected && !s.Released && s.Raw != null && s.Mode != OutputMode.Direct && !s.WaitingForeground;
+        if (FooterNoticeEvaluator.ShouldClearStartupWarning(
+                startupWarning,
+                recoveredByTakeover: false,
+                managedActive: s.Managed,
+                outputActive: outputActiveNow,
+                filterWarningEmpty: string.IsNullOrEmpty(s.FilterWarning)))
             startupWarning = "";
         if (!visible) return;
         string alert = CurrentWarningText;

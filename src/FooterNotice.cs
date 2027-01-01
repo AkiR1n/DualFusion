@@ -37,6 +37,34 @@ readonly record struct FooterNoticeDismissKey(
 
 static class FooterNoticeEvaluator
 {
+    public const string PureHidBtZh = "蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）";
+    public const string PureHidBtEn = "Install USB/IP driver in Settings → Drivers for wireless full features";
+    public const string PureHidUsbZh = "有线 DS5 喇叭与 4ch 触觉需 USB/IP 驱动（设置 → 驱动），或切回直连模式";
+    public const string PureHidUsbEn = "Wired DS5 speaker & 4ch haptics need USB/IP driver (Settings → Drivers), or use Direct mode";
+
+    public static string PureHidOptionalMessage(bool bluetooth) => bluetooth
+        ? L.T(PureHidBtZh, PureHidBtEn)
+        : L.T(PureHidUsbZh, PureHidUsbEn);
+
+    public static bool IsPureHidOptionalMessage(string warning) =>
+        string.Equals(warning, PureHidBtZh, StringComparison.Ordinal)
+        || string.Equals(warning, PureHidBtEn, StringComparison.Ordinal)
+        || string.Equals(warning, PureHidUsbZh, StringComparison.Ordinal)
+        || string.Equals(warning, PureHidUsbEn, StringComparison.Ordinal);
+
+    // Real faults (session/target/audio warning, HidHide filterWarning, composite btAudioWarning)
+    // ALWAYS take precedence over the lowest-priority pure-HID optional enhancement advisory so
+    // dismissing an optional hint can never hide a real HidHide or audio failure.
+    public static string ResolveEffectiveWarning(
+        string warning,
+        string filterWarning,
+        string btAudioWarning,
+        string optionalAdvisory) =>
+        !string.IsNullOrEmpty(warning) ? warning
+        : !string.IsNullOrEmpty(filterWarning) ? filterWarning
+        : !string.IsNullOrEmpty(btAudioWarning) ? btAudioWarning
+        : optionalAdvisory ?? "";
+
     static string FormatModeName(OutputMode mode) => mode switch
     {
         OutputMode.XInput => "Xbox 360",
@@ -74,16 +102,12 @@ static class FooterNoticeEvaluator
         {
             bool isSaveMsg = warning.Contains("保存", StringComparison.Ordinal)
                 || warning.Contains("save", StringComparison.OrdinalIgnoreCase);
-            bool isOptionalFeatureMsg = !needDs5Admin &&
-                (warning.Contains("蓝牙全功能需安装 USB/IP", StringComparison.OrdinalIgnoreCase)
-                 || warning.Contains("wireless full features", StringComparison.OrdinalIgnoreCase)
-                 || warning.Contains("喇叭与 4ch 触觉需 USB/IP", StringComparison.OrdinalIgnoreCase)
-                 || warning.Contains("speaker & 4ch haptics need USB/IP", StringComparison.OrdinalIgnoreCase)
-                 || (ds5Committed && ds5AlreadyActive && warning.Contains("USB/IP", StringComparison.OrdinalIgnoreCase)));
+            bool isOptionalFeatureMsg = !needDs5Admin && IsPureHidOptionalMessage(warning);
             bool isHidHideAdvisoryMsg =
-                (warning.Contains("HidHide", StringComparison.OrdinalIgnoreCase) && warning.Contains("Steam", StringComparison.OrdinalIgnoreCase))
-                || warning.Contains("HidHide 正忙", StringComparison.OrdinalIgnoreCase)
-                || warning.Contains("HidHide is busy", StringComparison.OrdinalIgnoreCase);
+                warning.StartsWith("HidHide 白名单包含 Steam", StringComparison.Ordinal)
+                || warning.StartsWith("Steam is allowlisted in HidHide", StringComparison.OrdinalIgnoreCase)
+                || warning.StartsWith("HidHide 正忙", StringComparison.Ordinal)
+                || warning.StartsWith("HidHide is busy", StringComparison.OrdinalIgnoreCase);
             bool isAudioMsg = warning.Contains("音频", StringComparison.Ordinal)
                 || warning.Contains("声音", StringComparison.Ordinal)
                 || warning.Contains("声卡", StringComparison.Ordinal)
@@ -123,8 +147,17 @@ static class FooterNoticeEvaluator
             needDs5Admin);
     }
 
-    public static bool ShouldClearStartupWarning(string startupWarning, bool manageEnabled, bool managedActive) =>
-        !string.IsNullOrEmpty(startupWarning) && (!manageEnabled || managedActive);
+    // Never clear a startup HidHide recovery warning merely because Manage was toggled off or Reconnect was clicked;
+    // require explicit proof that stale HidHide rules were recovered (Takeover.Recover() succeeded or a clean
+    // active virtual session with verified HidHide cloaking and empty FilterWarning is running).
+    public static bool ShouldClearStartupWarning(
+        string startupWarning,
+        bool recoveredByTakeover,
+        bool managedActive,
+        bool outputActive,
+        bool filterWarningEmpty) =>
+        !string.IsNullOrEmpty(startupWarning)
+        && (recoveredByTakeover || (managedActive && outputActive && filterWarningEmpty));
 }
 
 sealed class FooterNoticeDismissState
