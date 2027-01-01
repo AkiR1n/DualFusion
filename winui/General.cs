@@ -97,6 +97,7 @@ internal sealed record GeneralOptions
     public OverlayPosition HudPosition {get;set;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;set;}=OverlayPosition.Center;
     public int BtIdleDisconnectMinutes {get;set;}
+    public bool BtAntiSniff {get;set;}=true;
     public int OnboardingVersion {get;set;}
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public bool? HeadphoneSafeCap {get;set;}
@@ -202,6 +203,7 @@ public partial class App
         if(engine!=null){
             engine.RadialMode=next.RadialTrigger;
             engine.BtIdleDisconnectMinutes=next.BtIdleDisconnectMinutes;
+            engine.BtAntiSniffEnabled=next.BtAntiSniff;
         }
         shell?.SetTrayScrollEnabled(next.TrayScroll);
         hud?.SetPosition(next.HudPosition);

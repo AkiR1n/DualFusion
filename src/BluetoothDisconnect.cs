@@ -267,7 +267,8 @@ internal static class BluetoothDisconnect
                 }
                 using (h)
                 {
-                    var buf = new byte[20];
+                    // DualSense BT HIDP_CAPS.FeatureReportByteLength is 64B; pass a 64B buffer so HidD_GetFeature succeeds on strict stacks.
+                    var buf = new byte[64];
                     buf[0] = 0x09;
                     if (HidD_GetFeature(h, buf, buf.Length) && TryParseMacFromFeature09(buf, out ulong addr, isBluetooth: true))
                     {

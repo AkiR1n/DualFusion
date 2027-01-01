@@ -4833,6 +4833,7 @@ static class Tests
                           emptyGeneral.RadialTrigger == RadialTrigger.MuteHold &&
                           emptyGeneral.HudPosition == OverlayPosition.BottomCenter &&
                           emptyGeneral.RadialPosition == OverlayPosition.Center &&
+                          emptyGeneral.BtAntiSniff &&
                           emptyGeneral.OnboardingVersion == 0 &&
                           emptyGeneral.HeadphoneSafeCap == null &&
                           emptyGeneral.EffectiveHeadphoneSafeCap == !StoreEnv.IsStoreBuild &&
@@ -4858,6 +4859,7 @@ static class Tests
                           oldGeneral.RadialTrigger == RadialTrigger.MuteHold &&
                           oldGeneral.HudPosition == OverlayPosition.BottomCenter &&
                           oldGeneral.RadialPosition == OverlayPosition.Center &&
+                          oldGeneral.BtAntiSniff &&
                           oldGeneral.OnboardingVersion == 0 &&
                           oldGeneral.Bindings.Length == Shortcut.Count &&
                           oldGeneral.Bindings[0] == new Shortcut(3, 123),
@@ -5014,7 +5016,9 @@ static class Tests
                     var dbgStatus = new DebugStatusSnapshot(
                         "DualSense", "蓝牙", 500, true, 90, false, false, true, true, false,
                         OutputMode.DS5, OutputMode.XInput, null, "DS5", 0, 0,
-                        false, false, false, BtAudioRoute.Headphone, true, "Intel BT", "Registered", "250Hz",
+                        false, false, false, BtAudioRoute.Headphone, true, "Intel BT",
+                        true, 12, 1, "None",
+                        "Registered", "250Hz",
                         new DebugBtSnapshot(true, "Opus 1.5", true, true, true, false, 10, 20, 30, 12, 0, 0, 0, 0, ""),
                         false, true, false, false, "Dark", 1.25, "正常", "");
                     string statusJson = System.Text.Json.JsonSerializer.Serialize(dbgStatus, DebugJsonContext.Relaxed.DebugStatusSnapshot);
@@ -5022,7 +5026,9 @@ static class Tests
                     var stRoot = statusDoc.RootElement;
                     Check(HasExactKeys(stRoot, "Model", "Connection", "Rate", "FullReport", "Battery", "Charging", "Paused", "Manage", "Managed", "Released",
                               "Requested", "UsbMode", "BluetoothMode", "Actual", "ActiveIndex", "EditingIndex", "XboxOneGipActive", "XboxOneGipFallback",
-                              "UsbAudioBridgeActive", "BtAudioRoute", "AllowBtMic", "BtRadio", "UsbipFilter", "Overclock", "BtDebug",
+                              "UsbAudioBridgeActive", "BtAudioRoute", "AllowBtMic", "BtRadio",
+                              "BtAntiSniffEnabled", "BtKeepAliveSent", "BtEnhancedRetries", "BtPollingIssue",
+                              "UsbipFilter", "Overclock", "BtDebug",
                               "GameBar", "Auto", "KeepRunning", "AlwaysAdmin", "Theme", "Scale", "Note", "Warning") &&
                           HasExactKeys(stRoot.GetProperty("BtDebug"), "IsOpusAvailable", "OpusVersion", "AsyncWritePoolActive", "VoiceCoilActive",
                               "AudioStreaming", "MicDuplexActive", "Packets31", "Packets32", "Packets39", "RingLevelMs",
@@ -5031,8 +5037,12 @@ static class Tests
                           stRoot.GetProperty("UsbMode").GetString() == "XInput" &&
                           stRoot.GetProperty("BluetoothMode").ValueKind == System.Text.Json.JsonValueKind.Null &&
                           stRoot.GetProperty("BtAudioRoute").GetString() == "Headphone" &&
+                          stRoot.GetProperty("BtAntiSniffEnabled").GetBoolean() &&
+                          stRoot.GetProperty("BtKeepAliveSent").GetInt64() == 12 &&
+                          stRoot.GetProperty("BtEnhancedRetries").GetInt64() == 1 &&
+                          stRoot.GetProperty("BtPollingIssue").GetString() == "None" &&
                           statusJson.Contains("\"蓝牙\"", StringComparison.Ordinal),
-                          "SourceGen DebugStatusSnapshot preserves all 33 keys, BtDebug 15 keys, explicit null BluetoothMode, string enums, and unescaped CJK");
+                          "SourceGen DebugStatusSnapshot preserves all 37 keys, BtDebug 15 keys, explicit null BluetoothMode, string enums, and unescaped CJK");
 
                     var dbgManifest = new DebugManifest(1, "0.4.2", DateTimeOffset.UtcNow, false, new Dictionary<string, string> { ["helper.log"] = "included" }, 3, 0);
                     string manJson = System.Text.Json.JsonSerializer.Serialize(dbgManifest, DebugJsonContext.Relaxed.DebugManifest);
@@ -6845,6 +6855,188 @@ static class Tests
                     Check(!legacyProfile.PlayerLedBattery && legacyFileOk && rtProfile.PlayerLedBattery &&
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
+                }
+
+                // ---- Bluetooth 30-33Hz Sniff Investigation & Anti-Sniff Regression Suite (c_shll82) ----
+                {
+                    // 1) Zero-flag 0x31 BT keepalive packet: valid CRC32(0xA2), rolling seq, zero side-effect flags
+                    var kaBuf = new byte[78];
+                    int kaLen = Reports.WriteBtKeepAlive31(kaBuf, 5);
+                    bool kaBodyZero = true;
+                    for (int bi = 3; bi < 50; bi++) if (kaBuf[bi] != 0) { kaBodyZero = false; break; }
+                    uint kaExpectedCrc = Reports.Crc(0xa2, kaBuf.AsSpan(0, 74));
+                    uint kaActualCrc = BinaryPrimitives.ReadUInt32LittleEndian(kaBuf.AsSpan(74, 4));
+                    Check(kaLen == 78 && kaBuf[0] == 0x31 && kaBuf[1] == 0x50 && kaBuf[2] == 0x10 &&
+                          kaBodyZero && kaActualCrc == kaExpectedCrc,
+                          "WriteBtKeepAlive31 emits 78B zero-flag 0x31 packet with rolling seq and valid 0xA2 CRC32");
+
+                    // 2) Feature Report buffer sizing for Windows HidD_GetFeature (FeatureReportByteLength = 64B)
+                    Check(InputStream.EffectiveFeatureLength(41, 64) == 64 &&
+                          InputStream.EffectiveFeatureLength(20, 64) == 64 &&
+                          InputStream.EffectiveFeatureLength(64, 64) == 64 &&
+                          InputStream.EffectiveFeatureLength(41, 0) == 41 &&
+                          InputStream.EffectiveFeatureLength(41, 41) == 41 &&
+                          InputStream.EffectiveFeatureLength(41, 1024) == 41,
+                          "InputStream.EffectiveFeatureLength pads 0x05/0x09 feature buffers to MaxFeatureReportLength (64B) with safe bounds");
+
+                    // 3) Bounded BT 0x05 enhanced-report retry state machine
+                    BtEnhancedReportRetry enhRetry = default;
+                    Check(!enhRetry.ShouldRetry(isBluetooth: false, frameFull: false, nowMs: 1000) &&
+                          !enhRetry.ShouldRetry(isBluetooth: true, frameFull: true, nowMs: 1000),
+                          "BtEnhancedReportRetry ignores USB and already-full 0x31 frames");
+                    Check(!enhRetry.ShouldRetry(true, false, 1000) && !enhRetry.ShouldRetry(true, false, 1499),
+                          "BtEnhancedReportRetry waits 500ms after first 0x01 frame before retry #1");
+                    Check(enhRetry.ShouldRetry(true, false, 1500) && enhRetry.Attempts == 1 &&
+                          !enhRetry.ShouldRetry(true, false, 2999) &&
+                          enhRetry.ShouldRetry(true, false, 3000) && enhRetry.Attempts == 2 &&
+                          !enhRetry.ShouldRetry(true, false, 5999) &&
+                          enhRetry.ShouldRetry(true, false, 6000) && enhRetry.Attempts == 3 &&
+                          !enhRetry.ShouldRetry(true, false, 20_000) && enhRetry.TotalRetries == 3,
+                          "BtEnhancedReportRetry backs off 500ms -> 1500ms -> 3000ms and caps at 3 retries");
+                    enhRetry.OnFullReportObserved();
+                    Check(enhRetry.Attempts == 0 && !enhRetry.ShouldRetry(true, false, 25_000) &&
+                          enhRetry.ShouldRetry(true, false, 25_500) && enhRetry.TotalRetries == 4,
+                          "BtEnhancedReportRetry resets retry budget after observing a full 0x31 frame");
+
+                    // 4) Activity-gated BT Anti-Sniff keepalive policy
+                    BtAntiSniffPolicy kaPol = default;
+                    kaPol.RecordUserActivity(1000);
+                    Check(!kaPol.ShouldSend(enabled: false, true, true, true, false, false, 250, 1000) &&
+                          !kaPol.ShouldSend(true, isBluetooth: false, true, true, false, false, 250, 1000) &&
+                          !kaPol.ShouldSend(true, true, frameFull: false, true, false, false, 250, 1000) &&
+                          !kaPol.ShouldSend(true, true, true, startupReady: false, false, false, 250, 1000),
+                          "BtAntiSniffPolicy respects enabled, Bluetooth, full 0x31, and startup-grace gates");
+                    Check(kaPol.ShouldSend(true, true, true, true, false, false, 250, 1000),
+                          "BtAntiSniffPolicy fires on active user input when no recent outbound write occurred");
+                    kaPol.RecordOutboundWrite(1000);
+                    Check(!kaPol.ShouldSend(true, true, true, true, false, false, 250, 1249) &&
+                          kaPol.ShouldSend(true, true, true, true, false, false, 250, 1250),
+                          "BtAntiSniffPolicy suppresses keepalive when real outbound traffic occurred within 250ms");
+                    // Low-rate Sniff zone (< 80Hz) tightens cadence to 100ms
+                    Check(!kaPol.ShouldSend(true, true, true, true, false, false, 33, 1099) &&
+                          kaPol.ShouldSend(true, true, true, true, false, false, 33, 1100),
+                          "BtAntiSniffPolicy steps up to 100ms wake cadence when measured BT rate is < 80Hz");
+                    // Idle past 5000ms holdover stops keepalives completely (preserves battery & auto-sleep)
+                    Check(!kaPol.ShouldSend(true, true, true, true, false, false, 33, 6000) &&
+                          kaPol.NextWakeDelayMs(true, true, true, true, false, false, 33, 6000, 5000) == 5000,
+                          "BtAntiSniffPolicy stops sending after 5s inactivity so battery & auto-sleep are unaffected");
+                    // Diagnostics active keeps keepalive awake even without recent input
+                    Check(kaPol.ShouldSend(true, true, true, true, diagnosticsActive: true, false, 33, 6000),
+                          "BtAntiSniffPolicy stays active while Hardware Test diagnostics are open");
+                    // Failure triggers 2000ms backoff
+                    kaPol.RecordKeepAliveFailure(6000);
+                    Check(!kaPol.ShouldSend(true, true, true, true, diagnosticsActive: true, false, 33, 7999) &&
+                          kaPol.ShouldSend(true, true, true, true, diagnosticsActive: true, false, 33, 8000),
+                          "BtAntiSniffPolicy backs off 2000ms cleanly after a write failure");
+
+                    // 5) Live BluetoothPacer Anti-Sniff keepalive over loopback pipe (zero side effects + zero errors)
+                    {
+                        string pipeName = "DualFusionTestBtKa_" + Guid.NewGuid().ToString("N");
+                        using var kaSrv = new System.IO.Pipes.NamedPipeServerStream(
+                            pipeName, System.IO.Pipes.PipeDirection.In, 1,
+                            System.IO.Pipes.PipeTransmissionMode.Byte,
+                            System.IO.Pipes.PipeOptions.Asynchronous);
+                        var kaConnect = kaSrv.WaitForConnectionAsync();
+                        using var kaCli = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                        Check(kaConnect.Wait(2000), "BT keepalive loopback pipe connected");
+                        var kaReceived = new List<byte[]>();
+                        using var kaReaderCts = new CancellationTokenSource();
+                        var kaReader = System.Threading.Tasks.Task.Run(async () =>
+                        {
+                            var rbuf = new byte[547];
+                            while (!kaReaderCts.IsCancellationRequested)
+                            {
+                                int got = 0;
+                                while (got < rbuf.Length)
+                                {
+                                    int n = await kaSrv.ReadAsync(rbuf, got, rbuf.Length - got, kaReaderCts.Token);
+                                    if (n <= 0) return;
+                                    got += n;
+                                }
+                                var copy = new byte[rbuf.Length];
+                                Buffer.BlockCopy(rbuf, 0, copy, 0, rbuf.Length);
+                                lock (kaReceived) kaReceived.Add(copy);
+                            }
+                        });
+                        using (var kaStream = new InputStream(kaCli, isBt: true, maxOutputReportLength: 547))
+                        using (var kaPacer = new BluetoothPacer(kaStream, null, new NoopOpusEncoder(), new NoopOpusDecoder()))
+                        {
+                            Thread.Sleep(220);
+                            int countWhileIdle;
+                            lock (kaReceived) countWhileIdle = kaReceived.Count;
+                            Check(countWhileIdle == 0 && kaPacer.PacketsKeepAliveSent == 0,
+                                  "BluetoothPacer emits zero keepalives while controller is idle");
+
+                            kaPacer.NotifyAntiSniffHint(enabled: true, demandActive: true, startupReady: true, measuredHz: 33);
+                            bool gotKa = SpinWait.SpinUntil(() => kaPacer.PacketsKeepAliveSent >= 2, 1500);
+                            kaPacer.NotifyAntiSniffHint(enabled: true, demandActive: false, startupReady: true, measuredHz: 250);
+                            Thread.Sleep(80);
+                            byte[]? firstKa = null;
+                            lock (kaReceived) if (kaReceived.Count > 0) firstKa = kaReceived[0];
+                            bool kaBodyClean = firstKa != null && firstKa[0] == 0x31 && firstKa[2] == 0x10;
+                            if (kaBodyClean)
+                            {
+                                for (int bi = 3; bi < 50; bi++) if (firstKa![bi] != 0) { kaBodyClean = false; break; }
+                                kaBodyClean = kaBodyClean && BinaryPrimitives.ReadUInt32LittleEndian(firstKa!.AsSpan(74, 4)) == Reports.Crc(0xa2, firstKa.AsSpan(0, 74));
+                            }
+                            var snapKa = kaPacer.GetDebugSnapshot();
+                            Check(gotKa && kaBodyClean && snapKa.WriteErrors == 0 && snapKa.PacketsKeepAlive >= 2 &&
+                                  !kaPacer.HasActiveClassicRumble && !kaPacer.HasTouchedTriggers && !kaPacer.HasTouchedLight,
+                                  $"BluetoothPacer emits valid zero-flag 0x31 anti-sniff keepalives on demand without side effects (sent={snapKa.PacketsKeepAlive}, err={snapKa.WriteErrors})");
+                        }
+                        kaReaderCts.Cancel();
+                        try { kaReader.Wait(500); } catch { }
+                    }
+
+                    // 6) Multi-frame Raw Input batch timestamp distribution preserves true 250Hz instead of collapsing to 63Hz
+                    {
+                        var batchTelem = new TelemetryCollector();
+                        var batchSnap = new TelemetrySnapshot();
+                        const double fakeFreq = 10_000_000.0; // 10 MHz QPC
+                        long prevBatchQpc = 100_000_000;
+                        var f250 = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, true);
+                        for (int b = 0; b < 20; b++)
+                        {
+                            long nowBatchQpc = prevBatchQpc + 160_000; // 16.0 ms batch carrying 4 frames (true 250Hz = 4.0ms/frame)
+                            for (int k = 0; k < 4; k++)
+                            {
+                                long ts = TelemetryCollector.DistributeBatchTimestamp(prevBatchQpc, nowBatchQpc, 4, k, fakeFreq);
+                                batchTelem.Record(f250, ts, 0, fakeFreq);
+                            }
+                            prevBatchQpc = nowBatchQpc;
+                        }
+                        batchTelem.CopyTo(batchSnap);
+                        Check(batchSnap.MeasuredHz is >= 245 and <= 255 && batchSnap.IntervalCount >= 75,
+                              $"TelemetryCollector batch timestamp distribution preserves true 250Hz (got {batchSnap.MeasuredHz}Hz, intervals={batchSnap.IntervalCount})");
+                    }
+
+                    // 7) BtPollingAdvisor classification & bilingual Store-safe troubleshooting guidance
+                    {
+                        Check(BtPollingAdvisor.Evaluate(true, isBluetooth: false, 33, true, false) == BtPollingIssue.None &&
+                              BtPollingAdvisor.Evaluate(true, true, 250, true, false) == BtPollingIssue.None &&
+                              BtPollingAdvisor.Evaluate(true, true, 0, true, false) == BtPollingIssue.None &&
+                              BtPollingAdvisor.Evaluate(true, true, 33, isFullReport: false, isDirectMode: true) == BtPollingIssue.DirectBasicReport &&
+                              BtPollingAdvisor.Evaluate(true, true, 33, isFullReport: true, isDirectMode: false) == BtPollingIssue.SuspectedSniff &&
+                              BtPollingAdvisor.Evaluate(true, true, 30, isFullReport: true, isDirectMode: true) == BtPollingIssue.SuspectedSniff,
+                              "BtPollingAdvisor accurately distinguishes Direct 0x01 basic report vs Suspected Sniff vs normal/USB");
+
+                        var savedLang = L.Current;
+                        try
+                        {
+                            L.Set(AppLanguage.ZhCn);
+                            string zhBody = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.SuspectedSniff, 33, true, true, 12, "Intel Wireless Bluetooth");
+                            string zhDirect = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.DirectBasicReport, 33, false, true, 0, "");
+                            L.Set(AppLanguage.EnUs);
+                            string enBody = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.SuspectedSniff, 33, true, true, 12, "Intel Wireless Bluetooth");
+                            string enDirect = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.DirectBasicReport, 33, false, true, 0, "");
+                            Check(zhBody.Contains("Sniff") && zhBody.Contains("电源管理") && zhBody.Contains("Swift Pair") && !zhBody.Contains("http", StringComparison.OrdinalIgnoreCase) &&
+                                  zhDirect.Contains("0x01") && zhDirect.Contains("0x31") &&
+                                  enBody.Contains("Sniff") && enBody.Contains("Power Management") && enBody.Contains("Swift Pair") && !enBody.Contains("http", StringComparison.OrdinalIgnoreCase) &&
+                                  enDirect.Contains("0x01") && enDirect.Contains("0x31"),
+                                  "BtPollingAdvisor produces complete Store-safe zh-CN & en-US guidance for both Direct 0x01 and Suspected Sniff");
+                        }
+                        finally { L.Set(savedLang); }
+                    }
                 }
             }
             if(mode=="--gip-test"){

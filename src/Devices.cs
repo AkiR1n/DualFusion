@@ -290,6 +290,18 @@ static class Reports
         return data;
     }
 
+    public static int WriteBtKeepAlive31(Span<byte> dst78, int seq)
+    {
+        // Zero-flag Bluetooth 0x31 keepalive: valid_flag0/1/2 = 0x00 so rumble, HD haptics, adaptive triggers,
+        // RGB lightbar, RELEASE_LEDS (0x08), LIGHT_OUT, mic LED, and 5-LED player indicators (0x10) are untouched.
+        dst78[..78].Clear();
+        dst78[0] = 0x31;
+        dst78[1] = (byte)((seq & 0x0F) << 4);
+        dst78[2] = 0x10;
+        BinaryPrimitives.WriteUInt32LittleEndian(dst78.Slice(74, 4), Crc(0xa2, dst78[..74]));
+        return 78;
+    }
+
     public static int WriteBtState31(Span<byte> dst78, int seq, ReadOnlySpan<byte> body47)
     {
         dst78[..78].Clear();
@@ -821,17 +833,19 @@ sealed class InputStream : IDisposable
     // Pure read-only diagnostic property (never triggers cancellation or transport state changes).
     public bool IsBtAsyncPoolActive => !IsDisposed && !btWriteTransportFaulted && (btAsyncStream != null || (isBtTransport && exclusive != null));
     public int MaxOutputReportLength { get; }
+    public int MaxFeatureReportLength { get; }
     public ImuCalibration Calibration { get; private set; } = ImuCalibration.Identity;
     public ushort FirmwareUpdateVersion { get; private set; }
     public bool UseVibrationV2 { get; private set; }
     public bool UseLegacyHalfRumble => !UseVibrationV2 && FirmwareUpdateVersion > 0 && FirmwareUpdateVersion < Reports.VibrationV2MinVersion;
     readonly bool isBtTransport;
-    internal InputStream(FileStream exclusiveStream, bool isBt = false, int maxOutputReportLength = 64)
+    internal InputStream(FileStream exclusiveStream, bool isBt = false, int maxOutputReportLength = 64, int maxFeatureReportLength = 64)
     {
         devicePath = "";
         exclusive = exclusiveStream;
         isBtTransport = isBt;
         MaxOutputReportLength = maxOutputReportLength;
+        MaxFeatureReportLength = maxFeatureReportLength;
     }
     InputStream(FileStream sharedAsyncStream, int maxOutputReportLength)
     {
@@ -840,6 +854,7 @@ sealed class InputStream : IDisposable
         btAsyncInitAttempted = true;
         isBtTransport = true;
         MaxOutputReportLength = maxOutputReportLength;
+        MaxFeatureReportLength = 64;
     }
     internal static InputStream CreateSharedAsyncForTesting(FileStream sharedAsyncStream, int maxOutputReportLength = 547) =>
         new(sharedAsyncStream, maxOutputReportLength);
@@ -848,6 +863,9 @@ sealed class InputStream : IDisposable
         int maxOut = 0;
         try { maxOut = device.GetMaxOutputReportLength(); } catch { }
         MaxOutputReportLength = maxOut;
+        int maxFeat = 0;
+        try { maxFeat = device.GetMaxFeatureReportLength(); } catch { }
+        MaxFeatureReportLength = maxFeat;
         bool isBt = false;
         try { isBt = device.GetMaxInputReportLength() > 64; } catch { }
         isBtTransport = isBt;
@@ -867,14 +885,20 @@ sealed class InputStream : IDisposable
         else UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, 0);
     }
     [DllImport("hid.dll")] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle handle,[In,Out]byte[] buffer,int length);
+    internal static int EffectiveFeatureLength(int requestedLen, int maxFeatureLen) =>
+        maxFeatureLen > requestedLen && maxFeatureLen <= 512 ? maxFeatureLen : requestedLen;
+
     bool TryGetFeature(byte[] buf, int timeoutMs = 400)
     {
         bool ok = false;
+        int ioLen = EffectiveFeatureLength(buf.Length, MaxFeatureReportLength);
+        byte[] ioBuf = ioLen > buf.Length ? new byte[ioLen] : buf;
+        if (!ReferenceEquals(ioBuf, buf)) ioBuf[0] = buf[0];
         System.Threading.Tasks.Task? timedOut = null;
         if (exclusive != null)
-            timedOut = Reports.TryRunBoundedWithTask(() => { ok = HidD_GetFeature(exclusive.SafeFileHandle, buf, buf.Length); }, timeoutMs);
+            timedOut = Reports.TryRunBoundedWithTask(() => { ok = HidD_GetFeature(exclusive.SafeFileHandle, ioBuf, ioBuf.Length); }, timeoutMs);
         else if (shared != null)
-            timedOut = Reports.TryRunBoundedWithTask(() => { shared.GetFeature(buf); ok = true; }, timeoutMs);
+            timedOut = Reports.TryRunBoundedWithTask(() => { shared.GetFeature(ioBuf); ok = true; }, timeoutMs);
         if (timedOut != null)
         {
             lock (featureOpGate)
@@ -882,6 +906,8 @@ sealed class InputStream : IDisposable
                 pendingFeatureOp = CombineRetiringDrain(pendingFeatureOp, timedOut);
             }
         }
+        if (ok && !ReferenceEquals(ioBuf, buf))
+            Buffer.BlockCopy(ioBuf, 0, buf, 0, buf.Length);
         return ok;
     }
     void InitializeDeviceFeatures(bool isBt, bool isEdge)
@@ -895,13 +921,18 @@ sealed class InputStream : IDisposable
             FirmwareUpdateVersion = Reports.ParseFirmwareUpdateVersion20(fwBuf, isBluetooth: isBt);
         UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, FirmwareUpdateVersion);
     }
-    public void EnableMotion(){
+    int loggedBtFeature05Fail;
+    public bool EnableMotion(){
         var buf=new byte[41];buf[0]=5;
         if(TryGetFeature(buf, 400))
         {
             var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
             if (cal.Valid) Calibration = cal;
+            return true;
         }
+        if (isBtTransport && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
+            Log.Write($"蓝牙增强报告初始化 (GetFeature 0x05) 失败或超时（MaxFeat={MaxFeatureReportLength}B，Exclusive={exclusive != null}），将稍后重试");
+        return false;
     }
     internal bool TryGetFeature09(byte[] buf20)
     {

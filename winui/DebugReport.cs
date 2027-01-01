@@ -18,7 +18,8 @@ namespace DualFusion;
 internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,int EditingIndex,
     bool Paused,bool Manage,bool Auto,bool KeepRunning,bool? AlwaysAdmin,bool GameBar,
     TriggerPair Triggers,string Theme,double Scale,string? SettingsJson,InputEntry[]? Operations,long Dropped,
-    BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false)
+    BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false,
+    bool BtAntiSniffEnabled=true,long BtKeepAliveSent=0,long BtEnhancedRetries=0)
 {
     internal static string Version=>System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(CoreRuntime).Assembly)?.InformationalVersion.Split('+')[0]??typeof(CoreRuntime).Assembly.GetName().Version!.ToString(3);
     static string WindowsBuild(){
@@ -71,6 +72,13 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 : $"- 蓝牙音频/触觉　Opus {(BtDebug.IsOpusAvailable?"开":"关")} / {(BtDebug.AsyncWritePoolActive?"Async4":"Sync")} / 路由 {(Active.BtAudio==BtAudioRoute.Headphone?"3.5mm耳机":"手柄扬声器")} / 无线麦 {Flag(Active.AllowBtMic)} / 0x39 {BtDebug.Packets39} / 缓冲 {BtDebug.RingLevelMs}ms / 欠载 {BtDebug.AudioUnderruns} / 裁剪 {BtDebug.AudioTrims} / 丢包 {BtDebug.WriteDrops} / 错误 {BtDebug.WriteErrors}")
             : "";
         bool effBt=Status.Raw is Frame fbt?fbt.BT:Status.ProbedBluetooth;
+        bool effFull=Status.Raw is Frame fFull?fFull.Full:Status.PassiveFull;
+        var btPollIssue=BtPollingAdvisor.Evaluate(Status.Connected,effBt,Status.Rate,effFull,Status.Released);
+        string btPollLine=effBt && Status.Connected
+            ? (L.IsEnglish
+                ? $"- BT Polling: {Status.Rate} Hz / Report {(effFull?"0x31 Full":"0x01 Basic")} / Anti-Sniff {Flag(BtAntiSniffEnabled)} (KA {BtKeepAliveSent}, 0x05 retries {BtEnhancedRetries}){(btPollIssue!=BtPollingIssue.None?$" / Issue {btPollIssue}":"")}"
+                : $"- 蓝牙轮询　{Status.Rate} Hz / 报告 {(effFull?"0x31 完整":"0x01 基础")} / 防 Sniff 保活 {Flag(BtAntiSniffEnabled)}（保活 {BtKeepAliveSent} · 0x05 重试 {BtEnhancedRetries}）{(btPollIssue!=BtPollingIssue.None?$" / 诊断 {btPollIssue}":"")}")
+            : "";
         string configuredMode=ProtocolTheme.OutputFullName(Active.ModeFor(effBt));
         var lines=new List<string>(L.IsEnglish?new[]{
             $"### DualFusion {Version}",
@@ -93,6 +101,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             $"- 映射　死区 L {Active.Left}% R {Active.Right}% 扳机 {Active.Trigger}% / 曲线 {Active.Curve}% / 触控板 {(Active.TouchMouse?"鼠标":Active.TouchSwipe?"四向轻扫":"关")} / 体感 {Flag(Active.Gyro!=0)}",
             $"- 自适应扳机　{(Triggers.Enabled?"全局覆盖":Active.TriggerEffects?.Enabled==true?"当前方案":Active.Resistance>0?"固定阻力":"关闭")} / Game Bar 接管 {Flag(GameBar)} / 警告 {Flag(Status.Warning.Length!=0)}"
         });
+        if(btPollLine.Length>0)lines.Add(btPollLine);
         if(btLine.Length>0)lines.Add(btLine);
         return string.Join("\n",lines);
     }
@@ -226,6 +235,12 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                     BtAudioRoute: Active.BtAudio,
                     AllowBtMic: Active.AllowBtMic,
                     BtRadio: original?btRadio:Mask(btRadio),
+                    BtAntiSniffEnabled: BtAntiSniffEnabled,
+                    BtKeepAliveSent: BtKeepAliveSent,
+                    BtEnhancedRetries: BtEnhancedRetries,
+                    BtPollingIssue: effBt && Status.Connected
+                        ? BtPollingAdvisor.Evaluate(true, true, Status.Rate, f?.Full ?? Status.PassiveFull, Status.Released).ToString()
+                        : null,
                     UsbipFilter: App.Testing?"Registered":ReadUsbipFilterState(),
                     Overclock: App.Testing?"250Hz":ReadOverclockBrief(),
                     BtDebug: BtDebug.Active?new DebugBtSnapshot(

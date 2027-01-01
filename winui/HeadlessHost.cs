@@ -514,7 +514,7 @@ internal static class HeadlessHost
             var trayTipSync = new TrayTipHostSync();
             (string Model, bool? Bluetooth, bool Released, OutputMode Mode, bool Managed, bool Paused, OutputMode? Requested, bool Warn)? lastReport = null;
 
-            engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, BtIdleDisconnectMinutes = general.BtIdleDisconnectMinutes, IsPaused = paused };
+            engine = new Engine(autoStart: false) { RadialMode = general.RadialTrigger, BtIdleDisconnectMinutes = general.BtIdleDisconnectMinutes, BtAntiSniffEnabled = general.BtAntiSniff, IsPaused = paused };
             if (seamlessTransfer && reclaimTransfer.BtIdleElapsedMs > 0 && !string.IsNullOrEmpty(reclaimTransfer.BtIdleDevicePath))
                 engine.SeedBtIdleTransfer(reclaimTransfer.BtIdleDevicePath, reclaimTransfer.BtIdleElapsedMs);
 

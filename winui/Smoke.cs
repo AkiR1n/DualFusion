@@ -184,7 +184,8 @@ public partial class App
             RadialTrigger = RadialTrigger.TouchOptions,
             HudPosition = OverlayPosition.TopRight,
             RadialPosition = OverlayPosition.BottomRight,
-            BtIdleDisconnectMinutes = 15
+            BtIdleDisconnectMinutes = 15,
+            BtAntiSniff = false
         }, AppJsonContext.Default.GeneralOptions));
         Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && !roundTrip.LaunchAnimation &&
               roundTrip.Language == AppLanguage.EnUs &&
@@ -192,8 +193,9 @@ public partial class App
               roundTrip.HudPosition == OverlayPosition.TopRight &&
               roundTrip.RadialPosition == OverlayPosition.BottomRight &&
               roundTrip.BtIdleDisconnectMinutes == 15 &&
+              !roundTrip.BtAntiSniff &&
               roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R",
-              "persist general options, language, launch animation, overlay positions, BT idle disconnect, tray scroll, and 5 shortcuts");
+              "persist general options, language, launch animation, overlay positions, BT idle disconnect, BT anti-sniff, tray scroll, and 5 shortcuts");
         // Verify OverlayPlacement geometry across all 7 screen anchors
         {
             var area = new Windows.Graphics.RectInt32(0, 0, 1920, 1040);
@@ -209,7 +211,7 @@ public partial class App
                   "overlay placement computes all anchors accurately");
         }
         var legacy4 = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
-        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
+        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.BtAntiSniff && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
         var appDefault = new Appearance();
         Check(appDefault.FollowSystem && appDefault.Glass == GlassLevel.Solid, "appearance defaults to FollowSystem and Solid");
         var appParsed = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":0}");
@@ -893,6 +895,43 @@ public partial class App
 
             ApplyRecommendedDeadzones(6, 7);
             Check(Edited.Left == 6 && Edited.Right == 7, "Telemetry ApplyRecommendedDeadzones updates active profile");
+
+            // Bluetooth 33 Hz Suspected Sniff diagnostic zero-scroll check across zh-CN & en-US (QuickFlyout + Telemetry Tab 1 + DebugReport)
+            ActiveTelemetry.Reset();
+            long btQ = System.Diagnostics.Stopwatch.GetTimestamp();
+            long step30ms = System.Diagnostics.Stopwatch.Frequency * 30 / 1000;
+            var btSniffFrame = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 75, false, Full: true, BT: true, SensorTimestamp: 300_000);
+            for (int k = 0; k < 40; k++)
+            {
+                btQ += step30ms;
+                ActiveTelemetry.Record(btSniffFrame with { SensorTimestamp = (uint)(300_000 + k * 90_000) }, btQ, 18.0);
+            }
+            var btSniffStatus = new Status("DualSense", "DS5 · 已连接", btSniffFrame, default, Rate: 33, Xbox: false, Name: "全局默认", Mode: OutputMode.DS5)
+            {
+                Authoritative = true,
+                ProbedConnected = true,
+                ProbedBluetooth = true
+            };
+            foreach (var lang in new[] { AppLanguage.ZhCn, AppLanguage.EnUs })
+            {
+                SaveGeneral(General with { Language = lang });
+                quickView.Render(btSniffStatus, "");
+                OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
+                companion.SelectTelemetryTab(1);
+                companion.Render(btSniffStatus, "");
+                await Task.Delay(70);
+                Check(Math.Abs(quickView.ActualWidth - 392) <= 2 && Math.Abs(quickView.ActualHeight - 496) <= 2,
+                      $"BT 33Hz Sniff state preserves QuickFlyout 392x496 DIP ({lang}: {quickView.ActualWidth:F0}x{quickView.ActualHeight:F0})");
+                Check(companion.SettingsScrollableHeight <= 0.5,
+                      $"BT 33Hz Sniff Telemetry Tab 1 zero-scroll ({lang}: actual={companion.SettingsScrollableHeight:F1})");
+                var btDbgSummary = new DebugReport(btSniffStatus, Edited.Copy() with { Exe = "" }, 0, 0,
+                    false, Manage, Config.Auto, Config.KeepRunning, AlwaysAdmin, false, Triggers,
+                    "Dark", 1.0, null, null, 0, default, false, General.BtAntiSniff, 14, 1).Summary(Components.Read());
+                Check(btDbgSummary.Contains("33 Hz") && btDbgSummary.Contains("SuspectedSniff"),
+                      $"DebugReport Summary records BT 33Hz Sniff & Anti-Sniff telemetry ({lang})");
+            }
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            await Task.Delay(60);
         }
 
         // ---- Phase 3: Bluetooth Haptics & Audio Debug Panel (Zero-Scroll in zh-CN & en-US + Back Stack) ----

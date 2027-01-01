@@ -39,7 +39,157 @@ readonly record struct BtDebugSnapshot(
     long WriteDrops = 0,
     int RingLevelMs = 0,
     bool AsyncWritePoolActive = false,
-    long Packets39 = 0);
+    long Packets39 = 0,
+    long PacketsKeepAlive = 0);
+
+// Bounded, rate-limited retry state machine for Bluetooth Feature Report 0x05 (0x01 -> 0x31 enhanced input).
+// Prevents a transient connect-time GetFeature(0x05) failure from stranding the controller on Basic 0x01 (~30-60 Hz).
+internal struct BtEnhancedReportRetry
+{
+    public const int MaxRetries = 3;
+    public const long FirstRetryDelayMs = 500;
+    public const long SecondRetryDelayMs = 1_500;
+    public const long ThirdRetryDelayMs = 3_000;
+
+    int attempts;
+    long nextRetryMs;
+    bool armed;
+    long totalRetries;
+
+    public readonly int Attempts => attempts;
+    public readonly long TotalRetries => totalRetries;
+
+    public void Reset()
+    {
+        attempts = 0;
+        nextRetryMs = 0;
+        armed = false;
+    }
+
+    public void OnFullReportObserved()
+    {
+        attempts = 0;
+        nextRetryMs = 0;
+        armed = false;
+    }
+
+    public bool ShouldRetry(bool isBluetooth, bool frameFull, long nowMs)
+    {
+        if (!isBluetooth) return false;
+        if (frameFull)
+        {
+            OnFullReportObserved();
+            return false;
+        }
+        if (attempts >= MaxRetries) return false;
+        if (!armed)
+        {
+            armed = true;
+            nextRetryMs = nowMs + FirstRetryDelayMs;
+            return false;
+        }
+        if (nowMs < nextRetryMs) return false;
+        attempts++;
+        totalRetries++;
+        long delay = attempts switch
+        {
+            1 => SecondRetryDelayMs,
+            2 => ThirdRetryDelayMs,
+            _ => ThirdRetryDelayMs
+        };
+        nextRetryMs = nowMs + delay;
+        return true;
+    }
+}
+
+// Activity-gated Bluetooth Anti-Sniff keepalive policy:
+// - Keeps Classic BT HID ACL out of ~30 ms (33.3 Hz) Sniff Mode during active play by sending zero-flag 0x31
+//   packets only when no real outbound traffic (rumble/haptics/audio/state) was sent within the cadence window.
+// - Completely silent after ActivityHoldoverMs (5 s) of inactivity so battery life & controller auto-sleep stay intact.
+// - Backs off cleanly on any write error without polluting user feedback errors or audio/haptics backoff streaks.
+internal struct BtAntiSniffPolicy
+{
+    public const long ActivityHoldoverMs = 5_000;
+    public const long ActiveKeepAliveIntervalMs = 250; // 4 Hz gentle maintenance while active
+    public const long SniffWakeIntervalMs = 100;       // 10 Hz nudge when measured rate is stuck < 80 Hz
+    public const int SniffWakeThresholdHz = 80;
+    public const long FailureBackoffMs = 2_000;
+
+    long lastUserActivityMs;
+    long lastOutboundWriteMs;
+    long backoffUntilMs;
+    long sentCount;
+
+    public readonly long SentCount => sentCount;
+    public readonly long LastOutboundWriteMs => lastOutboundWriteMs;
+
+    public void Reset() => this = default;
+
+    public void RecordUserActivity(long nowMs) => lastUserActivityMs = nowMs;
+
+    public void RecordOutboundWrite(long nowMs) => lastOutboundWriteMs = nowMs;
+
+    public void RecordKeepAliveSent(long nowMs)
+    {
+        lastOutboundWriteMs = nowMs;
+        sentCount++;
+    }
+
+    public void RecordKeepAliveFailure(long nowMs) => backoffUntilMs = nowMs + FailureBackoffMs;
+
+    public readonly long CurrentIntervalMs(int measuredHz) =>
+        measuredHz > 0 && measuredHz < SniffWakeThresholdHz ? SniffWakeIntervalMs : ActiveKeepAliveIntervalMs;
+
+    public readonly bool IsDemandActive(bool enabled, bool diagnosticsActive, bool telemetryLowRateProbe, long nowMs)
+    {
+        if (!enabled) return false;
+        bool recentInput = lastUserActivityMs > 0 && nowMs >= lastUserActivityMs && (nowMs - lastUserActivityMs) < ActivityHoldoverMs;
+        return recentInput || diagnosticsActive || telemetryLowRateProbe;
+    }
+
+    public readonly bool ShouldSend(
+        bool enabled,
+        bool isBluetooth,
+        bool frameFull,
+        bool startupReady,
+        bool diagnosticsActive,
+        bool telemetryLowRateProbe,
+        int measuredHz,
+        long nowMs)
+    {
+        if (!enabled || !isBluetooth || !frameFull || !startupReady)
+            return false;
+        if (nowMs < backoffUntilMs)
+            return false;
+        if (!IsDemandActive(enabled, diagnosticsActive, telemetryLowRateProbe, nowMs))
+            return false;
+        long interval = CurrentIntervalMs(measuredHz);
+        return lastOutboundWriteMs == 0 || nowMs < lastOutboundWriteMs || (nowMs - lastOutboundWriteMs) >= interval;
+    }
+
+    public readonly int NextWakeDelayMs(
+        bool enabled,
+        bool isBluetooth,
+        bool frameFull,
+        bool startupReady,
+        bool diagnosticsActive,
+        bool telemetryLowRateProbe,
+        int measuredHz,
+        long nowMs,
+        int maxWaitMs)
+    {
+        if (!enabled || !isBluetooth || !frameFull || !startupReady)
+            return maxWaitMs;
+        if (!IsDemandActive(enabled, diagnosticsActive, telemetryLowRateProbe, nowMs))
+            return maxWaitMs;
+        long interval = CurrentIntervalMs(measuredHz);
+        long dueAt = lastOutboundWriteMs == 0 ? nowMs : lastOutboundWriteMs + interval;
+        if (backoffUntilMs > dueAt) dueAt = backoffUntilMs;
+        long rem = dueAt - nowMs;
+        if (rem <= 1) return 1;
+        return rem < maxWaitMs ? (int)rem : maxWaitMs;
+    }
+}
 
 // Single-owner high-priority 10.667 ms (512 / 48000 s) Bluetooth output pacer for Composite DualSense:
 // - M3a: Full 47-byte 0x02 -> 0x31 state passthrough (adaptive triggers, RGB lightbar, LEDs, mute LED)
@@ -198,9 +348,14 @@ internal sealed class BluetoothPacer : IDisposable
     BiquadState lpfL, lpfR;
 
     // Live diagnostics counters (raw values stored lock-free; strings formatted lazily only in GetDebugSnapshot)
-    long hid02Count, audioChunks, packets31, packets32, packets39, writeErrors, micPackets, micDecoded;
+    long hid02Count, audioChunks, packets31, packets32, packets39, packetsKeepAlive, writeErrors, micPackets, micDecoded;
     long packets36 = 0;
     long audioUnderruns, audioTrims, writeDrops;
+    long lastAnyOutboundWriteMs;
+    volatile bool cfgAntiSniff = true;
+    volatile bool antiSniffDemand;
+    volatile bool antiSniffStartupReady;
+    volatile int antiSniffMeasuredHz;
     long lastHid02Packed;
     volatile int lastAudioChannels, hapticPeakPct, audioPeakPct, micPeakPct, ringLevelMs;
     volatile int micDiagCh, micDiagRate, micDiagGainPct;
@@ -280,6 +435,21 @@ internal sealed class BluetoothPacer : IDisposable
     public long Packets32Sent => Interlocked.Read(ref packets32);
     public long Packets36Sent => Interlocked.Read(ref packets36);
     public long Packets39Sent => Interlocked.Read(ref packets39);
+    public long PacketsKeepAliveSent => Interlocked.Read(ref packetsKeepAlive);
+
+    // Lock-free hint from Engine input loop for activity-gated Bluetooth Anti-Sniff keepalive.
+    // Wakes the pacer ONLY on rising edge (idle -> active demand) so high-rate input loops incur zero wake overhead.
+    public void NotifyAntiSniffHint(bool enabled, bool demandActive, bool startupReady, int measuredHz)
+    {
+        bool prevActive = cfgAntiSniff && antiSniffDemand && antiSniffStartupReady;
+        cfgAntiSniff = enabled;
+        antiSniffDemand = demandActive;
+        antiSniffStartupReady = startupReady;
+        antiSniffMeasuredHz = measuredHz;
+        bool nowActive = enabled && demandActive && startupReady;
+        if (nowActive && !prevActive)
+            SignalWake();
+    }
 
     public BluetoothPacer(InputStream outputStream, HMUsbAudio? audio, IOpusFrameEncoder? customEncoder = null, IOpusFrameDecoder? customDecoder = null)
     {
@@ -377,7 +547,8 @@ internal sealed class BluetoothPacer : IDisposable
         WriteDrops: Interlocked.Read(ref writeDrops),
         RingLevelMs: ringLevelMs,
         AsyncWritePoolActive: stream.IsBtAsyncPoolActive,
-        Packets39: Interlocked.Read(ref packets39));
+        Packets39: Interlocked.Read(ref packets39),
+        PacketsKeepAlive: Interlocked.Read(ref packetsKeepAlive));
 
     public void InjectHapticsTest(int durationMs = 800)
     {
@@ -1077,6 +1248,7 @@ internal sealed class BluetoothPacer : IDisposable
         {
             stream.Write(data, count, out drainedCompletions);
             Interlocked.Increment(ref counter);
+            Volatile.Write(ref lastAnyOutboundWriteMs, Environment.TickCount64);
             return WriteOutcome.Ok;
         }
         catch (WriteBusyException ex)
@@ -1103,6 +1275,7 @@ internal sealed class BluetoothPacer : IDisposable
         {
             case InputStream.BtStreamWriteResult.Queued:
                 Interlocked.Increment(ref counter);
+                Volatile.Write(ref lastAnyOutboundWriteMs, Environment.TickCount64);
                 return WriteOutcome.Queued;
             case InputStream.BtStreamWriteResult.PoolFull:
                 Interlocked.Increment(ref writeDrops);
@@ -1121,6 +1294,37 @@ internal sealed class BluetoothPacer : IDisposable
                 stop.WaitOne(8);
                 return WriteOutcome.FailedAsync;
         }
+    }
+
+    // Best-effort zero-flag 0x31 keepalive writer: strictly preserves submission-ordered completion draining
+    // while never polluting writeErrors, lastWriteError, or BtStreamBackoffPolicy audio/haptics streaks.
+    bool TryWriteKeepAlive31(byte[] buf, int count, out InputStream.BtStreamCompletionBatch completions)
+    {
+        var res = stream.TrySubmitBtStreamingWrite(buf, count, out _, out completions);
+        if (res == InputStream.BtStreamWriteResult.Queued)
+        {
+            Interlocked.Increment(ref packetsKeepAlive);
+            Volatile.Write(ref lastAnyOutboundWriteMs, Environment.TickCount64);
+            return true;
+        }
+        if (res == InputStream.BtStreamWriteResult.FallbackSync)
+        {
+            InputStream.BtStreamCompletionBatch syncDrained = default;
+            try
+            {
+                stream.Write(buf, count, out syncDrained);
+                completions.AppendFrom(in syncDrained);
+                Interlocked.Increment(ref packetsKeepAlive);
+                Volatile.Write(ref lastAnyOutboundWriteMs, Environment.TickCount64);
+                return true;
+            }
+            catch
+            {
+                completions.AppendFrom(in syncDrained);
+                return false;
+            }
+        }
+        return false;
     }
 
     void RunLoop()
@@ -1159,6 +1363,7 @@ internal sealed class BluetoothPacer : IDisposable
         bool audioPrimed = false;
         ResamplerState resamplerState = default;
         BtStreamBackoffPolicy streamBackoff = default;
+        BtAntiSniffPolicy keepAlivePolicy = default;
         bool wasAudioSuppressed = false;
         long lastAudioBackoffLoggedMs = -60_000;
         long lastAudioBackoffDurMs = 0;
@@ -1203,11 +1408,28 @@ internal sealed class BluetoothPacer : IDisposable
                 break;
             if (idleSleep)
             {
+                long nowIdleMs = Environment.TickCount64;
                 int idleWaitMs = stream.HasPendingBtAsyncWrites ? 100 : 5000;
                 if (needLightbarInit)
                 {
-                    long rem = Volatile.Read(ref lightbarInitNextRetryMs) - Environment.TickCount64;
+                    long rem = Volatile.Read(ref lightbarInitNextRetryMs) - nowIdleMs;
                     idleWaitMs = Math.Min(idleWaitMs, (int)Math.Clamp(rem, 1, 5000));
+                }
+                else
+                {
+                    long lastOut = Volatile.Read(ref lastAnyOutboundWriteMs);
+                    if (lastOut > keepAlivePolicy.LastOutboundWriteMs)
+                        keepAlivePolicy.RecordOutboundWrite(lastOut);
+                    idleWaitMs = keepAlivePolicy.NextWakeDelayMs(
+                        enabled: cfgAntiSniff,
+                        isBluetooth: true,
+                        frameFull: true,
+                        startupReady: antiSniffStartupReady,
+                        diagnosticsActive: antiSniffDemand,
+                        telemetryLowRateProbe: false,
+                        measuredHz: antiSniffMeasuredHz,
+                        nowMs: nowIdleMs,
+                        maxWaitMs: idleWaitMs);
                 }
                 if (WaitHandle.WaitAny(idleWaits, idleWaitMs) == 0) break;
                 idleSleep = false;
@@ -1839,6 +2061,38 @@ internal sealed class BluetoothPacer : IDisposable
                 {
                     hapticPeakPct = 0;
                     audioPeakPct = 0;
+                }
+                // Activity-gated Bluetooth Anti-Sniff keepalive: fires ONLY when no audio/haptics/state traffic
+                // has been sent within the cadence window and the user/diagnostics are actively using the controller.
+                long kaNowMs = Environment.TickCount64;
+                long lastOutMs = Volatile.Read(ref lastAnyOutboundWriteMs);
+                if (lastOutMs > keepAlivePolicy.LastOutboundWriteMs)
+                    keepAlivePolicy.RecordOutboundWrite(lastOutMs);
+                if (!needLightbarInit && keepAlivePolicy.ShouldSend(
+                    enabled: cfgAntiSniff,
+                    isBluetooth: true,
+                    frameFull: true,
+                    startupReady: antiSniffStartupReady,
+                    diagnosticsActive: antiSniffDemand,
+                    telemetryLowRateProbe: false,
+                    measuredHz: antiSniffMeasuredHz,
+                    nowMs: kaNowMs))
+                {
+                    Array.Clear(txBuf);
+                    int nextKaSeq = seqBt;
+                    Reports.WriteBtKeepAlive31(txBuf, nextKaSeq++);
+                    bool kaOk = TryWriteKeepAlive31(txBuf, btWriteLen, out var kaCompletions);
+                    long afterKaMs = Environment.TickCount64;
+                    if (kaCompletions.HasAny) ApplyStreamingCompletions(in kaCompletions, afterKaMs);
+                    if (kaOk)
+                    {
+                        seqBt = nextKaSeq;
+                        keepAlivePolicy.RecordKeepAliveSent(afterKaMs);
+                    }
+                    else
+                    {
+                        keepAlivePolicy.RecordKeepAliveFailure(afterKaMs);
+                    }
                 }
                 // Enter zero-CPU event-driven sleep once silent, with instant wake on new audio/haptics/state/mic.
                 if (!audioStreaming && !duplexMic && !explicitVoiceCoilRestore && !(needVoiceCoilInit && !classicRumbleLatched) &&

@@ -137,6 +137,22 @@ sealed class TelemetryCollector
         }
     }
 
+    // Distributes QPC timestamps evenly across a drained Raw Input / passive HID batch so multi-frame
+    // kernel batches (e.g. 4 frames over 16 ms) preserve true polling rate instead of collapsing frames
+    // below the 0.05 ms interval filter and misreporting 32-64 Hz.
+    public static long DistributeBatchTimestamp(long prevBatchQpc, long nowQpc, int batchCount, int index, double tickFrequency = 0)
+    {
+        if (batchCount <= 1 || prevBatchQpc <= 0 || nowQpc <= prevBatchQpc)
+            return nowQpc;
+        double freq = tickFrequency > 0 ? tickFrequency : Stopwatch.Frequency;
+        long dt = nowQpc - prevBatchQpc;
+        long maxSpan = (long)(freq * 0.5);
+        if (dt <= 0 || dt > maxSpan)
+            return nowQpc;
+        int clampedIdx = Math.Clamp(index, 0, batchCount - 1);
+        return prevBatchQpc + (dt * (clampedIdx + 1)) / batchCount;
+    }
+
     public void Record(Frame f, long qpcTicks, double pipelineUs = 0, double tickFrequency = 0)
     {
         double freq = tickFrequency > 0 ? tickFrequency : Stopwatch.Frequency;
@@ -584,4 +600,86 @@ sealed class TelemetrySnapshot
 
     public int ImuSampleCount;
     public double GyroNoiseRms, AccelNoiseRms;
+}
+
+internal enum BtPollingIssue
+{
+    None = 0,
+    DirectBasicReport = 1,
+    SuspectedSniff = 2
+}
+
+// Pure classifier and bilingual Store-safe troubleshooting advisor for abnormal Bluetooth low polling rates (~30-33 Hz).
+internal static class BtPollingAdvisor
+{
+    internal const int LowRateMinHz = 15;
+    internal const int LowRateThresholdHz = 60;
+
+    internal static BtPollingIssue Evaluate(bool connected, bool isBluetooth, int rateHz, bool isFullReport, bool isDirectMode)
+    {
+        if (!connected || !isBluetooth || rateHz < LowRateMinHz || rateHz >= LowRateThresholdHz)
+            return BtPollingIssue.None;
+        return isDirectMode && !isFullReport
+            ? BtPollingIssue.DirectBasicReport
+            : BtPollingIssue.SuspectedSniff;
+    }
+
+    internal static string QuickFlyoutTooltip(BtPollingIssue issue, int rateHz, bool antiSniffEnabled) => issue switch
+    {
+        BtPollingIssue.DirectBasicReport => L.F(
+            "蓝牙直连处于基础报告 0x01（{0} Hz），部分网卡会限制轮询率。切至 Xbox / DS5 / DS4 可激活 0x31 增强报告与防 Sniff 保活（点击查看排查）",
+            "BT Direct is on Basic Report 0x01 ({0} Hz). Switch to Xbox / DS5 / DS4 for Enhanced 0x31 & anti-sniff keepalive (click for guide)",
+            rateHz),
+        BtPollingIssue.SuspectedSniff => L.F(
+            "蓝牙回报率偏低（{0} Hz，疑似蓝牙 Sniff 省电模式，约 30ms 间隔）· 防 Sniff 保活{1} · 点击查看排查建议",
+            "Low BT polling ({0} Hz, suspected Sniff ~30 ms power-saving) · Anti-sniff {1} · Click for guide",
+            rateHz,
+            antiSniffEnabled ? L.T("已开启", "ON") : L.T("已关闭", "OFF")),
+        _ => ""
+    };
+
+    internal static string TelemetryTransportSuffix(BtPollingIssue issue) => issue switch
+    {
+        BtPollingIssue.DirectBasicReport => L.T(" · 0x01 基础模式偏低", " · Low (0x01 Basic)"),
+        BtPollingIssue.SuspectedSniff => L.T(" · 疑似 Sniff 省电", " · Suspected Sniff"),
+        _ => ""
+    };
+
+    internal static string BuildTroubleshootingTitle(BtPollingIssue issue) => issue switch
+    {
+        BtPollingIssue.DirectBasicReport => L.T("蓝牙基础报告回报率偏低排查", "Low BT Polling (Basic Report 0x01)"),
+        _ => L.T("蓝牙低回报率（疑似 Sniff 省电）排查", "Low Bluetooth Polling (Suspected Sniff Mode)")
+    };
+
+    internal static string BuildTroubleshootingBody(
+        BtPollingIssue issue,
+        int rateHz,
+        bool isFullReport,
+        bool antiSniffEnabled,
+        long keepAliveSent,
+        string btRadioName)
+    {
+        string radioLine = string.IsNullOrWhiteSpace(btRadioName)
+            ? ""
+            : L.F("· 蓝牙适配器：{0}\n", "• Bluetooth adapter: {0}\n", btRadioName.Trim());
+        string reportLabel = isFullReport ? L.T("完整报告 0x31 (78B)", "Full Report 0x31 (78B)") : L.T("基础报告 0x01 (10B)", "Basic Report 0x01 (10B)");
+        string kaLabel = antiSniffEnabled
+            ? L.F("已开启（本次已发 {0} 包）", "Enabled ({0} pkts sent)", keepAliveSent)
+            : L.T("已关闭", "Disabled");
+        string header = L.F(
+            "当前检测：{0} Hz · {1}\n{2}· 防 Sniff 活动保活：{3}\n\n",
+            "Detected: {0} Hz · {1}\n{2}• Activity anti-sniff keepalive: {3}\n\n",
+            rateHz, reportLabel, radioLine, kaLabel);
+
+        if (issue == BtPollingIssue.DirectBasicReport)
+        {
+            return header + L.T(
+                "原因说明：\n直连模式为兼容原生游戏不会主动发送 0x05/0x31 切换，手柄停留在 10B 基础报告 0x01，部分蓝牙网卡会将其降频至 ~30–60 Hz。\n\n建议操作：\n1. 在主面板切换到 Xbox / DS5 / DS4 任一虚拟模式，自动激活 0x31 完整报告与活动防 Sniff 保活（正常可达 ~250 Hz）。\n2. 若切到虚拟模式后仍卡在 30–33 Hz，请按下方网卡电源管理排查。",
+                "Why this happens:\nDirect mode intentionally leaves the controller on Basic Report 0x01 (10B) for native DirectInput game compatibility; some Bluetooth adapters throttle 0x01 links to ~30–60 Hz.\n\nRecommended steps:\n1. Switch to Xbox, DS5, or DS4 mode to activate Enhanced Report 0x31 and activity-gated anti-sniff keepalive (typically ~250 Hz).\n2. If polling still stays near 30–33 Hz in virtual mode, check Bluetooth adapter power management in Device Manager.");
+        }
+
+        return header + L.T(
+            "原因说明：\n30–33 Hz（约 30 ms 间隔）是 Classic Bluetooth HID 掉入 Sniff 省电模式的典型特征。DualFusion 已在操作期间自动发送轻量防 Sniff 保活包；若依然锁在 30–33 Hz，说明系统电源策略或蓝牙网卡固件强制维持了 Sniff 间隔。\n\n逐项排查建议：\n1. 关闭蓝牙电源管理：打开「设备管理器」→ 展开「蓝牙」→ 右键你的蓝牙适配器 →「属性」→「电源管理」→ 取消勾选「允许计算机关闭此设备以节约电源」（同时检查「人体学输入设备」中的蓝牙手柄项）。\n2. 关闭快速配对干扰：打开 Windows「设置」→「蓝牙和其他设备」→「设备」→ 关闭「使用快速配对连接（Swift Pair）」。\n3. 减少 2.4GHz 干扰：USB 蓝牙接收器请插到 USB 2.0 口或使用延长线远离机箱/USB 3.0 口，Wi-Fi 尽量改连 5GHz。\n4. 驱动与适配器差异：安装主板/网卡官网正式蓝牙驱动；部分入门级蓝牙 5.3/5.4 USB 接收器固件会硬锁 30ms Sniff，更换 Intel AX200/AX210 等板载网卡或改用 USB-C 有线（250–1000 Hz）可彻底规避。",
+            "Why this happens:\n30–33 Hz (~30 ms interval) is the classic signature of a Bluetooth HID link stuck in Sniff power-saving mode. DualFusion sends lightweight activity-gated anti-sniff keepalives during active play; if the rate stays locked at 30–33 Hz, Windows power policy or the adapter firmware is enforcing Sniff.\n\nTroubleshooting checklist:\n1. Disable Bluetooth power saving: Open Device Manager → Bluetooth → right-click your adapter → Properties → Power Management → uncheck \"Allow the computer to turn off this device to save power\" (also check Bluetooth HID controller entries under Human Interface Devices).\n2. Turn off Swift Pair: Windows Settings → Bluetooth & devices → Devices → turn off \"Show notifications to connect using Swift Pair\".\n3. Reduce 2.4 GHz / USB 3.0 interference: Move USB dongles to a USB 2.0 port or extension away from USB 3.0 ports, and prefer 5 GHz Wi-Fi.\n4. Driver & adapter limits: Install the vendor's official Bluetooth driver. Certain budget BT 5.3/5.4 USB dongles hard-lock 30 ms Sniff in firmware; Intel AX200/AX210 adapters or wired USB-C (250–1000 Hz) bypass this limit.");
+    }
 }

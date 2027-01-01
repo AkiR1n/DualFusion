@@ -526,8 +526,17 @@ internal sealed partial class QuickFlyout : UserControl
                 Children = { hwDot, hwOcActiveIcon, hwText, hwOcHintIcon }
             }
         };
-        AutomationProperties.SetName(hwRateBtn, L.T("USB 回报率与 1000Hz 超频切换（右键测控）", "USB polling rate & 1000Hz toggle (right-click for telemetry)"));
-        hwRateBtn.Click += async (_, _) => await OnInlineOverclockClickedAsync();
+        AutomationProperties.SetName(hwRateBtn, L.T("回报率与超频或蓝牙排查（右键测控）", "Polling rate, 1000Hz toggle, or BT rate guide (right-click for telemetry)"));
+        hwRateBtn.Click += async (_, _) =>
+        {
+            if (btLowPollingActive)
+            {
+                app.CancelModeCandidate();
+                app.OpenTelemetryLinkTab();
+                return;
+            }
+            await OnInlineOverclockClickedAsync();
+        };
         hwRateBtn.RightTapped += (_, e) => { e.Handled = true; app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.Telemetry); };
 
         hwContainer = new Grid
@@ -1404,7 +1413,7 @@ internal sealed partial class QuickFlyout : UserControl
         AutomationProperties.SetName(pauseButton, L.T("暂停或恢复", "Pause or resume"));
         AutomationProperties.SetName(hideButton, L.T("收至托盘", "Minimize to tray"));
         ToolTipService.SetToolTip(hideButton, L.T("隐藏", "Hide"));
-        AutomationProperties.SetName(hwRateBtn, L.T("USB 回报率与 1000Hz 超频切换", "USB polling rate and 1000Hz overclock toggle"));
+        AutomationProperties.SetName(hwRateBtn, L.T("回报率与超频或蓝牙排查（右键测控）", "Polling rate, 1000Hz toggle, or BT rate guide (right-click for telemetry)"));
         AutomationProperties.SetName(shieldPill, L.T("切换实体手柄隐藏（HidHide）", "Toggle HidHide cloaking"));
         ToolTipService.SetToolTip(shieldPill, L.T("隐藏实体手柄", "Hide physical controller"));
         AutomationProperties.SetName(noticeBadgeBtn, L.T("查看状态提示", "View status notice"));
@@ -2792,8 +2801,9 @@ internal sealed partial class QuickFlyout : UserControl
 
     enum FooterNoticeKind { None, SaveError, Audio, StoreDs5Admin, DriverSetup, Generic }
 
+    bool btLowPollingActive;
     (string Model, bool Bt, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
-    (string Rate, bool CanOc, bool OcOn, bool OcBusy, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
+    (string Rate, bool CanOc, bool OcOn, bool OcBusy, BtPollingIssue BtIssue, bool AntiSniff, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
     (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, FooterNoticeKind Kind, OutputMode Mode, bool IsBt, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
 
     internal void Render(Status s, string warning)
@@ -2877,8 +2887,14 @@ internal sealed partial class QuickFlyout : UserControl
         bool canInlineOc = !paused && connected && !isBt && !isEdge;
         bool ocOn = canInlineOc && (lastOc?.FilterEnabled == true || s.Rate >= 700);
         bool showHidHide = !paused && connected && committed is not (OutputMode.Direct or OutputMode.Keyboard);
+        bool reportFull = s.Raw is Frame rfFull ? rfFull.Full : s.PassiveFull;
+        BtPollingIssue btIssue = !paused && connected && isBt && s.Rate > 0
+            ? BtPollingAdvisor.Evaluate(connected: true, isBluetooth: true, s.Rate, reportFull, s.Released)
+            : BtPollingIssue.None;
+        bool antiSniffOn = app.General.BtAntiSniff;
+        btLowPollingActive = !canInlineOc && btIssue != BtPollingIssue.None;
 
-        var teleKey = (rateText, canInlineOc, ocOn, ocToggleBusy, paused, connected, showHidHide, s.Managed, app.Manage, model, orbMode, dark, bat, chg, accentColor);
+        var teleKey = (rateText, canInlineOc, ocOn, ocToggleBusy, btIssue, antiSniffOn, paused, connected, showHidHide, s.Managed, app.Manage, model, orbMode, dark, bat, chg, accentColor);
         if (lastTelemetryKey != teleKey)
         {
             lastTelemetryKey = teleKey;
@@ -2912,6 +2928,21 @@ internal sealed partial class QuickFlyout : UserControl
                 }
 
                 ToolTipService.SetToolTip(hwRateBtn, ocOn ? L.T("恢复 250Hz", "Restore 250Hz") : L.T("开启 1000Hz", "Enable 1000Hz"));
+                ToolTipService.SetToolTip(hwContainer, null);
+            }
+            else if (btIssue != BtPollingIssue.None)
+            {
+                var warnBrush = new SolidColorBrush(dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
+                hwRateBtn.IsHitTestVisible = true;
+                hwRateBtn.IsEnabled = true;
+                hwDot.Visibility = Visibility.Visible;
+                hwDot.Background = warnBrush;
+                hwOcActiveIcon.Visibility = Visibility.Collapsed;
+                hwOcHintIcon.Visibility = Visibility.Collapsed;
+                hwText.Foreground = warnBrush;
+                hwText.Opacity = 0.94;
+                hwText.FontWeight = FontWeights.SemiBold;
+                ToolTipService.SetToolTip(hwRateBtn, BtPollingAdvisor.QuickFlyoutTooltip(btIssue, s.Rate, antiSniffOn));
                 ToolTipService.SetToolTip(hwContainer, null);
             }
             else
