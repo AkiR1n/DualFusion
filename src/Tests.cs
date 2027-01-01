@@ -7042,7 +7042,9 @@ static class Tests
                             System.IO.Pipes.PipeDirection.InOut,
                             1,
                             System.IO.Pipes.PipeTransmissionMode.Byte,
-                            System.IO.Pipes.PipeOptions.Asynchronous);
+                            System.IO.Pipes.PipeOptions.Asynchronous,
+                            inBufferSize: 4096,
+                            outBufferSize: 4096);
                         var waitConn = server.WaitForConnectionAsync();
                         using var clientFs = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
                         Check(waitConn.Wait(1000), "InputStream ReadReuse pipe connected");
