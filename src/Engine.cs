@@ -3165,7 +3165,7 @@ sealed class Engine : IDisposable
             if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
             // Silently ignore Bluetooth 0xD4 wireless mic uplink & non-gamepad 0x31 sub-frames without resetting held keys,
             // while still advancing silence/focus-loss checks so held keys/mouse cannot stick if gamepad frames cease.
-            if(bt && (BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out _) || (len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01)))){
+            if(bt && (BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out _) || Frame.IsNonGamepadBt31(raw.AsSpan(0,len)))){
                 long nonGameTick = Environment.TickCount64;
                 if(kbQuietSince<0) kbQuietSince=nonGameTick;
                 RetryDanglingInputs(nonGameTick, keys, mouse);
@@ -4121,8 +4121,8 @@ sealed class Engine : IDisposable
                     }
                     continue;
                 }
-                // Silently drop other non-gamepad BT 0x31 DSP/audio sub-frames (low nibble != 0x00/0x01) without counting as parse errors!
-                if(bt && len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01)){
+                // Silently drop other non-gamepad BT 0x31 DSP/audio sub-frames (DS_INPUT_SEQ_TAG low nibble != 0x01) without counting as parse errors!
+                if(bt && Frame.IsNonGamepadBt31(raw.AsSpan(0,len))){
                     btPacer?.ObserveNonGamepad31(raw.AsSpan(0,len));
                     long nonGameTick = Environment.TickCount64;
                     CheckVirtualSilenceZeroing(nonGameTick);

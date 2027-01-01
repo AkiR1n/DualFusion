@@ -102,6 +102,12 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         return (data[0],x,y);
     }
     public bool Held(int i) => (Bits & (1<<i))!=0;
+    // Real Sony DualSense / DualSense Edge BT 0x31 gamepad input reports strictly carry DS_INPUT_SEQ_TAG == 0x01
+    // in the low nibble of byte 1 (high nibble carries the rolling BT sequence). Non-gamepad 0x31 sub-frames
+    // (e.g., 0x31 0x10 ... audio/mic/DSP sub-packets with low nibble 0x00, or 0x02 mic tag) MUST be ignored
+    // so zeroed/audio payload bytes at offset 9 never decode as D-Pad hat 0 (Up).
+    internal static bool IsGamepadBt31Header(byte btHeader) => (btHeader & 0x0F) == 0x01;
+    internal static bool IsNonGamepadBt31(ReadOnlySpan<byte> raw) => raw.Length >= 2 && raw[0] == 0x31 && !IsGamepadBt31Header(raw[1]);
     public static bool Parse(ReadOnlySpan<byte> b,out Frame frame)
     {
         frame=default;
@@ -109,9 +115,7 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         if(b[0]==1 && b.Length is not (10 or 64 or 78))return false;
         bool bt=b[0]==0x31 || b.Length!=64;
         bool full=b[0]==0x31 || b.Length==64;
-        // Standard DualSense BT 0x31 gamepad input has low nibble 0x01 (high nibble may carry rolling BT seq) or 0x00 in synthetic tests.
-        // Non-gamepad 0x31 sub-frames (e.g., 0x31 0x10 0x47 0xD4 mic audio, or low nibble != 0/1) MUST NOT be parsed as controller input!
-        if(b[0]==0x31 && (b.Length!=78 || (b[1]&0x0F) is not (0x00 or 0x01) || ((b[1]&0x0F)!=0x01 && b[3]==BluetoothPacer.MicSubpacketTag) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
+        if(b[0]==0x31 && (b.Length!=78 || !IsGamepadBt31Header(b[1]) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
         b=b[(b[0]==0x31?2:1)..];
         byte f=b[full?7:4], s=b[full?8:5], t=b[full?9:6];
         int bits=(f>>4) | ((f&15) switch {0=>16,1=>144,2=>128,3=>160,4=>32,5=>96,6=>64,7=>80,_=>0});
