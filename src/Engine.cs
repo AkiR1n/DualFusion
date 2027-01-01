@@ -4809,7 +4809,7 @@ sealed class Engine : IDisposable
                     if(pressed)Interlocked.Exchange(ref GuideUntil,Environment.TickCount64+1100);
                     bool open=pressed && GuideSwitch.NeedsShortcut(p.Guide,!UseGameBarShortcut);
                     bool suppressRawTouchClick = touchSuppressed || mapper.SuppressNativeTouchClick;
-                    touch = !p.Xbox && !suppressRawTouchClick && guarded.Held(17);
+                    touch = !p.Xbox && ((!suppressRawTouchClick && guarded.Held(17)) || mapped.TouchClick);
                     var sent=p.Xbox?GuideSwitch.Report(mapped,p.Guide):mapped;
                     ReadOnlySpan<byte> submitRaw = raw.AsSpan(0, len);
                     bool suppressRawTouchFingers = touchSuppressed || p.TouchMouse || p.TouchSwipe;

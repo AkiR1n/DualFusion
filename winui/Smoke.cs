@@ -1053,6 +1053,174 @@ public partial class App
             Save();
         }
 
+        // ---- Single-Key -> Multi-Button Gamepad Combo Editor UI, Flyout Round-Trip & Direct-Mode Honesty ----
+        {
+            static T? FindByTag<T>(DependencyObject? root, object tag) where T : FrameworkElement
+            {
+                if (root == null) return null;
+                if (root is T match && Equals(match.Tag, tag)) return match;
+                if (root is Panel p)
+                {
+                    foreach (var child in p.Children)
+                        if (FindByTag<T>(child, tag) is T found) return found;
+                }
+                else if (root is Border b)
+                {
+                    return FindByTag<T>(b.Child, tag);
+                }
+                else if (root is ContentControl cc && cc.Content is DependencyObject contentObj)
+                {
+                    return FindByTag<T>(contentObj, tag);
+                }
+                return null;
+            }
+            static async Task OpenFlyoutUnconditionalAsync(Flyout flyout, FrameworkElement anchor, string label)
+            {
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                EventHandler<object>? onOpen = null;
+                onOpen = (_, _) => tcs.TrySetResult();
+                flyout.Opened += onOpen;
+                try
+                {
+                    flyout.ShowAt(anchor);
+                    await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                }
+                finally
+                {
+                    flyout.Opened -= onOpen;
+                }
+            }
+            static async Task AwaitFlyoutCloseAfterAsync(Flyout flyout, Action triggerClose)
+            {
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                EventHandler<object>? onClose = null;
+                onClose = (_, _) => tcs.TrySetResult();
+                flyout.Closed += onClose;
+                try
+                {
+                    triggerClose();
+                    await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                }
+                finally
+                {
+                    flyout.Closed -= onClose;
+                }
+            }
+            static void ToggleButtonClick(Microsoft.UI.Xaml.Controls.Primitives.ToggleButton toggle)
+            {
+                var peer = new Microsoft.UI.Xaml.Automation.Peers.ToggleButtonAutomationPeer(toggle);
+                ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer).Toggle();
+            }
+            static string ButtonLabel(Button? b) =>
+                b?.Content is TextBlock tb ? tb.Text
+                : b?.Content is Grid g ? g.Children.OfType<TextBlock>().FirstOrDefault()?.Text ?? ""
+                : "";
+
+            int expectedDownX = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetX);
+            int expectedStickDownA = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetA);
+            int expectedLtRt = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetRT);
+            try
+            {
+                Mode(OutputMode.XInput);
+                Save();
+                OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+                companion.SelectMappingLayer(0);
+                await Task.Delay(100);
+
+                // 1) Interactive Flyout round-trip: R1 (11) -> Combo tab -> verify opposing auto-swap (↑ -> ↓) + X -> Apply Combo -> verify tile & Draft
+                var r1Btn = companion.GetMappingTargetButtonForSmoke(11);
+                var r1Flyout = r1Btn?.Flyout as Flyout;
+                Check(r1Btn != null && r1Flyout != null, "Mapping Normal layer exposes R1 KeyPicker Flyout");
+                await OpenFlyoutUnconditionalAsync(r1Flyout!, r1Btn!, "R1 combo bind");
+                var comboTab = FindByTag<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(r1Flyout!.Content as DependencyObject, "tab-combo");
+                var upToggle = FindByTag<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(r1Flyout.Content as DependencyObject, $"combo-{GamepadCombo.TargetDpadUp}");
+                var downToggle = FindByTag<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(r1Flyout.Content as DependencyObject, $"combo-{GamepadCombo.TargetDpadDown}");
+                var xToggle = FindByTag<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(r1Flyout.Content as DependencyObject, $"combo-{GamepadCombo.TargetX}");
+                var previewTb = FindByTag<TextBlock>(r1Flyout.Content as DependencyObject, "combo-preview");
+                var countTb = FindByTag<TextBlock>(r1Flyout.Content as DependencyObject, "combo-count");
+                var applyBtn = FindByTag<Button>(r1Flyout.Content as DependencyObject, "combo-apply");
+                Check(comboTab != null && upToggle != null && downToggle != null && xToggle != null && previewTb != null && countTb != null && applyBtn != null,
+                      "KeyPicker Flyout builds Combo tab controls (preview, count, toggles, Apply)");
+                ToggleButtonClick(comboTab!);
+                await Task.Delay(40);
+                Check(!applyBtn!.IsEnabled, "Apply Combo stays disabled when < 2 buttons selected");
+                ToggleButtonClick(upToggle!);
+                ToggleButtonClick(downToggle!); // opposing direction auto-replaces ↑ with ↓
+                ToggleButtonClick(xToggle!);
+                Check(upToggle!.IsChecked != true && downToggle!.IsChecked == true &&
+                      previewTb!.Text == "↓ + X" && countTb!.Text == "2/4" && applyBtn.IsEnabled,
+                      $"Combo builder auto-swaps opposing ↑->↓, previews '↓ + X' (2/4), and enables Apply (got '{previewTb.Text}', '{countTb.Text}')");
+                await AwaitFlyoutCloseAfterAsync(r1Flyout, () => Click(applyBtn));
+                await Task.Delay(80);
+                var r1After = companion.GetMappingTargetButtonForSmoke(11);
+                string r1Label = ButtonLabel(r1After);
+                Check(Draft.Working.Keys[11] == expectedDownX && Draft.IsDirty && r1Label == "↓+X",
+                      $"Applying combo updates Draft R1 to ↓+X and renders tile label '{r1Label}'");
+
+                // 2) Reopen R1 Flyout -> opens directly on Combo tab pre-checked -> switch to Pad tab -> revert to RB (12)
+                var r1Flyout2 = r1After!.Flyout as Flyout;
+                await OpenFlyoutUnconditionalAsync(r1Flyout2!, r1After, "R1 combo revert");
+                var comboTab2 = FindByTag<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(r1Flyout2!.Content as DependencyObject, "tab-combo");
+                var padTab2 = FindByTag<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(r1Flyout2.Content as DependencyObject, "tab-pad");
+                var rbTile = FindByTag<Button>(r1Flyout2.Content as DependencyObject, $"pad-{GamepadCombo.TargetRB}");
+                Check(comboTab2?.IsChecked == true && padTab2 != null && rbTile != null,
+                      "Reopening combo-bound R1 opens directly on Combo tab and allows reverting via Pad tab");
+                ToggleButtonClick(padTab2!);
+                await Task.Delay(40);
+                await AwaitFlyoutCloseAfterAsync(r1Flyout2, () => Click(rbTile!));
+                await Task.Delay(60);
+                Check(Draft.Working.Keys[11] == GamepadCombo.TargetRB, "Selecting single RB in Pad tab cleanly reverts R1 combo back to single key");
+
+                // 3) Render Normal / Shift / Hold / Chords combos across zh-CN + en-US, Dark + Light, Xbox + DS5 + Direct while preserving QuickFlyout 392x496 DIP
+                Draft.Bind(Edited);
+                Draft.Working.Keys[11] = expectedDownX;
+                Draft.Working.Alternate[11] = expectedStickDownA;
+                Draft.Working.Hold[11] = expectedLtRt;
+                Draft.Working.Chords.Add(new ChordBinding(12, 13, expectedLtRt, 0));
+                SaveDraft();
+                foreach (var (lang, isDark, mode) in new[]
+                {
+                    (AppLanguage.ZhCn, true, OutputMode.XInput),
+                    (AppLanguage.EnUs, false, OutputMode.DS5),
+                    (AppLanguage.ZhCn, true, OutputMode.Direct)
+                })
+                {
+                    SaveGeneral(General with { Language = lang });
+                    SetTheme(isDark, save: false);
+                    Mode(mode);
+                    OpenCompanion(CompanionRoute.Mapping, toggleIfSame: false);
+                    companion.SelectMappingLayer(0);
+                    await Task.Delay(60);
+                    string txt0 = ButtonLabel(companion.GetMappingTargetButtonForSmoke(11));
+                    string expectedTxt0 = mode == OutputMode.DS5 ? "↓+□" : "↓+X";
+                    companion.SelectMappingLayer(1);
+                    await Task.Delay(60);
+                    string txt1 = ButtonLabel(companion.GetMappingTargetButtonForSmoke(11));
+                    companion.SelectMappingLayer(2);
+                    await Task.Delay(60);
+                    string txt2 = ButtonLabel(companion.GetMappingTargetButtonForSmoke(11));
+                    Check(txt0 == expectedTxt0 && txt1.Contains("L↓+") && txt2.Contains("+") &&
+                          quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                          quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5,
+                          $"Combo tiles render cleanly in {mode}/{lang}/dark={isDark} (Normal='{txt0}', Shift='{txt1}', Hold='{txt2}') while QuickFlyout stays 392x496 DIP");
+                }
+                companion.SelectMappingLayer(0);
+            }
+            finally
+            {
+                SetTheme(true, save: false);
+                SaveGeneral(General with { Language = AppLanguage.System });
+                Draft.Bind(Edited);
+                Draft.Working.Keys[11] = GamepadCombo.TargetRB;
+                Draft.Working.Alternate[11] = -1;
+                Draft.Working.Hold[11] = -1;
+                Draft.Working.Chords.Clear();
+                SaveDraft();
+                Mode(OutputMode.XInput);
+                Save();
+            }
+        }
+
         // ---- Centered Landscape 2-Step OOBE Window (zh-CN / en-US, Dark / Light, GitHub / Store, Zero-Scroll) ----
         {
             Coordinator.CloseCompanion();

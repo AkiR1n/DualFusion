@@ -6845,6 +6845,235 @@ static class Tests
                     Check(!legacyProfile.PlayerLedBattery && legacyFileOk && rtProfile.PlayerLedBattery &&
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
+
+                    // ---- Single-Key -> Multi-Button Gamepad Combo (e.g. R1 -> ↓+X Hollow Knight down-slash) ----
+                    {
+                        // 1) Encoding, deduplication, canonicalization, opposing-direction & max-4 validation, ToggleMask, and bilingual formatting
+                        int downX = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetX);
+                        int downXDup = GamepadCombo.Pack(GamepadCombo.TargetX, GamepadCombo.TargetDpadDown, GamepadCombo.TargetDpadDown);
+                        int stickDownX = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetX);
+                        int fourKey = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetLB, GamepadCombo.TargetDpadDown, GamepadCombo.TargetA);
+                        bool okSingle = GamepadCombo.TryPack([GamepadCombo.TargetX], out int canonicalSingle);
+                        bool okEmpty = GamepadCombo.TryPack([], out int canonicalEmpty);
+                        bool badSingleExt = GamepadCombo.TryPack([GamepadCombo.TargetStickDown], out _);
+                        bool badOppDpadV = GamepadCombo.TryPack([GamepadCombo.TargetDpadUp, GamepadCombo.TargetDpadDown], out _);
+                        bool badOppDpadH = GamepadCombo.TryPack([GamepadCombo.TargetDpadLeft, GamepadCombo.TargetDpadRight], out _);
+                        bool badOppStickV = GamepadCombo.TryPack([GamepadCombo.TargetStickUp, GamepadCombo.TargetStickDown], out _);
+                        bool badOppStickH = GamepadCombo.TryPack([GamepadCombo.TargetStickLeft, GamepadCombo.TargetStickRight], out _);
+                        bool badFiveKeys = GamepadCombo.TryPack([1, 2, 3, 4, 5], out _);
+                        bool badNegative = GamepadCombo.IsValid(-1, allowInherit: false);
+                        bool okInherit = GamepadCombo.IsValid(-1, allowInherit: true);
+                        bool badOneBitCombo = GamepadCombo.IsValid(GamepadCombo.ComboFlag | (1 << 3));
+                        bool badBit0Combo = GamepadCombo.IsValid(GamepadCombo.ComboFlag | 1 | (1 << 3));
+                        bool badOutOfRangeBit = GamepadCombo.IsValid(GamepadCombo.ComboFlag | (1 << 23) | (1 << 3));
+                        bool badSignBitCombo = GamepadCombo.IsValid(unchecked((int)0x8100_0048));
+
+                        // ToggleMask: opposing direction auto-swaps cleanly & max-4 cap rejects 5th button
+                        int tm = 0;
+                        bool t1 = GamepadCombo.ToggleMask(tm, GamepadCombo.TargetDpadUp, out tm);
+                        bool t2 = GamepadCombo.ToggleMask(tm, GamepadCombo.TargetDpadDown, out tm); // replaces Up with Down
+                        bool t3 = GamepadCombo.ToggleMask(tm, GamepadCombo.TargetX, out tm);
+                        bool t4 = GamepadCombo.ToggleMask(tm, GamepadCombo.TargetLT, out tm);
+                        bool t5 = GamepadCombo.ToggleMask(tm, GamepadCombo.TargetRB, out tm);
+                        bool t6 = GamepadCombo.ToggleMask(tm, GamepadCombo.TargetY, out int tmAfter5); // 5th key rejected
+                        bool toggleSwapOk = t1 && t2 && t3 && t4 && t5 && !t6 && tmAfter5 == tm
+                            && (tm & (1 << GamepadCombo.TargetDpadUp)) == 0
+                            && (tm & (1 << GamepadCombo.TargetDpadDown)) != 0
+                            && GamepadCombo.FromMask(tm) == GamepadCombo.Pack(15, 12, 6, 3);
+
+                        var prevLang = L.Current;
+                        L.Set(AppLanguage.ZhCn);
+                        string zhXboxFmt = GamepadCombo.Format(downX, OutputMode.XInput);
+                        string zhXboxShort = GamepadCombo.ShortFormat(downX, OutputMode.XInput);
+                        string zhDs5Fmt = GamepadCombo.Format(downX, OutputMode.DS5);
+                        string zhStickShort = GamepadCombo.ShortFormat(stickDownX, OutputMode.XInput);
+                        L.Set(AppLanguage.EnUs);
+                        string enDs5Fmt = GamepadCombo.Format(GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetA), OutputMode.DS5);
+                        L.Set(prevLang);
+
+                        Check(GamepadCombo.IsCombo(downX) && downX == downXDup && GamepadCombo.Count(downX) == 2 &&
+                              GamepadCombo.IsValid(fourKey) && GamepadCombo.Count(fourKey) == 4 &&
+                              okSingle && canonicalSingle == GamepadCombo.TargetX && !GamepadCombo.IsCombo(canonicalSingle) &&
+                              okEmpty && canonicalEmpty == 0 &&
+                              !badSingleExt && !badOppDpadV && !badOppDpadH && !badOppStickV && !badOppStickH && !badFiveKeys &&
+                              !badNegative && okInherit && !badOneBitCombo && !badBit0Combo && !badOutOfRangeBit && !badSignBitCombo &&
+                              toggleSwapOk &&
+                              zhXboxFmt == "↓ + X" && zhXboxShort == "↓+X" && zhDs5Fmt == "↓ + □" &&
+                              zhStickShort == "L↓+X" && enDs5Fmt == "↓ + ×",
+                              "GamepadCombo validates encoding, deduplication, canonicalization, opposing-direction & max-4 guards, ToggleMask, and Xbox/Sony formatting");
+
+                        // 2) JSON SourceGen round-trip + backward compatibility + corrupt combo rejection + ProfileDraftSession merge/discard
+                        var comboProf = new Profile { Mode = OutputMode.XInput, Shift = 11, HoldMs = 300, TouchSwipe = true };
+                        comboProf.Keys[11] = downX;          // R1 -> ↓ + X
+                        comboProf.Keys[21] = stickDownX;     // DSE L Paddle -> L↓ + X
+                        comboProf.Alternate[11] = fourKey;   // Shift(L1)+R1 -> LT + LB + ↓ + A
+                        comboProf.Hold[11] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetB);
+                        comboProf.Chords.Add(new ChordBinding(12, 13, GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetRT), 0));
+                        comboProf.TouchSwipeTargets[1] = downX;
+                        string comboJson = comboProf.ToSingleJson();
+                        var comboLoaded = Profile.FromSingleJson(comboJson);
+                        var legacyNoCombo = Profile.FromSingleJson("{\"Mode\":1,\"Keys\":[3,1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,9,0,0,0,0,0,0,0]}");
+                        bool corruptThrew = false;
+                        try
+                        {
+                            int badCombo = GamepadCombo.ComboFlag | (1 << GamepadCombo.TargetDpadUp) | (1 << GamepadCombo.TargetDpadDown);
+                            Profile.FromSingleJson($"{{\"Keys\":[{badCombo},1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,9,0,0,0,0,0,0,0]}}");
+                        }
+                        catch (InvalidDataException) { corruptThrew = true; }
+
+                        var cBase = new Profile { Mode = OutputMode.XInput };
+                        var cDraft = new ProfileDraftSession();
+                        cDraft.Bind(cBase);
+                        cDraft.Working.Keys[11] = downX;
+                        cDraft.Working.Alternate[11] = stickDownX;
+                        cDraft.Working.Hold[11] = fourKey;
+                        cDraft.Working.Chords.Add(new ChordBinding(12, 13, downX, 0));
+                        cDraft.Working.TouchSwipeTargets[0] = downX;
+                        int dirtyComboCount = cDraft.DirtyCount;
+                        cDraft.MergeInto(cBase);
+                        bool draftComboMerged = dirtyComboCount >= 3 && !cDraft.IsDirty &&
+                                                cBase.Keys[11] == downX && cBase.Alternate[11] == stickDownX &&
+                                                cBase.Hold[11] == fourKey && cBase.Chords.Count == 1 &&
+                                                cBase.Chords[0].TargetGamepad == downX && cBase.TouchSwipeTargets[0] == downX;
+                        Check(comboLoaded.ContentEquals(comboProf) && comboLoaded.Keys[11] == downX &&
+                              comboLoaded.Alternate[11] == fourKey && comboLoaded.Chords[0].TargetGamepad == GamepadCombo.Pack(15, 16) &&
+                              legacyNoCombo.Keys[11] == 12 && corruptThrew && draftComboMerged,
+                              "GamepadCombo round-trips via CoreJsonContext/ProfilesJsonContext, preserves legacy JSON, rejects corrupt combos, and merges cleanly via ProfileDraftSession");
+
+                        // 3) Hollow Knight R1 -> ↓+X & L↓+X across Xbox / XboxOneGip / DS5 / DS4 + TouchpadClick combo
+                        var neutralF = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                        var hkProf = new Profile { Mode = OutputMode.XInput };
+                        hkProf.Keys[11] = downX;      // R1 -> D-Pad ↓ + X (0x0002 | 0x4000 = 0x4002)
+                        hkProf.Keys[21] = stickDownX; // DSE Left Paddle -> L-Stick ↓ + X
+                        var hkMap = new Mapper();
+                        var hkOut = hkMap.Apply(neutralF with { Bits = 1 << 11 }, hkProf, 0.004);
+                        var hkRel = hkMap.Apply(neutralF, hkProf, 0.004);
+                        Span<byte> gip15 = stackalloc byte[15];
+                        XboxOneGip.PackState15(gip15, hkOut);
+                        bool gipOk = gip15[0] == 0x40 && gip15[1] == 0x02; // X + D-Pad Down
+
+                        // DS5 & DS4 Sony report bit verification (including TouchpadClick in combo)
+                        var ds5Prof = new Profile { Mode = OutputMode.DS5 };
+                        ds5Prof.Keys[11] = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetX, GamepadCombo.TargetLT, GamepadCombo.TargetTouchClick);
+                        var ds5Out = hkMap.Apply(neutralF with { Bits = 1 << 11 }, ds5Prof, 0.004);
+                        Span<byte> ds5Rpt = stackalloc byte[63];
+                        Span<byte> ds4Rpt = stackalloc byte[63];
+                        SonyReport.Pack(ds5Rpt, ds5Out, ReadOnlySpan<byte>.Empty, edge: false, sequence: 1, touch: ds5Out.TouchClick);
+                        SonyReport.PackDs4Ex(ds4Rpt, ds5Out, ReadOnlySpan<byte>.Empty, counter: 1, touch: ds5Out.TouchClick);
+                        bool ds5Ok = ds5Out.TouchClick && ds5Out.LT == 255 &&
+                                     ds5Rpt[4] == 255 && (ds5Rpt[7] & 0x0F) == 4 && (ds5Rpt[7] & 0x10) != 0 && (ds5Rpt[8] & 0x04) != 0 && (ds5Rpt[9] & 0x02) != 0;
+                        bool ds4Ok = ds4Rpt[7] == 255 && (ds4Rpt[4] & 0x0F) == 4 && (ds4Rpt[4] & 0x10) != 0 && (ds4Rpt[5] & 0x04) != 0 && (ds4Rpt[6] & 0x02) != 0;
+                        var paddleOut = hkMap.Apply(neutralF with { Bits = 1 << 21, LX = 230 }, hkProf, 0.004); // DSE L Paddle + physical stick right
+                        var paddleRel = hkMap.Apply(neutralF with { LX = 230 }, hkProf, 0.004);
+                        Check(hkOut.Buttons == 0x4002 && hkRel.Buttons == 0 && gipOk && ds5Ok && ds4Ok &&
+                              paddleOut.Buttons == 0x4000 && paddleOut.LY == -32767 && paddleOut.LX > 20000 &&
+                              paddleRel.Buttons == 0 && paddleRel.LY == 0 && paddleRel.LX > 20000,
+                              "GamepadCombo R1 -> ↓+X and DSE Paddle -> L↓+X emit exact bits on Xbox, XboxOneGip, DS5, and DS4 with clean release and preserved horizontal stick");
+
+                        // 4) Multi-source shared targets & opposing-stick cancellation: ZERO premature release, ZERO stuck keys
+                        var shareProf = new Profile { Mode = OutputMode.XInput };
+                        shareProf.Keys[11] = downX;                                                        // R1 -> ↓ + X
+                        shareProf.Keys[10] = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetB); // L1 -> ↓ + B
+                        shareProf.Keys[13] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetX);       // R3 -> LT + X
+                        shareProf.Keys[19] = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetX);// FnL -> L↓ + X
+                        shareProf.Keys[20] = GamepadCombo.Pack(GamepadCombo.TargetStickUp, GamepadCombo.TargetY);  // FnR -> L↑ + Y
+                        shareProf.Keys[22] = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetStickRight, GamepadCombo.TargetA); // R Paddle -> diag L↓+L→+A
+                        var shareMap = new Mapper();
+                        // Hold D-Pad ↓ (5) + R1 (11) -> release R1 -> ↓ must remain held -> release ↓ -> 0
+                        var s1 = shareMap.Apply(neutralF with { Bits = (1 << 5) | (1 << 11) }, shareProf, 0.004);
+                        var s2 = shareMap.Apply(neutralF with { Bits = 1 << 5 }, shareProf, 0.004);
+                        var s3 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Hold R1 (↓+X) + L1 (↓+B) -> release R1 -> ↓+B stays -> release L1 -> 0
+                        var s4 = shareMap.Apply(neutralF with { Bits = (1 << 11) | (1 << 10) }, shareProf, 0.004);
+                        var s5 = shareMap.Apply(neutralF with { Bits = 1 << 10 }, shareProf, 0.004);
+                        var s6 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Shared trigger: physical L2 half-pull (140) + R3 (LT+X) -> LT=255 -> release R3 -> LT follows L2 -> release L2 -> 0
+                        var s7 = shareMap.Apply(neutralF with { Bits = (1 << 14) | (1 << 13), LT = 140 }, shareProf, 0.004);
+                        var s8 = shareMap.Apply(neutralF with { Bits = 1 << 14, LT = 140 }, shareProf, 0.004);
+                        var s9 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Opposing Left Stick combos (FnL=L↓+X + FnR=L↑+Y) cancel Y axis cleanly to 0 while keeping X+Y; releasing FnR restores L↓
+                        var s10 = shareMap.Apply(neutralF with { Bits = (1 << 19) | (1 << 20) }, shareProf, 0.004);
+                        var s11 = shareMap.Apply(neutralF with { Bits = 1 << 19 }, shareProf, 0.004);
+                        var s12 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Diagonal Left Stick combo normalizes cleanly onto unit circle
+                        var s13 = shareMap.Apply(neutralF with { Bits = 1 << 22 }, shareProf, 0.004);
+                        Check(s1.Buttons == 0x4002 && s2.Buttons == 0x0002 && s3.Buttons == 0 &&
+                              s4.Buttons == 0x6002 && s5.Buttons == 0x2002 && s6.Buttons == 0 &&
+                              s7.LT == 255 && s7.Buttons == 0x4000 && s8.LT > 100 && s8.LT < 200 && s8.Buttons == 0 && s9.LT == 0 &&
+                              s10.LY == 0 && s10.Buttons == 0xC000 && s11.LY == -32767 && s11.Buttons == 0x4000 && s12.LY == 0 && s12.Buttons == 0 &&
+                              s13.Buttons == 0x1000 && Math.Abs(s13.LX - 23170) <= 2 && Math.Abs(s13.LY + 23170) <= 2,
+                              "Multi-source shared targets, overlapping combos, analog trigger sharing, opposing stick cancellation, and diagonal normalization never drop active keys or stick");
+
+                        // 5) Analog trigger source threshold, Turbo + combo, Shift layer switch, Hold/Tap + combo, Chords + TouchSwipe + ResetTransientState
+                        var advProf = new Profile { Mode = OutputMode.XInput, Shift = 11, HoldMs = 300, TurboMask = 1 << 10, TurboHz = 10, TouchSwipe = true };
+                        advProf.Keys[14] = downX;          // L2 analog trigger -> ↓+X (activates at v >= 128)
+                        advProf.Keys[10] = downX;          // L1 (Shift key also tested via separate profile below) -> Turbo ↓+X
+                        advProf.Keys[11] = 12;             // R1 normal -> RB
+                        advProf.Alternate[11] = downX;     // Shift(L1)+R1 -> ↓+X
+                        advProf.Hold[11] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetB); // R1 hold -> LT+B
+                        advProf.Chords.Add(new ChordBinding(12, 13, GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetRT), 0));
+                        advProf.TouchSwipeTargets[1] = downX; // Swipe Down -> ↓+X
+
+                        // Analog trigger threshold check
+                        var advMap = new Mapper();
+                        var ltLow = advMap.Apply(neutralF with { Bits = 1 << 14, LT = 60 }, advProf, 0.004);
+                        var ltHi = advMap.Apply(neutralF with { Bits = 1 << 14, LT = 200 }, advProf, 0.004);
+                        var ltOff = advMap.Apply(neutralF, advProf, 0.004);
+
+                        // Turbo + combo lockstep pulsing + shared physical ↓ stays solid during Turbo OFF phase
+                        var turboProf = new Profile { Mode = OutputMode.XInput, TurboMask = 1 << 11, TurboHz = 10 };
+                        turboProf.Keys[11] = downX;
+                        var turboMap = new Mapper();
+                        var tOn = turboMap.Apply(neutralF with { Bits = 1 << 11 }, turboProf, 0.060);              // phase 0.000 < 0.050 -> ON
+                        var tOff = turboMap.Apply(neutralF with { Bits = 1 << 11 }, turboProf, 0.020);             // phase 0.060 >= 0.050 -> OFF
+                        var tOffShared = turboMap.Apply(neutralF with { Bits = (1 << 11) | (1 << 5) }, turboProf, 0.005); // phase 0.080 OFF, physical ↓ still held
+                        var tRel = turboMap.Apply(neutralF, turboProf, 0.004);
+
+                        // Shift layer combo release order (release Shift while still holding R1 -> clean transition to normal RB, no stuck ↓+X)
+                        var shiftProf = new Profile { Mode = OutputMode.XInput, Shift = 11 }; // Shift = L1 (bit 10)
+                        shiftProf.Keys[11] = 12;          // R1 normal = RB (0x0200)
+                        shiftProf.Alternate[11] = downX;  // Shift+R1 = ↓+X (0x4002)
+                        var shiftMap = new Mapper();
+                        var shCombo = shiftMap.Apply(neutralF with { Bits = (1 << 10) | (1 << 11) }, shiftProf, 0.004);
+                        var shDropShift = shiftMap.Apply(neutralF with { Bits = 1 << 11 }, shiftProf, 0.004);
+                        var shDropAll = shiftMap.Apply(neutralF, shiftProf, 0.004);
+
+                        // Hold/Tap with combo on BOTH normal tap (↓+X) and hold (LT+B) + ResetTransientState mid-tap
+                        var htProf = new Profile { Mode = OutputMode.XInput, HoldMs = 300 };
+                        htProf.Keys[11] = downX;
+                        htProf.Hold[11] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetB);
+                        var htMap = new Mapper();
+                        var htPend = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.100);      // 100ms < 300ms
+                        var htTap1 = htMap.Apply(neutralF, htProf, 0.010);                              // release -> 45ms tap pulse of ↓+X
+                        var htTapEnd = htMap.Apply(neutralF, htProf, 0.050);                            // expired -> 0
+                        var htHold1 = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.150);     // 150ms
+                        var htHold2 = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.200);     // 350ms >= 300ms -> HoldStarted + LT+B
+                        bool htStarted = (htMap.HoldStarted & (1 << 11)) != 0;
+                        var htHoldRel = htMap.Apply(neutralF, htProf, 0.010);                           // release -> 0 (no tap)
+                        // ResetTransientState mid-tap clears combo pulse immediately
+                        htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.080);
+                        htMap.Apply(neutralF, htProf, 0.010); // tap active
+                        htMap.ResetTransientState();
+                        var htAfterReset = htMap.Apply(neutralF, htProf, 0.005);
+
+                        // 2-key Chord -> LT+RT combo & TouchSwipe Down -> ↓+X combo
+                        var chordOut = advMap.Apply(neutralF with { Bits = (1 << 12) | (1 << 13) }, advProf, 0.004);
+                        var chordRel = advMap.Apply(neutralF, advProf, 0.004);
+                        var swMap = new Mapper();
+                        swMap.Apply(neutralF with { Finger = 5, TouchX = 960, TouchY = 200 }, advProf, 0.010);
+                        var swFire = swMap.Apply(neutralF with { Finger = 5, TouchX = 960, TouchY = 520 }, advProf, 0.040);
+                        var swDone = swMap.Apply(neutralF, advProf, 0.150);
+
+                        Check(ltLow.Buttons == 0 && ltHi.Buttons == 0x4002 && ltOff.Buttons == 0 &&
+                              tOn.Buttons == 0x4002 && tOff.Buttons == 0 && tOffShared.Buttons == 0x0002 && tRel.Buttons == 0 &&
+                              (shCombo.Buttons & 0x4202) == 0x4002 && shDropShift.Buttons == 0x0200 && shDropAll.Buttons == 0 &&
+                              htPend.Buttons == 0 && htTap1.Buttons == 0x4002 && htTapEnd.Buttons == 0 &&
+                              htHold1.Buttons == 0 && htHold2.LT == 255 && htHold2.Buttons == 0x2000 && htStarted && htHoldRel.LT == 0 && htHoldRel.Buttons == 0 &&
+                              htAfterReset.Buttons == 0 &&
+                              chordOut.LT == 255 && chordOut.RT == 255 && chordOut.Buttons == 0 && chordRel.LT == 0 && chordRel.RT == 0 &&
+                              swFire.Buttons == 0x4002 && swDone.Buttons == 0,
+                              "GamepadCombo integrates cleanly with analog trigger threshold, Turbo, Shift layer release, Hold/Tap, ResetTransientState, 2-key Chords, and 4-way TouchSwipes");
+                    }
                 }
             }
             if(mode=="--gip-test"){
