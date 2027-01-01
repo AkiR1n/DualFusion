@@ -4228,7 +4228,7 @@ sealed class Engine : IDisposable
                     if (liveOnlyDelta)
                     {
                         bool fallbackActive = IsXboxTarget(target) && !desired.Xbox;
-                        effective = fallbackActive ? desired with { Mode = OutputMode.XInput } : desired;
+                        effective = fallbackActive ? desired.WithFallbackMode(OutputMode.XInput) : desired;
                         if (desired.MuteMic != last!.MuteMic) audio.ClearManualMicOverride();
                         if (!bt && (effective.Speaker != last.Speaker || effective.MuteMic != last.MuteMic))
                         {
@@ -4663,7 +4663,7 @@ sealed class Engine : IDisposable
                             }
                         }
                         if(IsXboxTarget(target) && !desired.Xbox){
-                            effective=desired with{Mode=OutputMode.XInput};
+                            effective=desired.WithFallbackMode(OutputMode.XInput);
                             warning=L.F("{0} 不可用，已切至 XInput。请检查驱动与管理员权限。","{0} unavailable; fell back to XInput. Check drivers and admin privileges.", desired.ModeName);
                         }
                         if(!desired.Managed || target==null){

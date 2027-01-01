@@ -1023,6 +1023,147 @@ public partial class App
                 companion.PlayerLedBatteryToggle!.IsOn = false;
                 await Task.Delay(40);
                 Check(!Edited.PlayerLedBattery && !Draft.IsDirty, "Player LED battery toggle turns back off cleanly in BT Composite DS5 mode");
+
+                // Verify BT DS5 + USB Direct split profile with OverrideNativeTriggers enabled does NOT show bogus Direct-mode hint
+                var prevUsbModeFeel = Edited.Mode;
+                var prevOverFeel = Edited.OverrideNativeTriggers;
+                var prevTrigFeel = Edited.TriggerEffects;
+                try
+                {
+                    Mode(OutputMode.Direct, bluetoothOverride: false);
+                    Mode(OutputMode.DS5, bluetoothOverride: true);
+                    Edited.OverrideNativeTriggers = false;
+                    Edited.TriggerEffects = null;
+                    Draft.Bind(Edited);
+                    OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
+                    companion.BuildEditor(force: true);
+                    await Task.Delay(80);
+                    Check(companion.OverrideNativeTriggersToggle != null, "BT DS5 Feel page renders OverrideNativeTriggers toggle");
+                    companion.OverrideNativeTriggersToggle!.IsOn = true;
+                    await Task.Delay(40);
+                    static bool ContainsText(DependencyObject root, string needle)
+                    {
+                        if (root is TextBlock tb && tb.Text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                        int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root);
+                        for (int i = 0; i < count; i++)
+                            if (ContainsText(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i), needle)) return true;
+                        return false;
+                    }
+                    bool hasBogusDirectHint = ContainsText(companion.Page, "Switch to a virtual controller mode for adaptive triggers")
+                        || ContainsText(companion.Page, "切到虚拟手柄后，自适应扳机设置才会生效");
+                    Check(Draft.Working.OverrideNativeTriggers && Draft.Working.TriggerEffects is { Enabled: true } && !hasBogusDirectHint,
+                          "BT DS5 + USB Direct split profile enables OverrideNativeTriggers without bogus non-virtual trigger hint");
+                    DiscardDraft();
+
+                    // Verify QuickFlyout footer notice classification, Hide/Dismiss button, persistence across reopen, re-arming, & 392x496 DIP invariant
+                    static async Task ShowNoticeFlyoutAsync(Flyout flyout, FrameworkElement anchor)
+                    {
+                        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        EventHandler<object>? onOpen = null;
+                        onOpen = (_, _) => tcs.TrySetResult();
+                        flyout.Opened += onOpen;
+                        try
+                        {
+                            flyout.ShowAt(anchor);
+                            await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                        }
+                        finally { flyout.Opened -= onOpen; }
+                    }
+                    static async Task ClickDismissAndWaitClosedAsync(Flyout flyout, Button dismissBtn)
+                    {
+                        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        EventHandler<object>? onClose = null;
+                        onClose = (_, _) => tcs.TrySetResult();
+                        flyout.Closed += onClose;
+                        try
+                        {
+                            var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(dismissBtn);
+                            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer).Invoke();
+                            await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                        }
+                        finally { flyout.Closed -= onClose; }
+                    }
+
+                    quickView.ResetNoticeDismissal();
+                    Coordinator.CloseCompanion();
+                    ShowQuick();
+                    await Task.Delay(60);
+                    // (a) en-US Light: pure-HID DS5 without USB/IP renders "Optional" (not "Setup needed") while preserving 392x496 DIP
+                    smokeStatusOverride = Demo with
+                    {
+                        Mode = OutputMode.DS5,
+                        Xbox = false,
+                        Managed = true,
+                        DeviceGeneration = 41,
+                        Warning = "Install USB/IP driver in Settings → Drivers for wireless full features",
+                        Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                    };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "Optional" &&
+                          quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                          quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5,
+                          $"Pure-HID BT DS5 optional USB/IP renders 'Optional' in en-US Light without breaking 392x496 DIP (got '{quickView.NoticeBadgeTextForSmoke}', {quickView.ActualWidth:F0}x{quickView.ActualHeight:F0})");
+
+                    // (b) zh-CN Dark: Steam allowlist renders "状态提示" (not "功能未就绪"), and real fallback renders "功能未就绪" + Hide dismisses & stays hidden across reopen
+                    SaveGeneral(General with { Language = AppLanguage.ZhCn });
+                    SetTheme(true, save: false);
+                    smokeStatusOverride = smokeStatusOverride with
+                    {
+                        Warning = "HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。"
+                    };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "状态提示",
+                          $"HidHide Steam allowlist renders '状态提示' instead of '功能未就绪' (got '{quickView.NoticeBadgeTextForSmoke}')");
+
+                    smokeStatusOverride = Demo with
+                    {
+                        Mode = OutputMode.XInput,
+                        Xbox = true,
+                        Managed = true,
+                        DeviceGeneration = 41,
+                        Warning = "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                    };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "功能未就绪" &&
+                          quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                          quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5,
+                          $"BT DS5 fallback warning renders '功能未就绪' in zh-CN Dark ({quickView.ActualWidth:F0}x{quickView.ActualHeight:F0})");
+
+                    await ShowNoticeFlyoutAsync(quickView.NoticeFlyoutForSmoke, quickView.NoticeBadgeBtnForSmoke);
+                    Check(quickView.NoticeDismissBtnForSmoke.Visibility == Visibility.Visible &&
+                          (quickView.NoticeDismissBtnForSmoke.Content as string) == "隐藏提示",
+                          "Notice Flyout displays '隐藏提示' dismiss button");
+                    await ClickDismissAndWaitClosedAsync(quickView.NoticeFlyoutForSmoke, quickView.NoticeDismissBtnForSmoke);
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    quickView.OnPrimaryHidden();
+                    quickView.OnPrimaryOpened();
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Collapsed &&
+                          quickView.IsSavedBadgeVisibleForSmoke,
+                          "Dismissing '功能未就绪' hides footer notice immediately and stays hidden across QuickFlyout hide/reopen");
+
+                    // (c) Re-arm automatically when controller replugs (DeviceGeneration changes)
+                    smokeStatusOverride = smokeStatusOverride with { DeviceGeneration = 42 };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "功能未就绪",
+                          "Dismissed footer notice automatically re-arms after controller replug (DeviceGeneration change)");
+                }
+                finally
+                {
+                    Edited.Mode = prevUsbModeFeel;
+                    Edited.OverrideNativeTriggers = prevOverFeel;
+                    Edited.TriggerEffects = prevTrigFeel;
+                    quickView.ResetNoticeDismissal();
+                }
             }
             finally
             {

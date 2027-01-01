@@ -241,6 +241,8 @@ public partial class App : Application
         if (shell != null) Tick();
     }
 
+    internal void ClearStartupWarning() => startupWarning = "";
+
     internal void SetManage(bool value)
     {
         if (takeoverReserved || quitting) return;
@@ -3366,6 +3368,8 @@ public partial class App : Application
 
         UpdateLog(comp && companion?.Route is CompanionRoute.Log or CompanionRoute.SettingsDebug);
         if (!Testing) ScheduleUpdates(now);
+        if (FooterNoticeEvaluator.ShouldClearStartupWarning(startupWarning, Manage, s.Managed))
+            startupWarning = "";
         if (!visible) return;
         string alert = CurrentWarningText;
         if (quick) quickView.Render(s, alert);

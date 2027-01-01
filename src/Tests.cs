@@ -6845,6 +6845,104 @@ static class Tests
                     Check(!legacyProfile.PlayerLedBattery && legacyFileOk && rtProfile.PlayerLedBattery &&
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
+
+                    // 6) DS5 -> XInput fallback trigger preservation + FooterNotice classification, startupWarning clearing, & dismissal state machine
+                    var fbTrig = new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15), new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15));
+                    var ds5NativeEff = new Profile { Mode = OutputMode.DS5, TriggerEffects = fbTrig, Resistance = 2, OverrideNativeTriggers = false }.Effective(true, false, fbTrig);
+                    var ds5FallbackXbox = ds5NativeEff.WithFallbackMode(OutputMode.XInput);
+                    var ds5OverrideEff = new Profile { Mode = OutputMode.DS5, TriggerEffects = fbTrig, OverrideNativeTriggers = true }.Effective(true, false, fbTrig);
+                    var ds5OverrideFb = ds5OverrideEff.WithFallbackMode(OutputMode.XInput);
+                    var splitBtDs5 = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5 };
+                    Check(ds5NativeEff.Adaptive == null && ds5NativeEff.Resistance == 0 &&
+                          ds5FallbackXbox.Mode == OutputMode.XInput && ds5FallbackXbox.Adaptive == fbTrig && ds5FallbackXbox.Resistance == 2 &&
+                          ds5OverrideFb.Mode == OutputMode.XInput && ds5OverrideFb.Adaptive == fbTrig &&
+                          !splitBtDs5.VirtualFor(false) && splitBtDs5.VirtualFor(true),
+                          "WithFallbackMode restores manual Adaptive/Resistance when DS5 falls back to XInput, and VirtualFor resolves per-transport virtuality");
+
+                    // Pure-HID DS5 without optional USB/IP -> OptionalFeature (never "功能未就绪")
+                    var pureHidBtZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var pureHidUsbEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "Wired DS5 speaker & 4ch haptics need USB/IP driver (Settings → Drivers), or use Direct mode",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // HidHide Steam allowlist / busy -> Generic (never "功能未就绪")
+                    var steamAllowZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var hidBusyEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "HidHide is busy; re-verifying soon.",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // Paused or already-active DS5 with empty warning -> None (never false "功能未就绪")
+                    var pausedDs5 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: true, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var activeDs5 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // Genuine DS5 admin prerequisite / fallback / missing HidHide -> StoreDs5Admin or DriverSetup
+                    var storeAdmin = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: true,
+                        IsPaused: false, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var desktopAdmin = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DSE, IsBluetooth: false, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var storeFallback = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: true,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.XInput));
+                    var desktopFallback = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.XInput));
+                    var missingHidHide = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "未接管 · HidHide 未加载，请安装后重新插拔手柄。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var audioNotice = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "虚拟手柄声卡当前为 2 声道，请在声音控制面板改为四声道以启用完整触觉",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var saveNotice = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "保存配置失败：磁盘已满",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    Check(pureHidBtZh.Kind == FooterNoticeKind.OptionalFeature && pureHidUsbEn.Kind == FooterNoticeKind.OptionalFeature &&
+                          steamAllowZh.Kind == FooterNoticeKind.Generic && hidBusyEn.Kind == FooterNoticeKind.Generic &&
+                          pausedDs5.Kind == FooterNoticeKind.None && activeDs5.Kind == FooterNoticeKind.None &&
+                          storeAdmin.Kind == FooterNoticeKind.StoreDs5Admin && desktopAdmin.Kind == FooterNoticeKind.DriverSetup &&
+                          storeFallback.Kind == FooterNoticeKind.StoreDs5Admin && desktopFallback.Kind == FooterNoticeKind.DriverSetup &&
+                          missingHidHide.Kind == FooterNoticeKind.DriverSetup &&
+                          audioNotice.Kind == FooterNoticeKind.Audio && saveNotice.Kind == FooterNoticeKind.SaveError,
+                          "FooterNoticeEvaluator classifies pure-HID optional USB/IP, HidHide advisories, paused/active DS5, Store/Desktop admin prerequisites, audio, and save errors accurately");
+
+                    Check(FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", manageEnabled: true, managedActive: true) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", manageEnabled: false, managedActive: false) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", manageEnabled: true, managedActive: false) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("", manageEnabled: true, managedActive: true),
+                          "ShouldClearStartupWarning clears stale HidHide startup warning once HidHide succeeds or cloaking is disabled");
+
+                    var dismissState = new FooterNoticeDismissState();
+                    var key1 = new FooterNoticeDismissKey(FooterNoticeKind.DriverSetup, "DS5 不可用，已切至 XInput。", OutputMode.DS5, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool staysSuppressed = dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    bool rearmsOnNewMsg = !dismissState.ReconcileAndCheckSuppressed(FooterNoticeKind.DriverSetup, "未接管 · HidHide 未加载", OutputMode.DS5, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool rearmsOnMode = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, OutputMode.DSE, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool rearmsOnReplug = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, OutputMode.DS5, true, 2);
+                    dismissState.Dismiss(key1);
+                    bool clearsOnHealthy = !dismissState.ReconcileAndCheckSuppressed(FooterNoticeKind.None, "", OutputMode.DS5, true, 1) && !dismissState.HasDismissed;
+                    bool rearmsAfterHealthy = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    dismissState.Dismiss(key1);
+                    dismissState.Reset();
+                    bool rearmsOnReset = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    Check(staysSuppressed && rearmsOnNewMsg && rearmsOnMode && rearmsOnReplug && clearsOnHealthy && rearmsAfterHealthy && rearmsOnReset,
+                          "FooterNoticeDismissState suppresses identical notices and cleanly re-arms on new message, mode switch, device replug, recovery, or explicit reset");
                 }
             }
             if(mode=="--gip-test"){
