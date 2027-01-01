@@ -7280,6 +7280,61 @@ static class Tests
                                           shRes2 == InputStream.BtStreamWriteResult.Queued && shOk2 && shComp2[0] == InputStream.BtCompletionKind.KeepAliveOk,
                                           $"Shared BT async pool waits for retiring drain, reopens off-thread, and resumes Queued->KeepAliveOk (res={shRes2})");
                                 }
+
+                                // R4-B1 + R4-M2: When inside-writeGate secondary validation fails during recovery (e.g. concurrent retiring drain),
+                                // the replacement handle must be disposed exactly once strictly AFTER writeGate is released.
+                                var (raceSrv1, raceCli1) = MakeRawPipePair("BtKaRaceSh1");
+                                string racePipe2Name = $"DualFusion-BtKaRaceSh2-{Guid.NewGuid():N}";
+                                var raceSrv2 = new System.IO.Pipes.NamedPipeServerStream(
+                                    racePipe2Name, System.IO.Pipes.PipeDirection.InOut, 1,
+                                    System.IO.Pipes.PipeTransmissionMode.Byte,
+                                    System.IO.Pipes.PipeOptions.Asynchronous);
+                                var raceConn2 = raceSrv2.WaitForConnectionAsync();
+                                int raceDisposeCount = 0;
+                                bool raceDisposedUnderGate = false;
+                                InputStream? raceStreamRef = null;
+                                var raceCli2 = new TrackingRecoveryFileStream(
+                                    @"\\.\pipe\" + racePipe2Name,
+                                    () =>
+                                    {
+                                        Interlocked.Increment(ref raceDisposeCount);
+                                        if (raceStreamRef?.IsWriteGateHeldByCurrentThreadForTesting == true)
+                                            Volatile.Write(ref raceDisposedUnderGate, true);
+                                    });
+                                Check(raceConn2.Wait(2000), "shared race recovery pipe #2 connected");
+                                using (raceSrv1)
+                                using (raceSrv2)
+                                using (var raceStream = InputStream.CreateSharedAsyncForTesting(raceCli1, 547))
+                                {
+                                    raceStreamRef = raceStream;
+                                    raceStream.PrewarmBtAsyncPool();
+                                    using var raceOpenEntered = new ManualResetEventSlim(false);
+                                    using var raceOpenRelease = new ManualResetEventSlim(false);
+                                    raceStream.BtAsyncRecoveryOpenOverrideForTesting = () =>
+                                    {
+                                        raceOpenEntered.Set();
+                                        raceOpenRelease.Wait(2000);
+                                        return raceCli2;
+                                    };
+                                    var raceCancelTcs = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                    long raceT0 = 140_000;
+                                    raceStream.SetActiveSlotForTesting(0, 0x31, raceCancelTcs.Task, raceT0, isKeepAlive: true);
+                                    raceStream.EvaluateBtWriteTerminalFault(raceT0 + 250);
+                                    raceCancelTcs.TrySetCanceled();
+                                    bool raceSched = raceStream.TryScheduleBtAsyncPoolRecovery();
+                                    Check(raceSched && raceOpenEntered.Wait(1500), "Recovery thread reached off-lock handle open");
+                                    // Trigger the inside-writeGate secondary validation failure before releasing the reopened handle
+                                    var raceConcurrentDrain = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                    raceStream.SetRetiringDrainForTesting(raceConcurrentDrain.Task, Environment.TickCount64);
+                                    raceOpenRelease.Set();
+                                    bool raceFinished = SpinWait.SpinUntil(() => !raceStream.IsBtAsyncPoolRecoveringForTesting, 1500);
+                                    raceConcurrentDrain.TrySetResult(0);
+                                    Check(raceFinished &&
+                                          Volatile.Read(ref raceDisposeCount) == 1 &&
+                                          !Volatile.Read(ref raceDisposedUnderGate) &&
+                                          raceCli2.SafeFileHandle.IsClosed,
+                                          $"Failed recovery race disposes replacement handle once strictly outside writeGate (disposes={raceDisposeCount}, underGate={raceDisposedUnderGate}, closed={raceCli2.SafeFileHandle.IsClosed})");
+                                }
                             }
                         }
 
@@ -7682,6 +7737,16 @@ static class Tests
             return 0;
         }catch(Exception e){output.Add(e.ToString());return 1;}
         finally{File.WriteAllLines(Path.Combine(AppContext.BaseDirectory,"test-results.txt"),output);}
+    }
+
+    sealed class TrackingRecoveryFileStream(string path, Action onDispose)
+        : FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous)
+    {
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) onDispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed class NoopOpusEncoder : IOpusFrameEncoder

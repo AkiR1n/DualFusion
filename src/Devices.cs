@@ -947,6 +947,7 @@ sealed class InputStream : IDisposable
     byte[]? feature05AsyncBuf;
     internal Func<FileStream?>? BtAsyncRecoveryOpenOverrideForTesting { get; set; }
     internal bool IsBtAsyncPoolRecoveringForTesting => System.Threading.Volatile.Read(ref btAsyncPoolRecovering) != 0;
+    internal bool IsWriteGateHeldByCurrentThreadForTesting => System.Threading.Monitor.IsEntered(writeGate);
     public bool EnableMotion()
     {
         if (IsDisposed || (exclusive == null && shared == null && Feature05OverrideForTesting == null)) return false;
@@ -1926,35 +1927,13 @@ sealed class InputStream : IDisposable
                     {
                         reopened = null;
                     }
-                    if (reopened == null) return;
-                    if (IsDisposed || btWriteTransportFaulted)
-                    {
-                        try { reopened.Dispose(); }
-                        catch (ObjectDisposedException) { }
-                        catch { System.Threading.Volatile.Write(ref disposeCloseFailed, 1); }
-                        reopened = null;
-                        return;
-                    }
-
-                    if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs))
-                    {
-                        try { reopened.Dispose(); }
-                        catch (ObjectDisposedException) { }
-                        catch { System.Threading.Volatile.Write(ref disposeCloseFailed, 1); }
-                        reopened = null;
-                        return;
-                    }
+                    if (reopened == null || IsDisposed || btWriteTransportFaulted) return;
+                    if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
                     try
                     {
                         if (IsDisposed || btWriteTransportFaulted || exclusive != null || btAsyncStream != null ||
                             (btRetiringDrain != null && !btRetiringDrain.IsCompleted))
-                        {
-                            try { reopened.Dispose(); }
-                            catch (ObjectDisposedException) { }
-                            catch { System.Threading.Volatile.Write(ref disposeCloseFailed, 1); }
-                            reopened = null;
-                            return;
-                        }
+                            return; // Outer finally disposes `reopened` strictly after releasing writeGate.
                         btAsyncStream = reopened;
                         btAsyncInitAttempted = true;
                         reopened = null;
