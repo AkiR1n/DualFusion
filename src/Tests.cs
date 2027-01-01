@@ -6861,14 +6861,87 @@ static class Tests
                     var mergedOverRumble = new byte[47];
                     mergedOverRumble[0] = 0x03; mergedOverRumble[2] = 180; mergedOverRumble[3] = 140; mergedOverRumble[38] = 0x04;
                     BluetoothPacer.MergeStateBody47(mergedOverRumble, hpVolOnly);
-                    bool extractedHp10 = BluetoothPacer.TryExtractConfirmedAudioState(hpVolOnly, out var exRoute, out int exVol, out byte exDac);
+                    bool extractedHp10 = BluetoothPacer.TryExtractConfirmedAudioState(hpVolOnly, out var exRoute, out int exVol, out byte exDac, out bool exMicMuted, out byte exMicVol);
                     Check(spkVc[0] == 0xF1 && (spkVc[1] & 0x80) != 0 && spkVc[4] == 0 && spkVc[5] == 0x64 && spkVc[7] == 0x39 && spkVc[37] == 0x00 &&
                           hpVc[0] == 0xF1 && hpVc[4] == (byte)(80 * 0x7F / 100) && hpVc[5] == 0 && hpVc[7] == 0x08 && hpVc[37] == 0x00 &&
                           hpVolOnly[0] == 0xF0 && !Reports.IsClassicRumbleCommand(hpVolOnly) && !Reports.IsAudioHapticsRestore(hpVolOnly) &&
                           mergedOverRumble[0] == 0xF3 && mergedOverRumble[2] == 180 && mergedOverRumble[3] == 140 && mergedOverRumble[38] == 0x04 &&
                           mergedOverRumble[4] == (byte)(10 * 0x7F / 100) && mergedOverRumble[7] == 0x08 && mergedOverRumble[37] == 0x00 &&
-                          extractedHp10 && exRoute == BtAudioRoute.Headphone && exVol == 10 && exDac == (byte)(10 * 0x7F / 100),
+                          extractedHp10 && exRoute == BtAudioRoute.Headphone && exVol == 10 && exDac == (byte)(10 * 0x7F / 100) &&
+                          !exMicMuted && exMicVol == BluetoothPacer.EncodeMicVolumeByte(false, 100),
                           "FillBtAudioRouteAndVolumeBody uses 0 dB preamp, decouples audio DAC/route from classic rumble, and round-trips confirmed hardware state");
+
+                    // 1b) Atomic stateGate audio config snapshot (no Headphone 10% -> Speaker 100% tearing),
+                    //     mid-send UAC mic-mute generation convergence, & idle sleep eligibility (Round 2 B1 + M2)
+                    {
+                        object cfgGate = new();
+                        var cfgState = BluetoothPacer.BtAudioConfigState.CreateDefault();
+                        cfgState.UpdateProfile(BtAudioRoute.Headphone, 10, micMuted: false, allowBtMic: false);
+                        bool sawTornPair = false;
+                        bool sawNonMonotonicGen = false;
+                        using var startBarrier = new ManualResetEventSlim(false);
+                        var writerThread = new Thread(() =>
+                        {
+                            startBarrier.Wait();
+                            for (int iter = 0; iter < 20000; iter++)
+                            {
+                                bool toSpeaker = (iter & 1) == 0;
+                                lock (cfgGate)
+                                {
+                                    cfgState.UpdateProfile(
+                                        toSpeaker ? BtAudioRoute.Speaker : BtAudioRoute.Headphone,
+                                        toSpeaker ? 100 : 10,
+                                        micMuted: false,
+                                        allowBtMic: false);
+                                }
+                            }
+                        }) { IsBackground = true };
+                        writerThread.Start();
+                        startBarrier.Set();
+                        long prevSnapGen = 0;
+                        for (int iter = 0; iter < 20000; iter++)
+                        {
+                            BluetoothPacer.BtAudioConfigSnapshot snapNow;
+                            lock (cfgGate) snapNow = cfgState.CaptureSnapshot();
+                            bool validPair = (snapNow.Route == BtAudioRoute.Headphone && snapNow.SpeakerVolPct == 10) ||
+                                             (snapNow.Route == BtAudioRoute.Speaker && snapNow.SpeakerVolPct == 100);
+                            if (!validPair) sawTornPair = true;
+                            if (snapNow.Gen < prevSnapGen) sawNonMonotonicGen = true;
+                            prevSnapGen = snapNow.Gen;
+                        }
+                        writerThread.Join(3000);
+
+                        // Mid-flight UAC mic-mute bumps ConfigGen so WriteOutcome.Ok of old gen cannot swallow the mute
+                        var cfgUac = BluetoothPacer.BtAudioConfigState.CreateDefault();
+                        cfgUac.UpdateProfile(BtAudioRoute.Headphone, 50, micMuted: false, allowBtMic: true);
+                        var snapSent = cfgUac.CaptureSnapshot();
+                        var sentBody = new byte[47];
+                        Reports.FillBtAudioRouteAndVolumeBody(sentBody, snapSent.Route, snapSent.SpeakerVolPct, snapSent.MicMuted, snapSent.MicVolPct, includeVoiceCoilRestore: false);
+                        bool uacMuteChanged = cfgUac.UpdateHostControl("microphone", isMute: true, muteValue: true, volumeDb: 0);
+                        var snapAfterUac = cfgUac.CaptureSnapshot();
+                        BluetoothPacer.BtAudioHardwareState hwGenSt = default;
+                        bool exOldOk = BluetoothPacer.TryExtractConfirmedAudioState(sentBody, out var rOld, out int vOld, out byte dOld, out bool mOld, out byte mvOld);
+                        hwGenSt.OnConfirmed(rOld, vOld, dOld, mOld, mvOld, snapSent.Gen);
+                        bool oldMatchesAfterUac = hwGenSt.Matches(snapAfterUac.Route, snapAfterUac.SpeakerVolPct, snapAfterUac.MicMuted, snapAfterUac.MicVolPct, snapAfterUac.Gen);
+                        var resendBody = new byte[47];
+                        Reports.FillBtAudioRouteAndVolumeBody(resendBody, snapAfterUac.Route, snapAfterUac.SpeakerVolPct, snapAfterUac.MicMuted, snapAfterUac.MicVolPct, includeVoiceCoilRestore: false);
+                        bool exNewOk = BluetoothPacer.TryExtractConfirmedAudioState(resendBody, out var rNew, out int vNew, out byte dNew, out bool mNew, out byte mvNew);
+                        hwGenSt.OnConfirmed(rNew, vNew, dNew, mNew, mvNew, snapAfterUac.Gen);
+                        bool convergedAfterResend = hwGenSt.Matches(snapAfterUac.Route, snapAfterUac.SpeakerVolPct, snapAfterUac.MicMuted, snapAfterUac.MicVolPct, snapAfterUac.Gen);
+
+                        // Idle pacer must sleep when audio/haptics/mic are inactive even if config gen is pending (M2)
+                        bool idleAllowsSleep = !BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: false, hasPendingAudioSync: true, retryReady: true);
+                        bool activeBlocksSleep = BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: true, hasPendingAudioSync: true, retryReady: true);
+                        bool convergedAllowsSleep = !BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: true, hasPendingAudioSync: false, retryReady: true);
+                        bool backoffAllowsSleep = !BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: true, hasPendingAudioSync: true, retryReady: false);
+
+                        Check(!sawTornPair && !sawNonMonotonicGen &&
+                              uacMuteChanged && snapAfterUac.Gen == snapSent.Gen + 1 &&
+                              exOldOk && !oldMatchesAfterUac &&
+                              exNewOk && convergedAfterResend && hwGenSt.ConfirmedMicMuted && hwGenSt.ConfirmedMicVolByte == 0 &&
+                              idleAllowsSleep && activeBlocksSleep && convergedAllowsSleep && backoffAllowsSleep,
+                              "Atomic BtAudioConfigState prevents route/volume tearing, preserves mid-send UAC mic-mute updates via ConfigGen, and allows idle pacer sleep when inactive");
+                    }
 
                     // 2) ComputePcmStreamGain, hardware-aware ComputeSafePcmStreamGain (Blocker 1), & SoftLimitSpeakerSample
                     double gHp0 = BluetoothPacer.ComputePcmStreamGain(0, BtAudioRoute.Headphone);
@@ -7105,6 +7178,67 @@ static class Tests
                         stream2Bleed = Math.Max(stream2Bleed, Math.Abs((int)inAudRing[(k & 8191) * 2]));
                     Check(direct48Ok && inAw is >= 4790 and <= 4805 && inHw == inAw && maxWaveErr <= 100 && rsAw > stream2Start && stream2Bleed == 0,
                           $"IngestAudioChunkToRings 48kHz direct + 44.1kHz->48kHz per-sample accuracy (maxErr={maxWaveErr}) + clean streamGen reset (bleed={stream2Bleed})");
+
+                    // 6b) Zero-allocation hot-path DSP & 0x39 framing assertion after warmup (Round 2 M3)
+                    {
+                        var zaAudRing = new short[8192 * 2];
+                        var zaHapRing = new short[8192 * 2];
+                        var zaChunk48 = new byte[512 * 8];
+                        var zaChunk44 = new byte[441 * 8];
+                        var zaAudIn = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                        var zaHapIn = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                        var zaAud480 = new short[BluetoothPacer.OpusInputFrames * 2];
+                        var zaHap64 = new byte[64];
+                        var zaOpusA = new byte[200];
+                        var zaOpusB = new byte[200];
+                        var zaPkt39 = new byte[BluetoothPacer.Report39LogicalLen];
+                        for (int i = 0; i < 512; i++)
+                        {
+                            short smpZ = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 48000.0) * 18000);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8, 2), smpZ);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8 + 2, 2), smpZ);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8 + 4, 2), smpZ);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8 + 6, 2), smpZ);
+                        }
+                        for (int i = 0; i < 441; i++)
+                        {
+                            short smpZ44 = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 44100.0) * 18000);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8, 2), smpZ44);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8 + 2, 2), smpZ44);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8 + 4, 2), smpZ44);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8 + 6, 2), smpZ44);
+                        }
+                        int zaAw = 0, zaAr = 0, zaHw = 0, zaHr = 0, zaSeq = 0, zaAudCnt = 0;
+                        bool zaPrimed = false;
+                        BluetoothPacer.IngestResamplerState zaInSt = default;
+                        BluetoothPacer.ResamplerState zaResSt = default;
+                        BluetoothPacer.BiquadState zaLpfL = default, zaLpfR = default;
+                        long allocBefore = 0;
+                        int zaPopHits = 0;
+                        for (int pass = 0; pass < 26; pass++)
+                        {
+                            // Warm up JIT & static initializers for 6 passes, then measure 20 hot-path passes.
+                            if (pass == 6) allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                            int rateHz = pass < 3 ? 48000 : ((pass & 1) == 0 ? 48000 : 44100);
+                            var srcChunk = rateHz == 48000 ? zaChunk48 : zaChunk44;
+                            BluetoothPacer.IngestAudioChunkToRings(srcChunk, 4, rateHz, zaAudRing, zaAr, ref zaAw, zaHapRing, zaHr, ref zaHw, ref zaInSt, out _, out _, streamGen: 1);
+                            if (BluetoothPacer.PopAudioFrame(zaAudRing, ref zaAr, ref zaAw, zaAudIn, streaming: true, ref zaPrimed, out int zaF, out _, out _, out int zaRem))
+                            {
+                                if (pass >= 6) zaPopHits++;
+                                BluetoothPacer.PopHapticsAligned(zaHapRing, ref zaHr, ref zaHw, zaHapIn, zaF, realignToTarget: false, targetRemainAfterPop: zaRem, hardTrimLimit: BluetoothPacer.AudioHardTrimFrames);
+                                BluetoothPacer.ResampleContinuousTo480(zaAudIn, zaF, zaAud480, BluetoothPacer.SpeakerHeadroomGain, ref zaResSt, speakerConditioning: true);
+                                BluetoothPacer.DownsampleHaptics512To32(zaHapIn, zaHap64, 0.8, ref zaLpfL, ref zaLpfR);
+                            }
+                            else
+                            {
+                                BluetoothPacer.HandleAudioGapOrUnderrun(zaAud480, ref zaResSt);
+                            }
+                            BluetoothPacer.BuildReport39(zaPkt39, ref zaSeq, ref zaAudCnt, zaHap64, zaHap64, zaOpusA, zaOpusB, headset: false, duplexMic: false);
+                        }
+                        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                        Check(allocDelta == 0 && zaPopHits > 0 && zaSeq > 0 && zaPkt39[0] == 0x39,
+                              $"BT DSP hot path (48k/44.1k ingest, pop={zaPopHits}, speaker conditioning, haptics decimation, 0x39 build) allocates 0 bytes after warmup (delta={allocDelta}B)");
+                    }
 
                     // 7) AudioGuard.MergeDefaultSnapshots, per-role MountAntiHijackGuard (Render + Capture + delayed Quad write), & session-cancel guard (Blocker 5 + Major 1 & 4)
                     var fallbackSnap = new DefaultAudioSnapshot("pc-con", "pc-mm", "pc-comm", "mic-con", "mic-mm", "mic-comm");

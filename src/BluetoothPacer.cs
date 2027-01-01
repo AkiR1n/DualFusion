@@ -163,7 +163,6 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool lightbarInitSent;
     long lightbarInitNextRetryMs;
     volatile bool needVoiceCoilInit;
-    volatile bool needAudioConfigSync;
     int hwAudioInvalidateGen;
     volatile bool explicitVoiceCoilRestore;
     volatile bool voiceCoilActive;
@@ -174,8 +173,7 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool touchedLight;
     volatile bool disposeJoinTimedOut;
     volatile int cfgRumblePct = 80;
-    volatile int cfgSpeakerVol = -1; // -1 = Auto, 0 = Haptics-only (0x32), 1..100 = Audio+Haptics (0x36)
-    volatile int cfgAudioRoute;      // 0 = Speaker, 1 = Headphone
+    BtAudioConfigState audioCfg = BtAudioConfigState.CreateDefault();
     volatile bool cfgMicMuted;
     volatile bool cfgAllowBtMic;
     volatile bool cfgHidHideActive;
@@ -188,8 +186,6 @@ internal sealed class BluetoothPacer : IDisposable
     int playerLedDropGen;
     volatile bool audioStreaming;
     volatile bool micStreaming;
-    volatile int hostSpeakerPct = 85;
-    volatile bool hostSpeakerMuted;
     volatile int hostMicPct = 80;
     volatile bool hostMicMuted;
 
@@ -396,6 +392,7 @@ internal sealed class BluetoothPacer : IDisposable
 
     public void InjectSpeakerTest(int durationMs = 800)
     {
+        lock (stateGate) { audioCfg.BumpGen(); }
         testPhaseAud = 0;
         testSpeakerTicksLeft = Math.Clamp(durationMs / 10, 10, 300);
         needVoiceCoilInit = true;
@@ -410,16 +407,16 @@ internal sealed class BluetoothPacer : IDisposable
 
     public void ForceVoiceCoilInit()
     {
+        lock (stateGate) { audioCfg.BumpGen(); }
         voiceCoilActive = false;
         needVoiceCoilInit = true;
-        needAudioConfigSync = true;
         Interlocked.Increment(ref hwAudioInvalidateGen);
         SignalWake();
     }
 
     public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted, bool overrideTriggers = false, bool overrideLight = false, bool suppressGameMicLed = false, bool overridePlayerLeds = false)
     {
-        bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted || cfgAllowBtMic != p.AllowBtMic;
+        bool routeOrVolChanged;
         bool needZeroClassicRumble = false;
         lock (stateGate)
         {
@@ -438,8 +435,7 @@ internal sealed class BluetoothPacer : IDisposable
                 needZeroClassicRumble = true;
             }
             cfgRumblePct = newRumble;
-            cfgSpeakerVol = p.Speaker;
-            cfgAudioRoute = (int)p.BtAudio;
+            routeOrVolChanged = audioCfg.UpdateProfile(p.BtAudio, p.Speaker, micMuted, p.AllowBtMic);
             cfgMicMuted = micMuted;
             cfgAllowBtMic = p.AllowBtMic;
             cfgHidHideActive = hidHideActive;
@@ -451,7 +447,6 @@ internal sealed class BluetoothPacer : IDisposable
         }
         if (routeOrVolChanged)
         {
-            needAudioConfigSync = true;
             if (voiceCoilActive || IsMicDuplexActive) needVoiceCoilInit = true;
             SignalWake();
         }
@@ -762,8 +757,8 @@ internal sealed class BluetoothPacer : IDisposable
         Interlocked.Increment(ref ingestStreamGen);
         if (streaming)
         {
+            lock (stateGate) { audioCfg.BumpGen(); }
             needVoiceCoilInit = true;
-            needAudioConfigSync = true;
             SignalWake();
         }
     }
@@ -800,25 +795,16 @@ internal sealed class BluetoothPacer : IDisposable
 
     void OnAudioControlChanged(object? sender, HMAudioControlChangedEventArgs e)
     {
-        bool changed = false;
-        if (string.Equals(e.Function, "microphone", StringComparison.OrdinalIgnoreCase))
+        bool changed;
+        lock (stateGate)
         {
-            if (e.IsMute) { changed = hostMicMuted != e.MuteValue; hostMicMuted = e.MuteValue; }
-            else { int pct = MapHostMicDbToPct(e.VolumeDb); changed = hostMicPct != pct; hostMicPct = pct; }
-        }
-        else if (string.Equals(e.Function, "speaker", StringComparison.OrdinalIgnoreCase))
-        {
-            if (e.IsMute) { changed = hostSpeakerMuted != e.MuteValue; hostSpeakerMuted = e.MuteValue; }
-            else { int pct = MapHostSpeakerDbToPct(e.VolumeDb); changed = hostSpeakerPct != pct; hostSpeakerPct = pct; }
-        }
-        else
-        {
-            changed = true;
+            changed = audioCfg.UpdateHostControl(e.Function, e.IsMute, e.MuteValue, e.VolumeDb);
+            hostMicMuted = audioCfg.HostMicMuted;
+            hostMicPct = audioCfg.HostMicPct;
         }
         if (changed)
         {
-            needVoiceCoilInit = true;
-            needAudioConfigSync = true;
+            if (voiceCoilActive || IsMicDuplexActive) needVoiceCoilInit = true;
             SignalWake();
         }
     }
@@ -1343,10 +1329,12 @@ internal sealed class BluetoothPacer : IDisposable
         bool hapFilterActive = false;
         bool audioPrimed = false;
         bool recoveringFromUnderrun = false;
-        int lastAudioRoute = cfgAudioRoute;
+        int lastAudioRoute;
+        lock (stateGate) lastAudioRoute = (int)audioCfg.CaptureSnapshot().Route;
         int seenHwAudioInvalidateGen = Volatile.Read(ref hwAudioInvalidateGen);
         BtAudioHardwareState hwAudioState = default;
         long nextAudioConfigRetryMs = 0;
+        long lastAttemptedAudioConfigGen = 0;
         ResamplerState resamplerState = default;
         BtStreamBackoffPolicy streamBackoff = default;
         bool wasAudioSuppressed = false;
@@ -1513,29 +1501,36 @@ internal sealed class BluetoothPacer : IDisposable
                 }
             }
 
-            // 2. Capture ONE consistent per-tick audio/routing snapshot so DSP conditioning, hardware DAC sync,
-            // and 0x39 subpacket tags (0xD3 vs 0xD6) can never disagree mid-tick.
+            // 2. Capture ONE atomic per-tick audio/routing/mic snapshot under stateGate so concurrent
+            // UpdateConfig / UAC callbacks can never tear route vs volume (e.g. Headphone 10% -> Speaker 100%)
+            // or lose a mid-flight mic-mute update. Lock is released immediately before any DSP/Opus/HID I/O.
             int curInvGen = Volatile.Read(ref hwAudioInvalidateGen);
             if (curInvGen != seenHwAudioInvalidateGen)
             {
                 seenHwAudioInvalidateGen = curInvGen;
                 hwAudioState.Invalidate();
             }
-            int tickRouteInt = cfgAudioRoute;
-            var tickRoute = (BtAudioRoute)tickRouteInt;
-            bool tickIsHeadset = tickRoute == BtAudioRoute.Headphone;
-            int effSpeakerVol = cfgSpeakerVol >= 0 ? Math.Clamp(cfgSpeakerVol, 0, 100) : (hostSpeakerMuted ? 0 : hostSpeakerPct);
-            bool effMicMuted = cfgMicMuted || hostMicMuted;
-            int tickMicPct = hostMicPct;
             bool testingHaptics = testHapticsTicksLeft > 0;
             bool testingSpeaker = testSpeakerTicksLeft > 0;
+            BtAudioConfigSnapshot tickAudioSnap;
+            lock (stateGate)
+            {
+                if (wasTestingSpeaker && !testingSpeaker)
+                    audioCfg.BumpGen();
+                tickAudioSnap = audioCfg.CaptureSnapshot();
+            }
+            var tickRoute = tickAudioSnap.Route;
+            int tickRouteInt = (int)tickRoute;
+            bool tickIsHeadset = tickRoute == BtAudioRoute.Headphone;
+            int effSpeakerVol = tickAudioSnap.SpeakerVolPct;
+            bool effMicMuted = tickAudioSnap.MicMuted;
+            int tickMicPct = tickAudioSnap.MicVolPct;
             int tickAudioVolTarget = testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol;
             if (wasTestingSpeaker && !testingSpeaker)
             {
                 // Restore configured speaker routing/volume and reset resampler BEFORE PopAudioFrame primes fresh audio
                 // so a newly armed 20 ms fade-in is never erased.
                 needVoiceCoilInit = true;
-                needAudioConfigSync = true;
                 hasBatchFrame0 = false;
                 resamplerState = default;
             }
@@ -1742,10 +1737,12 @@ internal sealed class BluetoothPacer : IDisposable
             bool tickHasLiveClassicRumble = hasState && Reports.IsClassicRumbleCommand(tickState47);
             bool allowVoiceCoilNow = (!classicRumbleLatched && (!voiceCoilActive || needVoiceCoilInit)) || explicitVoiceCoilRestore;
             bool audioActiveOrConfigured = wantAudio || audioHoldTicks > 0 || duplexMic || testingSpeaker || hwAudioState.Confirmed;
-            bool hwMismatch = audioActiveOrConfigured && !hwAudioState.Matches(tickRoute, tickAudioVolTarget);
+            bool hwMismatch = audioActiveOrConfigured && !hwAudioState.Matches(tickRoute, tickAudioVolTarget, effMicMuted, tickMicPct, tickAudioSnap.Gen);
+            bool freshAudioConfigGen = tickAudioSnap.Gen != lastAttemptedAudioConfigGen;
             bool wantVoiceCoilInit = (hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit || explicitVoiceCoilRestore) && allowVoiceCoilNow;
-            bool wantAudioOnlyConfig = audioActiveOrConfigured && (needAudioConfigSync || (hwMismatch && tickNowMs >= nextAudioConfigRetryMs));
+            bool wantAudioOnlyConfig = audioActiveOrConfigured && hwMismatch && (freshAudioConfigGen || tickNowMs >= nextAudioConfigRetryMs);
             bool didVoiceCoilInit = false;
+            long sentAudioConfigGen = 0;
             if (wantVoiceCoilInit)
             {
                 bool restoredSinceDrain;
@@ -1775,7 +1772,6 @@ internal sealed class BluetoothPacer : IDisposable
                     // Clear flags BEFORE applying our unified tick snapshot so any concurrent callback re-arms for next tick.
                     voiceCoilActive = true;
                     needVoiceCoilInit = false;
-                    needAudioConfigSync = false;
                     explicitVoiceCoilRestore = false;
                     Reports.FillBtAudioRouteAndVolumeBody(
                         scratch47,
@@ -1788,13 +1784,14 @@ internal sealed class BluetoothPacer : IDisposable
                     MergeStateBody47(tickState47, scratch47);
                     hasState = true;
                     didVoiceCoilInit = true;
+                    sentAudioConfigGen = tickAudioSnap.Gen;
+                    lastAttemptedAudioConfigGen = tickAudioSnap.Gen;
                 }
             }
             if (!didVoiceCoilInit && wantAudioOnlyConfig)
             {
                 // Classic rumble is active/latched, so do NOT touch actuator ownership bits (0x01/0x02/motors),
                 // but still push audio routing, DAC volumes (b[4]/b[5]), mic state, and 0 dB speaker preamp (b[37]=0)!
-                needAudioConfigSync = false;
                 Reports.FillBtAudioRouteAndVolumeBody(
                     scratch47,
                     tickRoute,
@@ -1805,6 +1802,8 @@ internal sealed class BluetoothPacer : IDisposable
                 if (!hasState) Array.Clear(tickState47);
                 MergeStateBody47(tickState47, scratch47);
                 hasState = true;
+                sentAudioConfigGen = tickAudioSnap.Gen;
+                lastAttemptedAudioConfigGen = tickAudioSnap.Gen;
             }
 
             // Enforce physical packet separation between RELEASE_LEDS (0x08) and non-zero player LEDs (0x10):
@@ -1819,10 +1818,11 @@ internal sealed class BluetoothPacer : IDisposable
                 bool stateWasMotorStop = stateWasClassicRumble && tickState47[2] == 0 && tickState47[3] == 0;
                 bool stateWasVoiceCoilInit = stateWasAudioRestore && (tickState47[0] & 0xF0) == 0xF0;
                 bool stateHadAudioConfig = (tickState47[0] & 0xF0) == 0xF0;
-                // Only physically confirmed synchronous delivery (WriteOutcome.Ok) advances confirmed hardware audio DAC/route!
-                if (outcome == WriteOutcome.Ok && TryExtractConfirmedAudioState(tickState47, out var confRoute, out int confVolPct, out byte confDacByte))
+                // Only physically confirmed synchronous delivery (WriteOutcome.Ok) advances confirmed hardware audio DAC/route/mic!
+                if (outcome == WriteOutcome.Ok &&
+                    TryExtractConfirmedAudioState(tickState47, out var confRoute, out int confVolPct, out byte confDacByte, out bool confMicMuted, out byte confMicVolByte))
                 {
-                    hwAudioState.OnConfirmed(confRoute, confVolPct, confDacByte);
+                    hwAudioState.OnConfirmed(confRoute, confVolPct, confDacByte, confMicMuted, confMicVolByte, sentAudioConfigGen);
                     nextAudioConfigRetryMs = 0;
                 }
                 if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
@@ -2118,7 +2118,8 @@ internal sealed class BluetoothPacer : IDisposable
                     audioPeakPct = 0;
                 }
                 // Enter zero-CPU event-driven sleep once silent, with instant wake on new audio/haptics/state/mic.
-                if (!audioStreaming && !duplexMic && !explicitVoiceCoilRestore && !needAudioConfigSync && !(needVoiceCoilInit && !classicRumbleLatched) &&
+                // Never block idle sleep on an unactionable audio config sync when audio/haptics/mic are inactive.
+                if (!audioStreaming && !duplexMic && !explicitVoiceCoilRestore && !(needVoiceCoilInit && !classicRumbleLatched) &&
                     !(needLightbarInit && Environment.TickCount64 >= Volatile.Read(ref lightbarInitNextRetryMs)) &&
                     audioHoldTicks == 0 && hapHoldTicks == 0 &&
                     testHapticsTicksLeft == 0 && testSpeakerTicksLeft == 0 && testTriggerTicksLeft == 0 &&
@@ -2126,8 +2127,18 @@ internal sealed class BluetoothPacer : IDisposable
                     Volatile.Read(ref audWrite) == Volatile.Read(ref audRead))
                 {
                     bool pendingNow;
-                    lock (stateGate) pendingNow = hasPendingState;
-                    if (!pendingNow)
+                    bool newerAudioConfigArrived;
+                    lock (stateGate)
+                    {
+                        pendingNow = hasPendingState;
+                        newerAudioConfigArrived = audioCfg.ConfigGen != tickAudioSnap.Gen;
+                    }
+                    bool audioSyncStillNeeded = newerAudioConfigArrived ||
+                        !hwAudioState.Matches(tickRoute, tickAudioVolTarget, effMicMuted, tickMicPct, tickAudioSnap.Gen);
+                    bool audioRetryReady = newerAudioConfigArrived ||
+                        tickAudioSnap.Gen != lastAttemptedAudioConfigGen ||
+                        Environment.TickCount64 >= nextAudioConfigRetryMs;
+                    if (!pendingNow && !ShouldBlockIdleForAudioConfig(audioActiveOrConfigured, audioSyncStillNeeded, audioRetryReady))
                     {
                         if (hapFilterActive) { lpfL = default; lpfR = default; hapFilterActive = false; }
                         audioPrimed = false;
@@ -2413,6 +2424,83 @@ internal sealed class BluetoothPacer : IDisposable
         return (short)Math.Clamp(val, -32768, 32767);
     }
 
+    internal readonly record struct BtAudioConfigSnapshot(
+        BtAudioRoute Route,
+        int SpeakerVolPct,
+        bool MicMuted,
+        int MicVolPct,
+        long Gen);
+
+    internal struct BtAudioConfigState
+    {
+        public BtAudioRoute CfgAudioRoute;
+        public int CfgSpeakerVol;
+        public bool CfgMicMuted;
+        public bool CfgAllowBtMic;
+        public int HostSpeakerPct;
+        public bool HostSpeakerMuted;
+        public int HostMicPct;
+        public bool HostMicMuted;
+        public long ConfigGen;
+
+        public static BtAudioConfigState CreateDefault() => new()
+        {
+            CfgAudioRoute = BtAudioRoute.Speaker,
+            CfgSpeakerVol = -1,
+            CfgMicMuted = false,
+            CfgAllowBtMic = false,
+            HostSpeakerPct = 85,
+            HostSpeakerMuted = false,
+            HostMicPct = 80,
+            HostMicMuted = false,
+            ConfigGen = 1
+        };
+
+        public bool UpdateProfile(BtAudioRoute route, int speakerVol, bool micMuted, bool allowBtMic)
+        {
+            bool changed = CfgAudioRoute != route || CfgSpeakerVol != speakerVol || CfgMicMuted != micMuted || CfgAllowBtMic != allowBtMic;
+            CfgAudioRoute = route;
+            CfgSpeakerVol = speakerVol;
+            CfgMicMuted = micMuted;
+            CfgAllowBtMic = allowBtMic;
+            if (changed) ConfigGen++;
+            return changed;
+        }
+
+        public bool UpdateHostControl(string? function, bool isMute, bool muteValue, double volumeDb)
+        {
+            bool changed;
+            if (string.Equals(function, "microphone", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isMute) { changed = HostMicMuted != muteValue; HostMicMuted = muteValue; }
+                else { int pct = MapHostMicDbToPct(volumeDb); changed = HostMicPct != pct; HostMicPct = pct; }
+            }
+            else if (string.Equals(function, "speaker", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isMute) { changed = HostSpeakerMuted != muteValue; HostSpeakerMuted = muteValue; }
+                else { int pct = MapHostSpeakerDbToPct(volumeDb); changed = HostSpeakerPct != pct; HostSpeakerPct = pct; }
+            }
+            else
+            {
+                changed = true;
+            }
+            if (changed) ConfigGen++;
+            return changed;
+        }
+
+        public void BumpGen() => ConfigGen++;
+
+        public readonly BtAudioConfigSnapshot CaptureSnapshot()
+        {
+            int effSpeakerVol = CfgSpeakerVol >= 0 ? Math.Clamp(CfgSpeakerVol, 0, 100) : (HostSpeakerMuted ? 0 : HostSpeakerPct);
+            bool effMicMuted = CfgMicMuted || HostMicMuted;
+            return new BtAudioConfigSnapshot(CfgAudioRoute, effSpeakerVol, effMicMuted, HostMicPct, ConfigGen);
+        }
+    }
+
+    internal static bool ShouldBlockIdleForAudioConfig(bool audioActiveOrConfigured, bool hasPendingAudioSync, bool retryReady = true) =>
+        audioActiveOrConfigured && hasPendingAudioSync && retryReady;
+
     internal static byte EncodeDacVolumeByte(BtAudioRoute route, int volPct)
     {
         int v = Math.Clamp(volPct, 0, 100);
@@ -2422,11 +2510,25 @@ internal sealed class BluetoothPacer : IDisposable
             : (byte)(0x3D + (0x64 - 0x3D) * v / 100);
     }
 
-    internal static bool TryExtractConfirmedAudioState(ReadOnlySpan<byte> body47, out BtAudioRoute route, out int volPct, out byte dacByte)
+    internal static byte EncodeMicVolumeByte(bool micMuted, int micVolPct)
+    {
+        int mVol = micMuted ? 0 : Math.Clamp(micVolPct, 0, 100);
+        return mVol > 0 ? (byte)Math.Clamp((int)Math.Round(mVol * 0x40 / 100.0), 1, 0x40) : (byte)0;
+    }
+
+    internal static bool TryExtractConfirmedAudioState(
+        ReadOnlySpan<byte> body47,
+        out BtAudioRoute route,
+        out int volPct,
+        out byte dacByte,
+        out bool micMuted,
+        out byte micVolByte)
     {
         route = BtAudioRoute.Speaker;
         volPct = 0;
         dacByte = 0;
+        micMuted = false;
+        micVolByte = 0;
         if (body47.Length < 38 || (body47[0] & 0xF0) != 0xF0) return false;
         bool isSpeaker = (body47[7] & 0x30) == 0x30;
         route = isSpeaker ? BtAudioRoute.Speaker : BtAudioRoute.Headphone;
@@ -2441,6 +2543,8 @@ internal sealed class BluetoothPacer : IDisposable
             dacByte = body47[4];
             volPct = dacByte == 0 ? 0 : Math.Clamp((int)Math.Ceiling(dacByte * 100.0 / 0x7F), 1, 100);
         }
+        micMuted = (body47[1] & 0x02) != 0 ? (body47[9] & 0x10) != 0 : body47[6] == 0;
+        micVolByte = body47[6];
         return true;
     }
 
@@ -2450,16 +2554,45 @@ internal sealed class BluetoothPacer : IDisposable
         public BtAudioRoute ConfirmedRoute;
         public int ConfirmedVolPct;
         public byte ConfirmedDacByte;
+        public bool ConfirmedMicMuted;
+        public byte ConfirmedMicVolByte;
+        public long ConfirmedConfigGen;
 
-        public void OnConfirmed(BtAudioRoute route, int volPct, byte dacByte)
+        public void OnConfirmed(
+            BtAudioRoute route,
+            int volPct,
+            byte dacByte,
+            bool micMuted = false,
+            byte micVolByte = 0,
+            long configGen = 0)
         {
             Confirmed = true;
             ConfirmedRoute = route;
             ConfirmedVolPct = Math.Clamp(volPct, 0, 100);
             ConfirmedDacByte = dacByte;
+            ConfirmedMicMuted = micMuted;
+            ConfirmedMicVolByte = micVolByte;
+            ConfirmedConfigGen = configGen;
         }
 
-        public void Invalidate() => Confirmed = false;
+        public void Invalidate()
+        {
+            Confirmed = false;
+            ConfirmedConfigGen = 0;
+        }
+
+        public readonly bool Matches(
+            BtAudioRoute targetRoute,
+            int targetVolPct,
+            bool targetMicMuted,
+            int targetMicPct,
+            long currentConfigGen) =>
+            Confirmed &&
+            ConfirmedRoute == targetRoute &&
+            ConfirmedDacByte == EncodeDacVolumeByte(targetRoute, targetVolPct) &&
+            ConfirmedMicMuted == targetMicMuted &&
+            ConfirmedMicVolByte == EncodeMicVolumeByte(targetMicMuted, targetMicPct) &&
+            ConfirmedConfigGen == currentConfigGen;
 
         public readonly bool Matches(BtAudioRoute targetRoute, int targetVolPct) =>
             Confirmed && ConfirmedRoute == targetRoute && ConfirmedDacByte == EncodeDacVolumeByte(targetRoute, targetVolPct);

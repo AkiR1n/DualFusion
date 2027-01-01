@@ -273,12 +273,15 @@ internal sealed class AudioGuard : IDisposable
                     if (saved == null || saved.State != DeviceState.Active) return false;
                 }
                 catch { return false; }
-                if (shouldContinue != null && !shouldContinue()) return false;
                 if (policy == null)
                 {
                     rawPolicy = new PolicyConfigClient();
                     policy = (IPolicyConfig)rawPolicy;
                 }
+                // Re-verify immediately before SetDefaultEndpoint in case the session was cancelled
+                // or the user already switched away from DualSense during COM activation / device probing.
+                if (shouldContinue != null && !shouldContinue()) return false;
+                if (!IsRoleHijackedByDualSense(en, flow, role, virtualOnly, expectedId)) return false;
                 return policy.SetDefaultEndpoint(savedId, role) == 0;
             }
 
