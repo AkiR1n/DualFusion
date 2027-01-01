@@ -6900,7 +6900,8 @@ static class Tests
                     gpUp[9] = 0x00; // genuine D-Pad Up (hat 0)
                     gpUp[34] = gpUp[38] = 0x80; // touch inactive
                     BinaryPrimitives.WriteUInt32LittleEndian(gpUp.AsSpan(74, 4), Reports.Crc(0xa1, gpUp.AsSpan(0, 74)));
-                    bool upParsedOk = !Frame.IsNonGamepadBt31(gpUp) && Frame.Parse(gpUp, out var upFrame) &&
+                    Frame upFrame = default;
+                    bool upParsedOk = !Frame.IsNonGamepadBt31(gpUp) && Frame.Parse(gpUp, out upFrame) &&
                                       upFrame.Held(4) && upFrame.Bits == (1 << 4);
                     var upMapped = upParsedOk ? neutralMapper.Apply(upFrame, neutralProfile, 0.004) : default;
                     var upDs5 = new byte[63];
