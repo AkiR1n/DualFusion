@@ -1885,7 +1885,7 @@ sealed class InputStream : IDisposable
 
                     if (drainToWait != null)
                     {
-                        try { drainToWait.Wait(BtWriteTerminalStuckMs); } catch { }
+                        try { drainToWait.Wait((int)BtWriteTerminalStuckMs); } catch { }
                         if (IsDisposed || btWriteTransportFaulted || !drainToWait.IsCompleted) return;
                         if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
                         try
