@@ -339,6 +339,7 @@ internal sealed class Shell : IDisposable
     nint hostHwnd;
     nint mouseHookHandle;
     bool trayScrollRequested;
+    bool trayScrollHandoffSuspended;
     bool trayHookTimerRunning;
     WinRect cachedTrayRect;
     nint cachedTrayRootHwnd;
@@ -965,18 +966,44 @@ internal sealed class Shell : IDisposable
 
     void ApplyEffectiveTrayScrollPolicy()
     {
-        bool effective = trayScrollRequested && !testingMode && HasTray && !disposed;
+        bool effective = trayScrollRequested && !trayScrollHandoffSuspended && !testingMode && HasTray && !disposed;
         if (trayScrollPolicy.SetEnabled(effective) || (!effective && (mouseHookHandle != 0 || trayHookTimerRunning)))
             UnhookTrayScroll();
     }
 
-    // Explicitly unhooks any active WH_MOUSE_LL hook and stops its idle timer before HeadlessHost
-    // exits its message pump for WinUI handoff, while preserving trayScrollRequested so WinUI can
-    // re-arm seamlessly on the next tray hover.
+    // Explicitly unhooks any active WH_MOUSE_LL hook, stops its idle timer, and blocks premature re-arming
+    // during the Headless -> WinUI handoff gap while preserving trayScrollRequested.
     internal void SuspendTrayScrollForHandoff()
     {
-        if (trayScrollPolicy.SuspendForHandoff() || mouseHookHandle != 0 || trayHookTimerRunning)
-            UnhookTrayScroll();
+        trayScrollHandoffSuspended = true;
+        trayScrollPolicy.SuspendForHandoff();
+        ApplyEffectiveTrayScrollPolicy();
+    }
+
+    // Called once WinUI's DispatcherQueue message pump and TrayScrolled subscription are live.
+    // Re-enables tray scroll policy and actively re-arms the hook if the stationary pointer is still
+    // resting inside the tray icon rect on the matching taskbar/overflow root window.
+    internal void ResumeTrayScrollAfterHandoff()
+    {
+        if (!trayScrollHandoffSuspended) return;
+        trayScrollHandoffSuspended = false;
+        ApplyEffectiveTrayScrollPolicy();
+        if (!trayScrollPolicy.Enabled || testingMode || !HasTray || disposed) return;
+        long now = Environment.TickCount64;
+        RefreshTrayRectOnHover(now, fromHover: true);
+        if (!trayRectValid) return;
+        if (GetCursorPos(out var cur) &&
+            PointInWinRect(cur.X, cur.Y, cachedTrayRect.Left, cachedTrayRect.Top, cachedTrayRect.Right, cachedTrayRect.Bottom))
+        {
+            nint under = WindowFromPoint(cur);
+            nint root = under != 0 ? GetAncestor(under, GaRoot) : 0;
+            if (cachedTrayRootHwnd != 0 && root == cachedTrayRootHwnd)
+                EnsureTrayScrollHookArmed(now);
+        }
+        else
+        {
+            ClearCachedTrayGeometry();
+        }
     }
 
     void ClearCachedTrayGeometry()
@@ -1007,7 +1034,7 @@ internal sealed class Shell : IDisposable
 
     void EnsureTrayScrollHookArmed(long now)
     {
-        if (!trayScrollPolicy.Enabled || testingMode || !HasTray || disposed) return;
+        if (trayScrollHandoffSuspended || !trayScrollPolicy.Enabled || testingMode || !HasTray || disposed) return;
         RefreshTrayRectOnHover(now, fromHover: true);
         if (!trayRectValid) return;
         if (!trayScrollPolicy.OnTrayHover(now)) return;
@@ -1017,24 +1044,31 @@ internal sealed class Shell : IDisposable
             trayScrollPolicy.MarkHookInstallFailed();
             return;
         }
-        if (mouseHookHandle == 0)
-            mouseHookHandle = SetWindowsHookExW(WhMouseLl, mouseHookProc, 0, 0);
-        if (mouseHookHandle == 0)
-        {
-            trayScrollPolicy.MarkHookInstallFailed();
-            return;
-        }
-        // Atomic transaction: WH_MOUSE_LL MUST NEVER stay installed without its idle-unhook timer.
+        // Acquire idle-unhook timer FIRST before installing WH_MOUSE_LL so SetTimer failure can NEVER
+        // leave a global mouse hook stranded without its timer; rollback KillTimer if SetWindowsHookExW fails.
+        bool timerCreatedNow = false;
         if (!trayHookTimerRunning)
         {
             if (SetTimer(hwnd, TrayHookIdleTimerId, TrayScrollHookPolicy.IdleCheckIntervalMs, 0) == 0)
             {
-                TryUnhookMouseHook();
-                ClearCachedTrayGeometry();
                 trayScrollPolicy.MarkHookInstallFailed();
                 return;
             }
             trayHookTimerRunning = true;
+            timerCreatedNow = true;
+        }
+        if (mouseHookHandle == 0)
+        {
+            mouseHookHandle = SetWindowsHookExW(WhMouseLl, mouseHookProc, 0, 0);
+            if (mouseHookHandle == 0)
+            {
+                if (timerCreatedNow)
+                {
+                    KillTimer(hwnd, TrayHookIdleTimerId);
+                    trayHookTimerRunning = false;
+                }
+                trayScrollPolicy.MarkHookInstallFailed();
+            }
         }
     }
 

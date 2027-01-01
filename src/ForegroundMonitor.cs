@@ -464,7 +464,14 @@ internal sealed class ForegroundMonitor : IDisposable
             return changed;
 
         lastFullSweepTick = nowTick;
+        if (ScanProcessesForBuckets(missingByName))
+            changed = true;
+        return changed;
+    }
 
+    bool ScanProcessesForBuckets(Dictionary<string, List<string>> missingByName)
+    {
+        bool foundAny = false;
         if (enumerateProcessesOverride != null)
         {
             foreach (var proc in enumerateProcessesOverride())
@@ -478,22 +485,22 @@ internal sealed class ForegroundMonitor : IDisposable
                     {
                         // Do NOT remove wp from bucket when TryTrackPid fails; keep scanning sibling instances.
                         if (TryTrackPid(wp, proc.Pid))
-                            changed = true;
+                            foundAny = true;
                         break;
                     }
                 }
             }
-            return changed;
+            return foundAny;
         }
 
         nint snap = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
         if (snap == 0 || snap == InvalidHandleValue)
-            return changed;
+            return false;
         try
         {
             var entry = new ProcessEntry32W { dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>() };
             if (!Process32FirstW(snap, ref entry))
-                return changed;
+                return false;
 
             do
             {
@@ -505,7 +512,7 @@ internal sealed class ForegroundMonitor : IDisposable
                 // Keep wp in bucket across the single snapshot so unopenable sibling PIDs never drop the path
                 // and multiple live instances are all tracked cleanly in one pass.
                 if (TryTrackCandidateFromBucket(bucket, pid))
-                    changed = true;
+                    foundAny = true;
             }
             while (Process32NextW(snap, ref entry));
         }
@@ -513,7 +520,22 @@ internal sealed class ForegroundMonitor : IDisposable
         {
             CloseHandle(snap);
         }
-        return changed;
+        return foundAny;
+    }
+
+    // Targeted replacement check for a single watched path whose last tracked handle just exited,
+    // ensuring foreground-driven Settings.Resolve() / IsRunning() never falls back to Global if a
+    // sibling instance is still running in the background before the periodic timer runs.
+    bool TryFindReplacementForPath(string path)
+    {
+        if (disposed || !watchedPaths.Contains(path)) return false;
+        string fileName = Path.GetFileName(path);
+        if (string.IsNullOrEmpty(fileName)) return false;
+        var singleBucket = new Dictionary<string, List<string>>(1, StringComparer.OrdinalIgnoreCase)
+        {
+            [fileName] = [path]
+        };
+        return ScanProcessesForBuckets(singleBucket) && runningPaths.Contains(path);
     }
 
     public bool IsRunning(string path)
@@ -532,6 +554,8 @@ internal sealed class ForegroundMonitor : IDisposable
         if (list.Count > 0) return true;
         tracked.Remove(path);
         runningPaths.Remove(path);
+        if (TryFindReplacementForPath(path))
+            return true;
         urgentSweepNeeded = true;
         return false;
     }

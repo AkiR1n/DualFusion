@@ -955,6 +955,7 @@ public partial class App : Application
                 };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
+                shell.ResumeTrayScrollAfterHandoff();
                 if (coldNoTrayHandoff) RegisterShortcuts();
             }
             else

@@ -6945,8 +6945,8 @@ static class Tests
                                               ReferenceEquals(resGood, hGood) && !hGood.IsClosed;
 
                         string gameA = @"C:\Games\MultiGame.exe";
-                        var alive = new Dictionary<int, bool> { [2001] = false, [2002] = true, [2003] = true, [2004] = true };
-                        var openable = new HashSet<int> { 2002, 2003, 2004 }; // 2001 cannot be opened (e.g. exiting/protected)
+                        var alive = new Dictionary<int, bool> { [2001] = false, [2002] = true, [2003] = true, [2004] = true, [2005] = true };
+                        var openable = new HashSet<int> { 2002, 2003, 2004, 2005 }; // 2001 cannot be opened (e.g. exiting/protected)
                         var handlesByPid = new Dictionary<int, Microsoft.Win32.SafeHandles.SafeProcessHandle>();
                         var pidByHandle = new Dictionary<Microsoft.Win32.SafeHandles.SafeProcessHandle, int>(ReferenceEqualityComparer.Instance);
                         var procTable = new List<(int Pid, string ExeName, string FullPath)>
@@ -6967,7 +6967,8 @@ static class Tests
                             pidByHandle.TryGetValue(h, out int pid) && alive.TryGetValue(pid, out bool isLive) && isLive;
 
                         var multiCfg = new Settings();
-                        multiCfg.Bind(gameA);
+                        int boundGameIdx = multiCfg.Bind(gameA);
+                        var boundGameProf = multiCfg.Profiles[boundGameIdx];
                         int fgEvents = 0;
                         var fgMulti = new ForegroundMonitor(multiCfg, installHook: false, FakeOpen, FakeAlive, () => procTable);
                         fgMulti.ForegroundChanged += _ => fgEvents++;
@@ -6994,19 +6995,32 @@ static class Tests
                         bool urgentOk = urgentReplaced && handlesByPid[2003].IsClosed &&
                                         fgMulti.TrackedCount == 1 && fgMulti.IsRunning(gameA) && !handlesByPid[2004].IsClosed;
 
+                        // B3b-3: Event-first race — foreground switches to Explorer BEFORE SweepMissingWatchPaths runs,
+                        // right as tracked 2004 exits while background sibling 2005 is alive: Settings.Resolve() calling
+                        // IsRunning(gameA) MUST perform targeted replacement and keep boundGameProf active (zero fallback)!
+                        procTable.Clear();
+                        procTable.Add((2005, "MultiGame.exe", gameA));
+                        alive[2004] = false;
+                        var resolvedEventFirst = multiCfg.Resolve(@"C:\Windows\explorer.exe", boundGameProf, fgMulti.IsRunning);
+                        bool eventFirstOk = ReferenceEquals(resolvedEventFirst, boundGameProf) &&
+                                            handlesByPid[2004].IsClosed &&
+                                            fgMulti.TrackedCount == 1 &&
+                                            !handlesByPid[2005].IsClosed &&
+                                            fgMulti.HasAnyRunning;
+
                         // M4: Dispose closes all handles, clears state/events, and subsequent calls fail closed.
                         fgMulti.Dispose();
-                        bool disposedClean = handlesByPid[2004].IsClosed && fgMulti.TrackedCount == 0 &&
+                        bool disposedClean = handlesByPid[2005].IsClosed && fgMulti.TrackedCount == 0 &&
                                              fgMulti.WatchedCount == 0 && fgMulti.CurrentPath == "" && !fgMulti.HasAnyRunning;
-                        fgMulti.ObservePathCore(gameA, 2004, notify: true);
+                        fgMulti.ObservePathCore(gameA, 2005, notify: true);
                         bool postDisposeBlocked = !fgMulti.SyncWatchPaths(multiCfg) &&
                                                   !fgMulti.SweepMissingWatchPaths(multiCfg, nowTick: 20_000, force: true) &&
                                                   !fgMulti.PruneExitedTracked() &&
                                                   !fgMulti.IsRunning(gameA) &&
                                                   fgMulti.TrackedCount == 0 && fgEvents == 1;
 
-                        Check(verifyHelperOk && b3aOk && bothTracked && survivorOk && urgentOk && disposedClean && postDisposeBlocked,
-                              $"ForegroundMonitor B2/B3/M4 verified (verify={verifyHelperOk}, b3a={b3aOk}, multi={bothTracked}/{survivorOk}, urgent={urgentOk}, dispose={disposedClean}/{postDisposeBlocked})");
+                        Check(verifyHelperOk && b3aOk && bothTracked && survivorOk && urgentOk && eventFirstOk && disposedClean && postDisposeBlocked,
+                              $"ForegroundMonitor B2/B3/M4 verified (verify={verifyHelperOk}, b3a={b3aOk}, multi={bothTracked}/{survivorOk}, urgent={urgentOk}, eventFirst={eventFirstOk}, dispose={disposedClean}/{postDisposeBlocked})");
                     }
 
                     // 3) InputStream exclusive Read() buffer reuse (zero per-report alloc on normal path) + safe detach on timeout
@@ -7042,7 +7056,7 @@ static class Tests
 
                         // Timeout must never recycle the timed-out buffer into the next read:
                         // whether the async FileStream cancels cleanly (OperationCanceledException) or detaches,
-                        // completedCleanly stays false so the next read allocates a fresh buffer (allocs == 2).
+                        // completedCleanly stays false so the next read allocates a fresh buffer (and steady-state reuse resumes after).
                         bool timedOut = false;
                         try { stream.Read(rx, wait: 25); }
                         catch (TimeoutException) { timedOut = true; }
@@ -7050,6 +7064,7 @@ static class Tests
                         tx[63] = 0xCD;
                         server.Write(tx, 0, tx.Length);
                         int gotAfterTimeout = 0;
+                        int recoveryRetries = 0;
                         try
                         {
                             gotAfterTimeout = stream.Read(rx, wait: 500);
@@ -7057,14 +7072,23 @@ static class Tests
                         catch (TimeoutException)
                         {
                             // If the previous read detached and consumed the first write, send one more frame.
+                            recoveryRetries = 1;
                             server.Write(tx, 0, tx.Length);
                             gotAfterTimeout = stream.Read(rx, wait: 500);
                         }
                         int allocsAfterDetach = stream.ExclusiveReadBufAllocCountForTesting;
-                        bool detachFreshOk = timedOut && gotAfterTimeout == 64 && rx[1] == 0xAB && rx[63] == 0xCD &&
-                                             allocsAfterDetach == 2;
+                        // Subsequent steady-state read after recovery must reuse the fresh buffer with zero new allocations.
+                        tx[1] = 0xEF;
+                        tx[63] = 0x12;
+                        server.Write(tx, 0, tx.Length);
+                        int gotAfterRecovery = stream.Read(rx, wait: 500);
+                        int allocsAfterSteady = stream.ExclusiveReadBufAllocCountForTesting;
+                        bool detachFreshOk = timedOut && gotAfterTimeout == 64 && gotAfterRecovery == 64 &&
+                                             rx[1] == 0xEF && rx[63] == 0x12 &&
+                                             allocsAfterDetach == 2 + recoveryRetries &&
+                                             allocsAfterSteady == allocsAfterDetach;
                         Check(allMatched && allocsAfter200 == 1 && detachFreshOk,
-                              $"InputStream exclusive Read() reuses buffer across 200 reads (allocs={allocsAfter200}) and detaches safely on timeout (allocsAfterDetach={allocsAfterDetach})");
+                              $"InputStream exclusive Read() reuses buffer across 200 reads (allocs={allocsAfter200}) and detaches safely on timeout (allocsAfterDetach={allocsAfterDetach}, retries={recoveryRetries}, steady={allocsAfterSteady})");
                     }
 
                     // 4) Engine.ComputeCompositeAudioPollMs (M5): exact boundaries 19_999 / 20_000 / 59_999 / 60_000 & mounting without warning
@@ -7078,25 +7102,29 @@ static class Tests
                           Engine.ComputeCompositeAudioPollMs(stillMounting: false, elapsedSinceMountMs: 4_500_000, hasWarning: false) == 60000,
                           "Engine.ComputeCompositeAudioPollMs enforces exact 20s/60s boundaries for mounting (with or without warning) and steady-state backoff");
 
-                    // 5) M8: Production-path wraparound tests — SensorTimestamp crossing EXACT 0u, real BluetoothPacer.PopAudioFrame /
-                    //    PopHapticsFrame across int.MaxValue -> int.MinValue (prebuf, steady read, hard trim, underrun), and IIR denormal flush.
+                    // 5) M8: Production-path wraparound tests — QPC crossing 2^32 & SensorTimestamp crossing EXACT 0u,
+                    //    real BluetoothPacer.PopAudioFrame / PopHapticsFrame across int.MaxValue -> int.MinValue with
+                    //    per-sample monotonic sequence continuity (prebuf, steady read, hard trim, underrun), and IIR denormal flush.
                     {
                         var wrapCol = new TelemetryCollector();
                         var wrapSnap = new TelemetrySnapshot();
                         const double fakeFreq = 1_000_000.0;
-                        long qpc = 4_294_967_296L; // > 2^32 us (71.58 min)
+                        long qpc = (long)uint.MaxValue - 1000L; // crosses exact 2^32 us (71.58 min) during loop!
+                        bool qpcCrossed2p32 = false;
                         uint ts = unchecked(0u - 30_000u); // 10 frames @ 3000 ticks -> hits EXACT 0u on k=9!
                         bool hitExactZero = false;
                         for (int k = 0; k < 200; k++)
                         {
+                            long prevQ = qpc;
                             qpc += 1000;
+                            if (prevQ <= uint.MaxValue && qpc > uint.MaxValue) qpcCrossed2p32 = true;
                             ts = unchecked(ts + 3000u);
                             if (ts == 0u) hitExactZero = true;
                             var rf = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false, SensorTimestamp: ts);
                             wrapCol.Record(rf, qpc, pipelineUs: 30.0, tickFrequency: fakeFreq);
                         }
                         wrapCol.CopyTo(wrapSnap);
-                        bool telemetryWrapOk = hitExactZero && wrapSnap.HasSensorClock && wrapSnap.DroppedFrames == 0 &&
+                        bool telemetryWrapOk = qpcCrossed2p32 && hitExactZero && wrapSnap.HasSensorClock && wrapSnap.DroppedFrames == 0 &&
                                                wrapSnap.MeasuredHz is >= 950 and <= 1050;
 
                         var ds4Wrap = new byte[63];
@@ -7114,71 +7142,96 @@ static class Tests
                         bool ds4WrapOk = ds4Ts1 == 0xFFFF && ds4TsZero == 0x0000 && ds4Ts2 == 0x0001;
 
                         // Real BluetoothPacer.PopAudioFrame across int.MaxValue -> int.MinValue:
-                        // (a) pre-buffer wait (<AudioPrebufFrames) -> primed -> exact sample continuity across wrap
+                        // (a) pre-buffer wait (<AudioPrebufFrames) -> primed -> sample-by-sample monotonic continuity across wrap
                         const int ringFrames = 8192;
                         const int ringMask = ringFrames - 1;
+                        static short SeqSampleL(int seq) => (short)(((seq * 37 + 13) & 0x3FFF) + 1);
+                        static short SeqSampleR(int seq) => (short)-SeqSampleL(seq);
                         var audRing = new short[ringFrames * 2];
                         var audDest = new short[BluetoothPacer.MaxDriftInputFrames * 2];
                         int audR = int.MaxValue - 600;
                         int audW = audR;
-                        void WriteAudioFrames(int count, short tagBase)
+                        int audWriteSeq = 0;
+                        void WriteAudioSeqFrames(int count)
                         {
                             for (int i = 0; i < count; i++)
                             {
                                 int idx = (unchecked(audW + i) & ringMask) * 2;
-                                audRing[idx] = unchecked((short)(tagBase + (i & 0xFF)));
-                                audRing[idx + 1] = unchecked((short)-(tagBase + (i & 0xFF)));
+                                int seqId = audWriteSeq++;
+                                audRing[idx] = SeqSampleL(seqId);
+                                audRing[idx + 1] = SeqSampleR(seqId);
                             }
                             audW = unchecked(audW + count);
                         }
+                        static bool VerifySeqSlice(short[] dest, int startSeq, int count)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (dest[i * 2] != SeqSampleL(startSeq + i) || dest[i * 2 + 1] != SeqSampleR(startSeq + i))
+                                    return false;
+                            }
+                            return true;
+                        }
 
                         bool primed = false;
-                        WriteAudioFrames(BluetoothPacer.AudioPrebufFrames - 100, 1000); // spans across int.MaxValue -> int.MinValue!
+                        WriteAudioSeqFrames(BluetoothPacer.AudioPrebufFrames - 100); // spans across int.MaxValue -> int.MinValue!
                         bool prebufHeld = !BluetoothPacer.PopAudioFrame(audRing, ref audR, ref audW, audDest, streaming: true, ref primed,
                             out int popped0, out bool ur0, out bool tr0, out int rem0) &&
                             !primed && popped0 == 0 && !ur0 && !tr0 && rem0 == BluetoothPacer.AudioPrebufFrames - 100;
 
-                        WriteAudioFrames(100, 2000); // now avail == AudioPrebufFrames (1280), audW < 0 < audR
+                        WriteAudioSeqFrames(100); // now avail == AudioPrebufFrames (1280), audW < 0 < audR
                         bool popWrapOk = BluetoothPacer.PopAudioFrame(audRing, ref audR, ref audW, audDest, streaming: true, ref primed,
                             out int popped1, out bool ur1, out bool tr1, out int rem1) &&
                             primed && popped1 == BluetoothPacer.TickInputFrames && !ur1 && !tr1 &&
                             rem1 == BluetoothPacer.AudioPrebufFrames - BluetoothPacer.TickInputFrames &&
-                            audDest[0] == 1000 && audDest[1] == -1000;
+                            VerifySeqSlice(audDest, 0, popped1);
 
-                        // Pop once more so audR itself crosses int.MaxValue -> int.MinValue, then trigger underrun (<512 left)
+                        // Pop once more so audR itself crosses int.MaxValue -> int.MinValue, verifying every single sample, then underrun (<512 left)
                         bool popCrossR = BluetoothPacer.PopAudioFrame(audRing, ref audR, ref audW, audDest, streaming: true, ref primed,
                             out int popped2, out bool ur2, out bool tr2, out int rem2) &&
-                            primed && audR < 0 && popped2 >= 510 && !ur2 && !tr2 && rem2 < BluetoothPacer.TickInputFrames;
+                            primed && audR < 0 && popped2 >= 510 && !ur2 && !tr2 && rem2 < BluetoothPacer.TickInputFrames &&
+                            VerifySeqSlice(audDest, popped1, popped2);
                         int audRBeforeUr = audR;
                         bool urCrossOk = !BluetoothPacer.PopAudioFrame(audRing, ref audR, ref audW, audDest, streaming: true, ref primed,
                             out int popped3, out bool ur3, out bool tr3, out int rem3) &&
                             !primed && ur3 && !tr3 && popped3 == 0 && audR == audRBeforeUr && rem3 == rem2;
 
-                        // (b) Hard trim across int.MaxValue -> int.MinValue in PopAudioFrame & PopHapticsFrame
+                        // (b) Hard trim across int.MaxValue -> int.MinValue in PopAudioFrame & PopHapticsFrame with per-sample verification
                         int trimR = int.MaxValue - 1000;
-                        int trimW = unchecked(trimR + BluetoothPacer.AudioHardTrimFrames + 500); // audW < 0 < audR, avail > 3584
+                        int trimTotal = BluetoothPacer.AudioHardTrimFrames + 500;
+                        int trimW = unchecked(trimR + trimTotal); // audW < 0 < audR, avail > 3584
+                        for (int i = 0; i < trimTotal; i++)
+                        {
+                            int idx = (unchecked(trimR + i) & ringMask) * 2;
+                            audRing[idx] = SeqSampleL(i);
+                            audRing[idx + 1] = SeqSampleR(i);
+                        }
+                        int expectedTrimStartSeq = trimTotal - (BluetoothPacer.TickInputFrames + BluetoothPacer.AudioTargetCushionFrames);
                         bool trimPrimed = true;
                         bool audTrimWrapOk = BluetoothPacer.PopAudioFrame(audRing, ref trimR, ref trimW, audDest, streaming: true, ref trimPrimed,
                             out int trimPopped, out bool trimUr, out bool trimDid, out int trimRem) &&
                             trimDid && !trimUr && trimPopped == BluetoothPacer.TickInputFrames &&
-                            trimRem == BluetoothPacer.AudioTargetCushionFrames && trimR < 0;
+                            trimRem == BluetoothPacer.AudioTargetCushionFrames && trimR < 0 &&
+                            VerifySeqSlice(audDest, expectedTrimStartSeq, trimPopped);
 
                         var hapRing = new short[ringFrames * 2];
                         var hapDest = new short[BluetoothPacer.TickInputFrames * 2];
                         int hapR = int.MaxValue - 300;
-                        int hapW = unchecked(hapR + BluetoothPacer.TickInputFrames * 7); // exceeds hardTrimLimit (5x) across wrap
-                        for (int i = 0; i < BluetoothPacer.TickInputFrames * 7; i++)
+                        int hapTotal = BluetoothPacer.TickInputFrames * 7;
+                        int hapW = unchecked(hapR + hapTotal); // exceeds hardTrimLimit (5x) across wrap
+                        for (int i = 0; i < hapTotal; i++)
                         {
                             int idx = (unchecked(hapR + i) & ringMask) * 2;
-                            hapRing[idx] = 777;
-                            hapRing[idx + 1] = -777;
+                            hapRing[idx] = SeqSampleL(i);
+                            hapRing[idx + 1] = SeqSampleR(i);
                         }
+                        int expectedHapTrimSeq = hapTotal - (BluetoothPacer.TickInputFrames * 2);
                         bool hapTrimWrapOk = BluetoothPacer.PopHapticsFrame(hapRing, ref hapR, ref hapW, hapDest,
                             needed: BluetoothPacer.TickInputFrames,
                             targetCushion: BluetoothPacer.TickInputFrames,
                             hardTrimLimit: BluetoothPacer.TickInputFrames * 5) &&
                             unchecked(hapW - hapR) == BluetoothPacer.TickInputFrames &&
-                            hapDest[0] == 777 && hapDest[1] == -777 && hapR < 0;
+                            VerifySeqSlice(hapDest, expectedHapTrimSeq, BluetoothPacer.TickInputFrames) && hapR < 0;
 
                         // DownsampleHaptics512To32 IIR denormal flush-to-zero after impulse -> long silence
                         var imp512 = new short[BluetoothPacer.TickInputFrames * 2];
