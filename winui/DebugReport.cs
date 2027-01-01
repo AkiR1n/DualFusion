@@ -53,7 +53,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             return oc.ServiceInstalled?L.T("250Hz (已装 hidusbf)","250Hz (hidusbf installed)"):"250Hz";
         }catch{return L.T("未知","Unknown");}
     }
-    internal string Summary(string[] components){
+    internal string Summary(string[] components, DebugSystemInfo? preSampledSystem = null){
         var raw=Status.Raw;
         var pad=raw==null?(Status.Connected?$"{Status.Model} / {Link} / {L.T("直连","Direct")}{(Status.Rate>0?$" / {Status.Rate} Hz":"")}":Link):$"{Status.Model} / {Link} / {(raw.Value.Full?L.T("完整报告","Full Report"):L.T("基础报告","Basic Report"))} / {Status.Rate} Hz";
         var names=Components.Names;
@@ -93,7 +93,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             $"- 映射　死区 L {Active.Left}% R {Active.Right}% 扳机 {Active.Trigger}% / 曲线 {Active.Curve}% / 触控板 {(Active.TouchMouse?"鼠标":Active.TouchSwipe?"四向轻扫":"关")} / 体感 {Flag(Active.Gyro!=0)}",
             $"- 自适应扳机　{(Triggers.Enabled?"全局覆盖":Active.TriggerEffects?.Enabled==true?"当前方案":Active.Resistance>0?"固定阻力":"关闭")} / Game Bar 接管 {Flag(GameBar)} / 警告 {Flag(Status.Warning.Length!=0)}"
         });
-        var sys=SystemInfo();
+        var sys=preSampledSystem??SystemInfo();
         string healthLine=L.IsEnglish
             ? $"- Runtime Health: Uptime {sys.UptimeSeconds/60}m{sys.UptimeSeconds%60:D2}s / WS {sys.WorkingSet64/(1024*1024)}MB / Private {sys.PrivateMemorySize64/(1024*1024)}MB / Managed {sys.ManagedBytes/(1024*1024)}MB / Handles {sys.HandleCount} (FG {sys.ForegroundTrackedHandles}) / Threads {sys.ThreadCount} / GC {sys.GcGen0}/{sys.GcGen1}/{sys.GcGen2} / CPU {sys.TotalProcessorTimeMs/1000.0:F1}s"
             : $"- 运行健康度　运行 {sys.UptimeSeconds/60}分{sys.UptimeSeconds%60:D2}秒 / 工作集 {sys.WorkingSet64/(1024*1024)}MB / 私有内存 {sys.PrivateMemorySize64/(1024*1024)}MB / 托管 {sys.ManagedBytes/(1024*1024)}MB / 句柄 {sys.HandleCount} (前景监控 {sys.ForegroundTrackedHandles}) / 线程 {sys.ThreadCount} / GC {sys.GcGen0}/{sys.GcGen1}/{sys.GcGen2} / CPU {sys.TotalProcessorTimeMs/1000.0:F1}秒";
@@ -210,8 +210,9 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 }
                 void Data<T>(string entry,T value,JsonTypeInfo<T> typeInfo)=>Add(entry,JsonSerializer.Serialize(value,typeInfo));
                 var components=Components.Read();
-                Add("environment.md",Summary(components));
-                Data("system.json",SystemInfo(),DebugJsonContext.Relaxed.DebugSystemInfo);
+                var sysInfo=SystemInfo();
+                Add("environment.md",Summary(components,sysInfo));
+                Data("system.json",sysInfo,DebugJsonContext.Relaxed.DebugSystemInfo);
                 Data("components.json",components.Select((value,i)=>new DebugComponentState(
                     Components.Names[i].Name,Components.Names[i].Feature,value)).ToArray(),DebugJsonContext.Relaxed.DebugComponentStateArray);
                 Data("devices.json",Devices(original),DebugJsonContext.Relaxed.DebugDevicesInfo);

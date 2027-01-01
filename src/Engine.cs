@@ -375,12 +375,14 @@ sealed class Engine : IDisposable
     }
 
     // Backoff schedule for composite DS5 virtual audio endpoint monitoring:
-    // fast retries during initial 20 s mount window, moderate retries for 1 min when a warning is shown,
-    // and low-churn steady-state polling thereafter (WM_DEVICECHANGE / RecheckCompositeAudio still wake immediately).
+    // fast retries during initial 20 s mount window, moderate retries for 1 min while still mounting
+    // or showing a warning, and low-churn steady-state polling thereafter (WM_DEVICECHANGE / RecheckCompositeAudio still wake immediately).
     internal static int ComputeCompositeAudioPollMs(bool stillMounting, long elapsedSinceMountMs, bool hasWarning)
     {
-        if (stillMounting && elapsedSinceMountMs < 20_000) return 1500;
-        if (hasWarning) return elapsedSinceMountMs < 60_000 ? 5000 : 15000;
+        if (stillMounting)
+            return elapsedSinceMountMs < 20_000 ? 1500 : elapsedSinceMountMs < 60_000 ? 5000 : 15000;
+        if (hasWarning)
+            return elapsedSinceMountMs < 60_000 ? 5000 : 15000;
         return 60000;
     }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;

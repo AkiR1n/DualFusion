@@ -1025,6 +1025,7 @@ internal static class HeadlessHost
             takeoverGate.CompleteLoopExitOnSta(wantQuit, paused, () => shell.BeginAdminTakeoverHandoff());
 
             shell.StopTimer();
+            shell.SuspendTrayScrollForHandoff();
             if (wantQuit)
             {
                 try { updateRequest.Dispose(); } catch { }
