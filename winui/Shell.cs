@@ -114,6 +114,73 @@ internal sealed class TrayTipHostSync
     }
 }
 
+// Pure on-demand lifecycle policy for the tray-icon wheel WH_MOUSE_LL hook.
+// Installs the global mouse hook ONLY while the user actually hovers over the tray icon,
+// and unhooks automatically after IdleUnhookMs once the cursor leaves the icon so gameplay
+// never suffers permanent system-wide low-level mouse hook overhead.
+internal sealed class TrayScrollHookPolicy
+{
+    public const long IdleUnhookMs = 2500;
+    public const uint IdleCheckIntervalMs = 500;
+
+    public bool Enabled { get; private set; }
+    public bool HookActive { get; private set; }
+    long lastHoverTick;
+    long lastWheelTick;
+
+    public bool SetEnabled(bool enabled)
+    {
+        Enabled = enabled;
+        if (!enabled && HookActive)
+        {
+            HookActive = false;
+            return true;
+        }
+        return false;
+    }
+
+    public bool OnTrayHover(long nowMs)
+    {
+        lastHoverTick = nowMs;
+        if (!Enabled || HookActive) return false;
+        HookActive = true;
+        return true;
+    }
+
+    public void MarkHookInstallFailed() => HookActive = false;
+
+    public void OnTrayWheel(long nowMs) => lastWheelTick = nowMs;
+
+    public bool ShouldUnhookOnIdleCheck(long nowMs, bool cursorInsideTrayRect)
+    {
+        if (!HookActive) return false;
+        if (!Enabled)
+        {
+            HookActive = false;
+            return true;
+        }
+        if (cursorInsideTrayRect)
+        {
+            lastHoverTick = nowMs;
+            return false;
+        }
+        long lastActivity = Math.Max(lastHoverTick, lastWheelTick);
+        if (nowMs - lastActivity >= IdleUnhookMs)
+        {
+            HookActive = false;
+            return true;
+        }
+        return false;
+    }
+
+    public bool ResetForTaskbarRecreate()
+    {
+        if (!HookActive) return false;
+        HookActive = false;
+        return true;
+    }
+}
+
 // Pure-Win32 tray icon, global hotkey, tray wheel scroll, and WM_DEVICECHANGE host.
 // Owns its own lightweight hidden top-level Win32 window (ZERO WinUI / WinRT / D3D11 dependencies!),
 // enabling Phase 3 zero-WinUI silent startup and flicker-free handoff into App on first UI open.
@@ -151,15 +218,10 @@ internal sealed class Shell : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     struct WinRect { public int Left, Top, Right, Bottom; }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct MsllHookStruct
-    {
-        public WinPoint pt;
-        public uint mouseData;
-        public uint flags;
-        public uint time;
-        public nuint dwExtraInfo;
-    }
+    // MSLLHOOKSTRUCT layout (identical on x86/x64): int pt.x @0, int pt.y @4, DWORD mouseData @8.
+    const int MsllOffsetX = 0;
+    const int MsllOffsetY = 4;
+    const int MsllOffsetMouseData = 8;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct WndClassExW
@@ -202,6 +264,7 @@ internal sealed class Shell : IDisposable
     const uint WsPopup = 0x80000000u;
     const uint WsExToolWindow = 0x00000080u;
     const nuint HostTimerId = 1;
+    const nuint TrayHookIdleTimerId = 2;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern nint GetModuleHandleW(string? moduleName);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassExW(in WndClassExW wc);
@@ -262,9 +325,11 @@ internal sealed class Shell : IDisposable
     long handledTakeoverId;
     long lastWakeTick;
     readonly TrayTipSyncState tipSync = new();
+    readonly TrayScrollHookPolicy trayScrollPolicy = new();
     Notice data;
     nint hostHwnd;
     nint mouseHookHandle;
+    bool trayHookTimerRunning;
     WinRect cachedTrayRect;
     nint cachedTrayRootHwnd;
     long lastTrayHoverTick;
@@ -881,23 +946,49 @@ internal sealed class Shell : IDisposable
     public void SetTrayScrollEnabled(bool enabled)
     {
         if (testingMode || !HasTray) enabled = false;
-        if (enabled)
+        if (trayScrollPolicy.SetEnabled(enabled) || (!enabled && (mouseHookHandle != 0 || trayHookTimerRunning)))
+            UnhookTrayScroll();
+    }
+
+    void EnsureTrayScrollHookArmed(long now)
+    {
+        if (!trayScrollPolicy.Enabled || testingMode || !HasTray || disposed) return;
+        RefreshTrayRectOnHover(now);
+        if (!trayScrollPolicy.OnTrayHover(now)) return;
+        if (mouseHookHandle == 0)
+            mouseHookHandle = SetWindowsHookExW(WhMouseLl, mouseHookProc, 0, 0);
+        if (mouseHookHandle != 0)
         {
-            if (mouseHookHandle == 0)
-                mouseHookHandle = SetWindowsHookExW(WhMouseLl, mouseHookProc, 0, 0);
+            if (!trayHookTimerRunning && hostHwnd != 0)
+            {
+                SetTimer(hostHwnd, TrayHookIdleTimerId, TrayScrollHookPolicy.IdleCheckIntervalMs, 0);
+                trayHookTimerRunning = true;
+            }
         }
-        else if (mouseHookHandle != 0)
+        else
         {
-            UnhookWindowsHookEx(mouseHookHandle);
-            mouseHookHandle = 0;
-            trayRectValid = false;
-            trayWheelRemainder = 0;
+            trayScrollPolicy.MarkHookInstallFailed();
         }
     }
 
-    void RefreshTrayRectOnHover()
+    void UnhookTrayScroll()
     {
-        long now = Environment.TickCount64;
+        if (trayHookTimerRunning && hostHwnd != 0)
+        {
+            KillTimer(hostHwnd, TrayHookIdleTimerId);
+            trayHookTimerRunning = false;
+        }
+        if (mouseHookHandle != 0)
+        {
+            UnhookWindowsHookEx(mouseHookHandle);
+            mouseHookHandle = 0;
+        }
+        trayRectValid = false;
+        trayWheelRemainder = 0;
+    }
+
+    void RefreshTrayRectOnHover(long now)
+    {
         lastTrayHoverTick = now;
         if (now - lastRectRefreshTick < 220 && trayRectValid) return;
         lastRectRefreshTick = now;
@@ -920,24 +1011,27 @@ internal sealed class Shell : IDisposable
         }
     }
 
-    // Ultra-fast non-blocking low-level mouse wheel hook: ONLY inspects WM_MOUSEWHEEL against
-    // the cached tray icon rect + taskbar root HWND (<50ns), never blocks or hijacks game scroll.
+    // Zero-alloc on-demand low-level mouse wheel hook: ONLY armed while hovering over the tray icon
+    // and auto-unhooked once cursor leaves, preventing permanent global WH_MOUSE_LL overhead during gameplay.
     nint MouseWheelHook(int nCode, nint wParam, nint lParam)
     {
-        if (nCode >= 0 && wParam == WmMouseWheel && trayRectValid)
+        if (nCode >= 0 && wParam == WmMouseWheel && lParam != 0 && trayRectValid)
         {
-            var info = Marshal.PtrToStructure<MsllHookStruct>(lParam);
+            int ptX = Marshal.ReadInt32(lParam, MsllOffsetX);
+            int ptY = Marshal.ReadInt32(lParam, MsllOffsetY);
             var r = cachedTrayRect;
-            if (info.pt.X >= r.Left && info.pt.X <= r.Right &&
-                info.pt.Y >= r.Top && info.pt.Y <= r.Bottom)
+            if (ptX >= r.Left && ptX <= r.Right &&
+                ptY >= r.Top && ptY <= r.Bottom)
             {
-                nint under = WindowFromPoint(info.pt);
+                var pt = new WinPoint { X = ptX, Y = ptY };
+                nint under = WindowFromPoint(pt);
                 nint root = under != 0 ? GetAncestor(under, GaRoot) : 0;
                 bool sameTaskbar = cachedTrayRootHwnd != 0 && root == cachedTrayRootHwnd;
                 bool freshHover = Environment.TickCount64 - lastTrayHoverTick <= 8000;
                 if (sameTaskbar || (cachedTrayRootHwnd == 0 && freshHover))
                 {
-                    short delta = unchecked((short)((info.mouseData >> 16) & 0xFFFF));
+                    uint mouseData = unchecked((uint)Marshal.ReadInt32(lParam, MsllOffsetMouseData));
+                    short delta = unchecked((short)((mouseData >> 16) & 0xFFFF));
                     if (delta != 0)
                     {
                         PostMessageW(data.hwnd, WmTrayWheel, (nint)delta, 0);
@@ -1017,7 +1111,10 @@ internal sealed class Shell : IDisposable
             data.tip = tipSync.PendingTip;
             HasTray = !testingMode && Shell_NotifyIcon(0, ref data);
             tipSync.OnTaskbarRecreated(HasTray);
-            trayRectValid = false;
+            if (trayScrollPolicy.ResetForTaskbarRecreate() || mouseHookHandle != 0 || trayHookTimerRunning)
+                UnhookTrayScroll();
+            else
+                trayRectValid = false;
         }
         if (msg == WmDeviceChange)
         {
@@ -1029,6 +1126,18 @@ internal sealed class Shell : IDisposable
         if (msg == WmTimer && (nuint)w == HostTimerId)
         {
             TimerTick?.Invoke();
+            return 0;
+        }
+        if (msg == WmTimer && (nuint)w == TrayHookIdleTimerId)
+        {
+            bool cursorInside = false;
+            if (trayRectValid && GetCursorPos(out var cur))
+            {
+                var r = cachedTrayRect;
+                cursorInside = cur.X >= r.Left && cur.X <= r.Right && cur.Y >= r.Top && cur.Y <= r.Bottom;
+            }
+            if (trayScrollPolicy.ShouldUnhookOnIdleCheck(Environment.TickCount64, cursorInside))
+                UnhookTrayScroll();
             return 0;
         }
         if (msg == WmAppWake)
@@ -1065,6 +1174,7 @@ internal sealed class Shell : IDisposable
             if (delta != 0)
             {
                 long now = Environment.TickCount64;
+                trayScrollPolicy.OnTrayWheel(now);
                 if (now - lastTrayWheelTick > 250 || (trayWheelRemainder != 0 && Math.Sign(trayWheelRemainder) != Math.Sign(delta)))
                     trayWheelRemainder = 0;
                 lastTrayWheelTick = now;
@@ -1088,7 +1198,7 @@ internal sealed class Shell : IDisposable
             if (l == 0x200)
             {
                 if (tipSync.NeedsApply) tipSync.RetryPending(HasTray, SendTipToShell);
-                if (mouseHookHandle != 0) RefreshTrayRectOnHover();
+                if (trayScrollPolicy.Enabled) EnsureTrayScrollHookArmed(Environment.TickCount64);
             }
             if (l == 0x202) dispatch(0);
             if (l == 0x208) dispatch(3);

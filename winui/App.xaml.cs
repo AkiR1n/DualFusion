@@ -113,6 +113,7 @@ public partial class App : Application
     Mutex? elevatedMutex;
     EventWaitHandle? updateRequest;
     ForegroundMonitor? foregroundMonitor;
+    internal int ForegroundTrackedCount => foregroundMonitor?.TrackedCount ?? 0;
     GameBarMonitor? gameBarMonitor;
     bool gameBarRedirected;
     bool trayLaunch;
@@ -977,7 +978,8 @@ public partial class App : Application
             }
 
             // Phase 1: Win32 SetWinEventHook foreground monitor replaces 240 ms / 700 ms polling.
-            foregroundMonitor ??= new ForegroundMonitor();
+            foregroundMonitor ??= new ForegroundMonitor(Config);
+            foregroundMonitor.SyncWatchPaths(Config);
             foregroundMonitor.ForegroundChanged += path => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnForegroundChanged(path), "ForegroundChanged");
 
             timer = quickWindow.DispatcherQueue.CreateTimer();
@@ -3529,7 +3531,9 @@ public partial class App : Application
                         {
                             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
                         }
-                        if (!quitting) CoreRuntime.TryTrimWorkingSet();
+                        // Only evict OS working-set pages when no active virtual controller, keyboard, or audio bridge
+                        // is running; otherwise forced page-faults stall active gameplay hot paths (matches HeadlessHost).
+                        if (!quitting && allowBlockingCompact) CoreRuntime.TryTrimWorkingSet();
                     }
                     catch { }
                     finally

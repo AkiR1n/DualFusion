@@ -525,7 +525,7 @@ internal static class HeadlessHost
                 UpdateRequest = updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId),
                 Engine = engine,
                 Shell = null!,
-                Foreground = fgMon = new ForegroundMonitor(),
+                Foreground = fgMon = new ForegroundMonitor(config),
                 Config = config,
                 General = general,
                 Triggers = triggers,

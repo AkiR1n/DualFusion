@@ -4985,13 +4985,17 @@ static class Tests
                           "SourceGen DebugSettingsSnapshot preserves exact keys, read-only properties, string enums, and unescaped CJK");
 
                     var dbgSys = new DebugSystemInfo("0.4.2", "Windows 11", System.Runtime.InteropServices.Architecture.X64, System.Runtime.InteropServices.Architecture.X64,
-                        ".NET 10", "zh-CN", "zh-CN", 16, 1000, 200, 300, 400, 50, 60, false, true);
+                        ".NET 10", "zh-CN", "zh-CN", 16, 1000, 200, 300, 400, 50, 4500, false, true,
+                        ThreadCount: 18, GcGen0: 120, GcGen1: 12, GcGen2: 2, TotalProcessorTimeMs: 3450, ForegroundTrackedHandles: 1);
                     string sysJson = System.Text.Json.JsonSerializer.Serialize(dbgSys, DebugJsonContext.Relaxed.DebugSystemInfo);
                     using var sysDoc = System.Text.Json.JsonDocument.Parse(sysJson);
                     Check(HasExactKeys(sysDoc.RootElement, "Version", "Windows", "OS", "Process", "Runtime", "Language", "Culture", "LogicalProcessors",
-                              "MemoryAvailableToGC", "ManagedBytes", "WorkingSet64", "PrivateMemorySize64", "HandleCount", "UptimeSeconds", "Elevated", "GuideButton") &&
-                          sysDoc.RootElement.GetProperty("OS").GetString() == "X64",
-                          "SourceGen DebugSystemInfo preserves exact keys and string Architecture enum");
+                              "MemoryAvailableToGC", "ManagedBytes", "WorkingSet64", "PrivateMemorySize64", "HandleCount", "UptimeSeconds", "Elevated", "GuideButton",
+                              "ThreadCount", "GcGen0", "GcGen1", "GcGen2", "TotalProcessorTimeMs", "ForegroundTrackedHandles") &&
+                          sysDoc.RootElement.GetProperty("OS").GetString() == "X64" &&
+                          sysDoc.RootElement.GetProperty("ThreadCount").GetInt32() == 18 &&
+                          sysDoc.RootElement.GetProperty("ForegroundTrackedHandles").GetInt32() == 1,
+                          "SourceGen DebugSystemInfo preserves exact keys, long-run health fields, and string Architecture enum");
 
                     var dbgComp = new[] { new DebugComponentState("HidHide", "独占接管", "就绪") };
                     string compJson = System.Text.Json.JsonSerializer.Serialize(dbgComp, DebugJsonContext.Relaxed.DebugComponentStateArray);
@@ -6845,6 +6849,190 @@ static class Tests
                     Check(!legacyProfile.PlayerLedBattery && legacyFileOk && rtProfile.PlayerLedBattery &&
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
+                }
+
+                // === Long-Run (70-80 min) Latency/Stutter & Wraparound Regression Suite ===
+                {
+                    // 1) TrayScrollHookPolicy: WH_MOUSE_LL stays strictly unhooked during 80 min gameplay,
+                    // arms only on tray hover, stays armed while hovering/scrolling, and auto-unhooks after IdleUnhookMs.
+                    var hookPol = new TrayScrollHookPolicy();
+                    bool unhookOnEnable = hookPol.SetEnabled(true);
+                    bool idleDuring80MinGameplay = !hookPol.HookActive &&
+                        !hookPol.ShouldUnhookOnIdleCheck(4_800_000, cursorInsideTrayRect: false);
+                    bool armedOnHover = hookPol.OnTrayHover(4_800_100) && hookPol.HookActive;
+                    bool secondHoverNoop = !hookPol.OnTrayHover(4_800_150) && hookPol.HookActive;
+                    bool staysWhileInside = !hookPol.ShouldUnhookOnIdleCheck(4_820_000, cursorInsideTrayRect: true) && hookPol.HookActive;
+                    hookPol.OnTrayWheel(4_821_000);
+                    bool staysBeforeIdleCutoff = !hookPol.ShouldUnhookOnIdleCheck(4_821_000 + TrayScrollHookPolicy.IdleUnhookMs - 1, cursorInsideTrayRect: false) && hookPol.HookActive;
+                    bool unhooksAfterIdle = hookPol.ShouldUnhookOnIdleCheck(4_821_000 + TrayScrollHookPolicy.IdleUnhookMs, cursorInsideTrayRect: false) && !hookPol.HookActive;
+                    bool rearmsOnNextHover = hookPol.OnTrayHover(4_900_000) && hookPol.HookActive;
+                    bool unhooksOnDisable = hookPol.SetEnabled(false) && !hookPol.HookActive;
+                    bool blockedWhenDisabled = !hookPol.OnTrayHover(4_900_500) && !hookPol.HookActive;
+                    hookPol.SetEnabled(true);
+                    bool failRetryOk = hookPol.OnTrayHover(4_901_000) && hookPol.HookActive;
+                    hookPol.MarkHookInstallFailed();
+                    failRetryOk &= !hookPol.HookActive && hookPol.OnTrayHover(4_901_100) && hookPol.HookActive;
+                    bool taskbarResetUnhooks = hookPol.ResetForTaskbarRecreate() && !hookPol.HookActive;
+                    Check(!unhookOnEnable && idleDuring80MinGameplay && armedOnHover && secondHoverNoop &&
+                          staysWhileInside && staysBeforeIdleCutoff && unhooksAfterIdle && rearmsOnNextHover &&
+                          unhooksOnDisable && blockedWhenDisabled && failRetryOk && taskbarResetUnhooks,
+                          "TrayScrollHookPolicy keeps WH_MOUSE_LL unhooked during gameplay, arms on hover, holds while hovering/scrolling, and auto-unhooks on idle/disable/taskbar-recreate");
+
+                    // 2) ForegroundMonitor: 1,200+ unrelated foreground transitions never leak SYNCHRONIZE handles;
+                    // ONLY bound profile paths are tracked and handles are released immediately when unbound.
+                    var fgCfg = new Settings();
+                    using (var fgMon = new ForegroundMonitor(fgCfg, installHook: false))
+                    {
+                        int selfPid = Environment.ProcessId;
+                        for (int k = 0; k < 1200; k++)
+                            fgMon.ObservePathCore($@"C:\Apps\UnrelatedApp_{k % 250}.exe", selfPid, notify: false);
+                        bool zeroLeakUnwatched = fgMon.TrackedCount == 0 && !fgMon.HasAnyRunning && fgMon.WatchedCount == 0;
+
+                        string watchedGame = @"C:\Games\BoundGame.exe";
+                        fgCfg.Bind(watchedGame);
+                        fgMon.SyncWatchPaths(fgCfg);
+                        fgMon.ObservePathCore(watchedGame, selfPid, notify: false);
+                        bool trackedWatched = fgMon.WatchedCount == 1 && fgMon.TrackedCount == 1 &&
+                                              fgMon.IsRunning(watchedGame) && fgMon.HasAnyRunning;
+
+                        for (int k = 0; k < 200; k++)
+                            fgMon.ObservePathCore($@"C:\Tools\Browser_{k}.exe", selfPid, notify: false);
+                        bool stillBounded = fgMon.TrackedCount == 1;
+
+                        fgCfg.Profiles.RemoveAt(1);
+                        bool removedChanged = fgMon.SyncWatchPaths(fgCfg);
+                        bool cleanedUp = removedChanged && fgMon.TrackedCount == 0 && !fgMon.HasAnyRunning && fgMon.WatchedCount == 0;
+                        Check(zeroLeakUnwatched && trackedWatched && stillBounded && cleanedUp,
+                              $"ForegroundMonitor strictly scopes SYNCHRONIZE handles to bound profiles (zeroLeak={zeroLeakUnwatched}, tracked={trackedWatched}, bounded={stillBounded}, cleaned={cleanedUp})");
+                    }
+
+                    // 3) InputStream exclusive Read() buffer reuse (zero per-report alloc on normal path) + safe detach on timeout
+                    {
+                        string pipeName = "DualFusion-ReadReuse-" + Guid.NewGuid().ToString("N");
+                        using var server = new System.IO.Pipes.NamedPipeServerStream(
+                            pipeName,
+                            System.IO.Pipes.PipeDirection.InOut,
+                            1,
+                            System.IO.Pipes.PipeTransmissionMode.Byte,
+                            System.IO.Pipes.PipeOptions.Asynchronous);
+                        var waitConn = server.WaitForConnectionAsync();
+                        using var clientFs = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                        Check(waitConn.Wait(1000), "InputStream ReadReuse pipe connected");
+                        using var stream = new InputStream(clientFs);
+                        var tx = new byte[64];
+                        var rx = new byte[64];
+                        bool allMatched = true;
+                        for (int k = 0; k < 200; k++)
+                        {
+                            tx[0] = 0x01;
+                            tx[1] = (byte)(k & 0xFF);
+                            tx[63] = (byte)((k * 7) & 0xFF);
+                            server.Write(tx, 0, tx.Length);
+                            int got = stream.Read(rx, wait: 500);
+                            if (got != 64 || rx[0] != tx[0] || rx[1] != tx[1] || rx[63] != tx[63])
+                            {
+                                allMatched = false;
+                                break;
+                            }
+                        }
+                        int allocsAfter200 = stream.ExclusiveReadBufAllocCountForTesting;
+
+                        // Timeout must never recycle the timed-out buffer into the next read:
+                        // whether the async FileStream cancels cleanly (OperationCanceledException) or detaches,
+                        // completedCleanly stays false so the next read allocates a fresh buffer (allocs == 2).
+                        bool timedOut = false;
+                        try { stream.Read(rx, wait: 25); }
+                        catch (TimeoutException) { timedOut = true; }
+                        tx[1] = 0xAB;
+                        tx[63] = 0xCD;
+                        server.Write(tx, 0, tx.Length);
+                        int gotAfterTimeout = 0;
+                        try
+                        {
+                            gotAfterTimeout = stream.Read(rx, wait: 500);
+                        }
+                        catch (TimeoutException)
+                        {
+                            // If the previous read detached and consumed the first write, send one more frame.
+                            server.Write(tx, 0, tx.Length);
+                            gotAfterTimeout = stream.Read(rx, wait: 500);
+                        }
+                        int allocsAfterDetach = stream.ExclusiveReadBufAllocCountForTesting;
+                        bool detachFreshOk = timedOut && gotAfterTimeout == 64 && rx[1] == 0xAB && rx[63] == 0xCD &&
+                                             allocsAfterDetach == 2;
+                        Check(allMatched && allocsAfter200 == 1 && detachFreshOk,
+                              $"InputStream exclusive Read() reuses buffer across 200 reads (allocs={allocsAfter200}) and detaches safely on timeout (allocsAfterDetach={allocsAfterDetach})");
+                    }
+
+                    // 4) Engine.ComputeCompositeAudioPollMs steady-state backoff over 75-min runtime
+                    Check(Engine.ComputeCompositeAudioPollMs(stillMounting: true, elapsedSinceMountMs: 5_000, hasWarning: true) == 1500 &&
+                          Engine.ComputeCompositeAudioPollMs(stillMounting: false, elapsedSinceMountMs: 30_000, hasWarning: true) == 5000 &&
+                          Engine.ComputeCompositeAudioPollMs(stillMounting: false, elapsedSinceMountMs: 4_500_000, hasWarning: true) == 15000 &&
+                          Engine.ComputeCompositeAudioPollMs(stillMounting: false, elapsedSinceMountMs: 4_500_000, hasWarning: false) == 60000,
+                          "Engine.ComputeCompositeAudioPollMs backs off cleanly after mount window to eliminate steady-state CoreAudio/Registry churn");
+
+                    // 5) 71.58-min (3x 23.86-min) 3MHz SensorTimestamp wraparound + signed ring cursor wraparound + IIR denormal flush
+                    {
+                        var wrapCol = new TelemetryCollector();
+                        var wrapSnap = new TelemetrySnapshot();
+                        const double fakeFreq = 1_000_000.0;
+                        long qpc = 4_294_967_296L; // > 2^32 us (71.58 min)
+                        uint ts = uint.MaxValue - 150_000u; // ~50 ms before 3MHz 32-bit wrap
+                        for (int k = 0; k < 200; k++)
+                        {
+                            qpc += 1000;
+                            ts = unchecked(ts + 3000u); // wraps cleanly across 0xFFFFFFFF -> 0
+                            var rf = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false, SensorTimestamp: ts);
+                            wrapCol.Record(rf, qpc, pipelineUs: 30.0, tickFrequency: fakeFreq);
+                        }
+                        wrapCol.CopyTo(wrapSnap);
+                        bool telemetryWrapOk = wrapSnap.HasSensorClock && wrapSnap.DroppedFrames == 0 &&
+                                               wrapSnap.MeasuredHz is >= 950 and <= 1050;
+
+                        var ds4Wrap = new byte[63];
+                        var rawDs5 = new byte[64];
+                        rawDs5[0] = 0x01;
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawDs5.AsSpan(28, 4), 0xFFFF_FFF0u);
+                        SonyReport.PackDs4Ex(ds4Wrap, default, rawDs5, counter: 1, touch: false);
+                        ushort ds4Ts1 = BinaryPrimitives.ReadUInt16LittleEndian(ds4Wrap.AsSpan(9, 2));
+                        BinaryPrimitives.WriteUInt32LittleEndian(rawDs5.AsSpan(28, 4), unchecked(0xFFFF_FFF0u + 32u));
+                        SonyReport.PackDs4Ex(ds4Wrap, default, rawDs5, counter: 2, touch: false);
+                        ushort ds4Ts2 = BinaryPrimitives.ReadUInt16LittleEndian(ds4Wrap.AsSpan(9, 2));
+                        bool ds4WrapOk = ds4Ts1 == 0xFFFF && ds4Ts2 == 0x0001;
+
+                        // Signed 32-bit BT ring cursor wrap across int.MaxValue -> int.MinValue (12.4h @ 48kHz)
+                        int ringW = int.MaxValue - 100;
+                        int ringR = int.MaxValue - 612; // 512 frames queued
+                        bool ringWrapOk = true;
+                        for (int step = 0; step < 10; step++)
+                        {
+                            ringW = unchecked(ringW + 512);
+                            int queued = unchecked(ringW - ringR);
+                            if (queued != 1024) { ringWrapOk = false; break; }
+                            for (int i = 0; i < 512; i++)
+                            {
+                                int slot = unchecked(ringR + i) & 8191;
+                                if (slot is < 0 or >= 8192) { ringWrapOk = false; break; }
+                            }
+                            ringR = unchecked(ringR + 512);
+                            if (unchecked(ringW - ringR) != 512) { ringWrapOk = false; break; }
+                        }
+
+                        // DownsampleHaptics512To32 IIR denormal flush-to-zero after impulse -> long silence
+                        var imp512 = new short[BluetoothPacer.TickInputFrames * 2];
+                        imp512[0] = 28000; imp512[1] = -28000;
+                        var zero512 = new short[BluetoothPacer.TickInputFrames * 2];
+                        var out64 = new byte[64];
+                        BluetoothPacer.BiquadState bqL = default, bqR = default;
+                        BluetoothPacer.DownsampleHaptics512To32(imp512, out64, 1.0, ref bqL, ref bqR);
+                        for (int blk = 0; blk < 200; blk++)
+                            BluetoothPacer.DownsampleHaptics512To32(zero512, out64, 1.0, ref bqL, ref bqR);
+                        bool denormalFlushed = bqL.HpY == 0.0 && bqL.Y1 == 0.0 && bqL.Y2 == 0.0 &&
+                                               bqR.HpY == 0.0 && bqR.Y1 == 0.0 && bqR.Y2 == 0.0;
+
+                        Check(telemetryWrapOk && ds4WrapOk && ringWrapOk && denormalFlushed,
+                              $"70+ min wraparound & DSP invariants verified (telemetryWrap={telemetryWrapOk}, ds4Wrap={ds4WrapOk}, ringWrap={ringWrapOk}, denormalFlushed={denormalFlushed})");
+                    }
                 }
             }
             if(mode=="--gip-test"){

@@ -18,7 +18,7 @@ namespace DualFusion;
 internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,int EditingIndex,
     bool Paused,bool Manage,bool Auto,bool KeepRunning,bool? AlwaysAdmin,bool GameBar,
     TriggerPair Triggers,string Theme,double Scale,string? SettingsJson,InputEntry[]? Operations,long Dropped,
-    BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false)
+    BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false,int ForegroundTrackedHandles=0)
 {
     internal static string Version=>System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(CoreRuntime).Assembly)?.InformationalVersion.Split('+')[0]??typeof(CoreRuntime).Assembly.GetName().Version!.ToString(3);
     static string WindowsBuild(){
@@ -93,7 +93,12 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             $"- 映射　死区 L {Active.Left}% R {Active.Right}% 扳机 {Active.Trigger}% / 曲线 {Active.Curve}% / 触控板 {(Active.TouchMouse?"鼠标":Active.TouchSwipe?"四向轻扫":"关")} / 体感 {Flag(Active.Gyro!=0)}",
             $"- 自适应扳机　{(Triggers.Enabled?"全局覆盖":Active.TriggerEffects?.Enabled==true?"当前方案":Active.Resistance>0?"固定阻力":"关闭")} / Game Bar 接管 {Flag(GameBar)} / 警告 {Flag(Status.Warning.Length!=0)}"
         });
+        var sys=SystemInfo();
+        string healthLine=L.IsEnglish
+            ? $"- Runtime Health: Uptime {sys.UptimeSeconds/60}m{sys.UptimeSeconds%60:D2}s / WS {sys.WorkingSet64/(1024*1024)}MB / Private {sys.PrivateMemorySize64/(1024*1024)}MB / Managed {sys.ManagedBytes/(1024*1024)}MB / Handles {sys.HandleCount} (FG {sys.ForegroundTrackedHandles}) / Threads {sys.ThreadCount} / GC {sys.GcGen0}/{sys.GcGen1}/{sys.GcGen2} / CPU {sys.TotalProcessorTimeMs/1000.0:F1}s"
+            : $"- 运行健康度　运行 {sys.UptimeSeconds/60}分{sys.UptimeSeconds%60:D2}秒 / 工作集 {sys.WorkingSet64/(1024*1024)}MB / 私有内存 {sys.PrivateMemorySize64/(1024*1024)}MB / 托管 {sys.ManagedBytes/(1024*1024)}MB / 句柄 {sys.HandleCount} (前景监控 {sys.ForegroundTrackedHandles}) / 线程 {sys.ThreadCount} / GC {sys.GcGen0}/{sys.GcGen1}/{sys.GcGen2} / CPU {sys.TotalProcessorTimeMs/1000.0:F1}秒";
         if(btLine.Length>0)lines.Add(btLine);
+        lines.Add(healthLine);
         return string.Join("\n",lines);
     }
     internal static string SettingsSnapshot(App app){
@@ -116,8 +121,12 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             Keyboard: KeyboardOutput.Labels);
         return JsonSerializer.Serialize(snapshot,DebugJsonContext.Relaxed.DebugSettingsSnapshot);
     }
-    static DebugSystemInfo SystemInfo(){
+    DebugSystemInfo SystemInfo(){
         using var process=Process.GetCurrentProcess();
+        int threads=0;
+        long cpuMs=0;
+        try{threads=process.Threads.Count;}catch{}
+        try{cpuMs=(long)process.TotalProcessorTime.TotalMilliseconds;}catch{}
         return new DebugSystemInfo(
             Version: Version,
             Windows: WindowsBuild(),
@@ -134,7 +143,13 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             HandleCount: process.HandleCount,
             UptimeSeconds: (long)(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds,
             Elevated: VirtualSense.Elevated,
-            GuideButton: GuideSwitch.SystemEnabled());
+            GuideButton: GuideSwitch.SystemEnabled(),
+            ThreadCount: threads,
+            GcGen0: GC.CollectionCount(0),
+            GcGen1: GC.CollectionCount(1),
+            GcGen2: GC.CollectionCount(2),
+            TotalProcessorTimeMs: cpuMs,
+            ForegroundTrackedHandles: ForegroundTrackedHandles);
     }
     static DebugDevicesInfo Devices(bool original){
         var devices=new List<DebugSonyInterface>();

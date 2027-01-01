@@ -54,7 +54,13 @@ internal sealed record DebugSystemInfo(
     int HandleCount,
     long UptimeSeconds,
     bool Elevated,
-    bool? GuideButton);
+    bool? GuideButton,
+    int ThreadCount = 0,
+    int GcGen0 = 0,
+    int GcGen1 = 0,
+    int GcGen2 = 0,
+    long TotalProcessorTimeMs = 0,
+    int ForegroundTrackedHandles = 0);
 
 internal sealed record DebugComponentState(string Name, string Feature, string State);
 
