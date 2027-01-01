@@ -26,6 +26,7 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
     public bool PassiveBatteryFull {get;init;}
     public bool PassiveBatteryFresh {get;init;}
     public bool PassiveFull {get;init;}
+    public bool PassiveReportKnown {get;init;}
     public bool PassiveFresh {get;init;}
     public bool PassiveMeasuring {get;init;}
     public bool PassiveUnavailable {get;init;}
@@ -312,7 +313,7 @@ sealed class Engine : IDisposable
             int next = value ? 1 : 0;
             if (Interlocked.Exchange(ref btAntiSniffEnabled, next) != next)
             {
-                if (!value) activeBtPacer?.NotifyAntiSniffHint(false, false, false, 0);
+                if (!value) activeBtPacer?.NotifyAntiSniffHint(false, 0, false, 0);
                 Wake();
             }
         }
@@ -1698,7 +1699,6 @@ sealed class Engine : IDisposable
                     using var directMouse=new MouseOutput();
                     var directMapper=new Mapper();
                     long directPrevTicks=0;
-                    long lastDirectTelemQpc=0;
                     long lastDirectRealFrameTick=0;
                     long lastDirectIdleTick=0;
                     long lastDirectKeyFailLog=0;
@@ -1791,6 +1791,8 @@ sealed class Engine : IDisposable
                     rateMeter.Reset();
                     int passiveBat = -1;
                     bool passiveChg = false, passiveBatFull = false, passiveFull = false;
+                    bool? passiveReportFull = null;
+                    long lastPassiveReportTick = -1;
                     bool? passiveHeadphone = null;
                     long lastPassiveBatTick = -1;
                     ChargeEtaEstimate passiveEta = ChargeEtaEstimate.None;
@@ -1846,13 +1848,14 @@ sealed class Engine : IDisposable
                             passiveHid.Stop();
                             ResetDirectInputs(preserveFingerLock: false, nowTick: nowTick);
                             rateMeter.Reset();
-                            lastDirectTelemQpc = 0;
                             batteryStabilizer.Reset();
                             chargeEta.Reset();
                             passiveBat = -1;
                             passiveChg = false;
                             passiveBatFull = false;
                             passiveFull = false;
+                            passiveReportFull = null;
+                            lastPassiveReportTick = -1;
                             passiveHeadphone = null;
                             lastPassiveBatTick = -1;
                             passiveEta = ChargeEtaEstimate.None;
@@ -1891,21 +1894,8 @@ sealed class Engine : IDisposable
                         if (matchedShortcutCount > 0) directPrevTicks = curTicks;
 
                         int matchedCount = 0;
-                        int matchedTelemBatchTotal = 0;
                         bool recordDiagNow = wantTelem && DiagnosticsRequested;
-                        if (recordDiagNow)
-                        {
-                            for (int i = 0; i < passiveBatch.Count; i++)
-                            {
-                                if (probe.Path.Length > 0 && passiveBatch[i].DevicePath.Equals(probe.Path, StringComparison.OrdinalIgnoreCase))
-                                    matchedTelemBatchTotal++;
-                            }
-                        }
-                        else
-                        {
-                            lastDirectTelemQpc = 0;
-                        }
-                        long directBatchQpc = recordDiagNow && matchedTelemBatchTotal > 0 ? Stopwatch.GetTimestamp() : 0;
+                        long directBatchQpc = recordDiagNow ? Stopwatch.GetTimestamp() : 0;
                         int matchedTelemIdx = 0;
                         bool firstShortcutInBatch = true;
                         int btIdleMins = wantBtIdle ? BtIdleDisconnectMinutes : 0;
@@ -1976,14 +1966,14 @@ sealed class Engine : IDisposable
                             }
                             if (pathMatch && (wantTelem || wantRadial || wantMute || wantShortcuts || wantBtIdle))
                             {
+                                passiveReportFull = item.Frame.Full;
+                                lastPassiveReportTick = frameWall;
                                 if (wantTelem)
                                 {
                                     matchedCount++;
                                     if (recordDiagNow)
                                     {
-                                        long frameQpc = TelemetryCollector.DistributeBatchTimestamp(
-                                            lastDirectTelemQpc, directBatchQpc, matchedTelemBatchTotal, matchedTelemIdx++);
-                                        Telemetry.Record(item.Frame, frameQpc, 0);
+                                        Telemetry.Record(item.Frame, directBatchQpc, 0, isBatchInterior: matchedTelemIdx++ > 0);
                                     }
                                 }
                                 if (item.Frame.Full)
@@ -2010,8 +2000,6 @@ sealed class Engine : IDisposable
                                 }
                             }
                         }
-                        if (recordDiagNow && matchedTelemBatchTotal > 0)
-                            lastDirectTelemQpc = directBatchQpc;
                         if (sawMatchedDevice && wantBtIdle && btIdleMins > 0)
                         {
                             btIdleTriggered = btIdle.CompleteBatch(probe.Path, probe.Bluetooth, btIdleMins, frameWall);
@@ -2038,6 +2026,7 @@ sealed class Engine : IDisposable
                         long nowTick = Environment.TickCount64;
                         bool batFresh = probe.Connected && passiveFull && lastPassiveBatTick >= 0 && nowTick - lastPassiveBatTick <= 5000;
                         bool activeBat = probe.Connected && passiveFull && (rateMeter.Fresh || radialOpen || radialOpening || batFresh);
+                        bool reportFresh = probe.Connected && passiveReportFull.HasValue && lastPassiveReportTick >= 0 && nowTick - lastPassiveReportTick <= 5000;
                         if (activeBat)
                             passiveEta = chargeEta.Observe(devGen, probe.Model, probe.Connected, true, passiveBat, passiveChg, passiveBatFull, nowTick);
                         return new(
@@ -2057,7 +2046,8 @@ sealed class Engine : IDisposable
                             PassiveCharging = activeBat && passiveChg,
                             PassiveBatteryFull = activeBat && passiveBatFull,
                             PassiveBatteryFresh = batFresh,
-                            PassiveFull = activeBat,
+                            PassiveFull = reportFresh && passiveReportFull == true,
+                            PassiveReportKnown = reportFresh,
                             PassiveFresh = rateMeter.Fresh || radialOpen || radialOpening,
                             PassiveMeasuring = probe.Connected && (rawReceiver.IsActive || passiveHid.IsActive) && rateMeter.Measuring,
                             PassiveUnavailable = probe.Connected && passiveUnavailable && !passiveHid.IsActive,
@@ -2320,7 +2310,7 @@ sealed class Engine : IDisposable
                             {
                                 passiveHid.Stop();
                                 rateMeter.Reset();
-                                lastDirectTelemQpc = 0;
+                                if (DiagnosticsRequested) Telemetry.Reset();
                                 batteryStabilizer.Reset();
                                 chargeEta.Reset();
                                 ResetDirectInputs(preserveFingerLock: false, nowTick: tick);
@@ -2328,6 +2318,8 @@ sealed class Engine : IDisposable
                                 passiveChg = false;
                                 passiveBatFull = false;
                                 passiveFull = false;
+                                passiveReportFull = null;
+                                lastPassiveReportTick = -1;
                                 passiveHeadphone = null;
                                 AudioGuard.SetPhysicalHeadphoneSafetyState(-1);
                                 lastPassiveBatTick = -1;
@@ -2806,11 +2798,19 @@ sealed class Engine : IDisposable
         bool btIdleExit = false;
         int kbSeq = 0;
         var kbOutBuf = new byte[bt ? 78 : 48];
+        var kbKaBuf = bt ? new byte[78] : Array.Empty<byte>();
         var kbPlayerLed = new PlayerLedBatteryController();
         bool kbBtLightbarInitDone = !bt;
         BtEnhancedReportRetry kbEnhancedRetry = default;
         BtAntiSniffPolicy kbAntiSniff = default;
-        long lastKbRawTelemQpc = 0;
+        void DrainKbKeepAliveCompletions(long nowMs)
+        {
+            if (stream.TryDrainBtStreamingCompletions(out var comp, out _))
+            {
+                kbAntiSniff.ApplyCompletions(in comp, nowMs, out int okCnt, out _);
+                if (okCnt > 0) Interlocked.Add(ref btKeepAliveSent, okCnt);
+            }
+        }
         void UpdateKeyboardPlayerLed(bool full, uint sensorTimestamp, int stableBat, bool stableChg, bool batFull, long wallNow)
         {
             int desired = kbPlayerLed.Evaluate(p.PlayerLedBattery, devGen, stableBat, stableChg, batFull, wallNow);
@@ -2939,8 +2939,8 @@ sealed class Engine : IDisposable
                 throw;
             }
         }
-        void ProcessFrame(Frame frame,double kbElapsed,DateTimeOffset received,bool evaluateBtIdleNow=true,long overrideQpc=0){
-            long rxQpc=DiagnosticsRequested?(overrideQpc!=0?overrideQpc:Stopwatch.GetTimestamp()):0;
+        void ProcessFrame(Frame frame,double kbElapsed,DateTimeOffset received,bool evaluateBtIdleNow=true,long batchQpc=0,bool isBatchInterior=false){
+            long rxQpc=DiagnosticsRequested?(batchQpc!=0?batchQpc:Stopwatch.GetTimestamp()):0;
             long workStartQpc=DiagnosticsRequested?Stopwatch.GetTimestamp():0;
             long now=Environment.TickCount64;
             var (kbStableBat,kbStableChg)=batteryStabilizer.Observe(devGen,frame.Full,frame.Battery,frame.Charging,now);
@@ -2953,28 +2953,8 @@ sealed class Engine : IDisposable
             {
                 if (BtIdleTracker.HasUserActivity(frame)) kbAntiSniff.RecordUserActivity(now);
                 if (frame.Full) kbEnhancedRetry.OnFullReportObserved();
-                else if (kbEnhancedRetry.ShouldRetry(true, false, now))
-                {
-                    stream.EnableMotion();
+                else if (kbEnhancedRetry.ShouldRetry(true, false, now) && stream.TryStartEnableMotionAsync())
                     Interlocked.Increment(ref btEnhancedRetries);
-                }
-                bool kbKaStartup = kbBtLightbarInitDone || kbClock.ElapsedMilliseconds >= 3500;
-                bool kbKaLowProbe = TelemetryRequested && rate > 0 && rate < BtAntiSniffPolicy.SniffWakeThresholdHz;
-                if (kbAntiSniff.ShouldSend(BtAntiSniffEnabled, true, frame.Full, kbKaStartup, DiagnosticsRequested, kbKaLowProbe, rate, now))
-                {
-                    try
-                    {
-                        int kaLen = Reports.WriteBtKeepAlive31(kbOutBuf, kbSeq);
-                        stream.Write(kbOutBuf, kaLen);
-                        kbSeq++;
-                        kbAntiSniff.RecordKeepAliveSent(now);
-                        Interlocked.Increment(ref btKeepAliveSent);
-                    }
-                    catch
-                    {
-                        kbAntiSniff.RecordKeepAliveFailure(now);
-                    }
-                }
                 if (evaluateBtIdleNow)
                 {
                     bool kbIdleFired = btIdle.OnFrameObserved(frame, devPath, true, BtIdleDisconnectMinutes, now);
@@ -3048,10 +3028,42 @@ sealed class Engine : IDisposable
             }
             if(rxQpc!=0){
                 double us=(Stopwatch.GetTimestamp()-workStartQpc)*1_000_000.0/Stopwatch.Frequency;
-                Telemetry.Record(frame,rxQpc,us);
+                Telemetry.Record(frame,rxQpc,us,isBatchInterior:isBatchInterior);
             }
             Report(guarded,!focusReady,received);
             if(!ok)throw new IOException(L.T("Windows 未接受键盘输入，请检查目标程序","Windows rejected keyboard input; check the target window"));
+            if (bt && !isBatchInterior)
+            {
+                long kaNowMs = Environment.TickCount64;
+                DrainKbKeepAliveCompletions(kaNowMs);
+                kbAntiSniff.UpdateTelemetryProbe(TelemetryRequested, rate > 0 && rate < BtAntiSniffPolicy.SniffWakeThresholdHz, kaNowMs);
+                long kbUntilMs = kbAntiSniff.ComputeActiveUntilMs(BtAntiSniffEnabled, DiagnosticsRequested, kaNowMs);
+                bool kbKaStartup = kbBtLightbarInitDone || kbClock.ElapsedMilliseconds >= 3500;
+                if (kbAntiSniff.ShouldSend(BtAntiSniffEnabled, true, frame.Full, kbKaStartup, classicRumbleActive: false, kbUntilMs, rate, kaNowMs))
+                {
+                    int kaLen = Reports.WriteBtKeepAlive31(kbKaBuf, kbSeq);
+                    var kaRes = stream.TryWriteBtKeepAliveNonBlocking(kbKaBuf, kaLen, out var kaComp);
+                    long afterKaMs = Environment.TickCount64;
+                    if (kaComp.HasAny)
+                    {
+                        kbAntiSniff.ApplyCompletions(in kaComp, afterKaMs, out int okCnt, out _);
+                        if (okCnt > 0) Interlocked.Add(ref btKeepAliveSent, okCnt);
+                    }
+                    if (kaRes == InputStream.BtStreamWriteResult.Queued)
+                    {
+                        kbSeq++;
+                        kbAntiSniff.RecordOutboundWrite(afterKaMs);
+                    }
+                    else if (kaRes == InputStream.BtStreamWriteResult.PoolFull)
+                    {
+                        kbAntiSniff.RecordOutboundWrite(afterKaMs);
+                    }
+                    else if (kaRes == InputStream.BtStreamWriteResult.Failed)
+                    {
+                        kbAntiSniff.RecordKeepAliveFailure(afterKaMs);
+                    }
+                }
+            }
             if (TelemetryRequested || DiagnosticsRequested)
             {
                 count++;
@@ -3167,17 +3179,12 @@ sealed class Engine : IDisposable
                     kbPrevTicks=kbTicks;
                     double perFrame=totalElapsed/rawBatch.Count;
                     long batchNowQpc = DiagnosticsRequested ? Stopwatch.GetTimestamp() : 0;
-                    if (!DiagnosticsRequested) lastKbRawTelemQpc = 0;
                     for(int i=0;i<rawBatch.Count;i++){
                         if(Restart || btIdleExit || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
                         var kbF = stream.Calibration.Valid ? stream.Calibration.Apply(rawBatch[i].Frame) : rawBatch[i].Frame;
-                        long frameQpc = batchNowQpc != 0
-                            ? TelemetryCollector.DistributeBatchTimestamp(lastKbRawTelemQpc, batchNowQpc, rawBatch.Count, i)
-                            : 0;
-                        ProcessFrame(kbF,perFrame,received,evaluateBtIdleNow:false,overrideQpc:frameQpc);
+                        ProcessFrame(kbF,perFrame,received,evaluateBtIdleNow:false,batchQpc:batchNowQpc,isBatchInterior:i>0);
                         if(btIdleExit)break;
                     }
-                    if (batchNowQpc != 0) lastKbRawTelemQpc = batchNowQpc;
                     if (bt && !btIdleExit && rawBatch.Count > 0)
                     {
                         long batchNow = Environment.TickCount64;
@@ -3268,6 +3275,7 @@ sealed class Engine : IDisposable
             ProcessFrame(frame,elapsed,rxAt);
         }
         }finally{
+            if (DiagnosticsRequested) Telemetry.Reset();
             keys.Reset();
             mouse.Reset();
             CaptureDanglingInputs(keys, mouse);
@@ -3326,6 +3334,7 @@ sealed class Engine : IDisposable
         long nextUsbPreemptCheck=Environment.TickCount64+10_000;
         int seenDevEpoch=Volatile.Read(ref deviceChangeEpoch);
         var outBuf=new byte[bt?78:48];
+        var kaBuf=bt?new byte[78]:Array.Empty<byte>();
         Profile effective=new();
         long checkFilter=0;
         string filterWarning=initialFilterWarning;
@@ -3750,6 +3759,7 @@ sealed class Engine : IDisposable
                         restore47[1]=0x40; // motor_power_reduction = 0 (full audio-haptics power), classic/enhanced rumble bits clear
                         int pktLen=Reports.WriteBtState31(outBuf,seq++,restore47);
                         stream.Write(outBuf,pktLen);
+                        btAntiSniff.RecordOutboundWrite(Environment.TickCount64);
                         btDirectRumbleLatched=false;
                         direct02TouchedMotors=false;
                         lastDirect02Write=nowMs;
@@ -3876,7 +3886,7 @@ sealed class Engine : IDisposable
                 if(vib){
                     motors=next;
                     if(!bt)usbLegacyRumbleLatched=true;
-                    else btDirectRumbleLatched=true;
+                    else btDirectRumbleLatched=next!=0 || direct02Active;
                 }
                 if(led)lit=p.Light!=0;
                 if(triggers)resist=p.HasResistance;
@@ -4249,11 +4259,8 @@ sealed class Engine : IDisposable
                 {
                     if (BtIdleTracker.HasUserActivity(f)) btAntiSniff.RecordUserActivity(wallNow);
                     if (f.Full) btEnhancedRetry.OnFullReportObserved();
-                    else if (target != null && btEnhancedRetry.ShouldRetry(true, false, wallNow))
-                    {
-                        stream.EnableMotion();
+                    else if (target != null && btEnhancedRetry.ShouldRetry(true, false, wallNow) && stream.TryStartEnableMotionAsync())
                         Interlocked.Increment(ref btEnhancedRetries);
-                    }
                     bool sessionIdleFired;
                     if (fromOverlay && overlayFrames.Count > 0)
                     {
@@ -4851,7 +4858,8 @@ sealed class Engine : IDisposable
                         FlushDirect02(now, p, wallNow < Interlocked.Read(ref TriggerLoadTestUntil), desiredPulse != 0);
                     guide.Rising(new Output(f.Held(16)?(ushort)0x400:(ushort)0,0,0,0,0,0,0));
                     prev=clock.ElapsedTicks;
-                    count++;
+                    int rxRadialCount = fromOverlay && overlayFrames.Count > 1 ? overlayFrames.Count : 1;
+                    count += rxRadialCount;
                     if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                     if(now-ui>=32){
                         string note=target==null?L.T("转换未就绪","Output not ready"):p.ModeName+L.T(" · 轮盘菜单"," · Radial Menu");
@@ -4931,7 +4939,18 @@ sealed class Engine : IDisposable
                     }
                     if(rxQpc!=0){
                         double us=(Stopwatch.GetTimestamp()-rxQpc)*1_000_000.0/Stopwatch.Frequency;
-                        Telemetry.Record(f,rxQpc,us);
+                        if (fromOverlay && overlayFrames.Count > 1)
+                        {
+                            for (int oi = 0; oi < overlayFrames.Count; oi++)
+                            {
+                                var of = stream.Calibration.Valid ? stream.Calibration.Apply(overlayFrames[oi]) : overlayFrames[oi];
+                                Telemetry.Record(of, rxQpc, oi == overlayFrames.Count - 1 ? us : 0, isBatchInterior: oi > 0);
+                            }
+                        }
+                        else
+                        {
+                            Telemetry.Record(f,rxQpc,us);
+                        }
                     }
                     var submitted=ObserveInput==null?default:DateTimeOffset.UtcNow;
                     mapped=sent;
@@ -5176,7 +5195,7 @@ sealed class Engine : IDisposable
                                 {
                                     int initLen = Reports.WriteTo(outBuf, bt: true, seq++, fbProfile, 0, light: false, triggers: false, vibration: false, lightbarSetupOut: true);
                                     stream.Write(outBuf, initLen);
-                                    btAntiSniff.RecordOutboundWrite(wallNow);
+                                    btAntiSniff.RecordOutboundWrite(Environment.TickCount64);
                                     btLightbarInitDone = true;
                                     btLightbarInitNextRetryMs = 0;
                                     pendingFeedback = true;
@@ -5235,38 +5254,78 @@ sealed class Engine : IDisposable
                     if (hybridKeys.HasHeldKeys) TryResetPendingKey(hybridKeys, wallNow, ref nextVirtualKeyRetry);
                     if (mouse.HasButtons) TryResetPendingMouse(mouse, wallNow, ref nextVirtualMouseRetry);
                     ServiceExpiredPhysicalEffects(wallNow);
-                    if(rxQpc!=0)Telemetry.Record(f,rxQpc,0);
+                    if(rxQpc!=0)
+                    {
+                        if (fromOverlay && overlayFrames.Count > 1)
+                        {
+                            for (int oi = 0; oi < overlayFrames.Count; oi++)
+                            {
+                                var of = stream.Calibration.Valid ? stream.Calibration.Apply(overlayFrames[oi]) : overlayFrames[oi];
+                                Telemetry.Record(of, rxQpc, 0, isBatchInterior: oi > 0);
+                            }
+                        }
+                        else
+                        {
+                            Telemetry.Record(f,rxQpc,0);
+                        }
+                    }
                     ObserveInput?.Invoke(new(guarded,Received:received));
                 }
                 if (bt && target != null)
                 {
-                    bool kaStartupReady = btLightbarInitDone || now >= 3500;
-                    bool kaLowRateProbe = TelemetryRequested && rate > 0 && rate < BtAntiSniffPolicy.SniffWakeThresholdHz;
+                    long kaNowMs = Environment.TickCount64;
+                    bool kaStartupReady = btLightbarInitDone || clock.ElapsedMilliseconds >= 3500;
+                    btAntiSniff.UpdateTelemetryProbe(TelemetryRequested, rate > 0 && rate < BtAntiSniffPolicy.SniffWakeThresholdHz, kaNowMs);
+                    long kaUntilMs = btAntiSniff.ComputeActiveUntilMs(BtAntiSniffEnabled, DiagnosticsRequested, kaNowMs);
                     if (btPacer != null)
                     {
-                        bool kaDemand = btAntiSniff.IsDemandActive(BtAntiSniffEnabled, DiagnosticsRequested, kaLowRateProbe, wallNow);
-                        btPacer.NotifyAntiSniffHint(BtAntiSniffEnabled, kaDemand && f.Full, kaStartupReady, rate);
+                        btPacer.NotifyAntiSniffHint(BtAntiSniffEnabled, f.Full ? kaUntilMs : 0, kaStartupReady, rate);
                     }
-                    else if (btAntiSniff.ShouldSend(BtAntiSniffEnabled, true, f.Full, kaStartupReady, DiagnosticsRequested, kaLowRateProbe, rate, wallNow))
+                    else
                     {
-                        try
+                        if (stream.TryDrainBtStreamingCompletions(out var polledKa, out _))
                         {
-                            int kaLen = Reports.WriteBtKeepAlive31(outBuf, seq);
-                            stream.Write(outBuf, kaLen);
-                            seq++;
-                            btAntiSniff.RecordKeepAliveSent(wallNow);
-                            Interlocked.Increment(ref btKeepAliveSent);
+                            btAntiSniff.ApplyCompletions(in polledKa, kaNowMs, out int polledOk, out _);
+                            if (polledOk > 0) Interlocked.Add(ref btKeepAliveSent, polledOk);
                         }
-                        catch
+                        bool direct02PendingNow = false;
+                        if (direct02Active)
                         {
-                            btAntiSniff.RecordKeepAliveFailure(wallNow);
+                            lock (direct02Gate) direct02PendingNow = direct02HasPending || direct02RestoreHapticsRequested;
+                        }
+                        bool classicRumbleInhibited = motors != 0 || btDirectRumbleLatched || direct02TouchedMotors ||
+                            direct02PendingNow || kaNowMs < Interlocked.Read(ref PulseUntil);
+                        if (btAntiSniff.ShouldSend(BtAntiSniffEnabled, true, f.Full, kaStartupReady, classicRumbleInhibited, kaUntilMs, rate, kaNowMs))
+                        {
+                            int kaLen = Reports.WriteBtKeepAlive31(kaBuf, seq);
+                            var kaRes = stream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out var kaComp);
+                            long afterKaMs = Environment.TickCount64;
+                            if (kaComp.HasAny)
+                            {
+                                btAntiSniff.ApplyCompletions(in kaComp, afterKaMs, out int okCnt, out _);
+                                if (okCnt > 0) Interlocked.Add(ref btKeepAliveSent, okCnt);
+                            }
+                            if (kaRes == InputStream.BtStreamWriteResult.Queued)
+                            {
+                                seq++;
+                                btAntiSniff.RecordOutboundWrite(afterKaMs);
+                            }
+                            else if (kaRes == InputStream.BtStreamWriteResult.PoolFull)
+                            {
+                                btAntiSniff.RecordOutboundWrite(afterKaMs);
+                            }
+                            else if (kaRes == InputStream.BtStreamWriteResult.Failed)
+                            {
+                                btAntiSniff.RecordKeepAliveFailure(afterKaMs);
+                            }
                         }
                     }
                 }
                 bool wantUiRate = TelemetryRequested || DiagnosticsRequested;
                 if (wantUiRate)
                 {
-                    count++;
+                    int rxFrameCount = fromOverlay && overlayFrames.Count > 1 ? overlayFrames.Count : 1;
+                    count += rxFrameCount;
                     if (now - start >= 1000) { rate = (int)Math.Round(count * 1000d / (now - start)); count = 0; start = now; }
                 }
                 else if (count != 0 || rate != 0)
@@ -5296,6 +5355,6 @@ sealed class Engine : IDisposable
                     ui = now;
                 }
             }
-        }finally{if(pendingVirtualShortcutSuppress || mapper.HasSuppressedShortcuts)Volatile.Write(ref pendingRecoverySuppress,1);Interlocked.Exchange(ref PulseUntil,0);pendingImpulseTest=null;Interlocked.Exchange(ref activeXboxSessionGen,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();CaptureDanglingInputs(hybridKeys,mouse);Reset();unjoinedPacers=sessionUnjoinedPacers;}
+        }finally{if(DiagnosticsRequested)Telemetry.Reset();if(pendingVirtualShortcutSuppress || mapper.HasSuppressedShortcuts)Volatile.Write(ref pendingRecoverySuppress,1);Interlocked.Exchange(ref PulseUntil,0);pendingImpulseTest=null;Interlocked.Exchange(ref activeXboxSessionGen,0);activeImpulseTarget=null;hybridKeys.Reset();mouse.Reset();CaptureDanglingInputs(hybridKeys,mouse);Reset();unjoinedPacers=sessionUnjoinedPacers;}
     }
 }

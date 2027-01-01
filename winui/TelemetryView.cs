@@ -57,7 +57,10 @@ internal sealed class TelemetryView
     bool btDiagBusy;
     BtPollingIssue lastBtIssue;
     int lastBtIssueRate;
-    bool lastBtIssueFull;
+    bool? lastBtIssueFull;
+    long lastRenderedDevGen;
+    bool? lastRenderedBt;
+    bool lastRenderedConnected;
 
     // Tab 2 elements
     readonly Dictionary<int, Border> btnCapsules = new();
@@ -75,6 +78,8 @@ internal sealed class TelemetryView
 
     internal int ActiveTab => activeTab;
     internal TelemetrySnapshot LatestSnapshot => snap;
+    internal BtPollingIssue LastBtIssueForSmoke => lastBtIssue;
+    internal bool IsBtDiagVisibleForSmoke => btDiagBtn?.Visibility == Visibility.Visible;
 
     internal TelemetryView(App owner, Dashboard dashboard)
     {
@@ -410,12 +415,13 @@ internal sealed class TelemetryView
             {
                 var issue = lastBtIssue == BtPollingIssue.None ? BtPollingIssue.SuspectedSniff : lastBtIssue;
                 int rate = lastBtIssueRate;
-                bool full = lastBtIssueFull;
+                bool? full = lastBtIssueFull;
                 string radio = await System.Threading.Tasks.Task.Run(BluetoothProbe.GetPrimaryRadioName);
-                if (host.XamlRoot == null) return;
+                if (app.IsQuitting || host.Route != CompanionRoute.Telemetry || !ReferenceEquals(host.Telemetry, this) || activeTab != 1 || host.XamlRoot == null)
+                    return;
                 long ka = app.engine?.BtKeepAliveSent ?? 0;
                 string title = BtPollingAdvisor.BuildTroubleshootingTitle(issue);
-                string body = BtPollingAdvisor.BuildTroubleshootingBody(issue, rate, full, app.General.BtAntiSniff, ka, radio);
+                string body = BtPollingAdvisor.BuildTroubleshootingBody(issue, rate, full, app.General.BtAntiSniff, ka, radio, StoreEnv.IsStoreBuild);
                 await app.ShowMessageAsync(host.XamlRoot, host.RequestedTheme, title, body);
             }
             catch { }
@@ -673,6 +679,15 @@ internal sealed class TelemetryView
     internal void Render(Status s, TextBlock footerText)
     {
         UpdateThemeBrushes();
+        bool curBt = s.Raw is Frame rfCur ? rfCur.BT : s.ProbedBluetooth;
+        if (s.Connected && lastRenderedConnected &&
+            (s.DeviceGeneration != lastRenderedDevGen || (lastRenderedBt.HasValue && lastRenderedBt.Value != curBt)))
+        {
+            app.ActiveTelemetry.Reset();
+        }
+        lastRenderedDevGen = s.DeviceGeneration;
+        lastRenderedBt = s.Connected ? curBt : null;
+        lastRenderedConnected = s.Connected;
         app.ActiveTelemetry.CopyTo(snap);
 
         switch (activeTab)
@@ -776,36 +791,44 @@ internal sealed class TelemetryView
         if (hzValueText == null || jitterValueText == null || lossValueText == null || intervalRangeText == null || linkTransportText == null || pipelineText == null || sparkline == null)
             return;
 
-        int displayHz = snap.MeasuredHz > 0 ? snap.MeasuredHz : s.Rate;
-        bool isBt = snap.HasFrame ? snap.Latest.BT : s.ProbedBluetooth;
-        bool isFull = snap.HasFrame ? snap.Latest.Full : s.PassiveFull;
-        var btIssue = BtPollingAdvisor.Evaluate(s.Connected || snap.HasFrame, isBt, displayHz, isFull, s.Released);
+        bool isBt = s.Connected && (s.Raw is Frame rfBt ? rfBt.BT : s.ProbedBluetooth);
+        bool snapMatchesConn = s.Connected && snap.HasFrame && snap.Latest.BT == isBt;
+        bool snapFresh = snapMatchesConn && (App.Testing || snap.LastSampleWallMs == 0 || Environment.TickCount64 - snap.LastSampleWallMs <= 5000);
+        bool? isFull = !s.Connected
+            ? null
+            : s.Raw is Frame rfFull
+                ? rfFull.Full
+                : snapFresh
+                    ? snap.Latest.Full
+                    : (s.PassiveReportKnown ? s.PassiveFull : (bool?)null);
+        int displayHz = !s.Connected ? 0 : (snapFresh && snap.MeasuredHz > 0 ? snap.MeasuredHz : s.Rate);
+        var btIssue = BtPollingAdvisor.Evaluate(s.Connected, isBt, displayHz, isFull, s.Released);
         lastBtIssue = btIssue;
         lastBtIssueRate = displayHz;
         lastBtIssueFull = isFull;
 
         hzValueText.Text = displayHz > 0 ? $"{displayHz} Hz" : "--";
         hzValueText.Foreground = btIssue != BtPollingIssue.None ? amberBrush : leftBrush;
-        jitterValueText.Text = snap.IntervalCount >= 4 ? $"{snap.JitterSigmaMs:F2} ms" : "--";
-        lossValueText.Text = snap.HasSensorClock ? $"{snap.PacketLossPct:F2}%" : "--";
-        lossValueText.Foreground = snap.PacketLossPct >= 1.0 ? amberBrush : greenBrush;
+        jitterValueText.Text = snapFresh && snap.IntervalCount >= 4 ? $"{snap.JitterSigmaMs:F2} ms" : "--";
+        lossValueText.Text = snapFresh && snap.HasSensorClock ? $"{snap.PacketLossPct:F2}%" : "--";
+        lossValueText.Foreground = snapFresh && snap.PacketLossPct >= 1.0 ? amberBrush : greenBrush;
 
         int total = Math.Max(1, snap.IntervalCount);
         int[] counts = [snap.Bucket1ms, snap.Bucket2ms, snap.Bucket4ms, snap.Bucket8msPlus];
         for (int i = 0; i < 4; i++)
         {
-            double ratio = snap.IntervalCount > 0 ? counts[i] / (double)total : 0;
+            double ratio = snapFresh && snap.IntervalCount > 0 ? counts[i] / (double)total : 0;
             histPctText[i].Text = $"{(int)Math.Round(ratio * 100)}%";
             if (histBars[i].Parent is FrameworkElement track && track.ActualWidth > 0)
                 histBars[i].Width = Math.Max(ratio > 0 ? 3 : 0, track.ActualWidth * ratio);
         }
 
-        intervalRangeText.Text = snap.IntervalCount >= 2
+        intervalRangeText.Text = snapFresh && snap.IntervalCount >= 2
             ? L.F("均 {0:F2} · 范围 {1:F2}–{2:F2} ms", "Avg {0:F2} · {1:F2}–{2:F2} ms", snap.AvgIntervalMs, snap.MinIntervalMs, snap.MaxIntervalMs)
             : L.T("等待连续帧…", "Waiting for frames…");
 
         var pts = new PointCollection();
-        int n = snap.IntervalCount;
+        int n = snapFresh ? snap.IntervalCount : 0;
         if (n >= 2)
         {
             double maxScale = Math.Max(8.0, Math.Min(24.0, snap.MaxIntervalMs * 1.15));
@@ -818,17 +841,22 @@ internal sealed class TelemetryView
         }
         sparkline.Points = pts;
 
-        string transport = snap.HasFrame
-            ? (snap.Latest.BT
-                ? (snap.Latest.Full ? L.T("蓝牙 · 完整报告 (78B)", "Bluetooth · Full (78B)") : L.T("蓝牙 · 基础报告 (10B)", "Bluetooth · Basic (10B)"))
-                : L.T("USB · 完整报告 (64B)", "USB · Full (64B)"))
-            : (s.ProbedConnected ? (s.ProbedBluetooth ? L.T("蓝牙已连接", "Bluetooth Connected") : L.T("USB 已连接", "USB Connected")) : L.T("未检测到手柄", "No controller"));
+        string transport = !s.Connected
+            ? L.T("未检测到手柄", "No controller")
+            : isBt
+                ? (isFull switch
+                {
+                    true => L.T("蓝牙 · 完整报告 (78B)", "Bluetooth · Full (78B)"),
+                    false => L.T("蓝牙 · 基础报告 (10B)", "Bluetooth · Basic (10B)"),
+                    null => L.T("蓝牙已连接", "Bluetooth Connected")
+                })
+                : (isFull == true ? L.T("USB · 完整报告 (64B)", "USB · Full (64B)") : L.T("USB 已连接", "USB Connected"));
         if (btIssue != BtPollingIssue.None)
             transport += BtPollingAdvisor.TelemetryTransportSuffix(btIssue);
         linkTransportText.Text = transport;
         linkTransportText.Foreground = btIssue != BtPollingIssue.None ? amberBrush : inkBrush;
 
-        pipelineText.Text = snap.HasPipelineTiming
+        pipelineText.Text = snapFresh && snap.HasPipelineTiming
             ? L.F("转换耗时 {0:F0} µs（峰 {1:F0}）", "Pipeline {0:F0} µs (pk {1:F0})", snap.PipelineAvgUs, snap.PipelineMaxUs)
             : (s.Released ? L.T("直连模式 · 零转换", "Direct · Zero translation") : L.T("转换耗时 --", "Pipeline --"));
 
@@ -842,9 +870,11 @@ internal sealed class TelemetryView
             chargeEtaText.Opacity = activeCharge ? 0.96 : 0.72;
         }
 
-        footerText.Text = snap.HasSensorClock
-            ? L.F("已采 {0} 帧 · 丢帧 {1}/{2}", "{0} frames · Lost {1}/{2}", snap.TotalSamples, snap.DroppedFrames, snap.ExpectedFrames)
-            : L.F("已采 {0} 帧 · 3MHz 同步中", "{0} frames · Syncing 3MHz", snap.TotalSamples);
+        footerText.Text = !snapFresh
+            ? L.T("已采 0 帧 · 板载 3MHz 时钟校验", "0 frames · 3MHz clock sync")
+            : snap.HasSensorClock
+                ? L.F("已采 {0} 帧 · 丢帧 {1}/{2}", "{0} frames · Lost {1}/{2}", snap.TotalSamples, snap.DroppedFrames, snap.ExpectedFrames)
+                : L.F("已采 {0} 帧 · 3MHz 同步中", "{0} frames · Syncing 3MHz", snap.TotalSamples);
 
         if (usbOcBtn != null)
             usbOcBtn.Visibility = isBt ? Visibility.Collapsed : Visibility.Visible;

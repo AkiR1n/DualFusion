@@ -72,12 +72,14 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 : $"- 蓝牙音频/触觉　Opus {(BtDebug.IsOpusAvailable?"开":"关")} / {(BtDebug.AsyncWritePoolActive?"Async4":"Sync")} / 路由 {(Active.BtAudio==BtAudioRoute.Headphone?"3.5mm耳机":"手柄扬声器")} / 无线麦 {Flag(Active.AllowBtMic)} / 0x39 {BtDebug.Packets39} / 缓冲 {BtDebug.RingLevelMs}ms / 欠载 {BtDebug.AudioUnderruns} / 裁剪 {BtDebug.AudioTrims} / 丢包 {BtDebug.WriteDrops} / 错误 {BtDebug.WriteErrors}")
             : "";
         bool effBt=Status.Raw is Frame fbt?fbt.BT:Status.ProbedBluetooth;
-        bool effFull=Status.Raw is Frame fFull?fFull.Full:Status.PassiveFull;
+        bool? effFull=Status.Raw is Frame fFull?fFull.Full:(Status.PassiveReportKnown?Status.PassiveFull:(bool?)null);
         var btPollIssue=BtPollingAdvisor.Evaluate(Status.Connected,effBt,Status.Rate,effFull,Status.Released);
+        string reportTagZh=effFull switch{true=>"0x31 完整",false=>"0x01 基础",null=>"待识别"};
+        string reportTagEn=effFull switch{true=>"0x31 Full",false=>"0x01 Basic",null=>"Pending"};
         string btPollLine=effBt && Status.Connected
             ? (L.IsEnglish
-                ? $"- BT Polling: {Status.Rate} Hz / Report {(effFull?"0x31 Full":"0x01 Basic")} / Anti-Sniff {Flag(BtAntiSniffEnabled)} (KA {BtKeepAliveSent}, 0x05 retries {BtEnhancedRetries}){(btPollIssue!=BtPollingIssue.None?$" / Issue {btPollIssue}":"")}"
-                : $"- 蓝牙轮询　{Status.Rate} Hz / 报告 {(effFull?"0x31 完整":"0x01 基础")} / 防 Sniff 保活 {Flag(BtAntiSniffEnabled)}（保活 {BtKeepAliveSent} · 0x05 重试 {BtEnhancedRetries}）{(btPollIssue!=BtPollingIssue.None?$" / 诊断 {btPollIssue}":"")}")
+                ? $"- BT Polling: {Status.Rate} Hz / Report {reportTagEn} / Anti-Sniff {Flag(BtAntiSniffEnabled)} (KA {BtKeepAliveSent}, 0x05 retries {BtEnhancedRetries}){(btPollIssue!=BtPollingIssue.None?$" / Issue {btPollIssue}":"")}"
+                : $"- 蓝牙轮询　{Status.Rate} Hz / 报告 {reportTagZh} / 防 Sniff 保活 {Flag(BtAntiSniffEnabled)}（保活 {BtKeepAliveSent} · 0x05 重试 {BtEnhancedRetries}）{(btPollIssue!=BtPollingIssue.None?$" / 诊断 {btPollIssue}":"")}")
             : "";
         string configuredMode=ProtocolTheme.OutputFullName(Active.ModeFor(effBt));
         var lines=new List<string>(L.IsEnglish?new[]{
@@ -211,12 +213,13 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 Data("devices.json",Devices(original),DebugJsonContext.Relaxed.DebugDevicesInfo);
                 var f=Status.Raw;
                 bool effBt=f?.BT??Status.ProbedBluetooth;
+                bool? effFull=f?.Full ?? (Status.PassiveReportKnown ? Status.PassiveFull : (bool?)null);
                 string btRadio=App.Testing?"Test BT":BluetoothProbe.GetPrimaryRadioName();
                 Data("status.json",new DebugStatusSnapshot(
                     Model: Status.Model,
                     Connection: Link,
                     Rate: Status.Rate,
-                    FullReport: f?.Full,
+                    FullReport: effFull,
                     Battery: f?.Battery,
                     Charging: f?.Charging,
                     Paused: Paused,
@@ -239,7 +242,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                     BtKeepAliveSent: BtKeepAliveSent,
                     BtEnhancedRetries: BtEnhancedRetries,
                     BtPollingIssue: effBt && Status.Connected
-                        ? BtPollingAdvisor.Evaluate(true, true, Status.Rate, f?.Full ?? Status.PassiveFull, Status.Released).ToString()
+                        ? BtPollingAdvisor.Evaluate(true, true, Status.Rate, effFull, Status.Released).ToString()
                         : null,
                     UsbipFilter: App.Testing?"Registered":ReadUsbipFilterState(),
                     Overclock: App.Testing?"250Hz":ReadOverclockBrief(),

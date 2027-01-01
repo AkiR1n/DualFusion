@@ -2887,7 +2887,7 @@ internal sealed partial class QuickFlyout : UserControl
         bool canInlineOc = !paused && connected && !isBt && !isEdge;
         bool ocOn = canInlineOc && (lastOc?.FilterEnabled == true || s.Rate >= 700);
         bool showHidHide = !paused && connected && committed is not (OutputMode.Direct or OutputMode.Keyboard);
-        bool reportFull = s.Raw is Frame rfFull ? rfFull.Full : s.PassiveFull;
+        bool? reportFull = s.Raw is Frame rfFull ? rfFull.Full : (s.PassiveReportKnown ? s.PassiveFull : (bool?)null);
         BtPollingIssue btIssue = !paused && connected && isBt && s.Rate > 0
             ? BtPollingAdvisor.Evaluate(connected: true, isBluetooth: true, s.Rate, reportFull, s.Released)
             : BtPollingIssue.None;
