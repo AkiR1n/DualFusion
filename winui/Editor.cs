@@ -224,13 +224,14 @@ public sealed partial class Dashboard
         }
         Display(index, modified);
         var rootPanel = new StackPanel { Spacing = 8, Padding = new(10), CornerRadius = new(8) };
-        var panel = new Grid { ColumnSpacing = 6, RowSpacing = 6 };
-        var comboPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed };
-        var hybridPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed };
+        var panel = new Grid { ColumnSpacing = 6, RowSpacing = 6, Tag = "panel-pad" };
+        var comboPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed, Tag = "panel-combo" };
+        var hybridPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed, Tag = "panel-kbd" };
         var hybridGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
         Grid? presetStrip = null;
         HotkeyBox.ModifierBar? hybridModBar = null;
         Border? comboPreviewBox = null;
+        Grid? xboxTouchHintBar = null;
         TextBlock? comboPreviewText = null, comboCountText = null;
         Button? comboClearBtn = null, comboApplyBtn = null;
         var comboToggles = new List<(int TargetId, ToggleButton Btn)>(22);
@@ -274,6 +275,11 @@ public sealed partial class Dashboard
             else comboCountText.ClearValue(TextBlock.ForegroundProperty);
             comboClearBtn.IsEnabled = count > 0;
             comboApplyBtn.IsEnabled = validCombo;
+            if (xboxTouchHintBar != null)
+            {
+                bool hasHiddenTouch = !sony && (draftComboMask & (1 << GamepadCombo.TargetTouchClick)) != 0;
+                xboxTouchHintBar.Visibility = hasHiddenTouch ? Visibility.Visible : Visibility.Collapsed;
+            }
             foreach (var (tid, tBtn) in comboToggles)
             {
                 bool on = (draftComboMask & (1 << tid)) != 0;
@@ -406,6 +412,45 @@ public sealed partial class Dashboard
                             Opacity = 0.72,
                             TextWrapping = TextWrapping.Wrap
                         });
+                    }
+
+                    if (!sony)
+                    {
+                        var removeTouchBtn = new Button
+                        {
+                            Content = L.T("移除触板", "Remove"),
+                            Tag = "combo-remove-touch",
+                            Height = 24,
+                            Padding = new Thickness(8, 0, 8, 0),
+                            FontSize = 11,
+                            CornerRadius = new CornerRadius(4),
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        removeTouchBtn.Click += (_, _) =>
+                        {
+                            GamepadCombo.ToggleMask(draftComboMask, GamepadCombo.TargetTouchClick, out draftComboMask);
+                            RefreshComboUi();
+                        };
+                        xboxTouchHintBar = new Grid
+                        {
+                            ColumnSpacing = 6,
+                            Tag = "combo-xbox-touch-hint",
+                            Visibility = Visibility.Collapsed
+                        };
+                        xboxTouchHintBar.ColumnDefinitions.Add(new());
+                        xboxTouchHintBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                        xboxTouchHintBar.Children.Add(new TextBlock
+                        {
+                            Text = L.T("当前模式不支持「触板按下」，输出时将自动忽略。",
+                                "Touchpad Click is ignored in this mode."),
+                            FontSize = 11,
+                            Opacity = 0.78,
+                            TextWrapping = TextWrapping.Wrap,
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                        Grid.SetColumn(removeTouchBtn, 1);
+                        xboxTouchHintBar.Children.Add(removeTouchBtn);
+                        comboPanel.Children.Add(xboxTouchHintBar);
                     }
 
                     int[] mainTargets = sony

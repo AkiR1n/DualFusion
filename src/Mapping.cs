@@ -1502,6 +1502,9 @@ sealed class Mapper
             swipePadTarget = 0;
             swipePadRemaining = 0;
         }
+        // Neutral SOCD for cross-source opposing D-Pad directions so Xbox/GIP matches Sony DS5/DSE/DS4 consistently.
+        if ((btn & 3) == 3) btn &= ~3;
+        if ((btn & 12) == 12) btn &= ~12;
         if (stickDirMask != 0)
         {
             bool up = (stickDirMask & 1) != 0;
@@ -1512,11 +1515,12 @@ sealed class Mapper
             int cx = (right ? 1 : 0) - (left ? 1 : 0);
             if (up || down) l.y = cy;
             if (left || right) l.x = cx;
-            if (cx != 0 && cy != 0)
+            // Normalize blended physical+combo or diagonal combo vector onto the unit circle (||l|| <= 1).
+            double mag = Math.Sqrt(l.x * l.x + l.y * l.y);
+            if (mag > 1.0)
             {
-                const double invSqrt2 = 0.7071067811865475;
-                l.x = cx * invSqrt2;
-                l.y = cy * invSqrt2;
+                l.x /= mag;
+                l.y /= mag;
             }
         }
         bool gyroActive=false;

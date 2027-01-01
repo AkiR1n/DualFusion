@@ -221,12 +221,12 @@ static class GamepadCombo
         TargetBack, TargetStart, TargetTouchClick, TargetGuide
     ];
 
-    public static bool IsCombo(int value) => (value & ComboFlag) != 0;
+    public static bool IsCombo(int value) => value > 0 && (value & ComboFlag) != 0;
 
     public static int MaskOf(int value)
     {
         if (value is >= 1 and < 18) return 1 << value;
-        if ((value & ComboFlag) != 0) return value & ~ComboFlag;
+        if (IsCombo(value)) return value & ~ComboFlag;
         return 0;
     }
 
@@ -259,7 +259,7 @@ static class GamepadCombo
     {
         if (allowInherit && value == -1) return true;
         if (value is >= 0 and < 18) return true;
-        if ((value & ComboFlag) == 0) return false;
+        if (!IsCombo(value)) return false;
         int mask = value & ~ComboFlag;
         if ((mask & ~ValidMaskBits) != 0) return false;
         int count = System.Numerics.BitOperations.PopCount((uint)mask);
@@ -424,14 +424,14 @@ static class GamepadCombo
 
     public static string ShortFormat(int value, OutputMode mode)
     {
-        if (value == 0) return L.T("不输出", "None");
+        if (value <= 0) return L.T("不输出", "None");
         if (!IsCombo(value)) return ShortLabel(value, mode);
         return FormatMask(MaskOf(value), mode, compact: true);
     }
 
     public static string Format(int value, OutputMode mode)
     {
-        if (value == 0) return L.T("不输出", "None");
+        if (value <= 0) return L.T("不输出", "None");
         if (!IsCombo(value)) return FullLabel(value, mode);
         return FormatMask(MaskOf(value), mode, compact: false);
     }
