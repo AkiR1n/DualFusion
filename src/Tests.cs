@@ -6846,6 +6846,200 @@ static class Tests
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
                 }
+
+                // BT DS5 Speaker Audio Conditioning, 0x39/0xD3 Framing, Continuous Audio Counter, Phase-Lock Pacing,
+                // Two-Tier Drift-Trim, 44.1kHz Ingest Resampling, and Mount-Window Default-Audio Anti-Hijack
+                {
+                    // 1) FillBtVoiceCoilInitBody: unity 0 dB speaker preamp (b[37]==0x00, no forced +6 dB Class-D clipping)
+                    var spkVc = new byte[47];
+                    Reports.FillBtVoiceCoilInitBody(spkVc, BtAudioRoute.Speaker, 100, micMuted: false);
+                    var hpVc = new byte[47];
+                    Reports.FillBtVoiceCoilInitBody(hpVc, BtAudioRoute.Headphone, 80, micMuted: true);
+                    Check(spkVc[0] == 0xF1 && (spkVc[1] & 0x80) != 0 && spkVc[4] == 0 && spkVc[5] == 0x64 && spkVc[7] == 0x39 && spkVc[37] == 0x00 &&
+                          hpVc[0] == 0xF1 && hpVc[4] == (byte)(80 * 0x7F / 100) && hpVc[5] == 0 && hpVc[7] == 0x08 && hpVc[37] == 0x00,
+                          "FillBtVoiceCoilInitBody uses unity 0 dB speaker preamp (b[37]=0x00) and clean Speaker/Headphone routing");
+
+                    // 2) ComputePcmStreamGain (no quadratic double attenuation) & SoftLimitSpeakerSample (-5.2/-1.8 dBFS)
+                    double gHp0 = BluetoothPacer.ComputePcmStreamGain(0, BtAudioRoute.Headphone);
+                    double gHp50 = BluetoothPacer.ComputePcmStreamGain(50, BtAudioRoute.Headphone);
+                    double gHp100 = BluetoothPacer.ComputePcmStreamGain(100, BtAudioRoute.Headphone);
+                    double gSpk0 = BluetoothPacer.ComputePcmStreamGain(0, BtAudioRoute.Speaker);
+                    double gSpk10 = BluetoothPacer.ComputePcmStreamGain(10, BtAudioRoute.Speaker);
+                    double gSpk25 = BluetoothPacer.ComputePcmStreamGain(25, BtAudioRoute.Speaker);
+                    double gSpk100 = BluetoothPacer.ComputePcmStreamGain(100, BtAudioRoute.Speaker);
+                    Check(gHp0 == 0.0 && gHp50 == 1.0 && gHp100 == 1.0 &&
+                          gSpk0 == 0.0 && gSpk10 > 0.25 && gSpk10 < 0.35 &&
+                          gSpk25 == BluetoothPacer.SpeakerHeadroomGain && gSpk100 == BluetoothPacer.SpeakerHeadroomGain &&
+                          BluetoothPacer.SoftLimitSpeakerSample(12000) == 12000 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(-17500) == -17500 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(32767) is > 18000 and <= 26500 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(-50000) is < -18000 and >= -26500,
+                          "ComputePcmStreamGain prevents headphone/speaker double attenuation and SoftLimitSpeakerSample caps peaks cleanly within -1.8 dBFS");
+
+                    // 3) Speaker conditioning: stereo->mono (L+R)*0.5 downmix, ~140 Hz sub-bass HPF, peak cap <= 26500,
+                    //    while Headphone mode preserves independent stereo channels and full-range 40 Hz sub-bass.
+                    var leftOnly1k = new short[BluetoothPacer.TickInputFrames * 2];
+                    for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                        leftOnly1k[i * 2] = (short)(Math.Sin(2.0 * Math.PI * 1000.0 * i / 48000.0) * 24000);
+                    var spkOut = new short[BluetoothPacer.OpusInputFrames * 2];
+                    BluetoothPacer.ResamplerState spkSt = default;
+                    BluetoothPacer.ResampleContinuousTo480(leftOnly1k, BluetoothPacer.TickInputFrames, spkOut, BluetoothPacer.SpeakerHeadroomGain, ref spkSt, speakerConditioning: true);
+                    bool exactMono = true;
+                    int monoPeakR = 0;
+                    for (int i = 0; i < BluetoothPacer.OpusInputFrames; i++)
+                    {
+                        if (spkOut[i * 2] != spkOut[i * 2 + 1]) exactMono = false;
+                        int absR = Math.Abs((int)spkOut[i * 2 + 1]);
+                        if (absR > monoPeakR) monoPeakR = absR;
+                    }
+
+                    static int MeasureSpeakerSteadyPeak(double freqHz, double amp, double gain)
+                    {
+                        var blk = new short[BluetoothPacer.TickInputFrames * 2];
+                        var outB = new short[BluetoothPacer.OpusInputFrames * 2];
+                        BluetoothPacer.ResamplerState st = default;
+                        int peak = 0;
+                        int sampleIdx = 0;
+                        for (int blkIdx = 0; blkIdx < 5; blkIdx++)
+                        {
+                            for (int j = 0; j < BluetoothPacer.TickInputFrames; j++, sampleIdx++)
+                            {
+                                short smp = (short)Math.Clamp((int)Math.Round(Math.Sin(2.0 * Math.PI * freqHz * sampleIdx / 48000.0) * amp), -32768, 32767);
+                                blk[j * 2] = smp;
+                                blk[j * 2 + 1] = smp;
+                            }
+                            BluetoothPacer.ResampleContinuousTo480(blk, BluetoothPacer.TickInputFrames, outB, gain, ref st, speakerConditioning: true);
+                            if (blkIdx == 4)
+                            {
+                                for (int j = 0; j < BluetoothPacer.OpusInputFrames; j++)
+                                    peak = Math.Max(peak, Math.Abs((int)outB[j * 2]));
+                            }
+                        }
+                        return peak;
+                    }
+                    int peak40 = MeasureSpeakerSteadyPeak(40.0, 28000.0, BluetoothPacer.SpeakerHeadroomGain);
+                    int peak1k = MeasureSpeakerSteadyPeak(1000.0, 28000.0, BluetoothPacer.SpeakerHeadroomGain);
+                    int peakFullBurst = MeasureSpeakerSteadyPeak(1000.0, 32767.0, 1.0);
+
+                    var leftOnly40 = new short[BluetoothPacer.TickInputFrames * 2];
+                    for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                        leftOnly40[i * 2] = (short)(Math.Sin(2.0 * Math.PI * 40.0 * i / 48000.0) * 20000);
+                    var hpOut = new short[BluetoothPacer.OpusInputFrames * 2];
+                    BluetoothPacer.ResamplerState hpSt = default;
+                    BluetoothPacer.ResampleContinuousTo480(leftOnly40, BluetoothPacer.TickInputFrames, hpOut, 1.0, ref hpSt, speakerConditioning: false);
+                    int hpPeakL = 0, hpPeakR = 0;
+                    for (int i = 0; i < BluetoothPacer.OpusInputFrames; i++)
+                    {
+                        hpPeakL = Math.Max(hpPeakL, Math.Abs((int)hpOut[i * 2]));
+                        hpPeakR = Math.Max(hpPeakR, Math.Abs((int)hpOut[i * 2 + 1]));
+                    }
+                    Check(exactMono && monoPeakR > 6000 &&
+                          peak40 < peak1k / 2 && peak1k > 16000 && peakFullBurst <= 26500 &&
+                          hpPeakL > 17000 && hpPeakR == 0,
+                          $"Speaker DSP conditioning mono-downmix (R={monoPeakR}), 140Hz HPF (40Hz={peak40} vs 1kHz={peak1k}), burst cap={peakFullBurst}, and untouched Headphone stereo (L={hpPeakL}, R={hpPeakR})");
+
+                    // 4) BuildReport39 speaker tag (0xD3) + continuous audioPacketCounter across 0x32 -> 0x33 -> 0x39 -> 0x32
+                    var p32a = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    var p33 = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    var p39Spk = new byte[BluetoothPacer.Report39LogicalLen];
+                    var p32b = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    var hapZero = new byte[64]; hapZero[0] = 0x0A; hapZero[63] = 0x0B;
+                    var st47 = new byte[47]; st47[1] = 0x04; st47[44] = 0x22;
+                    var opA = new byte[200]; opA[0] = 0xFC; opA[199] = 0x11;
+                    var opB = new byte[200]; opB[0] = 0xFC; opB[199] = 0x22;
+                    int cSeq = 0, cAud = 0;
+                    BluetoothPacer.BuildReport32(p32a, ref cSeq, ref cAud, hapZero, duplexMic: false);
+                    BluetoothPacer.BuildReport33WithState(p33, ref cSeq, ref cAud, st47, hapZero, duplexMic: false);
+                    BluetoothPacer.BuildReport39(p39Spk, ref cSeq, ref cAud, hapZero, hapZero, opA, opB, headset: false, duplexMic: true);
+                    BluetoothPacer.BuildReport32(p32b, ref cSeq, ref cAud, hapZero, duplexMic: false);
+                    uint spk39Crc = BinaryPrimitives.ReadUInt32LittleEndian(p39Spk.AsSpan(543, 4));
+                    Check(cSeq == 4 && cAud == 5 &&
+                          p32a[10] == 1 && p33[10] == 2 && p39Spk[9] == 4 && p32b[10] == 5 &&
+                          p39Spk[0] == 0x39 && p39Spk[4] == 0x7F && p39Spk[10] == 0xD2 && p39Spk[11] == 0x40 &&
+                          p39Spk[140] == 0xD3 && p39Spk[141] == 0xC8 &&
+                          p39Spk[142] == 0xFC && p39Spk[341] == 0x11 && p39Spk[342] == 0xFC && p39Spk[541] == 0x22 &&
+                          p39Spk[542] == 0x00 && spk39Crc == Reports.Crc(0xa2, p39Spk.AsSpan(0, 543)),
+                          "BuildReport39 speaker 0xD3 wire format + CRC32 and continuous audioPacketCounter across 0x32/0x33/0x39 transitions");
+
+                    // 5) AdvanceTickDeadline phase lock + catch-up + re-anchor, and PopAudioFrame two-tier drift-trim (506/518)
+                    long dlStep = 10667, minGap = 5867, maxBehind = dlStep * 3;
+                    long dNormal = BluetoothPacer.AdvanceTickDeadline(100_000, 103_000, dlStep, minGap, maxBehind);
+                    long dCatchUp = BluetoothPacer.AdvanceTickDeadline(100_000, 112_000, dlStep, minGap, maxBehind);
+                    long dReanchor = BluetoothPacer.AdvanceTickDeadline(100_000, 200_000, dlStep, minGap, maxBehind);
+                    var dtRing = new short[8192 * 2];
+                    var dtDest = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                    int dtR = 0, dtW = 508; bool dtPrimed = true;
+                    bool ok508 = BluetoothPacer.PopAudioFrame(dtRing, ref dtR, ref dtW, dtDest, streaming: true, ref dtPrimed, out int f508, out bool ur508, out _, out int rem508);
+                    dtR = 0; dtW = 2800; dtPrimed = true;
+                    bool ok2800 = BluetoothPacer.PopAudioFrame(dtRing, ref dtR, ref dtW, dtDest, streaming: true, ref dtPrimed, out int f2800, out _, out bool tr2800, out int rem2800);
+                    Check(dNormal == 110_667 && dCatchUp == 117_867 && dReanchor == 210_667 &&
+                          ok508 && f508 == 506 && !ur508 && dtPrimed && rem508 == 2 &&
+                          ok2800 && f2800 == 518 && !tr2800 && rem2800 == 2282,
+                          "AdvanceTickDeadline preserves phase across jitter/stalls without bursting, and PopAudioFrame two-tier drift-trim (506/518) avoids premature underruns and drains backlog 3x faster");
+
+                    // 6) IngestAudioChunkToRings: 48 kHz direct ingest + 44.1 kHz -> 48 kHz zero-alloc phase-continuous resample
+                    var inAudRing = new short[8192 * 2];
+                    var inHapRing = new short[8192 * 2];
+                    int inAw = 0, inHw = 0;
+                    BluetoothPacer.IngestResamplerState inSt = default;
+                    var chunk48 = new byte[100 * 8];
+                    for (int i = 0; i < 100; i++)
+                    {
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8, 2), (short)(1000 + i));
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8 + 2, 2), (short)(-1000 - i));
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8 + 4, 2), (short)(2000 + i));
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8 + 6, 2), (short)(-2000 - i));
+                    }
+                    BluetoothPacer.IngestAudioChunkToRings(chunk48, 4, 48000, inAudRing, 0, ref inAw, inHapRing, 0, ref inHw, ref inSt, out int pA48, out int pH48);
+                    bool direct48Ok = inAw == 100 && inHw == 100 && inAudRing[0] == 1000 && inAudRing[1] == -1000 && inHapRing[0] == 2000 && pA48 == 1099 && pH48 == 2099;
+
+                    inAw = 0; inHw = 0; inSt = default;
+                    var chunk44 = new byte[441 * 8];
+                    for (int chkIdx = 0; chkIdx < 10; chkIdx++)
+                    {
+                        for (int i = 0; i < 441; i++)
+                        {
+                            int sampleN = chkIdx * 441 + i;
+                            short smp44 = (short)(Math.Sin(2.0 * Math.PI * 440.0 * sampleN / 44100.0) * 16000);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8, 2), smp44);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8 + 2, 2), smp44);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8 + 4, 2), smp44);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8 + 6, 2), smp44);
+                        }
+                        BluetoothPacer.IngestAudioChunkToRings(chunk44, 4, 44100, inAudRing, 0, ref inAw, inHapRing, 0, ref inHw, ref inSt, out _, out _);
+                    }
+                    Check(direct48Ok && inAw is >= 4790 and <= 4805 && inHw == inAw,
+                          $"IngestAudioChunkToRings handles 48kHz direct (100f) and 44.1kHz->48kHz phase-continuous resample ({inAw}f)");
+
+                    // 7) AudioGuard.MergeDefaultSnapshots fallback & MountAntiHijackGuard delayed-hijack / post-Quad grace / post-window disarm
+                    var fallbackSnap = new DefaultAudioSnapshot("pc-con", "pc-mm", "pc-comm", "mic-con", "mic-mm", "mic-comm");
+                    var partialLive = new DefaultAudioSnapshot("", "pc-mm-new", "", "mic-con-new", "", "");
+                    var mergedSnap = AudioGuard.MergeDefaultSnapshots(partialLive, fallbackSnap);
+                    bool mergeOk = mergedSnap.RenderConsole == "pc-con" && mergedSnap.RenderMultimedia == "pc-mm-new" &&
+                                   mergedSnap.RenderCommunications == "pc-comm" && mergedSnap.CaptureConsole == "mic-con-new" &&
+                                   mergedSnap.CaptureMultimedia == "mic-mm" && mergedSnap.CaptureCommunications == "mic-comm";
+
+                    AudioGuard.MountAntiHijackGuard guard1 = default;
+                    bool chk1 = guard1.ShouldCheckRender(true, "vds-1", 500);
+                    guard1.RecordRenderAttempt(restored: false); // Windows hasn't hijacked yet at 500ms
+                    bool chk2 = guard1.ShouldCheckRender(true, "vds-1", 2000); // MUST stay armed!
+                    guard1.RecordRenderAttempt(restored: true); // Caught delayed Windows hijack at 2000ms
+                    bool chkAfterRestore = guard1.ShouldCheckRender(true, "vds-1", 2100); // Disarmed after restore
+                    guard1.OnQuadPromoted(2500); // 2ch->4ch promotion restarts endpoint: re-arm 2.5s grace
+                    bool chkPostQuad = guard1.ShouldCheckRender(true, "vds-1", 2600);
+                    bool activePostQuad = guard1.IsAnyWindowActive(2600);
+                    bool chkAfterQuadGrace = guard1.ShouldCheckRender(true, "vds-1", 5001);
+                    bool activeAfterQuadGrace = guard1.IsAnyWindowActive(5001);
+
+                    AudioGuard.MountAntiHijackGuard guard2 = default;
+                    bool g2Start = guard2.ShouldCheckRender(true, "vds-2", 500);
+                    guard2.RecordRenderAttempt(false);
+                    bool g2At8500 = guard2.ShouldCheckRender(true, "vds-2", 8500);
+                    bool g2Expired = guard2.ShouldCheckRender(true, "vds-2", 8501);
+                    Check(mergeOk && chk1 && chk2 && !chkAfterRestore && chkPostQuad && activePostQuad &&
+                          !chkAfterQuadGrace && !activeAfterQuadGrace && g2Start && g2At8500 && !g2Expired,
+                          "AudioGuard.MergeDefaultSnapshots and MountAntiHijackGuard catch delayed/post-Quad default hijacks without fighting deliberate user changes after settle window");
+                }
             }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");

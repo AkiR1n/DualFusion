@@ -109,6 +109,105 @@ internal sealed class AudioGuard : IDisposable
         catch { return DefaultAudioSnapshot.Empty; }
     }
 
+    internal static DefaultAudioSnapshot MergeDefaultSnapshots(DefaultAudioSnapshot primary, DefaultAudioSnapshot fallback) => new(
+        !string.IsNullOrEmpty(primary.RenderConsole) ? primary.RenderConsole : fallback.RenderConsole,
+        !string.IsNullOrEmpty(primary.RenderMultimedia) ? primary.RenderMultimedia : fallback.RenderMultimedia,
+        !string.IsNullOrEmpty(primary.RenderCommunications) ? primary.RenderCommunications : fallback.RenderCommunications,
+        !string.IsNullOrEmpty(primary.CaptureConsole) ? primary.CaptureConsole : fallback.CaptureConsole,
+        !string.IsNullOrEmpty(primary.CaptureMultimedia) ? primary.CaptureMultimedia : fallback.CaptureMultimedia,
+        !string.IsNullOrEmpty(primary.CaptureCommunications) ? primary.CaptureCommunications : fallback.CaptureCommunications);
+
+    // Mount-window default-audio anti-hijack guard:
+    // - Stays armed across the initial 8s mount settle window (and a 2.5s grace window after 2ch->4ch Quad promotion
+    //   restarts the endpoint) so delayed Windows AudioSrv default-device switches are reliably caught & restored.
+    // - Never burns its one-shot guard on no-op checks (when Windows hasn't switched defaults yet),
+    //   while disarming permanently once a hijack has been restored (barring a subsequent Quad promotion) or once
+    //   the mount settle window closes, so deliberate user default-device choices are never fought later.
+    internal struct MountAntiHijackGuard
+    {
+        public const long SettleWindowMs = 8_000;
+        public const long PostQuadGraceMs = 2_500;
+
+        bool renderInitialized;
+        long renderWindowEndMs;
+        bool renderRestored;
+        bool renderQuadReopenPending;
+        long renderQuadGraceEndMs;
+
+        bool captureInitialized;
+        long captureWindowEndMs;
+        bool captureRestored;
+
+        public void OnQuadPromoted(long nowMs)
+        {
+            long graceEnd = nowMs + PostQuadGraceMs;
+            renderQuadGraceEndMs = graceEnd;
+            if (!renderInitialized || graceEnd > renderWindowEndMs)
+            {
+                renderInitialized = true;
+                renderWindowEndMs = graceEnd;
+            }
+            renderQuadReopenPending = true;
+        }
+
+        public bool ShouldCheckRender(bool hasRender, string? renderId, long nowMs)
+        {
+            if (!hasRender || string.IsNullOrEmpty(renderId)) return false;
+            if (!renderInitialized)
+            {
+                renderInitialized = true;
+                renderWindowEndMs = nowMs + SettleWindowMs;
+            }
+            if (renderRestored)
+            {
+                if (!renderQuadReopenPending) return false;
+                if (nowMs > renderQuadGraceEndMs)
+                {
+                    renderQuadReopenPending = false;
+                    return false;
+                }
+                return true;
+            }
+            return nowMs <= renderWindowEndMs;
+        }
+
+        public void RecordRenderAttempt(bool restored)
+        {
+            if (restored)
+            {
+                renderRestored = true;
+                renderQuadReopenPending = false;
+            }
+        }
+
+        public bool ShouldCheckCapture(bool hasCapture, string? captureId, long nowMs)
+        {
+            if (!hasCapture || string.IsNullOrEmpty(captureId)) return false;
+            if (!captureInitialized)
+            {
+                captureInitialized = true;
+                captureWindowEndMs = nowMs + SettleWindowMs;
+            }
+            if (captureRestored || nowMs > captureWindowEndMs) return false;
+            return true;
+        }
+
+        public void RecordCaptureAttempt(bool restored)
+        {
+            if (restored)
+                captureRestored = true;
+        }
+
+        public readonly bool IsAnyWindowActive(long nowMs)
+        {
+            bool renderActive = renderInitialized && (renderRestored
+                ? (renderQuadReopenPending && nowMs <= renderQuadGraceEndMs)
+                : nowMs <= renderWindowEndMs);
+            bool captureActive = captureInitialized && !captureRestored && nowMs <= captureWindowEndMs;
+            return renderActive || captureActive;
+        }
+    }
+
     internal static bool IsRoleHijackedByDualSense(
         MMDeviceEnumerator en, DataFlow flow, Role role, bool virtualOnly, string? expectedEndpointId = null)
     {
@@ -665,29 +764,43 @@ internal sealed class AudioGuard : IDisposable
             bool defaultRenderHijacked = false;
             if (dualSenseRenderIds.Count > 0)
             {
-                try
+                foreach (var role in new[] { Role.Multimedia, Role.Console })
                 {
-                    if (enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia))
+                    try
                     {
-                        using var defRender = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                        defaultRenderHijacked = dualSenseRenderIds.Contains(defRender.ID);
+                        if (enumerator.HasDefaultAudioEndpoint(DataFlow.Render, role))
+                        {
+                            using var defRender = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, role);
+                            if (dualSenseRenderIds.Contains(defRender.ID))
+                            {
+                                defaultRenderHijacked = true;
+                                break;
+                            }
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
 
             bool defaultCaptureHijacked = false;
             if (dualSenseCaptureIds.Count > 0)
             {
-                try
+                foreach (var role in new[] { Role.Multimedia, Role.Console, Role.Communications })
                 {
-                    if (enumerator.HasDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia))
+                    try
                     {
-                        using var defCapture = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
-                        defaultCaptureHijacked = dualSenseCaptureIds.Contains(defCapture.ID);
+                        if (enumerator.HasDefaultAudioEndpoint(DataFlow.Capture, role))
+                        {
+                            using var defCapture = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, role);
+                            if (dualSenseCaptureIds.Contains(defCapture.ID))
+                            {
+                                defaultCaptureHijacked = true;
+                                break;
+                            }
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
 
             bool hasRender = renderState == EndpointState.Unique;

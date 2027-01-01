@@ -30,6 +30,8 @@ internal sealed class NativeOpusEncoder : IOpusFrameEncoder
     const int OpusSetBitrateRequest = 4002;
     const int OpusSetVbrRequest = 4006;
     const int OpusSetComplexityRequest = 4010;
+    const int OpusSetInbandFecRequest = 4012;
+    const int OpusSetDtxRequest = 4016;
     const int OpusSetExpertFrameDurationRequest = 4040;
     const int OpusFramesize10Ms = 5003;
     const int OpusSetForceModeRequest = 11002;
@@ -105,6 +107,8 @@ internal sealed class NativeOpusEncoder : IOpusFrameEncoder
             int rcRate = opus_encoder_ctl(handle, OpusSetBitrateRequest, bitrateBps);
             int rcVbr = opus_encoder_ctl(handle, OpusSetVbrRequest, 0); // Strict CBR
             int rcCplx = opus_encoder_ctl(handle, OpusSetComplexityRequest, Math.Clamp(complexity, 0, 10));
+            _ = opus_encoder_ctl(handle, OpusSetDtxRequest, 0);
+            _ = opus_encoder_ctl(handle, OpusSetInbandFecRequest, 0);
             _ = opus_encoder_ctl(handle, OpusSetForceModeRequest, ModeCeltOnly);
             if (rcFrame != 0 || rcRate != 0 || rcVbr != 0 || rcCplx != 0)
             {

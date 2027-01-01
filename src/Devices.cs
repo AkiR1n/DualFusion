@@ -340,7 +340,7 @@ static class Reports
         b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
         b[9] = micMuted ? (byte)0x10 : (byte)0x00; // power_save_control: clear bit 4 (0x10) so mic DSP stays awake
         b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil & adaptive trigger amplitude
-        b[37] = 0x02;                    // audio_control2: speaker preamp +6 dB
+        b[37] = 0x00;                    // audio_control2: unity 0 dB speaker preamp (avoid +6 dB Class-D amp clipping/buzz on internal speaker)
         // Leave valid_flag2 (b[38]) = 0x00 (bit 1 is LIGHTBAR_SETUP_CONTROL_ENABLE and must not clobber lightbar_setup/LIGHT_OUT).
     }
 
