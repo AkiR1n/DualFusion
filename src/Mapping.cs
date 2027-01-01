@@ -102,10 +102,10 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         return (data[0],x,y);
     }
     public bool Held(int i) => (Bits & (1<<i))!=0;
-    // Real Sony DualSense / DualSense Edge BT 0x31 gamepad input reports strictly carry DS_INPUT_SEQ_TAG == 0x01
-    // in the low nibble of byte 1 (high nibble carries the rolling BT sequence). Non-gamepad 0x31 sub-frames
-    // (e.g., 0x31 0x10 ... audio/mic/DSP sub-packets with low nibble 0x00, or 0x02 mic tag) MUST be ignored
-    // so zeroed/audio payload bytes at offset 9 never decode as D-Pad hat 0 (Up).
+    // Real Sony DualSense / DualSense Edge BT 0x31 gamepad input reports carry low-nibble tag 0x01 in byte 1
+    // (per Linux HID 0x31 tag 1=gamepad / tag 2=mic patch spec; high nibble carries the rolling BT sequence).
+    // Non-gamepad 0x31 sub-frames (e.g., 0x31 0x10 ... audio/mic/DSP sub-packets with tag 0x00, or tag 0x02 mic)
+    // MUST be ignored so zeroed/audio payload bytes at offset 9 never decode as D-Pad hat 0 (Up).
     internal static bool IsGamepadBt31Header(byte btHeader) => (btHeader & 0x0F) == 0x01;
     internal static bool IsNonGamepadBt31(ReadOnlySpan<byte> raw) => raw.Length >= 2 && raw[0] == 0x31 && !IsGamepadBt31Header(raw[1]);
     public static bool Parse(ReadOnlySpan<byte> b,out Frame frame)
