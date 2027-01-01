@@ -837,9 +837,15 @@ sealed class InputStream : IDisposable
     public bool IsBtWriteTransportFaulted => EvaluateBtWriteTerminalFault(Environment.TickCount64);
     // Pure read-only diagnostic property (never triggers cancellation or transport state changes).
     public bool IsBtAsyncPoolActive => !IsDisposed && !btWriteTransportFaulted && (btAsyncStream != null || (isBtTransport && exclusive != null));
+    sealed class CalibrationBox(ImuCalibration value)
+    {
+        public readonly ImuCalibration Value = value;
+    }
+    CalibrationBox calibrationBox = new(ImuCalibration.Identity);
     public int MaxOutputReportLength { get; }
     public int MaxFeatureReportLength { get; }
-    public ImuCalibration Calibration { get; private set; } = ImuCalibration.Identity;
+    public ImuCalibration Calibration => System.Threading.Volatile.Read(ref calibrationBox).Value;
+    void PublishCalibration(ImuCalibration cal) => System.Threading.Volatile.Write(ref calibrationBox, new CalibrationBox(cal));
     public ushort FirmwareUpdateVersion { get; private set; }
     public bool UseVibrationV2 { get; private set; }
     public bool UseLegacyHalfRumble => !UseVibrationV2 && FirmwareUpdateVersion > 0 && FirmwareUpdateVersion < Reports.VibrationV2MinVersion;
@@ -893,15 +899,23 @@ sealed class InputStream : IDisposable
     internal static int EffectiveFeatureLength(int requestedLen, int maxFeatureLen) =>
         maxFeatureLen > requestedLen && maxFeatureLen <= 512 ? maxFeatureLen : requestedLen;
 
-    bool TryGetFeature(byte[] buf, int timeoutMs = 400)
+    internal Func<byte[], bool>? Feature05OverrideForTesting { get; set; }
+    internal bool IsFeature05InFlightForTesting => System.Threading.Volatile.Read(ref feature05InFlight) != 0;
+
+    bool TryGetFeature(byte[] buf, int timeoutMs = 400) => TryGetFeature(buf, timeoutMs, out _);
+
+    bool TryGetFeature(byte[] buf, int timeoutMs, out System.Threading.Tasks.Task? timedOut)
     {
+        timedOut = null;
         if (IsDisposed) return false;
         bool ok = false;
         int ioLen = EffectiveFeatureLength(buf.Length, MaxFeatureReportLength);
         byte[] ioBuf = ioLen > buf.Length ? new byte[ioLen] : buf;
         if (!ReferenceEquals(ioBuf, buf)) ioBuf[0] = buf[0];
-        System.Threading.Tasks.Task? timedOut = null;
-        if (exclusive != null)
+        var testOverride = buf.Length > 0 && buf[0] == 0x05 ? Feature05OverrideForTesting : null;
+        if (testOverride != null)
+            timedOut = Reports.TryRunBoundedWithTask(() => { if (!IsDisposed) ok = testOverride(ioBuf); }, timeoutMs);
+        else if (exclusive != null)
             timedOut = Reports.TryRunBoundedWithTask(() => { if (!IsDisposed) ok = HidD_GetFeature(exclusive.SafeFileHandle, ioBuf, ioBuf.Length); }, timeoutMs);
         else if (shared != null)
             timedOut = Reports.TryRunBoundedWithTask(() => { if (!IsDisposed) { shared.GetFeature(ioBuf); ok = true; } }, timeoutMs);
@@ -928,39 +942,64 @@ sealed class InputStream : IDisposable
         UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, FirmwareUpdateVersion);
     }
     int loggedBtFeature05Fail;
-    int feature05AsyncInFlight;
+    int feature05InFlight;
     byte[]? feature05AsyncBuf;
-    public bool EnableMotion(){
-        var buf=new byte[EffectiveFeatureLength(41, MaxFeatureReportLength)];buf[0]=5;
-        if(TryGetFeature(buf, 400))
+    public bool EnableMotion()
+    {
+        if (IsDisposed || (exclusive == null && shared == null && Feature05OverrideForTesting == null)) return false;
+        if (System.Threading.Interlocked.CompareExchange(ref feature05InFlight, 1, 0) != 0)
+            return false;
+        bool deferredRelease = false;
+        try
         {
-            var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
-            if (cal.Valid) Calibration = cal;
-            return true;
+            var buf = new byte[EffectiveFeatureLength(41, MaxFeatureReportLength)];
+            buf[0] = 0x05;
+            if (TryGetFeature(buf, 400, out var timedOut))
+            {
+                var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
+                if (cal.Valid) PublishCalibration(cal);
+                return true;
+            }
+            if (timedOut != null)
+            {
+                deferredRelease = true;
+                _ = timedOut.ContinueWith(
+                    _ => System.Threading.Volatile.Write(ref feature05InFlight, 0),
+                    System.Threading.CancellationToken.None,
+                    System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+                    System.Threading.Tasks.TaskScheduler.Default);
+            }
+            if (isBtTransport && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
+                Log.Write($"蓝牙增强报告初始化 (GetFeature 0x05) 失败或超时（MaxFeat={MaxFeatureReportLength}B，Exclusive={exclusive != null}），将稍后重试");
+            return false;
         }
-        if (isBtTransport && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
-            Log.Write($"蓝牙增强报告初始化 (GetFeature 0x05) 失败或超时（MaxFeat={MaxFeatureReportLength}B，Exclusive={exclusive != null}），将稍后重试");
-        return false;
+        finally
+        {
+            if (!deferredRelease)
+                System.Threading.Volatile.Write(ref feature05InFlight, 0);
+        }
     }
 
     // Non-blocking, single-flight off-thread Feature Report 0x05 retry for BT 0x01 -> 0x31 recovery.
-    // Registered in pendingFeatureOp so InputStream.Dispose() tracks handle settlement before Takeover.Release cycling.
+    // Shares feature05InFlight with synchronous EnableMotion() and registers in pendingFeatureOp so
+    // InputStream.Dispose() tracks handle settlement before Takeover.Release cycling.
     internal bool TryStartEnableMotionAsync()
     {
-        if (IsDisposed || (exclusive == null && shared == null)) return false;
-        if (System.Threading.Interlocked.CompareExchange(ref feature05AsyncInFlight, 1, 0) != 0)
+        if (IsDisposed || (exclusive == null && shared == null && Feature05OverrideForTesting == null)) return false;
+        if (System.Threading.Interlocked.CompareExchange(ref feature05InFlight, 1, 0) != 0)
             return false;
         lock (featureOpGate)
         {
             if (IsDisposed)
             {
-                System.Threading.Volatile.Write(ref feature05AsyncInFlight, 0);
+                System.Threading.Volatile.Write(ref feature05InFlight, 0);
                 return false;
             }
             int bufLen = EffectiveFeatureLength(41, MaxFeatureReportLength);
             var buf = feature05AsyncBuf;
             if (buf == null || buf.Length < bufLen)
                 feature05AsyncBuf = buf = new byte[bufLen];
+            var testOverride = Feature05OverrideForTesting;
             var op = System.Threading.Tasks.Task.Run(() =>
             {
                 try
@@ -969,7 +1008,9 @@ sealed class InputStream : IDisposable
                     Array.Clear(buf, 0, buf.Length);
                     buf[0] = 0x05;
                     bool ok = false;
-                    if (exclusive != null)
+                    if (testOverride != null)
+                        ok = testOverride(buf);
+                    else if (exclusive != null)
                         ok = HidD_GetFeature(exclusive.SafeFileHandle, buf, buf.Length);
                     else if (shared != null)
                     {
@@ -979,7 +1020,7 @@ sealed class InputStream : IDisposable
                     if (ok && !IsDisposed)
                     {
                         var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
-                        if (cal.Valid) Calibration = cal;
+                        if (cal.Valid) PublishCalibration(cal);
                     }
                     else if (!ok && isBtTransport && !IsDisposed && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
                     {
@@ -993,7 +1034,7 @@ sealed class InputStream : IDisposable
                 }
                 finally
                 {
-                    System.Threading.Volatile.Write(ref feature05AsyncInFlight, 0);
+                    System.Threading.Volatile.Write(ref feature05InFlight, 0);
                 }
             });
             pendingFeatureOp = CombineRetiringDrain(pendingFeatureOp, op);
@@ -1720,6 +1761,62 @@ sealed class InputStream : IDisposable
         return false;
     }
 
+    // Pre-opens the shared async HID write handle (when applicable) and pre-allocates the 4-slot overlapped
+    // buffer pool + CTS once during session setup so HID hot-path keepalive writes perform zero file opens
+    // and zero heap allocations.
+    internal void PrewarmBtAsyncPool()
+    {
+        if (!isBtTransport || IsDisposed) return;
+        if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
+        try
+        {
+            if (IsDisposed) return;
+            if (!btAsyncInitAttempted && exclusive == null && shared != null && !string.IsNullOrEmpty(devicePath))
+            {
+                btAsyncInitAttempted = true;
+                FileStream? opened = null;
+                try
+                {
+                    opened = new FileStream(devicePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 0, FileOptions.Asynchronous);
+                    if (IsDisposed)
+                    {
+                        try { opened.Dispose(); }
+                        catch (ObjectDisposedException) { }
+                        catch { System.Threading.Volatile.Write(ref disposeCloseFailed, 1); }
+                        return;
+                    }
+                    btAsyncStream = opened;
+                }
+                catch
+                {
+                    try { opened?.Dispose(); } catch { }
+                    btAsyncStream = null;
+                }
+            }
+            if ((exclusive ?? btAsyncStream) != null)
+            {
+                int bufCap = Math.Max(547, MaxOutputReportLength);
+                if (btAsyncBufs == null)
+                {
+                    btAsyncBufs = new byte[BtAsyncPoolSlots][];
+                    for (int i = 0; i < BtAsyncPoolSlots; i++)
+                        btAsyncBufs[i] = new byte[bufCap];
+                }
+                else
+                {
+                    for (int i = 0; i < BtAsyncPoolSlots; i++)
+                        if (btAsyncBufs[i].Length < bufCap)
+                            btAsyncBufs[i] = new byte[bufCap];
+                }
+                btAsyncCts ??= new();
+            }
+        }
+        finally
+        {
+            System.Threading.Monitor.Exit(writeGate);
+        }
+    }
+
     // Non-blocking 4-slot overlapped HID write pool for stateless Bluetooth audio/haptics streaming (0x39/0x32).
     // State-bearing writes (hasState=true, LIGHT_OUT, Reset) use synchronous Write() for confirmed delivery & strict FIFO ordering.
     // Returns completed outcomes of previously queued slots in `completions` in exact submission order keyed by
@@ -1732,7 +1829,8 @@ sealed class InputStream : IDisposable
         out BtStreamCompletionBatch completions,
         long nowTickOverride = 0,
         bool isKeepAlive = false,
-        int tryEnterMs = 5)
+        int tryEnterMs = 5,
+        bool allowLazyInit = true)
     {
         error = null;
         completions = default;
@@ -1778,7 +1876,7 @@ sealed class InputStream : IDisposable
                 btRetiringClose = null;
             }
 
-            if (!btAsyncInitAttempted && exclusive == null && shared != null)
+            if (allowLazyInit && !btAsyncInitAttempted && exclusive == null && shared != null)
             {
                 btAsyncInitAttempted = true;
                 FileStream? opened = null;
@@ -1902,17 +2000,38 @@ sealed class InputStream : IDisposable
             int writeLen = isBtTransport && MaxOutputReportLength > count ? MaxOutputReportLength : count;
             if (btAsyncBufs == null)
             {
+                if (!allowLazyInit)
+                {
+                    completions = TakeCompletionsLocked();
+                    return BtStreamWriteResult.FallbackSync;
+                }
                 int bufCap = Math.Max(547, writeLen);
                 btAsyncBufs = new byte[BtAsyncPoolSlots][];
                 for (int i = 0; i < BtAsyncPoolSlots; i++)
                     btAsyncBufs[i] = new byte[bufCap];
             }
             if (btAsyncBufs[freeSlot].Length < writeLen)
+            {
+                if (!allowLazyInit)
+                {
+                    completions = TakeCompletionsLocked();
+                    return BtStreamWriteResult.FallbackSync;
+                }
                 btAsyncBufs[freeSlot] = new byte[writeLen];
+            }
             Buffer.BlockCopy(data, 0, btAsyncBufs[freeSlot], 0, count);
             if (writeLen > count)
                 Array.Clear(btAsyncBufs[freeSlot], count, writeLen - count);
-            var activeBtCts = btAsyncCts ?? (btAsyncCts = new());
+            var activeBtCts = btAsyncCts;
+            if (activeBtCts == null)
+            {
+                if (!allowLazyInit)
+                {
+                    completions = TakeCompletionsLocked();
+                    return BtStreamWriteResult.FallbackSync;
+                }
+                activeBtCts = btAsyncCts = new();
+            }
             var writeTask = targetStream.WriteAsync(btAsyncBufs[freeSlot], 0, writeLen, activeBtCts.Token);
             btAsyncSubmitTicks[freeSlot] = nowTick;
             btAsyncSubmitSeq[freeSlot] = ++btAsyncNextSeq;
@@ -1937,9 +2056,10 @@ sealed class InputStream : IDisposable
         }
     }
 
-    // Zero-allocation non-blocking Bluetooth Anti-Sniff keepalive submission for HID hot paths (never blocks input loops).
+    // Strictly non-blocking, zero-allocation Bluetooth Anti-Sniff keepalive submission for HID hot paths:
+    // never opens handles or allocates buffers on the caller thread (returns FallbackSync if unprimed).
     internal BtStreamWriteResult TryWriteBtKeepAliveNonBlocking(byte[] kaBuf, int count, out BtStreamCompletionBatch completions) =>
-        TrySubmitBtStreamingWrite(kaBuf, count, out _, out completions, isKeepAlive: true, tryEnterMs: 0);
+        TrySubmitBtStreamingWrite(kaBuf, count, out _, out completions, isKeepAlive: true, tryEnterMs: 0, allowLazyInit: false);
 
     public void Write(byte[] data) => Write(data, data.Length, out _);
     public void Write(byte[] data, int count) => Write(data, count, out _);

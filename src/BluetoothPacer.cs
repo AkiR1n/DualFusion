@@ -73,7 +73,7 @@ internal struct BtEnhancedReportRetry
         armed = false;
     }
 
-    public bool ShouldRetry(bool isBluetooth, bool frameFull, long nowMs)
+    public bool IsRetryDue(bool isBluetooth, bool frameFull, long nowMs)
     {
         if (!isBluetooth) return false;
         if (frameFull)
@@ -88,7 +88,11 @@ internal struct BtEnhancedReportRetry
             nextRetryMs = nowMs + FirstRetryDelayMs;
             return false;
         }
-        if (nowMs < nextRetryMs) return false;
+        return nowMs >= nextRetryMs;
+    }
+
+    public void RecordRetryStarted(long nowMs)
+    {
         attempts++;
         totalRetries++;
         long delay = attempts switch
@@ -98,6 +102,12 @@ internal struct BtEnhancedReportRetry
             _ => ThirdRetryDelayMs
         };
         nextRetryMs = nowMs + delay;
+    }
+
+    public bool ShouldRetry(bool isBluetooth, bool frameFull, long nowMs)
+    {
+        if (!IsRetryDue(isBluetooth, frameFull, nowMs)) return false;
+        RecordRetryStarted(nowMs);
         return true;
     }
 }
@@ -114,6 +124,7 @@ internal struct BtAntiSniffPolicy
 {
     public const long ActivityHoldoverMs = 5_000;
     public const long LowRateProbeBudgetMs = 3_000;
+    public const long DiagnosticsLeaseMs = 2_000;
     public const long ActiveKeepAliveIntervalMs = 250; // 4 Hz gentle maintenance while active
     public const long SniffWakeIntervalMs = 100;       // 10 Hz nudge when measured rate is stuck < 80 Hz
     public const int SniffWakeThresholdHz = 80;
@@ -163,16 +174,20 @@ internal struct BtAntiSniffPolicy
         }
     }
 
-    // Computes absolute monotonic expiry timestamp (0 = inactive, long.MaxValue = Hardware Test diagnostics active).
+    // Computes absolute monotonic expiry timestamp (0 = inactive).
+    // Hardware Test diagnostics grant a short renewable DiagnosticsLeaseMs (2 s) lease rather than
+    // long.MaxValue so closing diagnostics or a stalled UI can never leave keepalives active indefinitely.
     public readonly long ComputeActiveUntilMs(bool enabled, bool diagnosticsActive, long nowMs)
     {
         if (!enabled) return 0;
-        if (diagnosticsActive) return long.MaxValue;
         long inputUntil = lastUserActivityMs > 0 && nowMs >= lastUserActivityMs && (nowMs - lastUserActivityMs) < ActivityHoldoverMs
             ? lastUserActivityMs + ActivityHoldoverMs
             : 0;
         long probeUntil = probeSessionUsed && probeUntilMs > nowMs ? probeUntilMs : 0;
-        return Math.Max(inputUntil, probeUntil);
+        long baseUntil = Math.Max(inputUntil, probeUntil);
+        if (!diagnosticsActive) return baseUntil;
+        long diagUntil = nowMs + DiagnosticsLeaseMs;
+        return Math.Max(baseUntil, diagUntil);
     }
 
     public readonly long CurrentIntervalMs(int measuredHz) =>
@@ -406,6 +421,7 @@ internal sealed class BluetoothPacer : IDisposable
     long lastAnyOutboundWriteMs;
     volatile bool cfgAntiSniff = true;
     long antiSniffUntilMs;
+    long antiSniffBaseUntilMs;
     volatile bool antiSniffStartupReady;
     volatile int antiSniffMeasuredHz;
     long lastHid02Packed;
@@ -489,10 +505,11 @@ internal sealed class BluetoothPacer : IDisposable
     public long Packets39Sent => Interlocked.Read(ref packets39);
     public long PacketsKeepAliveSent => Interlocked.Read(ref packetsKeepAlive);
 
-    // Lock-free hint from Engine input loop carrying an absolute monotonic expiry timestamp (antiSniffUntilMs).
+    // Lock-free hint from Engine input loop carrying an absolute monotonic expiry timestamp (antiSniffUntilMs)
+    // plus the non-diagnostic remaining activity/probe deadline (baseUntilMs) for instant diagnostics revocation.
     // Pacer re-validates expiry against its own monotonic clock so keepalives always stop even if hints cease.
     // Wakes the pacer ONLY on rising edge (inactive -> active) so high-rate input loops incur zero wake overhead.
-    public void NotifyAntiSniffHint(bool enabled, long activeUntilMs, bool startupReady, int measuredHz)
+    public void NotifyAntiSniffHint(bool enabled, long activeUntilMs, bool startupReady, int measuredHz, long baseUntilMs = -1)
     {
         long nowMs = Environment.TickCount64;
         long prevUntil = Interlocked.Read(ref antiSniffUntilMs);
@@ -501,15 +518,26 @@ internal sealed class BluetoothPacer : IDisposable
         antiSniffStartupReady = startupReady;
         antiSniffMeasuredHz = measuredHz;
         long storedUntil = enabled ? activeUntilMs : 0;
+        long storedBase = !enabled ? 0 : (baseUntilMs >= 0 ? Math.Min(baseUntilMs, storedUntil) : storedUntil);
+        Interlocked.Exchange(ref antiSniffBaseUntilMs, storedBase);
         Interlocked.Exchange(ref antiSniffUntilMs, storedUntil);
         bool nowActive = enabled && startupReady && storedUntil > nowMs;
         if (nowActive && !prevActive)
             SignalWake();
     }
 
+    // Immediately revokes any active Hardware Test diagnostics keepalive lease while preserving remaining
+    // normal user-activity / QuickFlyout-probe holdover.
+    public void RevokeDiagnosticsAntiSniffLease()
+    {
+        long baseUntil = Interlocked.Read(ref antiSniffBaseUntilMs);
+        Interlocked.Exchange(ref antiSniffUntilMs, cfgAntiSniff ? baseUntil : 0);
+    }
+
     public BluetoothPacer(InputStream outputStream, HMUsbAudio? audio, IOpusFrameEncoder? customEncoder = null, IOpusFrameDecoder? customDecoder = null)
     {
         stream = outputStream;
+        stream.PrewarmBtAsyncPool();
         usbAudio = audio;
         ownsEncoder = customEncoder == null;
         ownsDecoder = customDecoder == null;

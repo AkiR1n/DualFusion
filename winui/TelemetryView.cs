@@ -413,12 +413,17 @@ internal sealed class TelemetryView
             btDiagBusy = true;
             try
             {
-                var issue = lastBtIssue == BtPollingIssue.None ? BtPollingIssue.SuspectedSniff : lastBtIssue;
+                long capturedDevGen = lastRenderedDevGen;
+                if (!lastRenderedConnected || lastBtIssue == BtPollingIssue.None)
+                    return;
+                string radio = await System.Threading.Tasks.Task.Run(BluetoothProbe.GetPrimaryRadioName);
+                if (app.IsQuitting || host.Route != CompanionRoute.Telemetry || !ReferenceEquals(host.Telemetry, this) ||
+                    activeTab != 1 || host.XamlRoot == null ||
+                    !lastRenderedConnected || lastRenderedDevGen != capturedDevGen || lastBtIssue == BtPollingIssue.None)
+                    return;
+                var issue = lastBtIssue;
                 int rate = lastBtIssueRate;
                 bool? full = lastBtIssueFull;
-                string radio = await System.Threading.Tasks.Task.Run(BluetoothProbe.GetPrimaryRadioName);
-                if (app.IsQuitting || host.Route != CompanionRoute.Telemetry || !ReferenceEquals(host.Telemetry, this) || activeTab != 1 || host.XamlRoot == null)
-                    return;
                 long ka = app.engine?.BtKeepAliveSent ?? 0;
                 string title = BtPollingAdvisor.BuildTroubleshootingTitle(issue);
                 string body = BtPollingAdvisor.BuildTroubleshootingBody(issue, rate, full, app.General.BtAntiSniff, ka, radio, StoreEnv.IsStoreBuild);
@@ -680,10 +685,17 @@ internal sealed class TelemetryView
     {
         UpdateThemeBrushes();
         bool curBt = s.Raw is Frame rfCur ? rfCur.BT : s.ProbedBluetooth;
-        if (s.Connected && lastRenderedConnected &&
-            (s.DeviceGeneration != lastRenderedDevGen || (lastRenderedBt.HasValue && lastRenderedBt.Value != curBt)))
+        if (!s.Connected)
         {
-            app.ActiveTelemetry.Reset();
+            if (lastRenderedConnected)
+                app.ActiveTelemetry.Reset();
+        }
+        else
+        {
+            if (lastRenderedBt.HasValue && lastRenderedBt.Value != curBt)
+                app.ActiveTelemetry.Reset();
+            if (s.DeviceGeneration > 0)
+                app.ActiveTelemetry.BindDeviceGeneration(s.DeviceGeneration);
         }
         lastRenderedDevGen = s.DeviceGeneration;
         lastRenderedBt = s.Connected ? curBt : null;
@@ -792,7 +804,8 @@ internal sealed class TelemetryView
             return;
 
         bool isBt = s.Connected && (s.Raw is Frame rfBt ? rfBt.BT : s.ProbedBluetooth);
-        bool snapMatchesConn = s.Connected && snap.HasFrame && snap.Latest.BT == isBt;
+        bool snapGenMatches = s.DeviceGeneration <= 0 || snap.DeviceGeneration == s.DeviceGeneration;
+        bool snapMatchesConn = s.Connected && snap.HasFrame && snap.Latest.BT == isBt && snapGenMatches;
         bool snapFresh = snapMatchesConn && (App.Testing || snap.LastSampleWallMs == 0 || Environment.TickCount64 - snap.LastSampleWallMs <= 5000);
         bool? isFull = !s.Connected
             ? null

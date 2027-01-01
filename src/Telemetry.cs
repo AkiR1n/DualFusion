@@ -86,16 +86,35 @@ sealed class TelemetryCollector
 
     Frame latestFrame;
     bool hasFrame;
+    long deviceGeneration;
 
     public TelemetryCollector()
     {
         Reset();
     }
 
+    public void BindDeviceGeneration(long devGen)
+    {
+        if (devGen <= 0) return;
+        lock (gate)
+        {
+            if (deviceGeneration == devGen) return;
+            ResetLocked();
+            deviceGeneration = devGen;
+        }
+    }
+
     public void Reset()
     {
         lock (gate)
         {
+            ResetLocked();
+            deviceGeneration = 0;
+        }
+    }
+
+    void ResetLocked()
+    {
             Array.Clear(leftSectors);
             Array.Clear(rightSectors);
             Array.Clear(leftScatterX);
@@ -145,25 +164,29 @@ sealed class TelemetryCollector
             imuCount = imuHead = 0;
             hasFrame = false;
             latestFrame = default;
-        }
     }
 
     // Records a multi-frame kernel batch (e.g. GetRawInputBuffer / RAWHID) without synthesizing uniform
     // timestamps: effective windowed MeasuredHz counts EVERY frame in the batch, while arrival intervals,
     // jitter sigma, and button pulse widths use ONLY the real arrival QPC timestamp.
-    public void RecordBatch(ReadOnlySpan<Frame> frames, long batchQpcTicks, double pipelineUs = 0, double tickFrequency = 0)
+    public void RecordBatch(ReadOnlySpan<Frame> frames, long batchQpcTicks, double pipelineUs = 0, double tickFrequency = 0, long deviceGeneration = 0)
     {
         for (int i = 0; i < frames.Length; i++)
-            Record(frames[i], batchQpcTicks, i == frames.Length - 1 ? pipelineUs : 0, tickFrequency, isBatchInterior: i > 0);
+            Record(frames[i], batchQpcTicks, i == frames.Length - 1 ? pipelineUs : 0, tickFrequency, isBatchInterior: i > 0, deviceGeneration: deviceGeneration);
     }
 
-    public void Record(Frame f, long qpcTicks, double pipelineUs = 0, double tickFrequency = 0, bool isBatchInterior = false)
+    public void Record(Frame f, long qpcTicks, double pipelineUs = 0, double tickFrequency = 0, bool isBatchInterior = false, long deviceGeneration = 0)
     {
         double freq = tickFrequency > 0 ? tickFrequency : Stopwatch.Frequency;
         double nowMs = qpcTicks * 1000.0 / freq;
 
         lock (gate)
         {
+            if (deviceGeneration > 0 && this.deviceGeneration != deviceGeneration)
+            {
+                ResetLocked();
+                this.deviceGeneration = deviceGeneration;
+            }
             latestFrame = f;
             hasFrame = true;
             totalSamples++;
@@ -424,6 +447,7 @@ sealed class TelemetryCollector
             dst.Latest = latestFrame;
             dst.TotalSamples = totalSamples;
             dst.LastSampleWallMs = lastSampleWallMs;
+            dst.DeviceGeneration = deviceGeneration;
 
             Array.Copy(leftSectors, dst.LeftSectors, Sectors);
             Array.Copy(rightSectors, dst.RightSectors, Sectors);
@@ -614,6 +638,7 @@ sealed class TelemetrySnapshot
     public Frame Latest;
     public long TotalSamples;
     public long LastSampleWallMs;
+    public long DeviceGeneration;
 
     public readonly float[] LeftSectors = new float[TelemetryCollector.Sectors];
     public readonly float[] RightSectors = new float[TelemetryCollector.Sectors];

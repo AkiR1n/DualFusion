@@ -924,26 +924,37 @@ public partial class App
                     SaveGeneral(General with { Language = lang });
                     foreach (var bc in btCases)
                     {
-                        ActiveTelemetry.Reset();
+                        OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
+                        companion.SelectTelemetryTab(1);
+                        // Establish device status & DeviceGeneration FIRST, then inject samples bound to that generation (R2-M3).
+                        companion.Render(bc.Status, "");
+                        ActiveTelemetry.BindDeviceGeneration(bc.Status.DeviceGeneration);
                         long btQ = System.Diagnostics.Stopwatch.GetTimestamp();
                         long step30ms = System.Diagnostics.Stopwatch.Frequency * 30 / 1000;
                         for (int sampleIdx = 0; sampleIdx < 40; sampleIdx++)
                         {
                             btQ += step30ms;
-                            ActiveTelemetry.Record(bc.Frame with { SensorTimestamp = bc.Frame.Full ? (uint)(300_000 + sampleIdx * 90_000) : 0u }, btQ, bc.Status.Released ? 0.0 : 18.0);
+                            ActiveTelemetry.Record(
+                                bc.Frame with { SensorTimestamp = bc.Frame.Full ? (uint)(300_000 + sampleIdx * 90_000) : 0u },
+                                btQ,
+                                bc.Status.Released ? 0.0 : 18.0,
+                                deviceGeneration: bc.Status.DeviceGeneration);
                         }
                         quickView.Render(bc.Status, "");
-                        OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
-                        companion.SelectTelemetryTab(1);
                         companion.Render(bc.Status, "");
                         await Task.Delay(50);
+                        var btTelSnap = companion.Telemetry!.LatestSnapshot;
+                        Check(btTelSnap.DeviceGeneration == bc.Status.DeviceGeneration &&
+                              btTelSnap.TotalSamples == 40 &&
+                              btTelSnap.MeasuredHz is >= 30 and <= 36,
+                              $"BT 33Hz {bc.Tag} Telemetry snapshot bound to DeviceGeneration with 40 samples & ~33Hz ({lang}-{(themeDark ? "Dark" : "Light")}: gen={btTelSnap.DeviceGeneration}, n={btTelSnap.TotalSamples}, hz={btTelSnap.MeasuredHz})");
                         Check(quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0 &&
                               quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
                               quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0 &&
                               quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5,
                               $"BT 33Hz {bc.Tag} preserves QuickFlyout 392x496 DIP ({lang}-{(themeDark ? "Dark" : "Light")}: {quickView.ActualWidth:F0}x{quickView.ActualHeight:F0})");
                         Check(companion.SettingsScrollableHeight <= 0.0 &&
-                              companion.Telemetry!.LastBtIssueForSmoke == bc.Expected &&
+                              companion.Telemetry.LastBtIssueForSmoke == bc.Expected &&
                               companion.Telemetry.IsBtDiagVisibleForSmoke,
                               $"BT 33Hz {bc.Tag} Telemetry Tab 1 zero-scroll (overflow=0.0) & guide visible ({lang}-{(themeDark ? "Dark" : "Light")}: overflow={companion.SettingsScrollableHeight:F1})");
                         var btDbgSummary = new DebugReport(bc.Status, Edited.Copy() with { Exe = "" }, 0, 0,
@@ -954,11 +965,20 @@ public partial class App
                     }
                 }
             }
-            // M4: Disconnect and switch to USB immediately invalidate stale BT 33Hz warning & collapse guide button
+            // M4 + R2-M3: Disconnect -> BT reconnect and switch to USB immediately invalidate stale BT 33Hz MeasuredHz & collapse guide button
             var discStatus = new Status("", "等待 DualSense 接入", null, default, Rate: 0, Mode: OutputMode.Direct) { Authoritative = true, Released = true, ProbedConnected = false, ProbedBluetooth = false, DeviceGeneration = 103 };
             companion.Render(discStatus, "");
-            Check(companion.Telemetry!.LastBtIssueForSmoke == BtPollingIssue.None && !companion.Telemetry.IsBtDiagVisibleForSmoke,
-                  "Telemetry Link tab clears BT 33Hz warning immediately on disconnect");
+            Check(companion.Telemetry!.LastBtIssueForSmoke == BtPollingIssue.None && !companion.Telemetry.IsBtDiagVisibleForSmoke &&
+                  companion.Telemetry.LatestSnapshot.TotalSamples == 0 && companion.Telemetry.LatestSnapshot.MeasuredHz == 0,
+                  "Telemetry Link tab clears BT 33Hz warning & stale samples immediately on disconnect");
+            var btReconnStatus = new Status("DualSense", "DS5 · 已连接", btSniffFrame, default, Rate: 0, Mode: OutputMode.DS5)
+            {
+                Authoritative = true, ProbedConnected = true, ProbedBluetooth = true, DeviceGeneration = 105
+            };
+            companion.Render(btReconnStatus, "");
+            Check(companion.Telemetry.LastBtIssueForSmoke == BtPollingIssue.None && !companion.Telemetry.IsBtDiagVisibleForSmoke &&
+                  companion.Telemetry.LatestSnapshot.TotalSamples == 0 && companion.Telemetry.LatestSnapshot.MeasuredHz == 0,
+                  "Telemetry Link tab does not inherit prior BT device MeasuredHz across BT -> disconnect -> BT reconnect");
             var usbStatus = new Status("DualSense", "DS5 · 已连接", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 90, false, true, false), default, Rate: 250, Mode: OutputMode.DS5)
             {
                 Authoritative = true, ProbedConnected = true, ProbedBluetooth = false, DeviceGeneration = 104
