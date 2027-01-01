@@ -324,6 +324,7 @@ sealed class Engine : IDisposable
     public long BtEnhancedRetries => Interlocked.Read(ref btEnhancedRetries);
     public volatile bool Calibrate,Restart,GameBarFocused,TelemetryRequested,IsPaused;
     volatile bool diagnosticsRequested;
+    long diagnosticsAntiSniffGen;
     public bool DiagnosticsRequested
     {
         get => diagnosticsRequested;
@@ -331,9 +332,10 @@ sealed class Engine : IDisposable
         {
             if (diagnosticsRequested != value)
             {
+                long nextGen = Interlocked.Increment(ref diagnosticsAntiSniffGen);
                 diagnosticsRequested = value;
                 if (value) Wake();
-                else activeBtPacer?.RevokeDiagnosticsAntiSniffLease();
+                else activeBtPacer?.RevokeDiagnosticsAntiSniffLease(nextGen);
             }
         }
     }
@@ -3089,7 +3091,12 @@ sealed class Engine : IDisposable
                     {
                         kbAntiSniff.RecordOutboundWrite(afterKaMs);
                     }
-                    else if (kaRes == InputStream.BtStreamWriteResult.Failed || kaRes == InputStream.BtStreamWriteResult.FallbackSync)
+                    else if (kaRes == InputStream.BtStreamWriteResult.FallbackSync)
+                    {
+                        stream.TryScheduleBtAsyncPoolRecovery();
+                        kbAntiSniff.RecordKeepAliveFailure(afterKaMs);
+                    }
+                    else if (kaRes == InputStream.BtStreamWriteResult.Failed)
                     {
                         kbAntiSniff.RecordKeepAliveFailure(afterKaMs);
                     }
@@ -5336,11 +5343,25 @@ sealed class Engine : IDisposable
                     long kaNowMs = Environment.TickCount64;
                     bool kaStartupReady = btLightbarInitDone || clock.ElapsedMilliseconds >= 3500;
                     btAntiSniff.UpdateTelemetryProbe(TelemetryRequested, rate > 0 && rate < BtAntiSniffPolicy.SniffWakeThresholdHz, kaNowMs);
+                    long diagGenSnap = Volatile.Read(ref diagnosticsAntiSniffGen);
+                    bool diagSnap = diagnosticsRequested;
+                    long diagGenConfirm = Volatile.Read(ref diagnosticsAntiSniffGen);
+                    if (diagGenConfirm != diagGenSnap)
+                    {
+                        diagSnap = diagnosticsRequested;
+                        diagGenSnap = diagGenConfirm;
+                    }
                     long kaBaseUntilMs = btAntiSniff.ComputeActiveUntilMs(BtAntiSniffEnabled, false, kaNowMs);
-                    long kaUntilMs = btAntiSniff.ComputeActiveUntilMs(BtAntiSniffEnabled, DiagnosticsRequested, kaNowMs);
+                    long kaUntilMs = btAntiSniff.ComputeActiveUntilMs(BtAntiSniffEnabled, diagSnap, kaNowMs);
                     if (btPacer != null)
                     {
-                        btPacer.NotifyAntiSniffHint(BtAntiSniffEnabled, f.Full ? kaUntilMs : 0, kaStartupReady, rate, f.Full ? kaBaseUntilMs : 0);
+                        btPacer.NotifyAntiSniffHint(
+                            BtAntiSniffEnabled,
+                            f.Full ? kaUntilMs : 0,
+                            kaStartupReady,
+                            rate,
+                            f.Full ? kaBaseUntilMs : 0,
+                            diagSnap ? diagGenSnap : 0);
                     }
                     else
                     {
@@ -5375,7 +5396,12 @@ sealed class Engine : IDisposable
                             {
                                 btAntiSniff.RecordOutboundWrite(afterKaMs);
                             }
-                            else if (kaRes == InputStream.BtStreamWriteResult.Failed || kaRes == InputStream.BtStreamWriteResult.FallbackSync)
+                            else if (kaRes == InputStream.BtStreamWriteResult.FallbackSync)
+                            {
+                                stream.TryScheduleBtAsyncPoolRecovery();
+                                btAntiSniff.RecordKeepAliveFailure(afterKaMs);
+                            }
+                            else if (kaRes == InputStream.BtStreamWriteResult.Failed)
                             {
                                 btAntiSniff.RecordKeepAliveFailure(afterKaMs);
                             }
