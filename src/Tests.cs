@@ -7302,6 +7302,7 @@ static class Tests
                                             Volatile.Write(ref raceDisposedUnderGate, true);
                                     });
                                 Check(raceConn2.Wait(2000), "shared race recovery pipe #2 connected");
+                                var raceHandle = raceCli2.SafeFileHandle;
                                 using (raceSrv1)
                                 using (raceSrv2)
                                 using (var raceStream = InputStream.CreateSharedAsyncForTesting(raceCli1, 547))
@@ -7332,8 +7333,8 @@ static class Tests
                                     Check(raceFinished &&
                                           Volatile.Read(ref raceDisposeCount) == 1 &&
                                           !Volatile.Read(ref raceDisposedUnderGate) &&
-                                          raceCli2.SafeFileHandle.IsClosed,
-                                          $"Failed recovery race disposes replacement handle once strictly outside writeGate (disposes={raceDisposeCount}, underGate={raceDisposedUnderGate}, closed={raceCli2.SafeFileHandle.IsClosed})");
+                                          raceHandle.IsClosed,
+                                          $"Failed recovery race disposes replacement handle once strictly outside writeGate (disposes={raceDisposeCount}, underGate={raceDisposedUnderGate}, closed={raceHandle.IsClosed})");
                                 }
                             }
                         }
