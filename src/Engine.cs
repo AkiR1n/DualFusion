@@ -286,6 +286,31 @@ sealed class Engine : IDisposable
     public volatile Action? PhysicalHeadphonePluggedRequested;
     int pendingHeadphonePlug;
     public bool ConsumePendingHeadphonePlug() => Interlocked.Exchange(ref pendingHeadphonePlug, 0) != 0;
+    int takeoverRecoveryRequested;
+    int takeoverRecoveredByEngine;
+    public bool TakeoverRecoveredByEngine => Volatile.Read(ref takeoverRecoveredByEngine) != 0;
+    bool IsTakeoverRecoveryPending => Volatile.Read(ref takeoverRecoveryRequested) != 0;
+    public void RequestTakeoverRecovery()
+    {
+        Interlocked.Exchange(ref takeoverRecoveryRequested, 1);
+        Wake();
+    }
+    internal static bool TryServiceTakeoverRecovery(
+        ref int requestFlag,
+        ref int recoveredFlag,
+        bool filterActive,
+        bool stopping,
+        bool quiescing,
+        Func<bool> recover)
+    {
+        if (filterActive || stopping || quiescing) return false;
+        if (Interlocked.Exchange(ref requestFlag, 0) == 0) return false;
+        bool ok = false;
+        try { ok = recover(); }
+        catch { ok = false; }
+        if (ok) Volatile.Write(ref recoveredFlag, 1);
+        return ok;
+    }
     void RaisePhysicalHeadphonePlugged()
     {
         AudioGuard.SetPhysicalHeadphoneSafetyState(1);
@@ -1674,6 +1699,14 @@ sealed class Engine : IDisposable
                 // Defensive cleanup of any stale HidHide lease on outer loop entry (non-cycling; intentional
                 // Direct/wired-Sony devnode cycling runs in the session outer finally after all handles close).
                 if(filter.Active)filter.Release(cycleOnRelease: false);
+                // Safe serialized boundary: no active HidHide lease, no open physical HID handles, outside quiescence/shutdown.
+                TryServiceTakeoverRecovery(
+                    ref takeoverRecoveryRequested,
+                    ref takeoverRecoveredByEngine,
+                    filterActive: filter.Active,
+                    stopping: stop.WaitOne(0),
+                    quiescing: IsReclaimQuiescePending,
+                    recover: () => Takeover.Recover());
                 if(initial.Mode==OutputMode.Direct){
                     wiredSonyLatch.Clear();
                     using var directAudio=new AudioGuard();
@@ -2037,7 +2070,7 @@ sealed class Engine : IDisposable
                     try{
                     while(!Restart && !stop.WaitOne(0)){
                         PauseIfReclaimQuiescing();
-                        if (stop.WaitOne(0)) break;
+                        if (stop.WaitOne(0) || IsTakeoverRecoveryPending) break;
                         var rawDesired = Desired;
                         Profile desired = ReferenceEquals(rawDesired, lastRawProfile)
                             ? currentProfile
@@ -2341,7 +2374,7 @@ sealed class Engine : IDisposable
 
                         // Coalesce idle Direct-mode polling cleanly in the kernel (wakes immediately on stop/Desired/WM_DEVICECHANGE).
                         bool wantFastAfter = radialOpen || radialOpening || radialDetector.IsHolding || muteTap.IsHolding || DiagnosticsRequested || directLoadActive;
-                        if (!wantFastAfter && !Restart)
+                        if (!wantFastAfter && !Restart && !IsTakeoverRecoveryPending)
                         {
                             int sleepMs = directMapper.HasActiveTransientPulse ? 12 : !needPassive ? 100 : !probe.Connected ? 60 : wantShortcuts ? 12 : wantTelem ? 16 : 24;
                             if (directKeyReleasePending || directMouseReleasePending || HasDanglingInputs) sleepMs = Math.Min(sleepMs, 50);
@@ -2403,7 +2436,7 @@ sealed class Engine : IDisposable
                     WaitHandle[] waitHandles = [stop, engineWake];
                     while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
                     {
-                        if (IsReclaimQuiescePending) break;
+                        if (IsReclaimQuiescePending || IsTakeoverRecoveryPending) break;
                         if (!Reports.IsDevicePresent(dev.DevicePath)) return true;
                         if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
                         if (isDevBt && Reports.HasPhysicalUsb()) break;
@@ -2727,7 +2760,7 @@ sealed class Engine : IDisposable
                 var failed=Desired;
                 for(int retry=0;retry<26 && !Restart && ReferenceEquals(Desired,failed);retry++)
                 {
-                    if (IsReclaimQuiescePending) break;
+                    if (IsReclaimQuiescePending || IsTakeoverRecoveryPending) break;
                     RetryDanglingInputs(Environment.TickCount64);
                     if(stop.WaitOne(50))break;
                 }
@@ -3005,6 +3038,7 @@ sealed class Engine : IDisposable
         }
         try{
         while(!Restart && !btIdleExit && !stop.WaitOne(0)){
+            if (IsTakeoverRecoveryPending) break;
             RetryDanglingInputs(Environment.TickCount64, keys, mouse);
             var rawDesired = Desired;
             Profile desired = ReferenceEquals(rawDesired, lastRawDesired) ? p : rawDesired.ForTransport(bt);
@@ -3918,6 +3952,7 @@ sealed class Engine : IDisposable
                 // receives IsInputRedirectedChanged. Keep the virtual slot across it.
                 var loopDesired=ResolveDesired();
                 if(!loopDesired.Virtual)break;
+                if(IsTakeoverRecoveryPending && !loopDesired.Managed)break;
                 if(bt){
                     int curEpoch=Volatile.Read(ref deviceChangeEpoch);
                     long nowPreempt=Environment.TickCount64;

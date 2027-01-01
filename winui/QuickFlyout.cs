@@ -1356,8 +1356,12 @@ internal sealed partial class QuickFlyout : UserControl
         {
             noticeDismiss.Reset();
             lastStatusKey = default;
-            app.TryRecoverStartupWarningAsync();
-            if (app.engine != null) app.engine.Restart = true;
+            app.RequestStartupTakeoverRecovery();
+            if (app.engine != null)
+            {
+                app.engine.Restart = true;
+                app.engine.Wake();
+            }
             nextOcCheckTick = 0;
             nextAudioCheckTick = 0;
             app.RefreshInfo();

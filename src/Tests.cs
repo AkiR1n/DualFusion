@@ -6941,6 +6941,26 @@ static class Tests
                           !FooterNoticeEvaluator.ShouldClearStartupWarning("", recoveredByTakeover: true, managedActive: true, outputActive: true, filterWarningEmpty: true),
                           "ShouldClearStartupWarning preserves unrecovered startup warning when cloaking is off or unverified, clearing only after explicit Takeover.Recover() or verified active cloaking");
 
+                    // B2-R2: Engine-serialized takeover recovery boundary refuses execution while filter is active,
+                    // stopping, or quiescing (preserving the pending request without racing), consumes on failed attempt
+                    // without clearing startupWarning, and sets monotonic recoveredFlag only after verified recovery.
+                    int recReq = 1, recDone = 0, recCalls = 0;
+                    bool blockedActive = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: true, stopping: false, quiescing: false, () => { recCalls++; return true; });
+                    bool blockedStopping = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: true, quiescing: false, () => { recCalls++; return true; });
+                    bool blockedQuiescing = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: true, () => { recCalls++; return true; });
+                    bool stillPendingAfterGates = recReq == 1 && recDone == 0 && recCalls == 0;
+                    bool failedAttempt = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return false; });
+                    bool staysUncleanAfterFail = !failedAttempt && recReq == 0 && recDone == 0 && recCalls == 1 &&
+                        !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: recDone != 0, managedActive: false, outputActive: false, filterWarningEmpty: true);
+                    recReq = 1;
+                    bool okAttempt = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return true; });
+                    bool clearedAfterSuccess = okAttempt && recReq == 0 && recDone == 1 && recCalls == 2 &&
+                        FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: recDone != 0, managedActive: false, outputActive: false, filterWarningEmpty: false);
+                    bool idleNoop = !Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return true; }) && recCalls == 2;
+                    Check(!blockedActive && !blockedStopping && !blockedQuiescing && stillPendingAfterGates &&
+                          staysUncleanAfterFail && clearedAfterSuccess && idleNoop,
+                          "Engine.TryServiceTakeoverRecovery enforces serialized non-active/non-stopping/non-quiescing boundary and only marks recovery after Takeover.Recover() succeeds");
+
                     // B1: Real warning / filterWarning / btAudioWarning ALWAYS outrank pure-HID optional advisory,
                     // and dismissing pure-HID optional advisory MUST NOT suppress a subsequent HidHide failure.
                     string pureOpt = FooterNoticeEvaluator.PureHidBtZh;

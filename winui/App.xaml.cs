@@ -241,34 +241,10 @@ public partial class App : Application
         if (shell != null) Tick();
     }
 
-    int startupRecovering;
-    internal void TryRecoverStartupWarningAsync()
+    internal void RequestStartupTakeoverRecovery()
     {
         if (Testing || quitting || string.IsNullOrEmpty(startupWarning)) return;
-        if (Interlocked.CompareExchange(ref startupRecovering, 1, 0) != 0) return;
-        _ = Task.Run(() =>
-        {
-            bool recovered = false;
-            try { recovered = Takeover.Recover(); }
-            catch { }
-            finally { Volatile.Write(ref startupRecovering, 0); }
-            if (recovered && !quitting)
-            {
-                TryEnqueueUi(quickWindow?.DispatcherQueue, () =>
-                {
-                    if (FooterNoticeEvaluator.ShouldClearStartupWarning(
-                            startupWarning,
-                            recoveredByTakeover: true,
-                            managedActive: false,
-                            outputActive: false,
-                            filterWarningEmpty: false))
-                    {
-                        startupWarning = "";
-                        RefreshViews();
-                    }
-                }, "StartupRecover");
-            }
-        });
+        engine?.RequestTakeoverRecovery();
     }
 
     internal void SetManage(bool value)
@@ -279,7 +255,7 @@ public partial class App : Application
             Takeover.SavePreference(value);
         }
         Manage = value;
-        if (!value) TryRecoverStartupWarningAsync();
+        if (!value) RequestStartupTakeoverRecovery();
         Apply(true); RefreshViews(); companion?.BuildEditor();
     }
 
@@ -3399,7 +3375,7 @@ public partial class App : Application
         bool outputActiveNow = !Paused && s.Connected && !s.Released && s.Raw != null && s.Mode != OutputMode.Direct && !s.WaitingForeground;
         if (FooterNoticeEvaluator.ShouldClearStartupWarning(
                 startupWarning,
-                recoveredByTakeover: false,
+                recoveredByTakeover: engine?.TakeoverRecoveredByEngine == true,
                 managedActive: s.Managed,
                 outputActive: outputActiveNow,
                 filterWarningEmpty: string.IsNullOrEmpty(s.FilterWarning)))
