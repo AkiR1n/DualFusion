@@ -4389,34 +4389,46 @@ sealed class Engine : IDisposable
                                                 {
                                                     if (!StillCurrent() || !allowSystemAudioConfig) return false;
                                                     long nowMs = Environment.TickCount64;
-                                                    bool wantRender = antiHijack.ShouldCheckRender(hasRender, mountedVirtualRenderId, nowMs);
-                                                    bool wantCapture = antiHijack.ShouldCheckCapture(hasCapture, mountedVirtualCaptureId, nowMs);
-                                                    if (!wantRender && !wantCapture) return false;
-                                                    var snap = new DefaultAudioSnapshot(
-                                                        wantRender ? savedDefaults.RenderConsole : "",
-                                                        wantRender ? savedDefaults.RenderMultimedia : "",
-                                                        wantRender ? savedDefaults.RenderCommunications : "",
-                                                        wantCapture ? savedDefaults.CaptureConsole : "",
-                                                        wantCapture ? savedDefaults.CaptureMultimedia : "",
-                                                        wantCapture ? savedDefaults.CaptureCommunications : "");
-                                                    var (rr, rc) = AudioGuard.RestoreHijackedDefaults(
-                                                        snap,
+                                                    var renderRoles = antiHijack.GetRenderRolesToCheck(hasRender, mountedVirtualRenderId, nowMs);
+                                                    var captureRoles = antiHijack.GetCaptureRolesToCheck(hasCapture, mountedVirtualCaptureId, nowMs);
+                                                    var allowedRoles = renderRoles | captureRoles;
+                                                    if (allowedRoles == AudioGuard.AudioRoleMask.None) return false;
+
+                                                    // Refresh live non-DualSense defaults per role before restoring so a user's
+                                                    // recent switch (e.g. speakers -> headset) is preserved rather than reverted to a stale startup ID.
+                                                    var liveNonDs = AudioGuard.CaptureNonDualSenseDefaults();
+                                                    if (!StillCurrent()) return false;
+                                                    lock (defaultAudioGate)
+                                                    {
+                                                        lastNonDsAudioDefaults = AudioGuard.MergeDefaultSnapshots(liveNonDs, lastNonDsAudioDefaults);
+                                                        savedDefaults = AudioGuard.MergeDefaultSnapshots(liveNonDs, savedDefaults);
+                                                    }
+
+                                                    var restoredMask = AudioGuard.RestoreHijackedDefaultsDetailed(
+                                                        savedDefaults,
+                                                        allowedRoles,
                                                         virtualOnly: true,
-                                                        expectedRenderId: wantRender ? mountedVirtualRenderId : null,
-                                                        expectedCaptureId: wantCapture ? mountedVirtualCaptureId : null);
-                                                    if (wantRender) antiHijack.RecordRenderAttempt(rr);
-                                                    if (wantCapture) antiHijack.RecordCaptureAttempt(rc);
-                                                    if (rr || rc)
+                                                        expectedRenderId: renderRoles != AudioGuard.AudioRoleMask.None ? mountedVirtualRenderId : null,
+                                                        expectedCaptureId: captureRoles != AudioGuard.AudioRoleMask.None ? mountedVirtualCaptureId : null,
+                                                        shouldContinue: StillCurrent);
+                                                    if (renderRoles != AudioGuard.AudioRoleMask.None)
+                                                        antiHijack.RecordRenderAttempt(restoredMask);
+                                                    if (captureRoles != AudioGuard.AudioRoleMask.None)
+                                                        antiHijack.RecordCaptureAttempt(restoredMask);
+                                                    if (restoredMask != AudioGuard.AudioRoleMask.None)
                                                     {
                                                         AudioGuard.InvalidateCache();
-                                                        Log.Write($"已自动还原被虚拟手柄抢占的系统默认音频 (播放={rr}, 录音={rc})");
+                                                        bool rr = (restoredMask & AudioGuard.AudioRoleMask.AllRender) != AudioGuard.AudioRoleMask.None;
+                                                        bool rc = (restoredMask & AudioGuard.AudioRoleMask.AllCapture) != AudioGuard.AudioRoleMask.None;
+                                                        Log.Write($"已自动还原被虚拟手柄抢占的系统默认音频 (播放={rr}, 录音={rc}, roles=0x{(byte)restoredMask:X2})");
                                                         return true;
                                                     }
                                                     return false;
                                                 }
-                                                bool TryPromoteQuadIfNeeded(string endpointId, bool currentlyQuad, string label, out bool promoted)
+                                                bool TryPromoteQuadIfNeeded(string endpointId, bool currentlyQuad, string label, out bool promoted, out bool formatWriteAccepted)
                                                 {
                                                     promoted = false;
+                                                    formatWriteAccepted = false;
                                                     if (string.IsNullOrEmpty(endpointId)) return currentlyQuad;
                                                     if (currentlyQuad)
                                                     {
@@ -4428,7 +4440,8 @@ sealed class Engine : IDisposable
                                                     autoQuadAttempts.TryGetValue(endpointId, out int tries);
                                                     if (tries >= 3) return false;
                                                     autoQuadAttempts[endpointId] = tries + 1;
-                                                    var (isQuad, changed, qMsg) = AudioGuard.TryEnsureQuadraphonicById(endpointId, allowSystemFormatChange: true);
+                                                    var (isQuad, changed, writeAccepted, qMsg) = AudioGuard.TryEnsureQuadraphonicByIdDetailed(endpointId, allowSystemFormatChange: true);
+                                                    formatWriteAccepted = writeAccepted;
                                                     if (changed || isQuad)
                                                     {
                                                         quadSettledIds.Add(endpointId);
@@ -4466,11 +4479,11 @@ sealed class Engine : IDisposable
                                                     }
                                                     if (ah.HasRender && ah.RenderId.Length > 0)
                                                     {
-                                                        TryPromoteQuadIfNeeded(ah.RenderId, ah.Quadraphonic, "虚拟 DualSense 声卡", out bool vPromoted);
+                                                        TryPromoteQuadIfNeeded(ah.RenderId, ah.Quadraphonic, "虚拟 DualSense 声卡", out bool vPromoted, out bool vFormatAccepted);
                                                         if (!StillCurrent()) return false;
-                                                        if (vPromoted)
+                                                        if (vPromoted || vFormatAccepted)
                                                         {
-                                                            antiHijack.OnQuadPromoted(Environment.TickCount64);
+                                                            antiHijack.OnQuadFormatWriteAccepted(Environment.TickCount64);
                                                             TryRestoreDefaultsOnMount(ah.HasRender, ah.HasCapture);
                                                             ah = AudioGuard.Inspect(preferVirtual: true, strictScope: true);
                                                             if (!StillCurrent()) return false;
@@ -4486,7 +4499,7 @@ sealed class Engine : IDisposable
                                                         if (!StillCurrent()) return false;
                                                         if (phys.HasRender && phys.RenderId.Length > 0)
                                                         {
-                                                            TryPromoteQuadIfNeeded(phys.RenderId, phys.Quadraphonic, "实体 DualSense USB 声卡", out bool pPromoted);
+                                                            TryPromoteQuadIfNeeded(phys.RenderId, phys.Quadraphonic, "实体 DualSense USB 声卡", out bool pPromoted, out _);
                                                             if (!StillCurrent()) return false;
                                                             if (pPromoted)
                                                             {

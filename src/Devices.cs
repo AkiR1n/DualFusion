@@ -132,7 +132,8 @@ static class Reports
         bool suppressGameRumble = false,
         bool suppressGameMicLed = false,
         bool allowMotorStop = false,
-        bool overridePlayerLeds = false)
+        bool overridePlayerLeds = false,
+        bool ownBtAudio = false)
     {
         dst47.Clear();
         int copyLen = Math.Min(47, usbBody47.Length);
@@ -183,16 +184,35 @@ static class Reports
         }
         if (suppressGameMicLed)
             dst47[1] = (byte)(dst47[1] & ~0x01);
-        // In BT composite audio mode, DualFusion owns BT audio routing & DAC volume; don't let USB 0x02 reset BT audio flags.
-        // Only force motor_power_reduction=0 when the packet still has active flags (never resurrect a fully-stripped packet).
-        if (voiceCoilActive)
+        // In BT composite audio mode (even while classic rumble is active), DualFusion owns BT audio routing,
+        // DAC volumes (valid_flag0 0xF0), and speaker preamp gain (valid_flag1 0x80 / audio_control2 bits 0..2).
+        // Preserve any non-preamp bits in audio_control2 (e.g., bit 4 beamforming) if set by the game.
+        if (voiceCoilActive || ownBtAudio)
         {
             dst47[0] = (byte)(dst47[0] & ~0xF0);
-            if (dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0)
+            dst47[4] = 0;
+            dst47[5] = 0;
+            dst47[6] = 0;
+            dst47[7] = 0;
+            if ((dst47[1] & 0x80) != 0)
             {
-                dst47[1] |= 0x40;
-                dst47[36] = 0x00;
+                byte nonPreamp = (byte)(dst47[37] & ~0x07);
+                if (nonPreamp == 0)
+                {
+                    dst47[1] = (byte)(dst47[1] & ~0x80);
+                    dst47[37] = 0;
+                }
+                else
+                {
+                    dst47[37] = nonPreamp;
+                }
             }
+        }
+        // Only force motor_power_reduction=0 when voice-coil HD haptics are active and the packet still has active flags.
+        if (voiceCoilActive && (dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0))
+        {
+            dst47[1] |= 0x40;
+            dst47[36] = 0x00;
         }
         // When BT wireless mic duplex is active & unmuted, never let a game's power_save_control mute the mic DSP.
         if (preserveMic && (dst47[1] & 0x02) != 0)
@@ -317,17 +337,17 @@ static class Reports
         return MakeBtState31(seq, body47);
     }
 
-    // M3b/M3c: Fill 47-byte Bluetooth DSP voice-coil & audio routing activation body.
-    // Sets valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION) with classic selectors (0x02 / valid_flag2 0x0C) CLEAR and motors=(0,0),
-    // which explicitly restores voice-coil HD haptics ownership on DualSense firmware (verified in DS5_Bridge & ds5_membrane_sink.c),
-    // while setting audio volume/routing flags (0xF0) and power-save / motor-power-reduction / preamp flags in valid_flag1.
-    public static void FillBtVoiceCoilInitBody(Span<byte> b, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
+    // M3b/M3c: Fill 47-byte Bluetooth DSP audio routing & DAC volume body, optionally including explicit
+    // voice-coil HD haptics ownership restore (valid_flag0 bit 0 = 0x01, classic selectors clear).
+    // Decoupling includeVoiceCoilRestore=false allows headphone/speaker volume & route updates to transmit
+    // immediately even while classic rumble is latched without disturbing motor ownership.
+    public static void FillBtAudioRouteAndVolumeBody(Span<byte> b, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100, bool includeVoiceCoilRestore = true)
     {
         b.Clear();
-        // valid_flag0: 0x01 (explicit HD audio-haptics ownership restore, bit 1 HAPTICS_SELECT=0!) | 0xF0 (audio vol & routing)
-        b[0] = 0x01 | 0x10 | 0x20 | 0x40 | 0x80;
-        // valid_flag1: mic_led (0x01) | power_save_control (0x02) | motor_power_reduction (0x40) | audio_control2 (0x80)
-        b[1] = 0x01 | 0x02 | 0x40 | 0x80;
+        // valid_flag0: optional 0x01 (explicit HD audio-haptics ownership restore, bit 1 HAPTICS_SELECT=0!) | 0xF0 (audio vol & routing)
+        b[0] = (byte)((includeVoiceCoilRestore ? 0x01 : 0x00) | 0x10 | 0x20 | 0x40 | 0x80);
+        // valid_flag1: mic_led (0x01) | power_save_control (0x02) | optional motor_power_reduction (0x40) | audio_control2 (0x80)
+        b[1] = (byte)(0x01 | 0x02 | (includeVoiceCoilRestore ? 0x40 : 0x00) | 0x80);
         int vol = speakerVolPct < 0 ? 85 : Math.Clamp(speakerVolPct, 0, 100);
         b[4] = route == BtAudioRoute.Headphone ? (byte)(vol * 0x7F / 100) : (byte)0;
         // DualSense internal speaker responds cleanly in 0x3D..0x64
@@ -343,6 +363,9 @@ static class Reports
         b[37] = 0x00;                    // audio_control2: unity 0 dB speaker preamp (avoid +6 dB Class-D amp clipping/buzz on internal speaker)
         // Leave valid_flag2 (b[38]) = 0x00 (bit 1 is LIGHTBAR_SETUP_CONTROL_ENABLE and must not clobber lightbar_setup/LIGHT_OUT).
     }
+
+    public static void FillBtVoiceCoilInitBody(Span<byte> b, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100) =>
+        FillBtAudioRouteAndVolumeBody(b, route, speakerVolPct, micMuted, micVolPct, includeVoiceCoilRestore: true);
 
     public static byte[] MakeBtVoiceCoilInit(int seq, BtAudioRoute route, int speakerVolPct, bool micMuted, int micVolPct = 100)
     {

@@ -117,12 +117,28 @@ internal sealed class AudioGuard : IDisposable
         !string.IsNullOrEmpty(primary.CaptureMultimedia) ? primary.CaptureMultimedia : fallback.CaptureMultimedia,
         !string.IsNullOrEmpty(primary.CaptureCommunications) ? primary.CaptureCommunications : fallback.CaptureCommunications);
 
-    // Mount-window default-audio anti-hijack guard:
-    // - Stays armed across the initial 8s mount settle window (and a 2.5s grace window after 2ch->4ch Quad promotion
-    //   restarts the endpoint) so delayed Windows AudioSrv default-device switches are reliably caught & restored.
-    // - Never burns its one-shot guard on no-op checks (when Windows hasn't switched defaults yet),
-    //   while disarming permanently once a hijack has been restored (barring a subsequent Quad promotion) or once
-    //   the mount settle window closes, so deliberate user default-device choices are never fought later.
+    [Flags]
+    internal enum AudioRoleMask : byte
+    {
+        None = 0,
+        RenderConsole = 1 << 0,
+        RenderMultimedia = 1 << 1,
+        RenderCommunications = 1 << 2,
+        CaptureConsole = 1 << 3,
+        CaptureMultimedia = 1 << 4,
+        CaptureCommunications = 1 << 5,
+        AllRender = RenderConsole | RenderMultimedia | RenderCommunications,
+        AllCapture = CaptureConsole | CaptureMultimedia | CaptureCommunications,
+        All = AllRender | AllCapture,
+    }
+
+    // Per-role mount-window default-audio anti-hijack guard:
+    // - Independently tracks each of the 6 (DataFlow, ERole) roles so restoring Console never disarms
+    //   a delayed Multimedia/Communications hijack during the initial 8s settle window.
+    // - OnQuadFormatWriteAccepted arms a 2.5s post-Quad grace across all 3 Render roles whenever
+    //   SetDeviceFormat succeeds (even if immediate 300ms readback hasn't confirmed 4ch yet).
+    // - Once a role has been restored (outside an active post-Quad grace) or its settle window expires,
+    //   that role is permanently disarmed so deliberate user default-device choices are never fought.
     internal struct MountAntiHijackGuard
     {
         public const long SettleWindowMs = 8_000;
@@ -130,15 +146,15 @@ internal sealed class AudioGuard : IDisposable
 
         bool renderInitialized;
         long renderWindowEndMs;
-        bool renderRestored;
-        bool renderQuadReopenPending;
+        AudioRoleMask renderRestoredMask;
+        AudioRoleMask renderQuadPendingMask;
         long renderQuadGraceEndMs;
 
         bool captureInitialized;
         long captureWindowEndMs;
-        bool captureRestored;
+        AudioRoleMask captureRestoredMask;
 
-        public void OnQuadPromoted(long nowMs)
+        public void OnQuadFormatWriteAccepted(long nowMs)
         {
             long graceEnd = nowMs + PostQuadGraceMs;
             renderQuadGraceEndMs = graceEnd;
@@ -147,64 +163,67 @@ internal sealed class AudioGuard : IDisposable
                 renderInitialized = true;
                 renderWindowEndMs = graceEnd;
             }
-            renderQuadReopenPending = true;
+            renderQuadPendingMask = AudioRoleMask.AllRender;
         }
 
-        public bool ShouldCheckRender(bool hasRender, string? renderId, long nowMs)
+        public void OnQuadPromoted(long nowMs) => OnQuadFormatWriteAccepted(nowMs);
+
+        public AudioRoleMask GetRenderRolesToCheck(bool hasRender, string? renderId, long nowMs)
         {
-            if (!hasRender || string.IsNullOrEmpty(renderId)) return false;
+            if (!hasRender || string.IsNullOrEmpty(renderId)) return AudioRoleMask.None;
             if (!renderInitialized)
             {
                 renderInitialized = true;
                 renderWindowEndMs = nowMs + SettleWindowMs;
             }
-            if (renderRestored)
+            AudioRoleMask eligible = nowMs <= renderWindowEndMs
+                ? (AudioRoleMask.AllRender & ~renderRestoredMask)
+                : AudioRoleMask.None;
+            if (renderQuadPendingMask != AudioRoleMask.None)
             {
-                if (!renderQuadReopenPending) return false;
-                if (nowMs > renderQuadGraceEndMs)
-                {
-                    renderQuadReopenPending = false;
-                    return false;
-                }
-                return true;
+                if (nowMs <= renderQuadGraceEndMs)
+                    eligible |= renderQuadPendingMask;
+                else
+                    renderQuadPendingMask = AudioRoleMask.None;
             }
-            return nowMs <= renderWindowEndMs;
+            return eligible;
         }
 
-        public void RecordRenderAttempt(bool restored)
+        public void RecordRenderAttempt(AudioRoleMask restoredRoles)
         {
-            if (restored)
+            AudioRoleMask r = restoredRoles & AudioRoleMask.AllRender;
+            if (r != AudioRoleMask.None)
             {
-                renderRestored = true;
-                renderQuadReopenPending = false;
+                renderRestoredMask |= r;
+                renderQuadPendingMask &= ~r;
             }
         }
 
-        public bool ShouldCheckCapture(bool hasCapture, string? captureId, long nowMs)
+        public AudioRoleMask GetCaptureRolesToCheck(bool hasCapture, string? captureId, long nowMs)
         {
-            if (!hasCapture || string.IsNullOrEmpty(captureId)) return false;
+            if (!hasCapture || string.IsNullOrEmpty(captureId)) return AudioRoleMask.None;
             if (!captureInitialized)
             {
                 captureInitialized = true;
                 captureWindowEndMs = nowMs + SettleWindowMs;
             }
-            if (captureRestored || nowMs > captureWindowEndMs) return false;
-            return true;
+            if (nowMs > captureWindowEndMs) return AudioRoleMask.None;
+            return AudioRoleMask.AllCapture & ~captureRestoredMask;
         }
 
-        public void RecordCaptureAttempt(bool restored)
+        public void RecordCaptureAttempt(AudioRoleMask restoredRoles)
         {
-            if (restored)
-                captureRestored = true;
+            AudioRoleMask c = restoredRoles & AudioRoleMask.AllCapture;
+            if (c != AudioRoleMask.None)
+                captureRestoredMask |= c;
         }
 
         public readonly bool IsAnyWindowActive(long nowMs)
         {
-            bool renderActive = renderInitialized && (renderRestored
-                ? (renderQuadReopenPending && nowMs <= renderQuadGraceEndMs)
-                : nowMs <= renderWindowEndMs);
-            bool captureActive = captureInitialized && !captureRestored && nowMs <= captureWindowEndMs;
-            return renderActive || captureActive;
+            bool renderBaseActive = renderInitialized && (AudioRoleMask.AllRender & ~renderRestoredMask) != AudioRoleMask.None && nowMs <= renderWindowEndMs;
+            bool renderQuadActive = renderQuadPendingMask != AudioRoleMask.None && nowMs <= renderQuadGraceEndMs;
+            bool captureActive = captureInitialized && (AudioRoleMask.AllCapture & ~captureRestoredMask) != AudioRoleMask.None && nowMs <= captureWindowEndMs;
+            return renderBaseActive || renderQuadActive || captureActive;
         }
     }
 
@@ -224,24 +243,29 @@ internal sealed class AudioGuard : IDisposable
         catch { return false; }
     }
 
-    public static (bool RestoredRender, bool RestoredCapture) RestoreHijackedDefaults(
+    internal static AudioRoleMask RestoreHijackedDefaultsDetailed(
         DefaultAudioSnapshot snap,
+        AudioRoleMask allowedRoles,
         bool virtualOnly = true,
         string? expectedRenderId = null,
-        string? expectedCaptureId = null)
+        string? expectedCaptureId = null,
+        Func<bool>? shouldContinue = null)
     {
         // Microsoft Store Policy 10.2.8: never call undocumented IPolicyConfig::SetDefaultEndpoint on Store/MSIX builds.
-        if (StoreEnv.IsStoreBuild || StoreEnv.IsPackaged) return (false, false);
-        if (!snap.HasAnyRender && !snap.HasAnyCapture) return (false, false);
-        bool restoredRender = false, restoredCapture = false;
+        if (StoreEnv.IsStoreBuild || StoreEnv.IsPackaged) return AudioRoleMask.None;
+        if (allowedRoles == AudioRoleMask.None || (!snap.HasAnyRender && !snap.HasAnyCapture)) return AudioRoleMask.None;
+        if (shouldContinue != null && !shouldContinue()) return AudioRoleMask.None;
+        AudioRoleMask restored = AudioRoleMask.None;
         object? rawPolicy = null;
         try
         {
             using var en = new MMDeviceEnumerator();
             IPolicyConfig? policy = null;
-            bool TryRestore(DataFlow flow, Role role, string? savedId, string? expectedId)
+            bool TryRestore(AudioRoleMask bit, DataFlow flow, Role role, string? savedId, string? expectedId)
             {
+                if ((allowedRoles & bit) == AudioRoleMask.None) return false;
                 if (string.IsNullOrEmpty(savedId)) return false;
+                if (shouldContinue != null && !shouldContinue()) return false;
                 if (!IsRoleHijackedByDualSense(en, flow, role, virtualOnly, expectedId)) return false;
                 try
                 {
@@ -249,6 +273,7 @@ internal sealed class AudioGuard : IDisposable
                     if (saved == null || saved.State != DeviceState.Active) return false;
                 }
                 catch { return false; }
+                if (shouldContinue != null && !shouldContinue()) return false;
                 if (policy == null)
                 {
                     rawPolicy = new PolicyConfigClient();
@@ -257,12 +282,12 @@ internal sealed class AudioGuard : IDisposable
                 return policy.SetDefaultEndpoint(savedId, role) == 0;
             }
 
-            if (TryRestore(DataFlow.Render, Role.Console, snap.RenderConsole, expectedRenderId)) restoredRender = true;
-            if (TryRestore(DataFlow.Render, Role.Multimedia, snap.RenderMultimedia, expectedRenderId)) restoredRender = true;
-            if (TryRestore(DataFlow.Render, Role.Communications, snap.RenderCommunications, expectedRenderId)) restoredRender = true;
-            if (TryRestore(DataFlow.Capture, Role.Console, snap.CaptureConsole, expectedCaptureId)) restoredCapture = true;
-            if (TryRestore(DataFlow.Capture, Role.Multimedia, snap.CaptureMultimedia, expectedCaptureId)) restoredCapture = true;
-            if (TryRestore(DataFlow.Capture, Role.Communications, snap.CaptureCommunications, expectedCaptureId)) restoredCapture = true;
+            if (TryRestore(AudioRoleMask.RenderConsole, DataFlow.Render, Role.Console, snap.RenderConsole, expectedRenderId)) restored |= AudioRoleMask.RenderConsole;
+            if (TryRestore(AudioRoleMask.RenderMultimedia, DataFlow.Render, Role.Multimedia, snap.RenderMultimedia, expectedRenderId)) restored |= AudioRoleMask.RenderMultimedia;
+            if (TryRestore(AudioRoleMask.RenderCommunications, DataFlow.Render, Role.Communications, snap.RenderCommunications, expectedRenderId)) restored |= AudioRoleMask.RenderCommunications;
+            if (TryRestore(AudioRoleMask.CaptureConsole, DataFlow.Capture, Role.Console, snap.CaptureConsole, expectedCaptureId)) restored |= AudioRoleMask.CaptureConsole;
+            if (TryRestore(AudioRoleMask.CaptureMultimedia, DataFlow.Capture, Role.Multimedia, snap.CaptureMultimedia, expectedCaptureId)) restored |= AudioRoleMask.CaptureMultimedia;
+            if (TryRestore(AudioRoleMask.CaptureCommunications, DataFlow.Capture, Role.Communications, snap.CaptureCommunications, expectedCaptureId)) restored |= AudioRoleMask.CaptureCommunications;
         }
         catch (Exception ex)
         {
@@ -273,7 +298,17 @@ internal sealed class AudioGuard : IDisposable
             if (rawPolicy != null && Marshal.IsComObject(rawPolicy))
                 try { Marshal.ReleaseComObject(rawPolicy); } catch { }
         }
-        return (restoredRender, restoredCapture);
+        return restored;
+    }
+
+    public static (bool RestoredRender, bool RestoredCapture) RestoreHijackedDefaults(
+        DefaultAudioSnapshot snap,
+        bool virtualOnly = true,
+        string? expectedRenderId = null,
+        string? expectedCaptureId = null)
+    {
+        AudioRoleMask mask = RestoreHijackedDefaultsDetailed(snap, AudioRoleMask.All, virtualOnly, expectedRenderId, expectedCaptureId);
+        return ((mask & AudioRoleMask.AllRender) != AudioRoleMask.None, (mask & AudioRoleMask.AllCapture) != AudioRoleMask.None);
     }
 
     static readonly Guid KsDataFormatSubtypePcm = new("00000001-0000-0010-8000-00aa00389b71");
@@ -306,8 +341,14 @@ internal sealed class AudioGuard : IDisposable
     // Avoids SetPropertyValue (whose bFxStore parameter differs across historical headers) and never alters FullRangeSpeakers.
     public static (bool IsQuad, bool Changed, string Message) TryEnsureQuadraphonicById(string? endpointId, bool allowSystemFormatChange = true)
     {
+        var (isQuad, changed, _, msg) = TryEnsureQuadraphonicByIdDetailed(endpointId, allowSystemFormatChange);
+        return (isQuad, changed, msg);
+    }
+
+    internal static (bool IsQuad, bool Changed, bool FormatWriteAccepted, string Message) TryEnsureQuadraphonicByIdDetailed(string? endpointId, bool allowSystemFormatChange = true)
+    {
         if (!allowSystemFormatChange || StoreEnv.IsStoreBuild || StoreEnv.IsPackaged || string.IsNullOrWhiteSpace(endpointId))
-            return (false, false, "");
+            return (false, false, false, "");
 
         string targetId = endpointId.Trim();
         try
@@ -315,21 +356,22 @@ internal sealed class AudioGuard : IDisposable
             using var en = new MMDeviceEnumerator();
             using var initialDev = en.GetDevice(targetId);
             if (initialDev == null || initialDev.State != DeviceState.Active || !IsDualSense(initialDev))
-                return (false, false, "endpoint unavailable");
+                return (false, false, false, "endpoint unavailable");
             using (var client = initialDev.AudioClient)
             {
                 var mix = client.MixFormat;
                 if (IsQuadraphonic(mix.Channels, ReadChannelMask(mix)))
-                    return (true, false, "");
+                    return (true, false, false, "");
             }
         }
         catch (Exception ex)
         {
-            return (false, false, ex.Message);
+            return (false, false, false, ex.Message);
         }
 
         object? rawPolicy = null;
         nint pPcm = 0, pFloat = 0;
+        bool writeAccepted = false;
         try
         {
             byte[] pcmBytes = BuildQuadWaveFormatExtensibleBytes(48000, 16, ieeeFloat: false);
@@ -344,7 +386,8 @@ internal sealed class AudioGuard : IDisposable
             var policy = (IPolicyConfig)rawPolicy;
             int hr = policy.SetDeviceFormat(targetId, pPcm, pFloat);
             if (hr < 0)
-                return (false, false, $"SetDeviceFormat hr=0x{hr:X8}");
+                return (false, false, false, $"SetDeviceFormat hr=0x{hr:X8}");
+            writeAccepted = true;
 
             // Allow Windows Audio Service brief settling time before reading back the exact same endpoint.
             for (int attempt = 0; attempt < 3; attempt++)
@@ -359,14 +402,14 @@ internal sealed class AudioGuard : IDisposable
                     var mix = client.MixFormat;
                     uint mask = ReadChannelMask(mix);
                     if (IsQuadraphonic(mix.Channels, mask))
-                        return (true, true, L.T("已自动配置为四声道 (4ch Quadraphonic)", "Automatically configured to Quadraphonic (4ch)"));
+                        return (true, true, true, L.T("已自动配置为四声道 (4ch Quadraphonic)", "Automatically configured to Quadraphonic (4ch)"));
                 }
             }
-            return (false, false, $"SetDeviceFormat hr=0x{hr:X8} (readback not 4ch)");
+            return (false, false, true, $"SetDeviceFormat hr=0x{hr:X8} (readback not 4ch)");
         }
         catch (Exception ex)
         {
-            return (false, false, ex.Message);
+            return (false, false, writeAccepted, ex.Message);
         }
         finally
         {
