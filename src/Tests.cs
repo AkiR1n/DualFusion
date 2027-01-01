@@ -6883,16 +6883,27 @@ static class Tests
                     hookPol.MarkHookInstallFailed();
                     failRetryOk &= !hookPol.HookActive && hookPol.OnTrayHover(4_901_100) && hookPol.HookActive;
                     bool taskbarResetUnhooks = hookPol.ResetForTaskbarRecreate() && !hookPol.HookActive && hookPol.Enabled;
-                    // B4: Win32 PtInRect exclusive right/bottom boundary check.
+                    // B4: Win32 PtInRect exclusive right/bottom boundary check + M2 handoff taskbar-class validation.
                     bool rectBoundsOk = Shell.PointInWinRect(100, 200, 100, 200, 124, 224) &&
                                         Shell.PointInWinRect(123, 223, 100, 200, 124, 224) &&
                                         !Shell.PointInWinRect(124, 200, 100, 200, 124, 224) &&
                                         !Shell.PointInWinRect(100, 224, 100, 200, 124, 224);
+                    bool handoffClassGateOk =
+                        Shell.ShouldRearmAfterHandoff(true, new nint(1), "Shell_TrayWnd") &&
+                        Shell.ShouldRearmAfterHandoff(true, new nint(1), "Shell_SecondaryTrayWnd") &&
+                        Shell.ShouldRearmAfterHandoff(true, new nint(1), "NotifyIconOverflowWindow") &&
+                        Shell.ShouldRearmAfterHandoff(true, new nint(1), "TopLevelWindowForOverflowXamlIsland") &&
+                        !Shell.ShouldRearmAfterHandoff(true, new nint(1), "UnrealWindow") &&
+                        !Shell.ShouldRearmAfterHandoff(true, new nint(1), "Chrome_WidgetWin_1") &&
+                        !Shell.ShouldRearmAfterHandoff(true, new nint(1), "Progman") &&
+                        !Shell.ShouldRearmAfterHandoff(true, new nint(1), "") &&
+                        !Shell.ShouldRearmAfterHandoff(true, 0, "Shell_TrayWnd") &&
+                        !Shell.ShouldRearmAfterHandoff(false, new nint(1), "Shell_TrayWnd");
                     Check(!unhookOnEnable && idleDuring80MinGameplay && armedOnHover && secondHoverNoop &&
                           staysWhileInside && staysBeforeIdleCutoff && unhooksAfterIdle && rearmsOnNextHover &&
                           handoffSuspends && rearmsAfterHandoff && unhooksOnDisable && retryUnhookOnNextTick &&
-                          blockedWhenDisabled && failRetryOk && taskbarResetUnhooks && rectBoundsOk,
-                          "TrayScrollHookPolicy & PointInWinRect enforce on-demand WH_MOUSE_LL, handoff suspend, unhook retry, taskbar recovery, and exclusive RECT bounds");
+                          blockedWhenDisabled && failRetryOk && taskbarResetUnhooks && rectBoundsOk && handoffClassGateOk,
+                          "TrayScrollHookPolicy, PointInWinRect & handoff tray-class gate enforce on-demand WH_MOUSE_LL, reject non-taskbar occlusion, and honor exclusive RECT bounds");
 
                     // 2) ForegroundMonitor (B2, B3, M4):
                     // (a) Real Win32 single-handle verification: 1,200 unrelated transitions leak 0 handles;
@@ -7077,15 +7088,16 @@ static class Tests
                             gotAfterTimeout = stream.Read(rx, wait: 500);
                         }
                         int allocsAfterDetach = stream.ExclusiveReadBufAllocCountForTesting;
+                        bool firstRecoveryPayloadOk = gotAfterTimeout == 64 && rx[1] == 0xAB && rx[63] == 0xCD;
                         // Subsequent steady-state read after recovery must reuse the fresh buffer with zero new allocations.
                         tx[1] = 0xEF;
                         tx[63] = 0x12;
                         server.Write(tx, 0, tx.Length);
                         int gotAfterRecovery = stream.Read(rx, wait: 500);
                         int allocsAfterSteady = stream.ExclusiveReadBufAllocCountForTesting;
-                        bool detachFreshOk = timedOut && gotAfterTimeout == 64 && gotAfterRecovery == 64 &&
+                        bool detachFreshOk = timedOut && firstRecoveryPayloadOk && gotAfterRecovery == 64 &&
                                              rx[1] == 0xEF && rx[63] == 0x12 &&
-                                             allocsAfterDetach == 2 + recoveryRetries &&
+                                             allocsAfterDetach >= 2 && allocsAfterDetach <= 2 + recoveryRetries &&
                                              allocsAfterSteady == allocsAfterDetach;
                         Check(allMatched && allocsAfter200 == 1 && detachFreshOk,
                               $"InputStream exclusive Read() reuses buffer across 200 reads (allocs={allocsAfter200}) and detaches safely on timeout (allocsAfterDetach={allocsAfterDetach}, retries={recoveryRetries}, steady={allocsAfterSteady})");

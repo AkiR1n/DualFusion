@@ -980,9 +980,27 @@ internal sealed class Shell : IDisposable
         ApplyEffectiveTrayScrollPolicy();
     }
 
+    internal static bool IsTrayHostWindowClass(string? className) =>
+        !string.IsNullOrEmpty(className) && (
+            className.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+            className.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+            className.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+            className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool ShouldRearmAfterHandoff(bool cursorInsideTrayRect, nint rootHwnd, string? rootClassName) =>
+        cursorInsideTrayRect && rootHwnd != 0 && IsTrayHostWindowClass(rootClassName);
+
+    static string ReadWindowClassName(nint hwnd)
+    {
+        if (hwnd == 0) return "";
+        var sb = new StringBuilder(128);
+        int len = GetClassNameW(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : "";
+    }
+
     // Called once WinUI's DispatcherQueue message pump and TrayScrolled subscription are live.
-    // Re-enables tray scroll policy and actively re-arms the hook if the stationary pointer is still
-    // resting inside the tray icon rect on the matching taskbar/overflow root window.
+    // Re-enables tray scroll policy and actively re-arms the hook ONLY if the stationary pointer is
+    // inside the tray icon rect AND the root window under the cursor is a real taskbar/overflow host.
     internal void ResumeTrayScrollAfterHandoff()
     {
         if (!trayScrollHandoffSuspended) return;
@@ -990,15 +1008,20 @@ internal sealed class Shell : IDisposable
         ApplyEffectiveTrayScrollPolicy();
         if (!trayScrollPolicy.Enabled || testingMode || !HasTray || disposed) return;
         long now = Environment.TickCount64;
-        RefreshTrayRectOnHover(now, fromHover: true);
+        // Refresh rect WITHOUT adopting the cursor's window as cachedTrayRootHwnd (fromHover: false),
+        // then independently verify the Win32 class name so an occluding fullscreen game never arms the hook.
+        RefreshTrayRectOnHover(now, fromHover: false);
         if (!trayRectValid) return;
-        if (GetCursorPos(out var cur) &&
-            PointInWinRect(cur.X, cur.Y, cachedTrayRect.Left, cachedTrayRect.Top, cachedTrayRect.Right, cachedTrayRect.Bottom))
+        bool cursorInside = GetCursorPos(out var cur) &&
+            PointInWinRect(cur.X, cur.Y, cachedTrayRect.Left, cachedTrayRect.Top, cachedTrayRect.Right, cachedTrayRect.Bottom);
+        nint under = cursorInside ? WindowFromPoint(cur) : 0;
+        nint root = under != 0 ? GetAncestor(under, GaRoot) : 0;
+        string rootClass = root != 0 ? ReadWindowClassName(root) : "";
+        if (ShouldRearmAfterHandoff(cursorInside, root, rootClass))
         {
-            nint under = WindowFromPoint(cur);
-            nint root = under != 0 ? GetAncestor(under, GaRoot) : 0;
-            if (cachedTrayRootHwnd != 0 && root == cachedTrayRootHwnd)
-                EnsureTrayScrollHookArmed(now);
+            cachedTrayRootHwnd = root;
+            lastTrayHoverTick = now;
+            EnsureTrayScrollHookArmed(now);
         }
         else
         {
