@@ -8995,8 +8995,13 @@ static class Tests
                 Check(App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: false) &&
                       !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: false, isPrimaryMinimized: true, isBusy: false) &&
                       !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: false, isBusy: false) &&
-                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: true),
-                      "ShouldHideMinimizedOnTrayRecovered requires live HasTray, minimized state, and non-busy UI");
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: true) &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: true, isBusy: true) == App.TrayAvailabilityAction.DeferWhileMinimizedBusy &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: true, isBusy: false) == App.TrayAvailabilityAction.HideMinimizedAndSyncChrome &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: false, isBusy: true) == App.TrayAvailabilityAction.SyncChromeOnly &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: false, isPrimaryMinimized: true, isBusy: true) == App.TrayAvailabilityAction.SyncChromeOnly &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: false, isPrimaryMinimized: true, isBusy: false) == App.TrayAvailabilityAction.SyncChromeOnly,
+                      "ResolveTrayAvailabilityAction defers chrome/hide while minimized+Busy, tucks when Busy clears, and syncs live state otherwise");
 
                 // 4) PR #36 on-demand WH_MOUSE_LL hook alignment across HasTray false -> true -> false transitions
                 var trayScrollPol = new TrayScrollHookPolicy();

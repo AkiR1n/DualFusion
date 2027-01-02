@@ -1382,6 +1382,14 @@ internal sealed class Shell : IDisposable
         if (changed) TrayAvailabilityChanged?.Invoke(hasTray);
     }
 
+    internal void SetHasTrayRawForTesting(bool hasTray, Func<bool>? restoreOverride = null)
+    {
+        if (!testingMode || disposed) return;
+        testingRestoreTrayOverride = restoreOverride;
+        HasTray = hasTray;
+        ApplyEffectiveTrayScrollPolicy();
+    }
+
     public void SetTrayIcon(string state)
     {
         desiredTrayState = state;
