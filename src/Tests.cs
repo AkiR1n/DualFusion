@@ -7971,7 +7971,7 @@ static class Tests
                             using var gaCli = new FileStream(@"\\.\pipe\" + gaPipe, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
                             Check(gaConn.Wait(1500), "BtPacerGameAudio pipe connected");
                             using var gaDrainCts = new CancellationTokenSource();
-                            var gaDrainTask = Task.Run(async () =>
+                            var gaDrainTask = System.Threading.Tasks.Task.Run(async () =>
                             {
                                 var drainBuf = new byte[1024];
                                 try

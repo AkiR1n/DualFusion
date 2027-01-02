@@ -2177,6 +2177,7 @@ public partial class App
                 }
 
                 int origIdx = index;
+                var origMode = Edited.Mode;
                 int origSpk = Edited.Speaker;
                 var origBtAudio = Edited.BtAudio;
                 var origBtMode = Edited.BluetoothMode;
@@ -2284,6 +2285,7 @@ public partial class App
                 {
                     smokeStatusOverride = origStatusOverride;
                     Select(origIdx);
+                    Edited.Mode = origMode;
                     Edited.Speaker = origSpk;
                     Edited.BtAudio = origBtAudio;
                     Edited.BluetoothMode = origBtMode;

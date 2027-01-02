@@ -1655,12 +1655,14 @@ internal sealed class BluetoothPacer : IDisposable
         var hap512 = new short[TickInputFrames * 2];
         var audInBuf = new short[MaxDriftInputFrames * 2];
         var aud480 = new short[OpusInputFrames * 2];
+        var silentAud480 = new short[OpusInputFrames * 2];
         var hap64 = new byte[HapticOutFrames * 2];
         var opus200 = new byte[200];
         var batchHap0 = new byte[HapticOutFrames * 2];
         var batchOpus0 = new byte[200];
         bool hasBatchFrame0 = false;
         bool batchFrame0Headset = false;
+        bool batchFrame0RightOnly = false;
         int audioPacketCounter = 0;
         var scratch47 = new byte[47];
         var deferredPlayer47 = new byte[47];
@@ -2306,16 +2308,26 @@ internal sealed class BluetoothPacer : IDisposable
             if (useAudioReport39)
             {
                 silentTicks = 0;
+                bool isHeadset = tickIsHeadset;
+                if (hasBatchFrame0 && !isHeadset && batchFrame0Headset == isHeadset && batchFrame0RightOnly != tickSpeakerRightOnly)
+                {
+                    // Channel mode switched between stereo downmix and right-only while frame 0 was staged:
+                    // replace staged batchOpus0 with a silent Opus frame (preserving batchHap0 haptics) BEFORE
+                    // encoding frame 1 so stale mixed audio never leaks and Opus encoder state stays chronological.
+                    if (encoder.Encode48kStereo10ms(silentAud480, batchOpus0) <= 0)
+                        Array.Clear(batchOpus0);
+                    batchFrame0RightOnly = tickSpeakerRightOnly;
+                }
                 int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
                 if (encoded > 0)
                 {
-                    bool isHeadset = tickIsHeadset;
                     if (!hasBatchFrame0 || batchFrame0Headset != isHeadset)
                     {
                         Buffer.BlockCopy(hap64, 0, batchHap0, 0, hap64.Length);
                         Buffer.BlockCopy(opus200, 0, batchOpus0, 0, opus200.Length);
                         hasBatchFrame0 = true;
                         batchFrame0Headset = isHeadset;
+                        batchFrame0RightOnly = tickSpeakerRightOnly;
                         // Odd tick (no 0x39 emitted): ideal quiet slot for pending 0x31 state (sync for player LEDs/urgent, async for RGB).
                         if (hasState)
                         {
