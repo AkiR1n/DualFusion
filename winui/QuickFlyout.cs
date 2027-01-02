@@ -149,7 +149,7 @@ internal sealed partial class QuickFlyout : UserControl
     readonly ToggleMenuFlyoutItem btMuteSpeakerItem;
     readonly ToggleMenuFlyoutItem btFollowSystemVolItem;
     readonly ToggleMenuFlyoutItem btAllowMicItem;
-    int lastNonZeroVirtualSpeaker = -1;
+    readonly Dictionary<string, int> lastNonZeroVirtualSpeakerByProfile = new(StringComparer.OrdinalIgnoreCase);
     bool lastBtCompositeUi;
     readonly Border ch4Dot;
     readonly TextBlock ch4Text;
@@ -159,9 +159,12 @@ internal sealed partial class QuickFlyout : UserControl
     readonly Button directMoreBtn;
     readonly MenuFlyout directMoreMenu;
     internal MenuFlyout BtAudioMenuForSmoke => btAudioMenu;
+    internal Button VirtualVolButtonForSmoke => virtualVolBtn;
     internal PageSlider VirtualSpeakerSliderForSmoke => virtualSpeakerSlider;
     internal ToggleMenuFlyoutItem BtMuteSpeakerItemForSmoke => btMuteSpeakerItem;
     internal ToggleMenuFlyoutItem BtFollowSystemVolItemForSmoke => btFollowSystemVolItem;
+    internal ToggleMenuFlyoutItem BtRouteHeadphoneItemForSmoke => btRouteHeadphoneItem;
+    internal ToggleMenuFlyoutItem BtRouteSpeakerItemForSmoke => btRouteSpeakerItem;
     internal MenuFlyout DirectMoreMenuForSmoke => directMoreMenu;
     internal Button DirectMoreButtonForSmoke => directMoreBtn;
     readonly MenuFlyoutItem directChimeMenuItem;
@@ -775,12 +778,12 @@ internal sealed partial class QuickFlyout : UserControl
         rumbleRowLabel = new TextBlock { Text = L.T("震动", "Rumble"), FontSize = 12.5, Opacity = 0.84, VerticalAlignment = VerticalAlignment.Center };
         var vRow1 = MakeSliderActionRow(rumbleRowLabel, RumbleSlider, rumbleVal, rumbleTestBtn);
 
-        virtualSpeakerSlider = new PageSlider { Minimum = 0, Maximum = 100, StepFrequency = 1, Value = 100, VerticalAlignment = VerticalAlignment.Center };
+        virtualSpeakerSlider = new PageSlider { Minimum = -1, Maximum = 100, StepFrequency = 1, Value = -1, VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(virtualSpeakerSlider, L.T("手柄音量", "Controller volume"));
         virtualSpeakerVal = new TextBlock { Text = L.T("跟随", "Auto"), FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
         (virtualMicBtn, virtualMicIcon) = CreateMicIconButton();
 
-        // Compact Bluetooth Composite Audio MenuFlyout (Speaker / 3.5mm Headphone / Mute Speaker / Follow System / Wireless Mic)
+        // Compact Bluetooth Composite Audio MenuFlyout (Speaker / 3.5mm Headphone / Mute Audio / Follow System / Wireless Mic)
         btAudioMenu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
         btRouteSpeakerItem = new ToggleMenuFlyoutItem { Text = L.T("手柄扬声器", "Controller Speaker") };
         btRouteSpeakerItem.Click += (_, _) =>
@@ -798,16 +801,17 @@ internal sealed partial class QuickFlyout : UserControl
             app.ChangeLive();
             if (app.Coordinator.CurrentRoute == CompanionRoute.Feel) app.companion?.BuildEditor();
         };
-        btMuteSpeakerItem = new ToggleMenuFlyoutItem { Text = L.T("静音扬声器（仅保留触觉）", "Mute Speaker (Haptics Only)") };
+        btMuteSpeakerItem = new ToggleMenuFlyoutItem { Text = FormatBtMuteMenuText(BtAudioRoute.Speaker) };
         btMuteSpeakerItem.Click += (_, _) =>
         {
             if (Edited.Speaker == 0)
             {
-                Edited.Speaker = lastNonZeroVirtualSpeaker == 0 ? -1 : lastNonZeroVirtualSpeaker;
+                int restore = GetLastNonZeroVirtualSpeaker(Edited);
+                Edited.Speaker = restore > 0 ? restore : -1;
             }
             else
             {
-                lastNonZeroVirtualSpeaker = Edited.Speaker;
+                SetLastNonZeroVirtualSpeaker(Edited, Edited.Speaker);
                 Edited.Speaker = 0;
             }
             SyncBtAudioMenu();
@@ -818,10 +822,12 @@ internal sealed partial class QuickFlyout : UserControl
         {
             if (Edited.Speaker < 0)
             {
-                Edited.Speaker = Math.Clamp((int)Math.Round(virtualSpeakerSlider.Value), 0, 100);
+                int restore = GetLastNonZeroVirtualSpeaker(Edited);
+                Edited.Speaker = restore > 0 ? restore : Math.Clamp((int)Math.Round(virtualSpeakerSlider.Value), 0, 100);
             }
             else
             {
+                if (Edited.Speaker > 0) SetLastNonZeroVirtualSpeaker(Edited, Edited.Speaker);
                 Edited.Speaker = -1;
             }
             SyncBtAudioMenu();
@@ -845,10 +851,11 @@ internal sealed partial class QuickFlyout : UserControl
 
         virtualSpeakerSlider.ValueChanged += (_, e) =>
         {
-            int v = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
+            int min = lastBtCompositeUi ? 0 : -1;
+            int v = Math.Clamp((int)Math.Round(e.NewValue), min, 100);
             if (syncing) return;
             virtualSpeakerVal.Text = FormatVirtualVolumeText(v, lastBtCompositeUi);
-            if (v > 0) lastNonZeroVirtualSpeaker = v;
+            if (v > 0) SetLastNonZeroVirtualSpeaker(Edited, v);
             if (Edited.Speaker != v)
             {
                 Edited.Speaker = v;
@@ -1564,7 +1571,7 @@ internal sealed partial class QuickFlyout : UserControl
         UpdateDirectUsbSetupButton();
         btRouteSpeakerItem.Text = L.T("手柄扬声器", "Controller Speaker");
         btRouteHeadphoneItem.Text = L.T("3.5mm 耳机", "3.5mm Headset");
-        btMuteSpeakerItem.Text = L.T("静音扬声器（仅保留触觉）", "Mute Speaker (Haptics Only)");
+        btMuteSpeakerItem.Text = FormatBtMuteMenuText(Edited.BtAudio);
         btFollowSystemVolItem.Text = L.T("跟随系统音量", "Follow System Volume");
         btAllowMicItem.Text = L.T("无线麦克风（需 HidHide）", "Wireless Mic (HidHide)");
         directMapBtnText.Text = directBtMapBtnText.Text = L.T("快捷键与映射", "Shortcuts & Map");
@@ -2786,10 +2793,39 @@ internal sealed partial class QuickFlyout : UserControl
         : (v == 0 && btComposite) ? L.T("仅触觉", "Haptics")
         : v + "%";
 
+    static string FormatBtMuteMenuText(BtAudioRoute route) =>
+        route == BtAudioRoute.Headphone
+            ? L.T("静音耳机（仅保留触觉）", "Mute Headset (Haptics Only)")
+            : L.T("静音扬声器（仅保留触觉）", "Mute Speaker (Haptics Only)");
+
+    int GetLastNonZeroVirtualSpeaker(Profile p) =>
+        lastNonZeroVirtualSpeakerByProfile.TryGetValue(ModeCandidateController.KeyFor(p), out int v) && v > 0 ? v : -1;
+
+    void SetLastNonZeroVirtualSpeaker(Profile p, int value)
+    {
+        string key = ModeCandidateController.KeyFor(p);
+        if (value > 0) lastNonZeroVirtualSpeakerByProfile[key] = value;
+        else lastNonZeroVirtualSpeakerByProfile.Remove(key);
+    }
+
+    void SyncVirtualSpeakerSlider(Profile p, bool btComposite)
+    {
+        // Only BT Composite DS5/DSE uses 0..100 (left edge = 0% Haptics-only mute, Follow System in btAudioMenu);
+        // non-BT modes keep -1..100 so dragging left still restores -1 (Follow System / release physical endpoint).
+        double targetMin = btComposite ? 0 : -1;
+        if (virtualSpeakerSlider.Minimum != targetMin)
+            virtualSpeakerSlider.Minimum = targetMin;
+        virtualSpeakerSlider.Value = btComposite
+            ? (p.Speaker < 0 ? 100 : Math.Clamp(p.Speaker, 0, 100))
+            : Math.Clamp(p.Speaker, -1, 100);
+        virtualSpeakerVal.Text = FormatVirtualVolumeText(p.Speaker, btComposite);
+    }
+
     void SyncBtAudioMenu()
     {
         btRouteSpeakerItem.IsChecked = Edited.BtAudio == BtAudioRoute.Speaker;
         btRouteHeadphoneItem.IsChecked = Edited.BtAudio == BtAudioRoute.Headphone;
+        btMuteSpeakerItem.Text = FormatBtMuteMenuText(Edited.BtAudio);
         btMuteSpeakerItem.IsChecked = Edited.Speaker == 0;
         btFollowSystemVolItem.IsChecked = Edited.Speaker < 0;
         btAllowMicItem.IsChecked = Edited.AllowBtMic;
@@ -2821,9 +2857,8 @@ internal sealed partial class QuickFlyout : UserControl
         RumbleSlider.Value = p.Rumble;
         rumbleVal.Text = p.Rumble + "%";
 
-        if (p.Speaker > 0) lastNonZeroVirtualSpeaker = p.Speaker;
-        virtualSpeakerSlider.Value = p.Speaker < 0 ? 100 : Math.Clamp(p.Speaker, 0, 100);
-        virtualSpeakerVal.Text = FormatVirtualVolumeText(p.Speaker, lastBtCompositeUi);
+        if (p.Speaker > 0) SetLastNonZeroVirtualSpeaker(p, p.Speaker);
+        SyncVirtualSpeakerSlider(p, lastBtCompositeUi);
         SyncBtAudioMenu();
 
         if (p.Speaker >= 0)
@@ -3135,7 +3170,17 @@ internal sealed partial class QuickFlyout : UserControl
             virtualVolBtn.Padding = btCompositeUi ? new Thickness(4, 0, 4, 0) : new Thickness(0);
             virtualVolBtn.Margin = btCompositeUi ? new Thickness(-4, 0, 0, 0) : new Thickness(0);
             ToolTipService.SetToolTip(virtualVolBtn, btCompositeUi ? L.T("点击静音扬声器或切换耳机 / 无线麦", "Click to mute speaker or switch headset / wireless mic") : null);
-            virtualSpeakerVal.Text = FormatVirtualVolumeText(Edited.Speaker, btCompositeUi);
+            bool prevSyncing = syncing;
+            syncing = true;
+            try
+            {
+                SyncVirtualSpeakerSlider(Edited, btCompositeUi);
+                SyncBtAudioMenu();
+            }
+            finally
+            {
+                syncing = prevSyncing;
+            }
         }
 
         var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, noticeKind, committed, isBtEarly, problem, btDirectUi, canRumble, dark);

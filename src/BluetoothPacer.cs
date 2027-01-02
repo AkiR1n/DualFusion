@@ -426,7 +426,6 @@ internal sealed class BluetoothPacer : IDisposable
     long packets36 = 0;
     long audioUnderruns, audioTrims, writeDrops;
     long lastAnyOutboundWriteMs;
-    long lastHid02TickMs;
     long lastAudioStreamStopMs;
     internal const long GameAudioStaleTimeoutMs = 3_000;
     readonly object antiSniffGate = new();
@@ -874,7 +873,13 @@ internal sealed class BluetoothPacer : IDisposable
             target47[42] = incoming47[42];
     }
 
-    public void EnqueueStatePassthrough(ReadOnlySpan<byte> usbBody47)
+    public void EnqueueStatePassthrough(ReadOnlySpan<byte> usbBody47) =>
+        EnqueueStatePassthroughCore(usbBody47, Environment.TickCount64);
+
+    internal void EnqueueStatePassthroughForTesting(ReadOnlySpan<byte> usbBody47, long nowMs) =>
+        EnqueueStatePassthroughCore(usbBody47, nowMs);
+
+    void EnqueueStatePassthroughCore(ReadOnlySpan<byte> usbBody47, long nowMs)
     {
         if (disposed || usbBody47.Length < 4) return;
         Interlocked.Increment(ref hid02Count);
@@ -893,11 +898,10 @@ internal sealed class BluetoothPacer : IDisposable
         bool gameAudioChanged = false;
         lock (stateGate)
         {
-            lastHid02TickMs = Environment.TickCount64;
             // Honor game 0x02 speaker_volume (valid_flag0 0x20 / body[5]) & audio_control output_path (0x80 / body[7] bits 4..5)
-            // BEFORE PreparePassthroughBody47 strips 0xF0 so games that mute/scale the controller speaker or route ch0/1
-            // to headphones only (0x00/0x10) or split L->HP / R->Speaker (0x20) behave identically to a real USB DualSense.
-            gameAudioChanged = audioCfg.UpdateGameAudioControl(usbBody47);
+            // BEFORE PreparePassthroughBody47 strips 0xF0. Only packets with explicit 0x80/0x20 flags renew their own
+            // independent timestamps so ordinary RGB/trigger/rumble/zero-flag packets never keep stale game mutes alive.
+            gameAudioChanged = audioCfg.UpdateGameAudioControl(usbBody47, nowMs);
             // Restore native audio haptics on either:
             // (a) explicit audio-haptics restore bit (f0 bit 0 = 1 with classic selectors 0x02 / f2&0x0C clear, e.g. ZZZ f0=0x0D), or
             // (b) SDL3 zero-flag 0x02 convention.
@@ -1050,14 +1054,24 @@ internal sealed class BluetoothPacer : IDisposable
         SignalWake();
     }
 
-    void OnOutputStreamingChanged(HMAudioOutput sender, bool streaming)
+    void OnOutputStreamingChanged(HMAudioOutput sender, bool streaming) =>
+        HandleOutputStreamingChangedCore(streaming, Environment.TickCount64);
+
+    internal void HandleOutputStreamingChangedForTesting(bool streaming, long nowMs) =>
+        HandleOutputStreamingChangedCore(streaming, nowMs);
+
+    internal BtAudioConfigSnapshot CaptureAudioConfigForTesting()
+    {
+        lock (stateGate) return audioCfg.CaptureSnapshot();
+    }
+
+    void HandleOutputStreamingChangedCore(bool streaming, long nowMs)
     {
         lock (stateGate)
         {
-            long nowMs = Environment.TickCount64;
             if (streaming)
             {
-                audioCfg.TryExpireStaleGameAudio(nowMs, lastHid02TickMs, lastAudioStreamStopMs, GameAudioStaleTimeoutMs);
+                audioCfg.TryExpireStaleGameAudio(nowMs, lastAudioStreamStopMs, GameAudioStaleTimeoutMs);
                 audioCfg.BumpGen();
             }
             else
@@ -1662,6 +1676,7 @@ internal sealed class BluetoothPacer : IDisposable
         bool hapFilterActive = false;
         bool audioPrimed = false;
         bool recoveringFromUnderrun = false;
+        bool lastSpeakerRightOnly = false;
         int lastAudioRoute;
         lock (stateGate) lastAudioRoute = (int)audioCfg.CaptureSnapshot().Route;
         int seenHwAudioInvalidateGen = Volatile.Read(ref hwAudioInvalidateGen);
@@ -2065,9 +2080,11 @@ internal sealed class BluetoothPacer : IDisposable
                 resamplerState.FadeInTotal = AudioFadeInSamples;
             }
             wasAudioSuppressed = audioSuppressed;
-            if (tickRouteInt != lastAudioRoute)
+            bool tickSpeakerRightOnly = !testingSpeaker && tickAudioSnap.SpeakerRightChannelOnly;
+            if (tickRouteInt != lastAudioRoute || tickSpeakerRightOnly != lastSpeakerRightOnly)
             {
                 lastAudioRoute = tickRouteInt;
+                lastSpeakerRightOnly = tickSpeakerRightOnly;
                 resamplerState.SpkHpX = 0;
                 resamplerState.SpkHpY = 0;
             }
@@ -2078,7 +2095,7 @@ internal sealed class BluetoothPacer : IDisposable
                 double volGain = ComputeSafePcmStreamGain(tickAudioVolTarget, tickRoute, in hwAudioState);
                 audNonSilent = ResampleContinuousTo480(audInBuf, audFrames, aud480, volGain, ref resamplerState,
                     speakerConditioning: tickRoute == BtAudioRoute.Speaker,
-                    speakerRightOnly: !testingSpeaker && tickAudioSnap.SpeakerRightChannelOnly);
+                    speakerRightOnly: tickSpeakerRightOnly);
             }
             else
             {
@@ -2883,10 +2900,11 @@ internal sealed class BluetoothPacer : IDisposable
         public bool HostSpeakerMuted;
         public int HostMicPct;
         public bool HostMicMuted;
-        public bool HasGameAudioRoute;
-        public byte GameOutputPath; // (body[7] >> 4) & 3: 0=L_R_X (spk off), 1=L_L_X (spk off), 2=L_L_R (R->spk), 3=X_X_R (R->spk)
+        public sbyte GameOutputPath; // -1 = unset (stereo downmix fallback); 0=L_R_X (spk off), 1=L_L_X (spk off), 2=L_L_R (R->spk), 3=X_X_R (R->spk)
+        public long LastGameRouteTickMs;
         public bool HasGameSpeakerVol;
         public int GameSpeakerPct;
+        public long LastGameSpeakerVolTickMs;
         public long ConfigGen;
 
         public static BtAudioConfigState CreateDefault() => new()
@@ -2900,10 +2918,11 @@ internal sealed class BluetoothPacer : IDisposable
             HostSpeakerMuted = false,
             HostMicPct = 80,
             HostMicMuted = false,
-            HasGameAudioRoute = false,
-            GameOutputPath = 3,
+            GameOutputPath = -1,
+            LastGameRouteTickMs = 0,
             HasGameSpeakerVol = false,
             GameSpeakerPct = 100,
+            LastGameSpeakerVolTickMs = 0,
             ConfigGen = 1
         };
 
@@ -2945,17 +2964,17 @@ internal sealed class BluetoothPacer : IDisposable
             return changed;
         }
 
-        public bool UpdateGameAudioControl(ReadOnlySpan<byte> usbBody47)
+        public bool UpdateGameAudioControl(ReadOnlySpan<byte> usbBody47, long nowMs = 0)
         {
             if (usbBody47.Length < 8) return false;
             byte f0 = usbBody47[0];
             bool changed = false;
             if ((f0 & 0x80) != 0)
             {
-                byte path = (byte)((usbBody47[7] >> 4) & 0x03);
-                if (!HasGameAudioRoute || GameOutputPath != path)
+                sbyte path = (sbyte)((usbBody47[7] >> 4) & 0x03);
+                LastGameRouteTickMs = nowMs;
+                if (GameOutputPath != path)
                 {
-                    HasGameAudioRoute = true;
                     GameOutputPath = path;
                     changed = true;
                 }
@@ -2963,6 +2982,7 @@ internal sealed class BluetoothPacer : IDisposable
             if ((f0 & 0x20) != 0)
             {
                 int pct = MapGameSpeakerByteToPct(usbBody47[5]);
+                LastGameSpeakerVolTickMs = nowMs;
                 if (!HasGameSpeakerVol || GameSpeakerPct != pct)
                 {
                     HasGameSpeakerVol = true;
@@ -2976,26 +2996,40 @@ internal sealed class BluetoothPacer : IDisposable
 
         public bool ResetGameAudioControl()
         {
-            if (!HasGameAudioRoute && !HasGameSpeakerVol) return false;
-            HasGameAudioRoute = false;
-            GameOutputPath = 3;
+            if (GameOutputPath < 0 && !HasGameSpeakerVol) return false;
+            GameOutputPath = -1;
+            LastGameRouteTickMs = 0;
             HasGameSpeakerVol = false;
             GameSpeakerPct = 100;
+            LastGameSpeakerVolTickMs = 0;
             ConfigGen++;
             return true;
         }
 
-        public bool TryExpireStaleGameAudio(long nowMs, long lastHid02Ms, long lastStreamStopMs, long timeoutMs = GameAudioStaleTimeoutMs)
+        public bool TryExpireStaleGameAudio(long nowMs, long lastStreamStopMs, long timeoutMs = GameAudioStaleTimeoutMs)
         {
-            if (!HasGameAudioRoute && !HasGameSpeakerVol) return false;
-            // Only expire stale game 0x02 audio state when a prior audio stream already closed,
-            // no newer 0x02 arrived after that close, and at least timeoutMs elapsed since stream close
-            // (so a game that sends 0x02 at launch before opening WASAPI is never prematurely cleared).
+            if (GameOutputPath < 0 && !HasGameSpeakerVol) return false;
+            // Only expire stale game 0x02 audio fields when a prior audio stream already closed and at least timeoutMs
+            // elapsed before the new stream starts. Each field checks its OWN last-valid-flag timestamp independently so
+            // exit RGB/trigger/rumble resets never renew stale mutes, and partial updates from a new game survive intact.
             if (lastStreamStopMs <= 0 || nowMs < lastStreamStopMs || (nowMs - lastStreamStopMs) < timeoutMs)
                 return false;
-            if (lastHid02Ms > lastStreamStopMs)
-                return false;
-            return ResetGameAudioControl();
+            bool changed = false;
+            if (GameOutputPath >= 0 && LastGameRouteTickMs <= lastStreamStopMs)
+            {
+                GameOutputPath = -1;
+                LastGameRouteTickMs = 0;
+                changed = true;
+            }
+            if (HasGameSpeakerVol && LastGameSpeakerVolTickMs <= lastStreamStopMs)
+            {
+                HasGameSpeakerVol = false;
+                GameSpeakerPct = 100;
+                LastGameSpeakerVolTickMs = 0;
+                changed = true;
+            }
+            if (changed) ConfigGen++;
+            return changed;
         }
 
         public void BumpGen() => ConfigGen++;
@@ -3025,7 +3059,7 @@ internal sealed class BluetoothPacer : IDisposable
             bool speakerRightOnly = false;
             if (CfgAudioRoute == BtAudioRoute.Speaker)
             {
-                if (HasGameAudioRoute && GameOutputPath < 2)
+                if (GameOutputPath is 0 or 1)
                 {
                     effSpeakerVol = 0;
                 }
@@ -3037,7 +3071,11 @@ internal sealed class BluetoothPacer : IDisposable
                             ? 0
                             : Math.Clamp((int)Math.Round(effSpeakerVol * GameSpeakerPct / 100.0), 1, 100);
                     }
-                    speakerRightOnly = HasGameAudioRoute && GameOutputPath == 2;
+                    // Per DualSense hardware routing table (hid-playstation.c / DS5_Bridge):
+                    //   0 (0x00) = L_R_X (speaker off), 1 (0x10) = L_L_X (speaker off),
+                    //   2 (0x20) = L_L_R (Left -> HP, Right -> Speaker), 3 (0x30) = X_X_R (Right -> Speaker).
+                    // Only fall back to 0.5*(L+R) downmix when no explicit game route has been sent (GameOutputPath < 0).
+                    speakerRightOnly = GameOutputPath is 2 or 3;
                 }
             }
             bool effMicMuted = CfgMicMuted || HostMicMuted;
@@ -3077,7 +3115,7 @@ internal sealed class BluetoothPacer : IDisposable
         micMuted = false;
         micVolByte = 0;
         if (body47.Length < 38 || (body47[0] & 0xF0) != 0xF0) return false;
-        bool isSpeaker = (body47[7] & 0x30) == 0x30 || ((body47[7] & 0x01) != 0 && body47[4] == 0 && body47[5] == 0);
+        bool isSpeaker = (body47[7] & 0x30) == 0x30 || ((body47[7] & 0x39) == 0x09 && body47[4] == 0 && body47[5] == 0);
         route = isSpeaker ? BtAudioRoute.Speaker : BtAudioRoute.Headphone;
         if (isSpeaker)
         {
@@ -3209,6 +3247,7 @@ internal sealed class BluetoothPacer : IDisposable
         public int FadeInTotal;
         public double LastOutL, LastOutR;
         public double SpkHpX, SpkHpY; // 1st-order ~140 Hz HPF state for internal mono speaker conditioning
+        public bool LastSpeakerRightOnly;
     }
 
     static double CatmullRom(double p0, double p1, double p2, double p3, double t)
@@ -3258,6 +3297,15 @@ internal sealed class BluetoothPacer : IDisposable
             st.Prev0L = st.Prev1L = st.Prev2L = inStereo[0];
             st.Prev0R = st.Prev1R = st.Prev2R = inStereo[1];
             st.HasHistory = true;
+            st.LastSpeakerRightOnly = speakerRightOnly;
+        }
+        else if (speakerConditioning && st.LastSpeakerRightOnly != speakerRightOnly)
+        {
+            // Clear speaker HPF memory on stereo-downmix <-> right-only switch so residual Left channel
+            // energy cannot bleed transiently into the speaker after routing changes.
+            st.SpkHpX = 0;
+            st.SpkHpY = 0;
+            st.LastSpeakerRightOnly = speakerRightOnly;
         }
 
         bool active = false;
