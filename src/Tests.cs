@@ -3089,7 +3089,8 @@ static class Tests
                                       failCloseWriteOk && failStaysUnsettled && failClearsOnUnplug,
                                       "Engine.TryWriteDirectUsbRestoreAudioHapticsCore tracks deferred timeout close and sync close failure in UnsettledCleanupTracker");
 
-                                // B1-R2a: IRP ignoring cancellation completes AFTER Dispose() finishes -> stays unsettled until bgWrite truly completes
+                                // B1-R2a + B2-R3: IRP ignoring cancellation completes AFTER Dispose() finishes -> stays unsettled AND keeps
+                                // hardwareOpGate lease held (reclaim refused) until bgWrite truly completes!
                                 var stubbornWriteTcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
                                 DirectRestoreTestStream? stubbornStream = null;
                                 bool stubbornWriteOk = duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
@@ -3100,11 +3101,15 @@ static class Tests
                                 bool stubbornDisposed = stubbornStream != null && stubbornStream.DisposeEntered.Wait(1500);
                                 Thread.Sleep(40); // allow Dispose() to finish while stubbornWriteTcs is still pending
                                 bool unsettledAfterDisposeBeforeIrp = duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+                                bool activeLeaseDuringDeferred = duEng.IsDirectUsbRestoreActive;
+                                bool reclaimBlockedDuringDeferred = !duEng.TryAcquireReclaimReservation();
                                 stubbornWriteTcs.TrySetResult();
                                 long irpSettleDeadline = Environment.TickCount64 + 2000;
-                                while (Environment.TickCount64 < irpSettleDeadline && duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true))
+                                while (Environment.TickCount64 < irpSettleDeadline && (duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true) || duEng.IsDirectUsbRestoreActive))
                                     Thread.Sleep(15);
-                                bool settledAfterIrpDone = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+                                bool settledAfterIrpDone = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true) && !duEng.IsDirectUsbRestoreActive;
+                                bool reclaimAllowedAfterDeferred = duEng.TryAcquireReclaimReservation();
+                                if (reclaimAllowedAfterDeferred) duEng.ReleaseReclaimReservation();
 
                                 // B1-R2b: Sync WriteAsync throw paired with Dispose() throw still records close failure in tracker
                                 bool syncThrowCloseOk = duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
@@ -3115,11 +3120,12 @@ static class Tests
                                 bool syncThrowStaysUnsettled = duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
                                 bool syncThrowClearsUnplug = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => false);
 
-                                Check(!stubbornWriteOk && stubbornDisposed && unsettledAfterDisposeBeforeIrp && settledAfterIrpDone &&
+                                Check(!stubbornWriteOk && stubbornDisposed && unsettledAfterDisposeBeforeIrp &&
+                                      activeLeaseDuringDeferred && reclaimBlockedDuringDeferred && settledAfterIrpDone && reclaimAllowedAfterDeferred &&
                                       !syncThrowCloseOk && syncThrowStaysUnsettled && syncThrowClearsUnplug,
-                                      "B1-R2: DeferredCleanupTask awaits full bgWrite completion after Dispose() and sync WriteAsync+Dispose failures stay unsettled");
+                                      "B1-R2 & B2-R3: DeferredCleanupTask awaits full bgWrite & holds hardwareOpGate lease until completion, and sync WriteAsync+Dispose failures stay unsettled");
 
-                                // B2-R2: Mutual exclusion under hardwareOpGate between TryWriteDirectUsbRestoreAudioHapticsCore and reclaim reservation
+                                // B2-R2 + B2-R3: Mutual exclusion under hardwareOpGate between TryWriteDirectUsbRestoreAudioHapticsCore and reclaim / trim / BT disconnect
                                 int reclaimBlockedOpens = 0;
                                 bool reclaimAcquired = duEng.TryAcquireReclaimReservation();
                                 bool blockedByReclaim = !duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
@@ -3128,6 +3134,22 @@ static class Tests
                                     isPhysicalCheck: _ => true,
                                     openStreamOverride: _ => { reclaimBlockedOpens++; return new DirectRestoreTestStream(); });
                                 duEng.ReleaseReclaimReservation();
+
+                                bool trimAcquired = duEng.TryBeginMemoryTrimOp();
+                                bool blockedByTrim = !duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 50,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => { reclaimBlockedOpens++; return new DirectRestoreTestStream(); });
+                                duEng.EndMemoryTrimOp();
+
+                                bool btDiscAcquired = duEng.TryBeginBtIdleDisconnectOp();
+                                bool blockedByBtDisc = !duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 50,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => { reclaimBlockedOpens++; return new DirectRestoreTestStream(); });
+                                duEng.EndBtIdleDisconnectOp();
 
                                 var inFlightWriteTcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
                                 var inFlightStream = new DirectRestoreTestStream(externalWriteTask: inFlightWriteTcs.Task);
@@ -3144,6 +3166,28 @@ static class Tests
                                 bool reclaimAllowedAfterOp = duEng.TryAcquireReclaimReservation();
                                 if (reclaimAllowedAfterOp) duEng.ReleaseReclaimReservation();
 
+                                // M5-R3: UnsettledCleanupTracker delete+recreate ABA protection (stale present=false must not delete recreated Entry)
+                                var abaTracker = new Engine.UnsettledCleanupTracker();
+                                abaTracker.Record(usbDs5Path, () => false);
+                                bool abaHasProtected = abaTracker.HasUnsettled(usbDs5Path, _ =>
+                                {
+                                    // Simulate concurrent delete of Entry #1 and recreation of Entry #2 on the exact same path
+                                    _ = abaTracker.HasUnsettled(usbDs5Path, __ => false);
+                                    abaTracker.Record(usbDs5Path, () => false);
+                                    return false; // stale outer probe reports not-present
+                                });
+                                bool abaEntrySurvivedHas = abaTracker.TrackedPathCount == 1 && abaTracker.HasUnsettled(usbDs5Path, _ => true);
+
+                                bool abaPruneRan = false;
+                                abaTracker.Prune(_ =>
+                                {
+                                    abaPruneRan = true;
+                                    _ = abaTracker.HasUnsettled(usbDs5Path, __ => false);
+                                    abaTracker.Record(usbDs5Path, () => false);
+                                    return false;
+                                });
+                                bool abaEntrySurvivedPrune = abaPruneRan && abaTracker.TrackedPathCount == 1 && abaTracker.HasUnsettled(usbDs5Path, _ => true);
+
                                 // M6: Strict USB devnode classifier rejects BTH\ / BTHENUM\ / BTHLEDEVICE\ / ROOT\ and #bth paths
                                 int bthOpenCount = 0;
                                 bool m6Rejected = Reports.TryClassifyUsbPhysicalInstanceId(@"BTH\VID_054C&PID_0CE6\0001") == false &&
@@ -3153,10 +3197,11 @@ static class Tests
                                     !Reports.TryWriteUsbRestoreAudioHapticsTracked(@"\\?\hid#bth_vid_054c&pid_0ce6#8&1111#{4d1e55b2-f16f-11cf-88cb-001111000030}", isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => { bthOpenCount++; return new DirectRestoreTestStream(); }).Succeeded &&
                                     bthOpenCount == 0;
 
-                                Check(reclaimAcquired && blockedByReclaim && reclaimBlockedOpens == 0 &&
-                                      opEnteredWrite && activeFlagWhileInFlight && reclaimRefusedWhileInFlight && opCompletedOk && reclaimAllowedAfterOp &&
-                                      m6Rejected,
-                                      "B2-R2 & M6: hardwareOpGate mutually excludes Direct USB restore and reclaim reservation, and strict USB classifier rejects BTH/BTHENUM/ROOT");
+                                Check(reclaimAcquired && blockedByReclaim && trimAcquired && blockedByTrim && btDiscAcquired && blockedByBtDisc &&
+                                      reclaimBlockedOpens == 0 && opEnteredWrite && activeFlagWhileInFlight && reclaimRefusedWhileInFlight &&
+                                      opCompletedOk && reclaimAllowedAfterOp &&
+                                      abaHasProtected && abaEntrySurvivedHas && abaEntrySurvivedPrune && m6Rejected,
+                                      "B2-R3, M5-R3 & M6: hardwareOpGate mutually excludes restore with reclaim/trim/BT-disconnect, tracker blocks delete+recreate ABA, and strict USB classifier rejects BTH/BTHENUM/ROOT");
                             }
 
                             // B3: Direct02 coalesced RELEASE_LEDS (0x08) + non-zero player LED (0x10) splits into ordered packets (0x08 first, then 0x10)

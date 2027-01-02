@@ -858,12 +858,13 @@ sealed class Engine : IDisposable
         Func<bool> leaseSettledCheck = () => Volatile.Read(ref leaseDone) != 0 && (Volatile.Read(ref deferredCleanup) is not { } dt || dt.IsCompleted);
         Func<bool> leaseFailureCheck = () => Volatile.Read(ref deferredFail) is { } df && df();
 
-        // Atomic admission under hardwareOpGate (mutually exclusive with reclaim/quiesce/shutdown, zero I/O or syscalls under lock):
-        // verify Direct USB state, generation, and path identity, increment activeDirectUsbRestoreOps, and register the
-        // UnsettledCleanupTracker lease BEFORE releasing the lock and opening the HID handle (B2-R2 / AGENTS.md §4.3).
+        // Atomic admission under hardwareOpGate (mutually exclusive with reclaim/quiesce/shutdown/trim/BT-disconnect,
+        // zero I/O or syscalls under lock): verify Direct USB state, generation, and path identity, increment
+        // activeDirectUsbRestoreOps, and register the UnsettledCleanupTracker lease BEFORE opening HID (B2-R3 / AGENTS.md §4.3).
         lock (hardwareOpGate)
         {
-            if (disposing || reclaimReserved || reclaimQuiesceRequested || IsReclaimQuiescePending || stop.WaitOne(0))
+            if (disposing || reclaimReserved || reclaimQuiesceRequested || IsReclaimQuiescePending ||
+                activeBtDisconnectOps > 0 || btIdleDisconnecting || activeTrimOps > 0 || stop.WaitOne(0))
                 return false;
             if (IsPaused || IsVirtualSessionActive || IsKeyboardSessionActive || Desired.ForTransport(false).Mode != OutputMode.Direct)
                 return false;
@@ -877,6 +878,17 @@ sealed class Engine : IDisposable
             }
             activeDirectUsbRestoreOps++;
             unsettledCleanups.Record(normPath, leaseSettledCheck, leaseFailureCheck);
+        }
+
+        int opReleased = 0;
+        void ReleaseHardwareOpLeaseOnce()
+        {
+            if (Interlocked.Exchange(ref opReleased, 1) != 0) return;
+            lock (hardwareOpGate)
+            {
+                if (activeDirectUsbRestoreOps > 0) activeDirectUsbRestoreOps--;
+                Monitor.PulseAll(hardwareOpGate);
+            }
         }
 
         try
@@ -895,14 +907,29 @@ sealed class Engine : IDisposable
         }
         finally
         {
-            Volatile.Write(ref leaseDone, 1);
-            if (Volatile.Read(ref deferredCleanup) == null && Volatile.Read(ref deferredFail) == null)
-                unsettledCleanups.RemoveSettled(normPath, leaseSettledCheck, leaseFailureCheck);
-            lock (hardwareOpGate)
+            var cleanupTask = Volatile.Read(ref deferredCleanup);
+            bool transferredToCleanup = false;
+            if (cleanupTask != null)
             {
-                if (activeDirectUsbRestoreOps > 0) activeDirectUsbRestoreOps--;
-                Monitor.PulseAll(hardwareOpGate);
+                try
+                {
+                    _ = cleanupTask.ContinueWith(
+                        _ => ReleaseHardwareOpLeaseOnce(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    transferredToCleanup = true;
+                }
+                catch
+                {
+                    transferredToCleanup = false;
+                }
             }
+            Volatile.Write(ref leaseDone, 1);
+            if (cleanupTask == null && Volatile.Read(ref deferredFail) == null)
+                unsettledCleanups.RemoveSettled(normPath, leaseSettledCheck, leaseFailureCheck);
+            if (!transferredToCleanup)
+                ReleaseHardwareOpLeaseOnce();
         }
     }
 
@@ -1165,6 +1192,7 @@ sealed class Engine : IDisposable
 
         readonly object gate = new();
         readonly Dictionary<string, Entry> byPath = new(StringComparer.OrdinalIgnoreCase);
+        long nextVersion;
 
         internal int TrackedPathCount { get { lock (gate) return byPath.Count; } }
 
@@ -1178,7 +1206,7 @@ sealed class Engine : IDisposable
                     entry = new Entry();
                     byPath[normalizedPath] = entry;
                 }
-                entry.Version++;
+                entry.Version = ++nextVersion;
                 if (isSettled != null) entry.PendingChecks.Add(isSettled);
                 if (hasFailure != null) entry.FailureChecks.Add(hasFailure);
             }
@@ -1238,14 +1266,17 @@ sealed class Engine : IDisposable
         public bool HasUnsettled(string normalizedPath, Func<string, bool> isDevicePresent)
         {
             if (string.IsNullOrEmpty(normalizedPath)) return false;
-            long ver;
+            Entry snapEntry;
+            long snapVer;
             lock (gate)
             {
-                if (!byPath.TryGetValue(normalizedPath, out var snapEntry))
+                if (!byPath.TryGetValue(normalizedPath, out var existing))
                     return false;
-                ver = snapEntry.Version;
+                snapEntry = existing;
+                snapVer = existing.Version;
             }
-            // M5: Invoke CM_Locate_DevNodeW strictly outside lock(gate), then re-validate entry version under lock.
+            // M5-R3: Invoke CM_Locate_DevNodeW strictly outside lock(gate), then re-validate BOTH object identity
+            // and globally monotonic version under lock so delete+recreate ABA cannot delete a brand-new Entry.
             bool present = isDevicePresent(normalizedPath);
             lock (gate)
             {
@@ -1253,7 +1284,7 @@ sealed class Engine : IDisposable
                     return false;
                 if (!present)
                 {
-                    if (entry.Version != ver) return true;
+                    if (!ReferenceEquals(entry, snapEntry) || entry.Version != snapVer) return true;
                     byPath.Remove(normalizedPath);
                     return false;
                 }
@@ -1266,7 +1297,7 @@ sealed class Engine : IDisposable
 
         public void Prune(Func<string, bool> isDevicePresent, string? skipPath = null)
         {
-            List<(string Path, long Version)>? snapshot = null;
+            List<(string Path, Entry SnapEntry, long Version)>? snapshot = null;
             lock (gate)
             {
                 if (byPath.Count == 0) return;
@@ -1274,12 +1305,12 @@ sealed class Engine : IDisposable
                 {
                     if (!string.IsNullOrEmpty(skipPath) && kv.Key.Equals(skipPath, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    (snapshot ??= new List<(string, long)>(byPath.Count)).Add((kv.Key, kv.Value.Version));
+                    (snapshot ??= new List<(string, Entry, long)>(byPath.Count)).Add((kv.Key, kv.Value, kv.Value.Version));
                 }
             }
             if (snapshot == null) return;
 
-            // M5: Query device presence strictly outside lock(gate).
+            // M5-R3: Query device presence strictly outside lock(gate).
             var presentFlags = new bool[snapshot.Count];
             for (int i = 0; i < snapshot.Count; i++)
                 presentFlags[i] = isDevicePresent(snapshot[i].Path);
@@ -1288,11 +1319,12 @@ sealed class Engine : IDisposable
             {
                 for (int i = 0; i < snapshot.Count; i++)
                 {
-                    var (path, ver) = snapshot[i];
+                    var (path, snapEntry, snapVer) = snapshot[i];
                     if (!byPath.TryGetValue(path, out var entry)) continue;
                     if (!presentFlags[i])
                     {
-                        if (entry.Version == ver) byPath.Remove(path);
+                        if (ReferenceEquals(entry, snapEntry) && entry.Version == snapVer)
+                            byPath.Remove(path);
                         continue;
                     }
                     if (!IsEntryStillUnsettledLocked(entry))
