@@ -506,6 +506,21 @@ sealed record Profile
         };
     }
 
+    // Recomputes trigger override policy when Engine falls back from DS5/DSE to a non-native-trigger target
+    // (e.g. Bluetooth DS5 -> XInput fallback) so custom Adaptive/Resistance work without toggling OverrideNativeTriggers.
+    public Profile WithFallbackMode(OutputMode fallbackMode){
+        if(fallbackMode == Mode)return this;
+        if(!HasEffectiveIntent)return this with{Mode=fallbackMode};
+        bool isVirt = fallbackMode is not (OutputMode.Direct or OutputMode.Keyboard);
+        bool nativeTrig = fallbackMode is OutputMode.DS5 or OutputMode.DSE;
+        bool allowManualTriggers = isVirt && (!nativeTrig || OverrideNativeTriggers);
+        return this with{
+            Mode=fallbackMode,
+            Adaptive=allowManualTriggers?RawAdaptive:null,
+            Resistance=allowManualTriggers?RawResistance:0
+        };
+    }
+
     // Read the old bool, but only persist the unambiguous output mode.
     [System.Text.Json.Serialization.JsonIgnore]
     public bool Xbox { get=>Mode==OutputMode.XInput; set=>Mode=value?OutputMode.XInput:OutputMode.Direct; }
@@ -521,6 +536,7 @@ sealed record Profile
         else Mode=mode;
     }
     public bool Virtual => Mode is not (OutputMode.Direct or OutputMode.Keyboard);
+    public bool VirtualFor(bool bluetooth) => ModeFor(bluetooth) is not (OutputMode.Direct or OutputMode.Keyboard);
     public string ModeName => Mode switch {OutputMode.Direct=>L.T("直连","Direct"),OutputMode.Keyboard=>L.T("键盘","Keyboard"),_=>Mode.ToString()};
     public int[] KeyboardKeys { get; set; } = new int[Sources.Length];
     public bool? WhileRunning { get; set; }

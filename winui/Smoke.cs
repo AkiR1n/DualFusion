@@ -1026,6 +1026,249 @@ public partial class App
                 companion.PlayerLedBatteryToggle!.IsOn = false;
                 await Task.Delay(40);
                 Check(!Edited.PlayerLedBattery && !Draft.IsDirty, "Player LED battery toggle turns back off cleanly in BT Composite DS5 mode");
+
+                // Verify BT DS5 + USB Direct split profile with OverrideNativeTriggers enabled does NOT show bogus Direct-mode hint
+                var prevUsbModeFeel = Edited.Mode;
+                var prevOverFeel = Edited.OverrideNativeTriggers;
+                var prevTrigFeel = Edited.TriggerEffects;
+                try
+                {
+                    Mode(OutputMode.Direct, bluetoothOverride: false);
+                    Mode(OutputMode.DS5, bluetoothOverride: true);
+                    Edited.OverrideNativeTriggers = false;
+                    Edited.TriggerEffects = null;
+                    Draft.Bind(Edited);
+                    OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
+                    companion.BuildEditor(force: true);
+                    await Task.Delay(80);
+                    Check(companion.OverrideNativeTriggersToggle != null, "BT DS5 Feel page renders OverrideNativeTriggers toggle");
+                    companion.OverrideNativeTriggersToggle!.IsOn = true;
+                    await Task.Delay(40);
+                    static bool ContainsText(DependencyObject root, string needle)
+                    {
+                        if (root is TextBlock tb && tb.Text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                        int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root);
+                        for (int i = 0; i < count; i++)
+                            if (ContainsText(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i), needle)) return true;
+                        return false;
+                    }
+                    bool hasBogusDirectHint = ContainsText(companion.Page, "Switch to a virtual controller mode for adaptive triggers")
+                        || ContainsText(companion.Page, "切到虚拟手柄后，自适应扳机设置才会生效");
+                    Check(Draft.Working.OverrideNativeTriggers && Draft.Working.TriggerEffects is { Enabled: true } && !hasBogusDirectHint,
+                          "BT DS5 + USB Direct split profile enables OverrideNativeTriggers without bogus non-virtual trigger hint");
+                    DiscardDraft();
+
+                    // Verify QuickFlyout footer notice classification, Hide/Dismiss button, persistence across reopen, re-arming, & 392x496 DIP invariant
+                    static async Task ShowNoticeFlyoutAsync(Flyout flyout, FrameworkElement anchor)
+                    {
+                        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        EventHandler<object>? onOpen = null;
+                        onOpen = (_, _) => tcs.TrySetResult();
+                        flyout.Opened += onOpen;
+                        try
+                        {
+                            flyout.ShowAt(anchor);
+                            await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                        }
+                        finally { flyout.Opened -= onOpen; }
+                    }
+                    static async Task ClickDismissAndWaitClosedAsync(Flyout flyout, Button dismissBtn)
+                    {
+                        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        EventHandler<object>? onClose = null;
+                        onClose = (_, _) => tcs.TrySetResult();
+                        flyout.Closed += onClose;
+                        try
+                        {
+                            var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(dismissBtn);
+                            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer).Invoke();
+                            await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                        }
+                        finally { flyout.Closed -= onClose; }
+                    }
+                    static async Task HideNoticeFlyoutAsync(Flyout flyout)
+                    {
+                        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        EventHandler<object>? onClose = null;
+                        onClose = (_, _) => tcs.TrySetResult();
+                        flyout.Closed += onClose;
+                        try
+                        {
+                            flyout.Hide();
+                            await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                        }
+                        finally { flyout.Closed -= onClose; }
+                    }
+                    bool CheckQuickBoundsAndZeroOverflow(out double qOv)
+                    {
+                        qOv = quickView.GetLayoutOverflowDipForSmoke();
+                        return quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0
+                            && quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5
+                            && quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0
+                            && quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5
+                            && qOv == 0.0;
+                    }
+
+                    quickView.ResetNoticeDismissal();
+                    Coordinator.CloseCompanion();
+                    ShowQuick();
+                    await Task.Delay(60);
+
+                    // (a) 4-quadrant (zh-CN / en-US x Dark / Light) QuickFlyout 392x496 DIP lower+upper bounds & overflow == 0.0
+                    foreach (var (qLang, qDark, qTag) in new[]
+                    {
+                        (AppLanguage.ZhCn, true, "zh-CN Dark"),
+                        (AppLanguage.ZhCn, false, "zh-CN Light"),
+                        (AppLanguage.EnUs, true, "en-US Dark"),
+                        (AppLanguage.EnUs, false, "en-US Light")
+                    })
+                    {
+                        SaveGeneral(General with { Language = qLang });
+                        SetTheme(qDark, save: false);
+                        quickView.ResetNoticeDismissal();
+
+                        smokeStatusOverride = Demo with
+                        {
+                            Mode = OutputMode.DS5,
+                            Xbox = false,
+                            Managed = true,
+                            DeviceGeneration = 41,
+                            Warning = FooterNoticeEvaluator.PureHidOptionalMessage(bluetooth: true),
+                            Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                        };
+                        quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                        await Task.Delay(30);
+                        string expOpt = qLang == AppLanguage.EnUs ? "Optional" : "可选功能";
+                        bool optBoundsOk = CheckQuickBoundsAndZeroOverflow(out double optOv);
+                        Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                              quickView.NoticeBadgeTextForSmoke == expOpt && optBoundsOk,
+                              $"Pure-HID BT DS5 optional USB/IP renders '{expOpt}' in {qTag} with 392x496 DIP & zero overflow (got '{quickView.NoticeBadgeTextForSmoke}', {quickView.ActualWidth:F0}x{quickView.ActualHeight:F0}, overflow={optOv:F2})");
+
+                        smokeStatusOverride = Demo with
+                        {
+                            Mode = OutputMode.XInput,
+                            Xbox = true,
+                            Managed = true,
+                            DeviceGeneration = 41,
+                            Warning = qLang == AppLanguage.EnUs
+                                ? "DS5 unavailable; fell back to XInput. Check drivers and admin privileges."
+                                : "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                            Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                        };
+                        quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                        await Task.Delay(30);
+                        string expSetup = qLang == AppLanguage.EnUs ? "Setup needed" : "功能未就绪";
+                        bool setupBoundsOk = CheckQuickBoundsAndZeroOverflow(out double setupOv);
+                        Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                              quickView.NoticeBadgeTextForSmoke == expSetup && setupBoundsOk,
+                              $"BT DS5 fallback renders '{expSetup}' in {qTag} with 392x496 DIP & zero overflow (got '{quickView.NoticeBadgeTextForSmoke}', {quickView.ActualWidth:F0}x{quickView.ActualHeight:F0}, overflow={setupOv:F2})");
+                    }
+
+                    // (b) English Audio notice 3-button Flyout (Hide / Re-check / Sound Settings) visibility & zero clipping
+                    SaveGeneral(General with { Language = AppLanguage.EnUs });
+                    SetTheme(false, save: false);
+                    quickView.ResetNoticeDismissal();
+                    smokeStatusOverride = Demo with
+                    {
+                        Mode = OutputMode.DS5,
+                        Xbox = false,
+                        Managed = true,
+                        DeviceGeneration = 41,
+                        Warning = "Virtual controller audio is 2ch; set Quadraphonic (4ch) in Sound Control Panel for full haptics",
+                        Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                    };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "Audio notice",
+                          $"English Audio notice renders 'Audio notice' badge (got '{quickView.NoticeBadgeTextForSmoke}')");
+                    await ShowNoticeFlyoutAsync(quickView.NoticeFlyoutForSmoke, quickView.NoticeBadgeBtnForSmoke);
+                    quickView.NoticeFlyoutStackForSmoke.UpdateLayout();
+                    var audioDismissBtn = quickView.NoticeDismissBtnForSmoke;
+                    var audioRecheckBtn = quickView.NoticeRecheckBtnForSmoke;
+                    var audioActionBtn = quickView.NoticeActionBtnForSmoke;
+                    var audioBtnRow = quickView.NoticeBtnRowForSmoke;
+                    var audioFlyoutStack = quickView.NoticeFlyoutStackForSmoke;
+                    double audioBtnsMinWidth = audioDismissBtn.ActualWidth + audioRecheckBtn.ActualWidth + audioActionBtn.ActualWidth + 2 * audioBtnRow.Spacing;
+                    bool audio3BtnNoClip = audioDismissBtn.Visibility == Visibility.Visible
+                        && audioRecheckBtn.Visibility == Visibility.Visible
+                        && audioActionBtn.Visibility == Visibility.Visible
+                        && (audioDismissBtn.Content as string) == "Hide"
+                        && (audioRecheckBtn.Content as string) == "Re-check"
+                        && (audioActionBtn.Content as string) == "Sound Settings"
+                        && audioDismissBtn.ActualWidth > 0 && audioDismissBtn.ActualHeight > 0
+                        && audioRecheckBtn.ActualWidth > 0 && audioRecheckBtn.ActualHeight > 0
+                        && audioActionBtn.ActualWidth > 0 && audioActionBtn.ActualHeight > 0
+                        && audioDismissBtn.DesiredSize.Width <= audioDismissBtn.ActualWidth + 0.5
+                        && audioRecheckBtn.DesiredSize.Width <= audioRecheckBtn.ActualWidth + 0.5
+                        && audioActionBtn.DesiredSize.Width <= audioActionBtn.ActualWidth + 0.5
+                        && audioBtnsMinWidth <= audioBtnRow.ActualWidth + 0.5
+                        && audioBtnRow.ActualWidth <= audioFlyoutStack.ActualWidth + 0.5;
+                    Check(audio3BtnNoClip,
+                          $"English Audio notice Flyout renders all 3 buttons (Hide/Re-check/Sound Settings) visible without clipping (sum={audioBtnsMinWidth:F1}, row={audioBtnRow.ActualWidth:F1}, stack={audioFlyoutStack.ActualWidth:F1})");
+                    await HideNoticeFlyoutAsync(quickView.NoticeFlyoutForSmoke);
+
+                    // (c) zh-CN Dark: Steam allowlist renders "状态提示" (not "功能未就绪"), real fallback renders "功能未就绪" + Hide dismisses, stays hidden across reopen, and re-arms on replug
+                    SaveGeneral(General with { Language = AppLanguage.ZhCn });
+                    SetTheme(true, save: false);
+                    smokeStatusOverride = Demo with
+                    {
+                        Mode = OutputMode.DS5,
+                        Xbox = false,
+                        Managed = true,
+                        DeviceGeneration = 41,
+                        Warning = "HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。",
+                        Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                    };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "状态提示",
+                          $"HidHide Steam allowlist renders '状态提示' instead of '功能未就绪' (got '{quickView.NoticeBadgeTextForSmoke}')");
+
+                    smokeStatusOverride = Demo with
+                    {
+                        Mode = OutputMode.XInput,
+                        Xbox = true,
+                        Managed = true,
+                        DeviceGeneration = 41,
+                        Warning = "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        Raw = Demo.Raw!.Value with { BT = true, Battery = 75, Charging = false }
+                    };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "功能未就绪",
+                          $"BT DS5 fallback warning renders '功能未就绪' in zh-CN Dark (got '{quickView.NoticeBadgeTextForSmoke}')");
+
+                    await ShowNoticeFlyoutAsync(quickView.NoticeFlyoutForSmoke, quickView.NoticeBadgeBtnForSmoke);
+                    Check(quickView.NoticeDismissBtnForSmoke.Visibility == Visibility.Visible &&
+                          (quickView.NoticeDismissBtnForSmoke.Content as string) == "隐藏提示",
+                          "Notice Flyout displays '隐藏提示' dismiss button");
+                    await ClickDismissAndWaitClosedAsync(quickView.NoticeFlyoutForSmoke, quickView.NoticeDismissBtnForSmoke);
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    quickView.OnPrimaryHidden();
+                    quickView.OnPrimaryOpened();
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Collapsed &&
+                          quickView.IsSavedBadgeVisibleForSmoke,
+                          "Dismissing '功能未就绪' hides footer notice immediately and stays hidden across QuickFlyout hide/reopen");
+
+                    // (d) Re-arm automatically when controller replugs (DeviceGeneration changes)
+                    smokeStatusOverride = smokeStatusOverride with { DeviceGeneration = 42 };
+                    quickView.Render(CurrentStatusSnapshot, CurrentWarningText);
+                    await Task.Delay(30);
+                    Check(quickView.NoticeBadgeBtnForSmoke.Visibility == Visibility.Visible &&
+                          quickView.NoticeBadgeTextForSmoke == "功能未就绪",
+                          "Dismissed footer notice automatically re-arms after controller replug (DeviceGeneration change)");
+                }
+                finally
+                {
+                    Edited.Mode = prevUsbModeFeel;
+                    Edited.OverrideNativeTriggers = prevOverFeel;
+                    Edited.TriggerEffects = prevTrigFeel;
+                    quickView.ResetNoticeDismissal();
+                }
             }
             finally
             {

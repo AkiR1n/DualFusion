@@ -6846,6 +6846,165 @@ static class Tests
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
 
+                    {
+                        // 6) DS5 -> XInput fallback trigger preservation + FooterNotice classification, startupWarning clearing, & dismissal state machine
+                    var fbTrig = new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15), new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15));
+                    var ds5NativeEff = new Profile { Mode = OutputMode.DS5, TriggerEffects = fbTrig, Resistance = 2, OverrideNativeTriggers = false }.Effective(true, false, fbTrig);
+                    var ds5FallbackXbox = ds5NativeEff.WithFallbackMode(OutputMode.XInput);
+                    var ds5OverrideEff = new Profile { Mode = OutputMode.DS5, TriggerEffects = fbTrig, OverrideNativeTriggers = true }.Effective(true, false, fbTrig);
+                    var ds5OverrideFb = ds5OverrideEff.WithFallbackMode(OutputMode.XInput);
+                    var splitBtDs5 = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5 };
+                    Check(ds5NativeEff.Adaptive == null && ds5NativeEff.Resistance == 0 &&
+                          ds5FallbackXbox.Mode == OutputMode.XInput && ds5FallbackXbox.Adaptive == fbTrig && ds5FallbackXbox.Resistance == 2 &&
+                          ds5OverrideFb.Mode == OutputMode.XInput && ds5OverrideFb.Adaptive == fbTrig &&
+                          !splitBtDs5.VirtualFor(false) && splitBtDs5.VirtualFor(true),
+                          "WithFallbackMode restores manual Adaptive/Resistance when DS5 falls back to XInput, and VirtualFor resolves per-transport virtuality");
+
+                    // Pure-HID DS5 without optional USB/IP -> OptionalFeature (never "功能未就绪"),
+                    // while arbitrary USB/IP faults & compound pure-HID+audio faults MUST stay real faults (M1)
+                    var pureHidBtZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidBtZh,
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var pureHidUsbEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidUsbEn,
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var genericUsbipFault = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "USB/IP 驱动安装后未就绪，请检查设备管理器",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var compoundPureHidAudioFault = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidUsbZh + " 音频：实体声卡不可用",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // HidHide Steam allowlist / busy -> Generic (never "功能未就绪")
+                    var steamAllowZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var hidBusyEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "HidHide is busy; re-verifying soon.",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // Paused or already-active DS5 with empty warning -> None (never false "功能未就绪")
+                    var pausedDs5 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: true, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var activeDs5 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // Genuine DS5 admin prerequisite / fallback / missing HidHide -> StoreDs5Admin or DriverSetup
+                    var storeAdmin = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: true,
+                        IsPaused: false, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var desktopAdmin = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DSE, IsBluetooth: false, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var storeFallback = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: true,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.XInput));
+                    var desktopFallback = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.XInput));
+                    var missingHidHide = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "未接管 · HidHide 未加载，请安装后重新插拔手柄。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var audioNotice = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "虚拟手柄声卡当前为 2 声道，请在声音控制面板改为四声道以启用完整触觉",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var saveNotice = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "保存配置失败：磁盘已满",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    Check(pureHidBtZh.Kind == FooterNoticeKind.OptionalFeature && pureHidUsbEn.Kind == FooterNoticeKind.OptionalFeature &&
+                          genericUsbipFault.Kind == FooterNoticeKind.DriverSetup &&
+                          compoundPureHidAudioFault.Kind != FooterNoticeKind.OptionalFeature &&
+                          steamAllowZh.Kind == FooterNoticeKind.Generic && hidBusyEn.Kind == FooterNoticeKind.Generic &&
+                          pausedDs5.Kind == FooterNoticeKind.None && activeDs5.Kind == FooterNoticeKind.None &&
+                          storeAdmin.Kind == FooterNoticeKind.StoreDs5Admin && desktopAdmin.Kind == FooterNoticeKind.DriverSetup &&
+                          storeFallback.Kind == FooterNoticeKind.StoreDs5Admin && desktopFallback.Kind == FooterNoticeKind.DriverSetup &&
+                          missingHidHide.Kind == FooterNoticeKind.DriverSetup &&
+                          audioNotice.Kind == FooterNoticeKind.Audio && saveNotice.Kind == FooterNoticeKind.SaveError,
+                          "FooterNoticeEvaluator strictly classifies exact pure-HID advisories vs real USB/IP & compound faults, HidHide advisories, paused/active DS5, Store/Desktop admin prerequisites, audio, and save errors");
+
+                    // B2: Never clear unrecovered HidHide startup warning when Manage is disabled or takeover is unverified;
+                    // clear ONLY on verified Takeover.Recover() or verified active cloaked session with empty FilterWarning.
+                    Check(!FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: false, outputActive: false, filterWarningEmpty: true) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: false, filterWarningEmpty: true) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: true, filterWarningEmpty: false) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: true, filterWarningEmpty: true) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: true, managedActive: false, outputActive: false, filterWarningEmpty: false) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("", recoveredByTakeover: true, managedActive: true, outputActive: true, filterWarningEmpty: true),
+                          "ShouldClearStartupWarning preserves unrecovered startup warning when cloaking is off or unverified, clearing only after explicit Takeover.Recover() or verified active cloaking");
+
+                    // B2-R2: Engine-serialized takeover recovery boundary refuses execution while filter is active,
+                    // stopping, or quiescing (preserving the pending request without racing), consumes on failed attempt
+                    // without clearing startupWarning, and sets monotonic recoveredFlag only after verified recovery.
+                    int recReq = 1, recDone = 0, recCalls = 0;
+                    bool blockedActive = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: true, stopping: false, quiescing: false, () => { recCalls++; return true; });
+                    bool blockedStopping = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: true, quiescing: false, () => { recCalls++; return true; });
+                    bool blockedQuiescing = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: true, () => { recCalls++; return true; });
+                    bool stillPendingAfterGates = recReq == 1 && recDone == 0 && recCalls == 0;
+                    bool failedAttempt = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return false; });
+                    bool staysUncleanAfterFail = !failedAttempt && recReq == 0 && recDone == 0 && recCalls == 1 &&
+                        !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: recDone != 0, managedActive: false, outputActive: false, filterWarningEmpty: true);
+                    recReq = 1;
+                    bool okAttempt = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return true; });
+                    bool clearedAfterSuccess = okAttempt && recReq == 0 && recDone == 1 && recCalls == 2 &&
+                        FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: recDone != 0, managedActive: false, outputActive: false, filterWarningEmpty: false);
+                    bool idleNoop = !Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return true; }) && recCalls == 2;
+                    Check(!blockedActive && !blockedStopping && !blockedQuiescing && stillPendingAfterGates &&
+                          staysUncleanAfterFail && clearedAfterSuccess && idleNoop,
+                          "Engine.TryServiceTakeoverRecovery enforces serialized non-active/non-stopping/non-quiescing boundary and only marks recovery after Takeover.Recover() succeeds");
+
+                    // B1: Real warning / filterWarning / btAudioWarning ALWAYS outrank pure-HID optional advisory,
+                    // and dismissing pure-HID optional advisory MUST NOT suppress a subsequent HidHide failure.
+                    string pureOpt = FooterNoticeEvaluator.PureHidBtZh;
+                    string hidFailMsg = "未接管 · HidHide 规则发生变化，请重新连接。";
+                    string audioFailMsg = "音频：实体声卡不可用";
+                    var b1State = new FooterNoticeDismissState();
+                    string effStep1 = FooterNoticeEvaluator.ResolveEffectiveWarning("", "", "", pureOpt);
+                    var decStep1 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep1, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    b1State.Dismiss(new FooterNoticeDismissKey(decStep1.Kind, decStep1.Message, OutputMode.DS5, true, 7));
+                    bool optDismissed = b1State.ReconcileAndCheckSuppressed(decStep1.Kind, decStep1.Message, OutputMode.DS5, true, 7);
+                    string effStep2 = FooterNoticeEvaluator.ResolveEffectiveWarning("", hidFailMsg, "", pureOpt);
+                    var decStep2 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep2, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    bool hidFailVisible = !b1State.ReconcileAndCheckSuppressed(decStep2.Kind, decStep2.Message, OutputMode.DS5, true, 7);
+                    string effStep3 = FooterNoticeEvaluator.ResolveEffectiveWarning(audioFailMsg, hidFailMsg, "", pureOpt);
+                    var decStep3 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep3, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    string effStep4 = FooterNoticeEvaluator.ResolveEffectiveWarning("", "", "", pureOpt);
+                    var decStep4 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep4, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    bool optReappearedAfterRecovery = !b1State.ReconcileAndCheckSuppressed(decStep4.Kind, decStep4.Message, OutputMode.DS5, true, 7);
+                    Check(effStep1 == pureOpt && decStep1.Kind == FooterNoticeKind.OptionalFeature && optDismissed &&
+                          effStep2 == hidFailMsg && decStep2.Kind == FooterNoticeKind.DriverSetup && hidFailVisible &&
+                          effStep3 == audioFailMsg && decStep3.Kind == FooterNoticeKind.Audio &&
+                          effStep4 == pureOpt && decStep4.Kind == FooterNoticeKind.OptionalFeature && optReappearedAfterRecovery,
+                          "Pure-HID optional advisory yields to real HidHide/audio faults and never masks real failures even after user dismissal");
+
+                    var dismissState = new FooterNoticeDismissState();
+                    var key1 = new FooterNoticeDismissKey(FooterNoticeKind.DriverSetup, "DS5 不可用，已切至 XInput。", OutputMode.DS5, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool staysSuppressed = dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    bool rearmsOnNewMsg = !dismissState.ReconcileAndCheckSuppressed(FooterNoticeKind.DriverSetup, "未接管 · HidHide 未加载", OutputMode.DS5, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool rearmsOnMode = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, OutputMode.DSE, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool rearmsOnReplug = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, OutputMode.DS5, true, 2);
+                    dismissState.Dismiss(key1);
+                    bool clearsOnHealthy = !dismissState.ReconcileAndCheckSuppressed(FooterNoticeKind.None, "", OutputMode.DS5, true, 1) && !dismissState.HasDismissed;
+                    bool rearmsAfterHealthy = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    dismissState.Dismiss(key1);
+                    dismissState.Reset();
+                    bool rearmsOnReset = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    Check(staysSuppressed && rearmsOnNewMsg && rearmsOnMode && rearmsOnReplug && clearsOnHealthy && rearmsAfterHealthy && rearmsOnReset,
+                          "FooterNoticeDismissState suppresses identical notices and cleanly re-arms on new message, mode switch, device replug, recovery, or explicit reset");
+                    }
+
                     // ---- Single-Key -> Multi-Button Gamepad Combo (e.g. R1 -> ↓+X Hollow Knight down-slash) ----
                     {
                         // 1) Encoding, deduplication, canonicalization, negative sentinel (-1) safety, opposing-direction & max-4 validation, ToggleMask, and bilingual formatting

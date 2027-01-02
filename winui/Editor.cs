@@ -67,6 +67,7 @@ public sealed partial class Dashboard
     internal Grid? MappingTiles;
     internal ToggleSwitch? SwipeToggle;
     internal ToggleSwitch? PlayerLedBatteryToggle;
+    internal ToggleSwitch? OverrideNativeTriggersToggle;
     internal int FeelLightingRowCountForSmoke { get; private set; }
 
     static void Describe(FrameworkElement view, string text)
@@ -1853,7 +1854,7 @@ public sealed partial class Dashboard
         CheckUpdate = null; InstallUpdate = null; updateText = null; AutoUpdate = null; UpdateChannel = null; DebugExport = null;
         LoginToggle = null; SilentToggle = null; AdminToggle = null; HudToggle = null; TrayScrollToggle = null; swatch = null;
         Array.Clear(BindingButtons);
-        MappingTiles = null; SwipeToggle = null; PlayerLedBatteryToggle = null; FeelLightingRowCountForSmoke = 0; AxisView = null;
+        MappingTiles = null; SwipeToggle = null; PlayerLedBatteryToggle = null; OverrideNativeTriggersToggle = null; FeelLightingRowCountForSmoke = 0; AxisView = null;
         sourceBadges.Clear();
         mappingTargetButtons.Clear();
         AdaptiveSwitch = GlobalOverride = null; TriggerScope = null; EffectMode = new PageComboBox[2];
@@ -2329,7 +2330,7 @@ public sealed partial class Dashboard
             if (draft.SupportsNativeTriggersFor(app.CurrentTransportIsBt))
             {
                 var overrideBody = new StackPanel { Spacing = 8, Margin = new Thickness(RowIconIndent, 0, 0, 0), Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
-                var overrideToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
+                var overrideToggle = OverrideNativeTriggersToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
                 overrideToggle.Toggled += (_, _) =>
                 {
                     if (syncing) return;

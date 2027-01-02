@@ -72,7 +72,7 @@ public sealed partial class Dashboard
         }
         scope.SelectionChanged+=(_,_)=>Show();
         Show();
-        if(!profile.Virtual)
+        if(!profile.VirtualFor(app.CurrentTransportIsBt))
             Hint(container,L.T("切到虚拟手柄后，自适应扳机设置才会生效。","Switch to a virtual controller mode for adaptive triggers."));
     }
 

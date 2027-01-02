@@ -303,6 +303,7 @@ public sealed partial class Dashboard : UserControl
             MappingTiles = null;
             SwipeToggle = null;
             PlayerLedBatteryToggle = null;
+            OverrideNativeTriggersToggle = null;
             FeelLightingRowCountForSmoke = 0;
             lastComponents = null;
             EditorPending = true;
