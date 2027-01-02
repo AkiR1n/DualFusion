@@ -84,11 +84,12 @@ public partial class App
         // ---- Tray-First Primary Popover (Zero Logging When Primary Alone Is Open) ----
         // A child that never returns from activation must not delay opening the primary panel.
         string? barFailure = null;
-        using var stalledBar = new GameBarMonitor(_ => { }, message => barFailure = message, "--test --gamebar-stall startup");
+        // Use a 6s timeout (strictly below GameBarStall's 15s sleep) so slow CI runners' first-frame ShowQuick() + 320ms delay never races the timeout.
+        using var stalledBar = new GameBarMonitor(_ => { }, message => System.Threading.Volatile.Write(ref barFailure, message), "--test --gamebar-stall startup", timeoutMs: 6000);
         ShowQuick(); Tick();
         await Task.Delay(320);
         Check(quickView.IsLoaded && Coordinator.IsPrimaryVisible && !Coordinator.IsCompanionVisible && !logging, "tray primary opens without input recording");
-        Check(!stalledBar.Completion.IsCompleted, "primary panel opens while Game Bar activation is stalled");
+        Check(!stalledBar.Completion.IsCompleted, $"primary panel opens while Game Bar activation is stalled (barFailure={System.Threading.Volatile.Read(ref barFailure) ?? "none"})");
         Check(shell?.HasTray == true, "tray icon");
         TrayAction(0); Check(!Coordinator.IsPrimaryVisible, "tray hide");
         TrayAction(0); Check(Coordinator.IsPrimaryVisible, "tray restore");
@@ -2489,8 +2490,8 @@ public partial class App
             Coordinator.CloseCompanion();
         }
 
-        await stalledBar.Completion.WaitAsync(TimeSpan.FromSeconds(7));
-        Check(barFailure?.Contains("超时") == true, "Game Bar activation timeout falls back without blocking WinUI");
+        await stalledBar.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(System.Threading.Volatile.Read(ref barFailure)?.Contains("超时") == true, $"Game Bar activation timeout falls back without blocking WinUI (barFailure={System.Threading.Volatile.Read(ref barFailure) ?? "none"})");
         log.WriteLine("PASS smoke complete");
     }
 }

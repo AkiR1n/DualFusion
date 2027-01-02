@@ -6003,7 +6003,9 @@ static class Tests
 
 #if DUALFUSION_FRAMEWORK_DEPENDENT
                 Check(WindowsAppRuntimeGuard.IsFrameworkDependentBuild, "DUALFUSION_FRAMEWORK_DEPENDENT flag matches IsFrameworkDependentBuild");
-                bool impossibleOk = WindowsAppRuntimeGuard.TryInitializeBootstrap(0x00010008, "", ulong.MaxValue, out int impossibleHr);
+                // Avoid ulong.MaxValue: MddBootstrapInitialize2 treats 0xFFFF_FFFF_FFFF_FFFF (-1) as a wildcard match when Runtime 1.8 is installed.
+                // 0x7FFF_0000_0000_0000UL (32767.0.0.0) is a valid positive 64-bit PackageVersion strictly above any real Runtime 1.8 release.
+                bool impossibleOk = WindowsAppRuntimeGuard.TryInitializeBootstrap(0x00010008, "", 0x7FFF_0000_0000_0000UL, out int impossibleHr);
                 Check(!impossibleOk && impossibleHr != 0,
                       $"Framework-dependent Bootstrap.TryInitialize cleanly reports missing runtime without UI popup (hr=0x{unchecked((uint)impossibleHr):X8})");
 #else
