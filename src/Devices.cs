@@ -411,9 +411,11 @@ static class Reports
         b[5] = route == BtAudioRoute.Speaker && vol > 0 ? (byte)(0x3D + (0x64 - 0x3D) * vol / 100) : (byte)0;
         int mVol = micMuted ? 0 : Math.Clamp(micVolPct, 0, 100);
         b[6] = mVol > 0 ? (byte)Math.Clamp((int)Math.Round(mVol * 0x40 / 100.0), 1, 0x40) : (byte)0;
-        // audio_control: bits 4..5 output path (0x30 speaker / 0x00 3.5mm), bit 3 noise cancel (0x08),
+        // audio_control: bits 4..5 output path (0x30 speaker / 0x00 3.5mm or muted speaker), bit 3 noise cancel (0x08),
         // bit 0 force internal mic (0x01) in speaker mode or 0x00 (auto TRRS/internal) in 3.5mm mode.
-        b[7] = route == BtAudioRoute.Speaker ? (byte)0x39 : (byte)0x08;
+        // When speaker volume is 0%, clear bits 4..5 (0x09 instead of 0x39) so the internal speaker route is physically
+        // switched off in DualSense DSP in addition to speaker_volume=0x00 and stopping 0x39/0xD3 audio packets.
+        b[7] = route == BtAudioRoute.Speaker ? (vol > 0 ? (byte)0x39 : (byte)0x09) : (byte)0x08;
         b[8] = (byte)(micMuted ? 1 : 0); // mute_button_led
         b[9] = micMuted ? (byte)0x10 : (byte)0x00; // power_save_control: clear bit 4 (0x10) so mic DSP stays awake
         b[36] = 0x00;                    // motor_power_reduction: 0 = 100% full voice-coil & adaptive trigger amplitude

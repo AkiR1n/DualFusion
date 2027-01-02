@@ -2310,8 +2310,158 @@ public partial class App
                   "FileOpenPicker constructs with AppWindowId and populates FileTypeFilter cleanly");
 
             // 5) QuickFlyout MenuFlyouts, PageComboBox dropdown popup, KeyVisual XamlReader.Load, and DataPackage
-            Check(quickView.BtAudioMenuForSmoke.Items.Count >= 3 && quickView.DirectMoreMenuForSmoke.Items.Count >= 4,
+            Check(quickView.BtAudioMenuForSmoke.Items.Count >= 5 && quickView.DirectMoreMenuForSmoke.Items.Count >= 4 &&
+                  quickView.VirtualSpeakerSliderForSmoke.Maximum == 100,
                   "QuickFlyout BT audio & Direct more MenuFlyout items constructed intact");
+            {
+                // Verify mode-aware virtualSpeakerSlider bounds & real BtAudioMenu item clicks (B3 + M4):
+                // - Non-BT Wired DS5 keeps Minimum = -1 so dragging left still restores -1 (Follow System / release physical endpoint)
+                // - BT Composite DS5 switches to Minimum = 0 (left edge mutes cleanly to 0% Haptics-only),
+                //   clicking real BtAudioMenu Mute/Follow/Headphone items updates Edited.Speaker & label,
+                //   and per-profile mute restore memory never leaks across profiles.
+                static async Task ClickBtAudioMenuToggleAsync(MenuFlyout menu, FrameworkElement anchor, ToggleMenuFlyoutItem item)
+                {
+                    var openedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    EventHandler<object>? onOpened = null;
+                    onOpened = (_, _) => openedTcs.TrySetResult();
+                    menu.Opened += onOpened;
+                    try
+                    {
+                        menu.ShowAt(anchor);
+                        await openedTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                    }
+                    finally { menu.Opened -= onOpened; }
+
+                    var closedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    EventHandler<object>? onClosed = null;
+                    onClosed = (_, _) => closedTcs.TrySetResult();
+                    menu.Closed += onClosed;
+                    try
+                    {
+                        var peer = new Microsoft.UI.Xaml.Automation.Peers.ToggleMenuFlyoutItemAutomationPeer(item);
+                        ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer).Toggle();
+                        await closedTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500));
+                    }
+                    finally { menu.Closed -= onClosed; }
+                }
+
+                int origIdx = index;
+                var origMode = Edited.Mode;
+                int origSpk = Edited.Speaker;
+                var origBtAudio = Edited.BtAudio;
+                var origBtMode = Edited.BluetoothMode;
+                var origStatusOverride = smokeStatusOverride;
+                try
+                {
+                    ShowQuick();
+                    // A) Non-BT Wired DS5: Minimum == -1, dragging to Minimum restores -1 (Follow System)
+                    smokeStatusOverride = null;
+                    Mode(OutputMode.DS5, bluetoothOverride: false);
+                    quickView.Render(CurrentStatusSnapshot, "");
+                    await Task.Delay(50);
+                    Edited.Speaker = 50;
+                    quickView.Sync();
+                    bool wiredMinIsNeg1 = quickView.VirtualSpeakerSliderForSmoke.Minimum == -1;
+                    quickView.VirtualSpeakerSliderForSmoke.Value = -1;
+                    await Task.Delay(40);
+                    bool wiredRestoresAuto = Edited.Speaker == -1;
+
+                    // B) Switch to BT Composite DS5: Minimum == 0, -1 displays at 100, dragging to Minimum mutes to 0%
+                    Mode(OutputMode.DS5, bluetoothOverride: true);
+                    smokeStatusOverride = Demo with
+                    {
+                        Mode = OutputMode.DS5,
+                        Xbox = false,
+                        Managed = true,
+                        Note = "DS5 · Bluetooth",
+                        Raw = Demo.Raw!.Value with { BT = true, Battery = 80, Charging = false }
+                    };
+                    quickView.Render(CurrentStatusSnapshot, "");
+                    await Task.Delay(50);
+                    bool btMinIsZero = quickView.VirtualSpeakerSliderForSmoke.Minimum == 0 &&
+                                       Edited.Speaker == -1 &&
+                                       quickView.VirtualSpeakerSliderForSmoke.Value == 100 &&
+                                       quickView.BtFollowSystemVolItemForSmoke.IsChecked &&
+                                       !quickView.BtMuteSpeakerItemForSmoke.IsChecked;
+                    quickView.VirtualSpeakerSliderForSmoke.Value = 0;
+                    await Task.Delay(40);
+                    bool btMinMutesOk = Edited.Speaker == 0 &&
+                                        quickView.BtMuteSpeakerItemForSmoke.IsChecked &&
+                                        !quickView.BtFollowSystemVolItemForSmoke.IsChecked;
+
+                    // C) Real BtAudioMenu clicks: Follow System restores -1; Mute toggles 60 -> 0 -> 60; Headphone updates mute label
+                    await ClickBtAudioMenuToggleAsync(quickView.BtAudioMenuForSmoke, quickView.VirtualVolButtonForSmoke, quickView.BtFollowSystemVolItemForSmoke);
+                    bool followMenuRestoredAuto = Edited.Speaker == -1 && quickView.BtFollowSystemVolItemForSmoke.IsChecked;
+
+                    Edited.Speaker = 60;
+                    quickView.Sync();
+                    string spkMuteLabel = quickView.BtMuteSpeakerItemForSmoke.Text;
+                    await ClickBtAudioMenuToggleAsync(quickView.BtAudioMenuForSmoke, quickView.VirtualVolButtonForSmoke, quickView.BtMuteSpeakerItemForSmoke);
+                    bool muteMenuZeroed = Edited.Speaker == 0 && quickView.BtMuteSpeakerItemForSmoke.IsChecked;
+
+                    // D) Per-profile isolation (M4): muting & unmuting another profile must NOT inherit Profile 0's 60%
+                    bool perProfileIsolated = true;
+                    if (Config.Profiles.Count >= 2)
+                    {
+                        int otherIdx = origIdx == 0 ? 1 : 0;
+                        int otherOrigSpk = Config.Profiles[otherIdx].Speaker;
+                        var otherOrigBtMode = Config.Profiles[otherIdx].BluetoothMode;
+                        try
+                        {
+                            Select(otherIdx);
+                            Mode(OutputMode.DS5, bluetoothOverride: true);
+                            Edited.Speaker = -1;
+                            quickView.Render(CurrentStatusSnapshot, "");
+                            quickView.Sync();
+                            await ClickBtAudioMenuToggleAsync(quickView.BtAudioMenuForSmoke, quickView.VirtualVolButtonForSmoke, quickView.BtMuteSpeakerItemForSmoke);
+                            bool otherMuted = Edited.Speaker == 0;
+                            await ClickBtAudioMenuToggleAsync(quickView.BtAudioMenuForSmoke, quickView.VirtualVolButtonForSmoke, quickView.BtMuteSpeakerItemForSmoke);
+                            bool otherRestoredAuto = Edited.Speaker == -1;
+                            perProfileIsolated = otherMuted && otherRestoredAuto;
+                        }
+                        finally
+                        {
+                            Config.Profiles[otherIdx].Speaker = otherOrigSpk;
+                            Config.Profiles[otherIdx].BluetoothMode = otherOrigBtMode;
+                            Select(origIdx);
+                            quickView.Render(CurrentStatusSnapshot, "");
+                            quickView.Sync();
+                        }
+                    }
+
+                    // Unmuting Profile 0 restores its own remembered 60%
+                    await ClickBtAudioMenuToggleAsync(quickView.BtAudioMenuForSmoke, quickView.VirtualVolButtonForSmoke, quickView.BtMuteSpeakerItemForSmoke);
+                    bool unmuteRestored60 = Edited.Speaker == 60;
+
+                    // Switching route to 3.5mm Headphone updates mute label clearly
+                    await ClickBtAudioMenuToggleAsync(quickView.BtAudioMenuForSmoke, quickView.VirtualVolButtonForSmoke, quickView.BtRouteHeadphoneItemForSmoke);
+                    bool hpLabelChanged = Edited.BtAudio == BtAudioRoute.Headphone &&
+                                          !string.Equals(quickView.BtMuteSpeakerItemForSmoke.Text, spkMuteLabel, StringComparison.Ordinal);
+
+                    // E) Switch back to non-BT Wired DS5: Minimum returns to -1 cleanly without mutating Edited.Speaker
+                    smokeStatusOverride = null;
+                    Mode(OutputMode.DS5, bluetoothOverride: false);
+                    quickView.Render(CurrentStatusSnapshot, "");
+                    await Task.Delay(40);
+                    bool backToWiredMinNeg1 = quickView.VirtualSpeakerSliderForSmoke.Minimum == -1 && Edited.Speaker == 60;
+
+                    Check(wiredMinIsNeg1 && wiredRestoresAuto && btMinIsZero && btMinMutesOk &&
+                          followMenuRestoredAuto && muteMenuZeroed && perProfileIsolated && unmuteRestored60 &&
+                          hpLabelChanged && backToWiredMinNeg1,
+                          $"QuickFlyout mode-aware virtual speaker slider (wired -1..100, BT 0..100) & BtAudioMenu real clicks pass (wired={wiredMinIsNeg1}/{wiredRestoresAuto}, bt={btMinIsZero}/{btMinMutesOk}, follow={followMenuRestoredAuto}, mute={muteMenuZeroed}/{unmuteRestored60}, iso={perProfileIsolated}, hpLbl={hpLabelChanged}, back={backToWiredMinNeg1})");
+                }
+                finally
+                {
+                    smokeStatusOverride = origStatusOverride;
+                    Select(origIdx);
+                    Edited.Mode = origMode;
+                    Edited.Speaker = origSpk;
+                    Edited.BtAudio = origBtAudio;
+                    Edited.BluetoothMode = origBtMode;
+                    quickView.Render(CurrentStatusSnapshot, "");
+                    quickView.Sync();
+                }
+            }
             ShowQuick();
             Mode(OutputMode.Direct);
             await Task.Delay(80);
