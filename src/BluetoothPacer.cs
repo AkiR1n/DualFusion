@@ -1656,6 +1656,7 @@ internal sealed class BluetoothPacer : IDisposable
         var audInBuf = new short[MaxDriftInputFrames * 2];
         var aud480 = new short[OpusInputFrames * 2];
         var silentAud480 = new short[OpusInputFrames * 2];
+        var batchAudPcm0 = new short[OpusInputFrames * 2];
         var hap64 = new byte[HapticOutFrames * 2];
         var opus200 = new byte[200];
         var batchHap0 = new byte[HapticOutFrames * 2];
@@ -2309,80 +2310,78 @@ internal sealed class BluetoothPacer : IDisposable
             {
                 silentTicks = 0;
                 bool isHeadset = tickIsHeadset;
-                if (hasBatchFrame0 && !isHeadset && batchFrame0Headset == isHeadset && batchFrame0RightOnly != tickSpeakerRightOnly)
+                if (!hasBatchFrame0 || batchFrame0Headset != isHeadset)
                 {
-                    // Channel mode switched between stereo downmix and right-only while frame 0 was staged:
-                    // replace staged batchOpus0 with a silent Opus frame (preserving batchHap0 haptics) BEFORE
-                    // encoding frame 1 so stale mixed audio never leaks and Opus encoder state stays chronological.
-                    if (encoder.Encode48kStereo10ms(silentAud480, batchOpus0) <= 0)
-                        Array.Clear(batchOpus0);
+                    // Stage raw 480-sample stereo PCM for frame 0 WITHOUT calling the stateful Opus encoder yet;
+                    // both frames are encoded together on the paired tick so switching channel mode or dropping
+                    // a half-batch can never desynchronize Opus encoder vs controller decoder state.
+                    Buffer.BlockCopy(hap64, 0, batchHap0, 0, hap64.Length);
+                    Buffer.BlockCopy(aud480, 0, batchAudPcm0, 0, aud480.Length * sizeof(short));
+                    hasBatchFrame0 = true;
+                    batchFrame0Headset = isHeadset;
                     batchFrame0RightOnly = tickSpeakerRightOnly;
-                }
-                int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
-                if (encoded > 0)
-                {
-                    if (!hasBatchFrame0 || batchFrame0Headset != isHeadset)
-                    {
-                        Buffer.BlockCopy(hap64, 0, batchHap0, 0, hap64.Length);
-                        Buffer.BlockCopy(opus200, 0, batchOpus0, 0, opus200.Length);
-                        hasBatchFrame0 = true;
-                        batchFrame0Headset = isHeadset;
-                        batchFrame0RightOnly = tickSpeakerRightOnly;
-                        // Odd tick (no 0x39 emitted): ideal quiet slot for pending 0x31 state (sync for player LEDs/urgent, async for RGB).
-                        if (hasState)
-                        {
-                            Array.Clear(txBuf);
-                            int nextSeq = seqBt;
-                            Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
-                            InputStream.BtStreamCompletionBatch stCompletions = default;
-                            var stOutcome = stateNeedsSync
-                                ? SafeWriteSync(txBuf, btWriteLen, ref packets31, out stCompletions)
-                                : SafeWriteStreaming(txBuf, btWriteLen, ref packets31, out stCompletions);
-                            if (stCompletions.HasAny) ApplyStreamingCompletions(in stCompletions, Environment.TickCount64);
-                            if (stOutcome is WriteOutcome.Ok or WriteOutcome.Queued) seqBt = nextSeq;
-                            HandleStateWriteOutcome(stOutcome);
-                        }
-                        continue;
-                    }
-
-                    hasBatchFrame0 = false;
-                    bool audioSuppressedAfterState = false;
+                    // Odd tick (no 0x39 emitted): ideal quiet slot for pending 0x31 state (sync for player LEDs/urgent, async for RGB).
                     if (hasState)
                     {
-                        if (!deferEvenToOdd)
+                        Array.Clear(txBuf);
+                        int nextSeq = seqBt;
+                        Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
+                        InputStream.BtStreamCompletionBatch stCompletions = default;
+                        var stOutcome = stateNeedsSync
+                            ? SafeWriteSync(txBuf, btWriteLen, ref packets31, out stCompletions)
+                            : SafeWriteStreaming(txBuf, btWriteLen, ref packets31, out stCompletions);
+                        if (stCompletions.HasAny) ApplyStreamingCompletions(in stCompletions, Environment.TickCount64);
+                        if (stOutcome is WriteOutcome.Ok or WriteOutcome.Queued) seqBt = nextSeq;
+                        HandleStateWriteOutcome(stOutcome);
+                    }
+                    continue;
+                }
+
+                hasBatchFrame0 = false;
+                bool audioSuppressedAfterState = false;
+                if (hasState)
+                {
+                    if (!deferEvenToOdd)
+                    {
+                        // Urgent state (triggers/rumble/voice-coil init/audio config/RELEASE_LEDS): send 0x31 BEFORE 0x39 so 0x39 stays async in the pool.
+                        Array.Clear(txBuf);
+                        int nextSeq = seqBt;
+                        Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
+                        var stOutcome = SafeWriteSync(txBuf, btWriteLen, ref packets31, out var stDrained);
+                        long afterStMs = Environment.TickCount64;
+                        if (stDrained.HasAny) ApplyStreamingCompletions(in stDrained, afterStMs);
+                        if (stOutcome == WriteOutcome.Ok) seqBt = nextSeq;
+                        HandleStateWriteOutcome(stOutcome);
+                        // Recheck 0x39 audio eligibility immediately after applying stDrained so a fourth audio
+                        // failure drained by urgent 0x31 suppresses 0x39 on the very same tick.
+                        if (streamBackoff.IsAudioSuppressed(afterStMs))
                         {
-                            // Urgent state (triggers/rumble/voice-coil init/audio config/RELEASE_LEDS): send 0x31 BEFORE 0x39 so 0x39 stays async in the pool.
-                            Array.Clear(txBuf);
-                            int nextSeq = seqBt;
-                            Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
-                            var stOutcome = SafeWriteSync(txBuf, btWriteLen, ref packets31, out var stDrained);
-                            long afterStMs = Environment.TickCount64;
-                            if (stDrained.HasAny) ApplyStreamingCompletions(in stDrained, afterStMs);
-                            if (stOutcome == WriteOutcome.Ok) seqBt = nextSeq;
-                            HandleStateWriteOutcome(stOutcome);
-                            // Recheck 0x39 audio eligibility immediately after applying stDrained so a fourth audio
-                            // failure drained by urgent 0x31 suppresses 0x39 on the very same tick.
-                            if (streamBackoff.IsAudioSuppressed(afterStMs))
-                            {
-                                wasAudioSuppressed = true;
-                                hasState = false;
-                                stateNeedsSync = false;
-                                tickNowMs = afterStMs;
-                                audioSuppressedAfterState = true;
-                            }
-                        }
-                        else
-                        {
-                            // Cosmetic RGB or standalone player-LED update: merge underneath pending state for the next odd tick
-                            // (10.67 ms later) so it never collides with 0x39 AND still delivers synchronously on the odd tick for 0x10.
-                            lock (stateGate)
-                            {
-                                RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
-                            }
+                            wasAudioSuppressed = true;
+                            tickNowMs = afterStMs;
+                            audioSuppressedAfterState = true;
                         }
                     }
+                    else
+                    {
+                        // Cosmetic RGB or standalone player-LED update: merge underneath pending state for the next odd tick
+                        // (10.67 ms later) so it never collides with 0x39 AND still delivers synchronously on the odd tick for 0x10.
+                        lock (stateGate)
+                        {
+                            RequeueFailedState47(pendingBody47, ref hasPendingState, tickState47);
+                        }
+                    }
+                    hasState = false;
+                    stateNeedsSync = false;
+                }
 
-                    if (!audioSuppressedAfterState)
+                if (!audioSuppressedAfterState)
+                {
+                    short[] frame0Pcm = (!isHeadset && batchFrame0RightOnly != tickSpeakerRightOnly)
+                        ? silentAud480
+                        : batchAudPcm0;
+                    int enc0 = encoder.Encode48kStereo10ms(frame0Pcm, batchOpus0);
+                    int enc1 = enc0 > 0 ? encoder.Encode48kStereo10ms(aud480, opus200) : 0;
+                    if (enc0 > 0 && enc1 > 0)
                     {
                         // Enforce minimum physical submission spacing between consecutive 2-frame 0x39 packets even after a long sync 0x31 write.
                         if (lastReport39SubmitTs != 0)
