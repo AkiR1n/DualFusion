@@ -36,7 +36,14 @@ sealed class TelemetryCollector
     readonly ulong[] rtSeen = new ulong[4];
     byte ltMax, rtMax;
 
-    // Polling interval window (ms) & 3 MHz onboard sensor clock loss tracking
+    // Polling interval window (ms), sliding QPC frame-rate window & 3 MHz onboard sensor clock loss tracking
+    struct RateCheckpoint { public long QpcTicks; public long TotalFrames; }
+    const int RateRingCapacity = 16;
+    readonly RateCheckpoint[] rateRing = new RateCheckpoint[RateRingCapacity];
+    int rateRingHead, rateRingCount;
+    long rateLastCpQpc, rateFirstQpc, rateLastQpc;
+    double rateFreq;
+    long lastSampleWallMs;
     readonly double[] intervalsMs = new double[IntervalWindow];
     readonly double[] sortScratch = new double[IntervalWindow];
     int intervalCount, intervalHead;
@@ -79,16 +86,35 @@ sealed class TelemetryCollector
 
     Frame latestFrame;
     bool hasFrame;
+    long deviceGeneration;
 
     public TelemetryCollector()
     {
         Reset();
     }
 
+    public void BindDeviceGeneration(long devGen)
+    {
+        if (devGen <= 0) return;
+        lock (gate)
+        {
+            if (deviceGeneration == devGen) return;
+            ResetLocked();
+            deviceGeneration = devGen;
+        }
+    }
+
     public void Reset()
     {
         lock (gate)
         {
+            ResetLocked();
+            deviceGeneration = 0;
+        }
+    }
+
+    void ResetLocked()
+    {
             Array.Clear(leftSectors);
             Array.Clear(rightSectors);
             Array.Clear(leftScatterX);
@@ -108,6 +134,10 @@ sealed class TelemetryCollector
             Array.Clear(intervalsMs);
             intervalCount = intervalHead = 0;
             prevQpcTicks = 0;
+            rateRingHead = rateRingCount = 0;
+            rateLastCpQpc = rateFirstQpc = rateLastQpc = 0;
+            rateFreq = 0;
+            lastSampleWallMs = 0;
             hasPrevSensorTs = false;
             prevSensorTs = 0;
             Array.Clear(sensorDeltaUs);
@@ -134,32 +164,79 @@ sealed class TelemetryCollector
             imuCount = imuHead = 0;
             hasFrame = false;
             latestFrame = default;
-        }
     }
 
-    public void Record(Frame f, long qpcTicks, double pipelineUs = 0, double tickFrequency = 0)
+    // Records a multi-frame kernel batch (e.g. GetRawInputBuffer / RAWHID) without synthesizing uniform
+    // timestamps: effective windowed MeasuredHz counts EVERY frame in the batch, while arrival intervals,
+    // jitter sigma, and button pulse widths use ONLY the real arrival QPC timestamp.
+    public void RecordBatch(ReadOnlySpan<Frame> frames, long batchQpcTicks, double pipelineUs = 0, double tickFrequency = 0, long deviceGeneration = 0)
+    {
+        for (int i = 0; i < frames.Length; i++)
+            Record(frames[i], batchQpcTicks, i == frames.Length - 1 ? pipelineUs : 0, tickFrequency, isBatchInterior: i > 0, deviceGeneration: deviceGeneration);
+    }
+
+    public void Record(Frame f, long qpcTicks, double pipelineUs = 0, double tickFrequency = 0, bool isBatchInterior = false, long deviceGeneration = 0)
     {
         double freq = tickFrequency > 0 ? tickFrequency : Stopwatch.Frequency;
         double nowMs = qpcTicks * 1000.0 / freq;
 
         lock (gate)
         {
+            if (deviceGeneration > 0 && this.deviceGeneration != deviceGeneration)
+            {
+                ResetLocked();
+                this.deviceGeneration = deviceGeneration;
+            }
             latestFrame = f;
             hasFrame = true;
             totalSamples++;
+            lastSampleWallMs = Environment.TickCount64;
 
-            // 1. Host polling interval
-            if (prevQpcTicks > 0 && qpcTicks > prevQpcTicks)
+            // 1a. Windowed effective frame rate (counts every valid frame, including batched arrivals, without fake interpolation)
+            if (rateLastQpc > 0 && (qpcTicks < rateLastQpc || (qpcTicks - rateLastQpc) * 1000.0 / freq > 2000.0))
             {
-                double dtMs = (qpcTicks - prevQpcTicks) * 1000.0 / freq;
-                if (dtMs > 0.05 && dtMs < 500.0)
-                {
-                    intervalsMs[intervalHead] = dtMs;
-                    intervalHead = (intervalHead + 1) % IntervalWindow;
-                    if (intervalCount < IntervalWindow) intervalCount++;
-                }
+                rateRingHead = rateRingCount = 0;
+                rateFirstQpc = rateLastCpQpc = 0;
             }
-            prevQpcTicks = qpcTicks;
+            rateFreq = freq;
+            rateLastQpc = qpcTicks;
+            if (rateFirstQpc == 0)
+            {
+                rateFirstQpc = qpcTicks;
+                rateLastCpQpc = qpcTicks;
+                rateRing[rateRingHead] = new RateCheckpoint { QpcTicks = qpcTicks, TotalFrames = totalSamples };
+                rateRingHead = (rateRingHead + 1) % RateRingCapacity;
+                if (rateRingCount < RateRingCapacity) rateRingCount++;
+            }
+            else if (qpcTicks == rateLastCpQpc && rateRingCount > 0)
+            {
+                // Keep same-timestamp batch checkpoints anchored at the end of the batch (eliminates fencepost inflation).
+                int lastIdx = (rateRingHead - 1 + RateRingCapacity) % RateRingCapacity;
+                rateRing[lastIdx].TotalFrames = totalSamples;
+            }
+            else if ((qpcTicks - rateLastCpQpc) * 1000.0 / freq >= 120.0)
+            {
+                rateLastCpQpc = qpcTicks;
+                rateRing[rateRingHead] = new RateCheckpoint { QpcTicks = qpcTicks, TotalFrames = totalSamples };
+                rateRingHead = (rateRingHead + 1) % RateRingCapacity;
+                if (rateRingCount < RateRingCapacity) rateRingCount++;
+            }
+
+            // 1b. Host arrival interval (only true arrival edges; never synthesize sub-batch intervals!)
+            if (!isBatchInterior)
+            {
+                if (prevQpcTicks > 0 && qpcTicks > prevQpcTicks)
+                {
+                    double dtMs = (qpcTicks - prevQpcTicks) * 1000.0 / freq;
+                    if (dtMs > 0.05 && dtMs < 500.0)
+                    {
+                        intervalsMs[intervalHead] = dtMs;
+                        intervalHead = (intervalHead + 1) % IntervalWindow;
+                        if (intervalCount < IntervalWindow) intervalCount++;
+                    }
+                }
+                prevQpcTicks = qpcTicks;
+            }
 
             // 2. Pipeline conversion latency (only counted when > 0, i.e., active conversion mode)
             if (pipelineUs > 0)
@@ -343,6 +420,26 @@ sealed class TelemetryCollector
         return sortScratch[Math.Max(0, (n * 3) / 10)];
     }
 
+    int ComputeWindowedHzLocked()
+    {
+        if (rateRingCount == 0 || rateFreq <= 0 || rateLastQpc <= rateFirstQpc) return 0;
+        double spanMs = (rateLastQpc - rateFirstQpc) * 1000.0 / rateFreq;
+        if (spanMs < 150.0) return 0;
+        int bestIdx = -1;
+        double bestDiff = double.MaxValue;
+        for (int i = 0; i < rateRingCount; i++)
+        {
+            double dtMs = (rateLastQpc - rateRing[i].QpcTicks) * 1000.0 / rateFreq;
+            if (dtMs < 150.0 || dtMs > 1500.0) continue;
+            double diff = Math.Abs(dtMs - 1000.0);
+            if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+        }
+        if (bestIdx < 0) return 0;
+        double winMs = (rateLastQpc - rateRing[bestIdx].QpcTicks) * 1000.0 / rateFreq;
+        long df = totalSamples - rateRing[bestIdx].TotalFrames;
+        return winMs > 0.5 && df > 0 ? (int)Math.Round(df * 1000.0 / winMs) : 0;
+    }
+
     public void CopyTo(TelemetrySnapshot dst)
     {
         lock (gate)
@@ -350,6 +447,8 @@ sealed class TelemetryCollector
             dst.HasFrame = hasFrame;
             dst.Latest = latestFrame;
             dst.TotalSamples = totalSamples;
+            dst.LastSampleWallMs = lastSampleWallMs;
+            dst.DeviceGeneration = deviceGeneration;
 
             Array.Copy(leftSectors, dst.LeftSectors, Sectors);
             Array.Copy(rightSectors, dst.RightSectors, Sectors);
@@ -411,12 +510,13 @@ sealed class TelemetryCollector
                 dst.MinIntervalMs = min;
                 dst.MaxIntervalMs = max;
                 dst.JitterSigmaMs = Math.Sqrt(sq / intervalCount);
-                dst.MeasuredHz = avg > 0.05 ? (int)Math.Round(1000.0 / avg) : 0;
+                int winHz = ComputeWindowedHzLocked();
+                dst.MeasuredHz = winHz > 0 ? winHz : (avg > 0.05 ? (int)Math.Round(1000.0 / avg) : 0);
             }
             else
             {
                 dst.AvgIntervalMs = dst.MinIntervalMs = dst.MaxIntervalMs = dst.JitterSigmaMs = 0;
-                dst.MeasuredHz = 0;
+                dst.MeasuredHz = ComputeWindowedHzLocked();
             }
 
             dst.ExpectedFrames = expectedFrames;
@@ -538,6 +638,8 @@ sealed class TelemetrySnapshot
     public bool HasFrame;
     public Frame Latest;
     public long TotalSamples;
+    public long LastSampleWallMs;
+    public long DeviceGeneration;
 
     public readonly float[] LeftSectors = new float[TelemetryCollector.Sectors];
     public readonly float[] RightSectors = new float[TelemetryCollector.Sectors];
@@ -585,4 +687,101 @@ sealed class TelemetrySnapshot
 
     public int ImuSampleCount;
     public double GyroNoiseRms, AccelNoiseRms;
+}
+
+internal enum BtPollingIssue
+{
+    None = 0,
+    DirectBasicReport = 1,
+    SuspectedSniff = 2
+}
+
+// Pure classifier and bilingual Store-safe troubleshooting advisor for abnormal Bluetooth low polling rates (~30-33 Hz).
+internal static class BtPollingAdvisor
+{
+    internal const int LowRateMinHz = 15;
+    internal const int LowRateThresholdHz = 60;
+
+    internal static BtPollingIssue Evaluate(bool connected, bool isBluetooth, int rateHz, bool? isFullReport, bool isDirectMode)
+    {
+        if (!connected || !isBluetooth || rateHz < LowRateMinHz || rateHz >= LowRateThresholdHz)
+            return BtPollingIssue.None;
+        return isDirectMode && isFullReport == false
+            ? BtPollingIssue.DirectBasicReport
+            : BtPollingIssue.SuspectedSniff;
+    }
+
+    internal static string QuickFlyoutTooltip(BtPollingIssue issue, int rateHz, bool antiSniffEnabled) => issue switch
+    {
+        BtPollingIssue.DirectBasicReport => L.F(
+            "蓝牙直连处于基础报告 0x01（{0} Hz），部分适配器在此模式下回报率偏低。切至 Xbox / DS5 / DS4 通常可激活 0x31 增强报告与防 Sniff 保活（点击查看排查）",
+            "BT Direct is on Basic Report 0x01 ({0} Hz), where some adapters throttle polling. Switching to Xbox / DS5 / DS4 typically enables Enhanced 0x31 & anti-sniff keepalive (click for guide)",
+            rateHz),
+        BtPollingIssue.SuspectedSniff => L.F(
+            "蓝牙回报率偏低（{0} Hz，可能处于蓝牙 Sniff 省电模式，约 30ms 间隔）· 防 Sniff 保活{1} · 点击查看排查建议",
+            "Low BT polling ({0} Hz; link may be in Bluetooth Sniff ~30 ms power-saving mode) · Anti-sniff {1} · Click for guide",
+            rateHz,
+            antiSniffEnabled ? L.T("已开启", "ON") : L.T("已关闭", "OFF")),
+        _ => ""
+    };
+
+    internal static string TelemetryTransportSuffix(BtPollingIssue issue) => issue switch
+    {
+        BtPollingIssue.DirectBasicReport => L.T(" · 0x01 基础模式偏低", " · Low (0x01 Basic)"),
+        BtPollingIssue.SuspectedSniff => L.T(" · 可能处于 Sniff 省电", " · Possible Sniff Mode"),
+        _ => ""
+    };
+
+    internal static string BuildTroubleshootingTitle(BtPollingIssue issue) => issue switch
+    {
+        BtPollingIssue.DirectBasicReport => L.T("蓝牙基础报告回报率偏低排查", "Low BT Polling (Basic Report 0x01)"),
+        _ => L.T("蓝牙低回报率（可能处于 Sniff 省电）排查", "Low Bluetooth Polling (Possible Sniff Mode)")
+    };
+
+    internal static string BuildTroubleshootingBody(
+        BtPollingIssue issue,
+        int rateHz,
+        bool? isFullReport,
+        bool antiSniffEnabled,
+        long keepAliveSent,
+        string btRadioName,
+        bool isStoreBuild = false)
+    {
+        string radioLine = string.IsNullOrWhiteSpace(btRadioName)
+            ? ""
+            : L.F("· 蓝牙适配器：{0}\n", "• Bluetooth adapter: {0}\n", btRadioName.Trim());
+        string reportLabel = isFullReport switch
+        {
+            true => L.T("完整报告 0x31 (78B)", "Full Report 0x31 (78B)"),
+            false => L.T("基础报告 0x01 (10B)", "Basic Report 0x01 (10B)"),
+            null => L.T("待识别报告类型", "Report format pending")
+        };
+        string kaLabel = antiSniffEnabled
+            ? L.F("已开启（本次已确认 {0} 包）", "Enabled ({0} pkts confirmed)", keepAliveSent)
+            : L.T("已关闭（可在「设置 → 常规」开启）", "Disabled (enable in Settings → General)");
+        string header = L.F(
+            "当前检测：{0} Hz · {1}\n{2}· 防 Sniff 活动保活：{3}\n\n",
+            "Detected: {0} Hz · {1}\n{2}• Activity anti-sniff keepalive: {3}\n\n",
+            rateHz, reportLabel, radioLine, kaLabel);
+
+        if (issue == BtPollingIssue.DirectBasicReport)
+        {
+            return header + L.T(
+                "可能原因：\n直连模式为兼容原生游戏不会主动发送 0x05/0x31 切换，手柄停留在 10B 基础报告 0x01，部分蓝牙网卡在此模式下容易降频至 ~30–60 Hz。\n\n建议操作：\n1. 在主面板切换到 Xbox / DS5 / DS4 任一虚拟模式，可自动激活 0x31 完整报告与活动期防 Sniff 保活（多数适配器可提升至 ~250 Hz）。\n2. 若切到虚拟模式后仍维持在 30–33 Hz，请继续检查系统蓝牙电源管理设置。",
+                "Likely cause:\nDirect mode intentionally leaves the controller on Basic Report 0x01 (10B) for native DirectInput compatibility; some Bluetooth adapters throttle 0x01 links to ~30–60 Hz.\n\nSuggested steps:\n1. Switch to Xbox, DS5, or DS4 mode to enable Enhanced Report 0x31 and activity-gated anti-sniff keepalive (most adapters reach ~250 Hz).\n2. If polling still stays near 30–33 Hz in virtual mode, check Windows Bluetooth power management settings.");
+        }
+
+        string driverStepZh = isStoreBuild
+            ? "4. 更新驱动与硬件差异：打开 Windows「设置」→「Windows 更新」→「高级选项」→「可选更新」安装官方蓝牙驱动更新；部分蓝牙 5.3/5.4 USB 接收器固件可能会强制 30ms 间隔，更换其他蓝牙网卡或改用 USB-C 有线连接（250–1000 Hz）通常可规避。"
+            : "4. 更新驱动与硬件差异：优先通过 Windows 更新或主板/网卡官网更新正式蓝牙驱动；部分入门级蓝牙 5.3/5.4 USB 接收器固件可能会强制 30ms 间隔，更换其他蓝牙网卡（如 Intel AX200/AX210）或改用 USB-C 有线连接（250–1000 Hz）通常可规避。";
+        string driverStepEn = isStoreBuild
+            ? "4. Driver updates & hardware differences: Check Windows Settings → Windows Update → Advanced options → Optional updates for official Bluetooth driver updates. Some BT 5.3/5.4 USB dongles enforce a 30 ms interval in firmware; trying another adapter or wired USB-C (250–1000 Hz) typically avoids it."
+            : "4. Driver updates & hardware differences: Update your Bluetooth driver via Windows Update or the hardware vendor's official driver. Some budget BT 5.3/5.4 USB dongles enforce a 30 ms interval in firmware; using another adapter (such as Intel AX200/AX210) or wired USB-C (250–1000 Hz) typically avoids it.";
+
+        return header + L.F(
+            "可能原因：\n约 30–33 Hz（~30 ms 间隔）常见于 Classic Bluetooth HID 进入 Sniff 省电模式或适配器连接间隔受限。DualFusion 仅在操作期间发送轻量防 Sniff 保活包；若仍长期处于 30–33 Hz，可能是系统电源策略、无线干扰或适配器固件限制所致。\n\n排查建议：\n1. 检查蓝牙电源管理：打开「设备管理器」→ 展开「蓝牙」→ 右键当前蓝牙适配器 →「属性」→「电源管理」→ 取消勾选「允许计算机关闭此设备以节约电源」（同时检查「人体学输入设备」中的蓝牙手柄项）。\n2. 关闭快速配对：打开 Windows「设置」→「蓝牙和其他设备」→「设备」→ 尝试关闭「使用快速配对连接（Swift Pair）」。\n3. 减少 2.4GHz 干扰：USB 蓝牙接收器建议改插 USB 2.0 接口或配合延长线远离机箱/USB 3.0 接口，Wi-Fi 尽量改连 5GHz。\n{0}",
+            "Likely cause:\n~30–33 Hz (~30 ms interval) commonly indicates a Classic Bluetooth HID link entering Sniff power-saving mode or an adapter-enforced interval. DualFusion sends lightweight activity-gated anti-sniff keepalives during active input; if the rate stays near 30–33 Hz, Windows power policy, wireless interference, or adapter firmware may be limiting the link.\n\nSuggested checks:\n1. Check Bluetooth power saving: Open Device Manager → Bluetooth → right-click your adapter → Properties → Power Management → uncheck \"Allow the computer to turn off this device to save power\" (also check Bluetooth HID controller entries under Human Interface Devices).\n2. Disable Swift Pair: Open Windows Settings → Bluetooth & devices → Devices → try turning off \"Show notifications to connect using Swift Pair\".\n3. Reduce 2.4 GHz / USB 3.0 interference: Move USB dongles to a USB 2.0 port or extension away from USB 3.0 ports, and prefer 5 GHz Wi-Fi.\n{1}",
+            driverStepZh,
+            driverStepEn);
+    }
 }

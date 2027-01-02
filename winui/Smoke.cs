@@ -184,7 +184,8 @@ public partial class App
             RadialTrigger = RadialTrigger.TouchOptions,
             HudPosition = OverlayPosition.TopRight,
             RadialPosition = OverlayPosition.BottomRight,
-            BtIdleDisconnectMinutes = 15
+            BtIdleDisconnectMinutes = 15,
+            BtAntiSniff = false
         }, AppJsonContext.Default.GeneralOptions));
         Check(roundTrip.Silent && !roundTrip.HudEnabled && !roundTrip.TrayScroll && !roundTrip.LaunchAnimation &&
               roundTrip.Language == AppLanguage.EnUs &&
@@ -192,8 +193,9 @@ public partial class App
               roundTrip.HudPosition == OverlayPosition.TopRight &&
               roundTrip.RadialPosition == OverlayPosition.BottomRight &&
               roundTrip.BtIdleDisconnectMinutes == 15 &&
+              !roundTrip.BtAntiSniff &&
               roundTrip.Bindings[4].ToString() == "Ctrl + Shift + R",
-              "persist general options, language, launch animation, overlay positions, BT idle disconnect, tray scroll, and 5 shortcuts");
+              "persist general options, language, launch animation, overlay positions, BT idle disconnect, BT anti-sniff, tray scroll, and 5 shortcuts");
         // Verify OverlayPlacement geometry across all 7 screen anchors
         {
             var area = new Windows.Graphics.RectInt32(0, 0, 1920, 1040);
@@ -209,7 +211,7 @@ public partial class App
                   "overlay placement computes all anchors accurately");
         }
         var legacy4 = GeneralOptions.Parse("{\"Silent\":false,\"Bindings\":[{\"Modifiers\":3,\"Key\":123},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0},{\"Modifiers\":0,\"Key\":0}]}");
-        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
+        Check(legacy4.Bindings.Length == 5 && legacy4.Bindings[0].Key == 123 && legacy4.TrayScroll && legacy4.BtAntiSniff && legacy4.Language == AppLanguage.System, "legacy 4-slot general.json migration");
         var appDefault = new Appearance();
         Check(appDefault.FollowSystem && appDefault.Glass == GlassLevel.Solid, "appearance defaults to FollowSystem and Solid");
         var appParsed = Appearance.Parse("{\"Layout\":1,\"PointerLight\":true,\"Glass\":0}");
@@ -345,7 +347,12 @@ public partial class App
             // Companion: Settings Popouts (All 5 Win11 Flat Zero-Scroll Tabs: 通用 / 外观 / 驱动 / 调试 / 关于)
             OpenCompanion(CompanionRoute.SettingsGeneral, toggleIfSame: false);
             await Task.Delay(60);
-            Check(companion.TrayScrollToggle != null && companion.BtIdleChoice != null, "tray scroll toggle and BT idle auto-off picker present in General settings");
+            Check(companion.TrayScrollToggle != null && companion.BtIdleChoice != null && companion.BtAntiSniffToggle != null && companion.BtAntiSniffToggle.IsOn == General.BtAntiSniff,
+                  "tray scroll toggle, BT idle auto-off picker, and BT anti-sniff toggle present in General settings");
+            companion.BtAntiSniffToggle!.IsOn = false;
+            Check(!General.BtAntiSniff, "General BtAntiSniff toggle disables anti-sniff keepalive");
+            companion.BtAntiSniffToggle.IsOn = true;
+            Check(General.BtAntiSniff, "General BtAntiSniff toggle re-enables anti-sniff keepalive");
             Check(companion.SettingsScrollableHeight <= 1.0, $"General settings zero-scroll (actual={companion.SettingsScrollableHeight:F1})");
             await Capture(companion, "companion-settings-general" + (isDark ? "-dark" : ""));
 
@@ -896,6 +903,95 @@ public partial class App
 
             ApplyRecommendedDeadzones(6, 7);
             Check(Edited.Left == 6 && Edited.Right == 7, "Telemetry ApplyRecommendedDeadzones updates active profile");
+
+            // Bluetooth 33 Hz diagnostic zero-scroll matrix across (zh-CN / en-US) x (Dark / Light) x (0x31 SuspectedSniff / Direct 0x01 Basic) + stale invalidation (M4 + M7)
+            var savedThemeDark = dark;
+            var btSniffFrame = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 75, false, Full: true, BT: true, SensorTimestamp: 300_000);
+            var btBasicFrame = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, -1, false, Full: false, BT: true, SensorTimestamp: 0);
+            var btCases = new (string Tag, Frame Frame, Status Status, BtPollingIssue Expected)[]
+            {
+                ("Full0x31-Sniff", btSniffFrame, new Status("DualSense", "DS5 · 已连接", btSniffFrame, default, Rate: 33, Xbox: false, Name: "全局默认", Mode: OutputMode.DS5)
+                {
+                    Authoritative = true, ProbedConnected = true, ProbedBluetooth = true, DeviceGeneration = 101
+                }, BtPollingIssue.SuspectedSniff),
+                ("Direct0x01-Basic", btBasicFrame, new Status("DualSense", "直连", null, default, Rate: 33, Xbox: false, Name: "全局默认", Mode: OutputMode.Direct)
+                {
+                    Authoritative = true, Released = true, ProbedConnected = true, ProbedBluetooth = true, PassiveFresh = true, PassiveReportKnown = true, PassiveFull = false, DeviceGeneration = 102
+                }, BtPollingIssue.DirectBasicReport)
+            };
+            foreach (bool themeDark in new[] { true, false })
+            {
+                SetTheme(themeDark, false);
+                foreach (var lang in new[] { AppLanguage.ZhCn, AppLanguage.EnUs })
+                {
+                    SaveGeneral(General with { Language = lang });
+                    foreach (var bc in btCases)
+                    {
+                        OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
+                        companion.SelectTelemetryTab(1);
+                        // Establish device status & DeviceGeneration FIRST, then inject samples bound to that generation (R2-M3).
+                        companion.Render(bc.Status, "");
+                        ActiveTelemetry.BindDeviceGeneration(bc.Status.DeviceGeneration);
+                        long btQ = System.Diagnostics.Stopwatch.GetTimestamp();
+                        long step30ms = System.Diagnostics.Stopwatch.Frequency * 30 / 1000;
+                        for (int sampleIdx = 0; sampleIdx < 40; sampleIdx++)
+                        {
+                            btQ += step30ms;
+                            ActiveTelemetry.Record(
+                                bc.Frame with { SensorTimestamp = bc.Frame.Full ? (uint)(300_000 + sampleIdx * 90_000) : 0u },
+                                btQ,
+                                bc.Status.Released ? 0.0 : 18.0,
+                                deviceGeneration: bc.Status.DeviceGeneration);
+                        }
+                        quickView.Render(bc.Status, "");
+                        companion.Render(bc.Status, "");
+                        await Task.Delay(50);
+                        var btTelSnap = companion.Telemetry!.LatestSnapshot;
+                        Check(btTelSnap.DeviceGeneration == bc.Status.DeviceGeneration &&
+                              btTelSnap.TotalSamples == 40 &&
+                              btTelSnap.MeasuredHz is >= 30 and <= 36,
+                              $"BT 33Hz {bc.Tag} Telemetry snapshot bound to DeviceGeneration with 40 samples & ~33Hz ({lang}-{(themeDark ? "Dark" : "Light")}: gen={btTelSnap.DeviceGeneration}, n={btTelSnap.TotalSamples}, hz={btTelSnap.MeasuredHz})");
+                        Check(quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0 &&
+                              quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                              quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0 &&
+                              quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5,
+                              $"BT 33Hz {bc.Tag} preserves QuickFlyout 392x496 DIP ({lang}-{(themeDark ? "Dark" : "Light")}: {quickView.ActualWidth:F0}x{quickView.ActualHeight:F0})");
+                        Check(companion.SettingsScrollableHeight <= 0.0 &&
+                              companion.Telemetry.LastBtIssueForSmoke == bc.Expected &&
+                              companion.Telemetry.IsBtDiagVisibleForSmoke,
+                              $"BT 33Hz {bc.Tag} Telemetry Tab 1 zero-scroll (overflow=0.0) & guide visible ({lang}-{(themeDark ? "Dark" : "Light")}: overflow={companion.SettingsScrollableHeight:F1})");
+                        var btDbgSummary = new DebugReport(bc.Status, Edited.Copy() with { Exe = "" }, 0, 0,
+                            false, Manage, Config.Auto, Config.KeepRunning, AlwaysAdmin, false, Triggers,
+                            themeDark ? "Dark" : "Light", 1.0, null, null, 0, default, false, General.BtAntiSniff, 14, 1).Summary(Components.Read());
+                        Check(btDbgSummary.Contains("33 Hz") && btDbgSummary.Contains(bc.Expected.ToString()),
+                              $"DebugReport Summary records BT 33Hz {bc.Tag} telemetry ({lang})");
+                    }
+                }
+            }
+            // M4 + R2-M3: Disconnect -> BT reconnect and switch to USB immediately invalidate stale BT 33Hz MeasuredHz & collapse guide button
+            var discStatus = new Status("", "等待 DualSense 接入", null, default, Rate: 0, Mode: OutputMode.Direct) { Authoritative = true, Released = true, ProbedConnected = false, ProbedBluetooth = false, DeviceGeneration = 103 };
+            companion.Render(discStatus, "");
+            Check(companion.Telemetry!.LastBtIssueForSmoke == BtPollingIssue.None && !companion.Telemetry.IsBtDiagVisibleForSmoke &&
+                  companion.Telemetry.LatestSnapshot.TotalSamples == 0 && companion.Telemetry.LatestSnapshot.MeasuredHz == 0,
+                  "Telemetry Link tab clears BT 33Hz warning & stale samples immediately on disconnect");
+            var btReconnStatus = new Status("DualSense", "DS5 · 已连接", btSniffFrame, default, Rate: 0, Mode: OutputMode.DS5)
+            {
+                Authoritative = true, ProbedConnected = true, ProbedBluetooth = true, DeviceGeneration = 105
+            };
+            companion.Render(btReconnStatus, "");
+            Check(companion.Telemetry.LastBtIssueForSmoke == BtPollingIssue.None && !companion.Telemetry.IsBtDiagVisibleForSmoke &&
+                  companion.Telemetry.LatestSnapshot.TotalSamples == 0 && companion.Telemetry.LatestSnapshot.MeasuredHz == 0,
+                  "Telemetry Link tab does not inherit prior BT device MeasuredHz across BT -> disconnect -> BT reconnect");
+            var usbStatus = new Status("DualSense", "DS5 · 已连接", new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 90, false, true, false), default, Rate: 250, Mode: OutputMode.DS5)
+            {
+                Authoritative = true, ProbedConnected = true, ProbedBluetooth = false, DeviceGeneration = 104
+            };
+            companion.Render(usbStatus, "");
+            Check(companion.Telemetry.LastBtIssueForSmoke == BtPollingIssue.None && !companion.Telemetry.IsBtDiagVisibleForSmoke,
+                  "Telemetry Link tab clears stale BT 33Hz warning immediately when switching to USB");
+            SetTheme(savedThemeDark, false);
+            SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            await Task.Delay(60);
         }
 
         // ---- Phase 3: Bluetooth Haptics & Audio Debug Panel (Zero-Scroll in zh-CN & en-US + Back Stack) ----

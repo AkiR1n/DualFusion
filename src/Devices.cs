@@ -310,6 +310,20 @@ static class Reports
         return data;
     }
 
+    public static int WriteBtKeepAlive31(Span<byte> dst78, int seq)
+    {
+        // Zero-flag Bluetooth 0x31 keepalive: valid_flag0/1/2 = 0x00 leaves adaptive triggers, RGB lightbar,
+        // RELEASE_LEDS (0x08), LIGHT_OUT, mic LED, audio routing, and 5-LED player indicators (0x10) untouched.
+        // IMPORTANT (per SDL3 SDL_hidapi_ps5.c): callers MUST NOT send zero-flag 0x31 while classic rumble is
+        // active/latched or during actuator ownership transitions, as firmware may exit classic rumble mode.
+        dst78[..78].Clear();
+        dst78[0] = 0x31;
+        dst78[1] = (byte)((seq & 0x0F) << 4);
+        dst78[2] = 0x10;
+        BinaryPrimitives.WriteUInt32LittleEndian(dst78.Slice(74, 4), Crc(0xa2, dst78[..74]));
+        return 78;
+    }
+
     public static int WriteBtState31(Span<byte> dst78, int seq, ReadOnlySpan<byte> body47)
     {
         dst78[..78].Clear();
@@ -742,7 +756,9 @@ sealed class InputStream : IDisposable
         Haptics32Ok = 3,
         Haptics32Failed = 4,
         OtherOk = 5,
-        OtherFailed = 6
+        OtherFailed = 6,
+        KeepAliveOk = 7,
+        KeepAliveFailed = 8
     }
     // Allocation-free, strictly ordered fixed buffer of up to 32 completed streaming slot outcomes
     // packed as 4-bit nibbles across two ulongs (preserves exact submission order across mixed batches).
@@ -803,6 +819,7 @@ sealed class InputStream : IDisposable
     readonly long[] btAsyncSubmitTicks = new long[BtAsyncPoolSlots];
     readonly long[] btAsyncSubmitSeq = new long[BtAsyncPoolSlots];
     readonly byte[] btAsyncReportIds = new byte[BtAsyncPoolSlots];
+    readonly bool[] btAsyncIsKeepAlive = new bool[BtAsyncPoolSlots];
     readonly bool[] btAsyncOutcomeRecorded = new bool[BtAsyncPoolSlots];
     readonly long[] reorderSeq = new long[BtReorderCapacity];
     readonly BtCompletionKind[] reorderKind = new BtCompletionKind[BtReorderCapacity];
@@ -845,18 +862,26 @@ sealed class InputStream : IDisposable
     public bool IsBtWriteTransportFaulted => EvaluateBtWriteTerminalFault(Environment.TickCount64);
     // Pure read-only diagnostic property (never triggers cancellation or transport state changes).
     public bool IsBtAsyncPoolActive => !IsDisposed && !btWriteTransportFaulted && (btAsyncStream != null || (isBtTransport && exclusive != null));
+    sealed class CalibrationBox(ImuCalibration value)
+    {
+        public readonly ImuCalibration Value = value;
+    }
+    CalibrationBox calibrationBox = new(ImuCalibration.Identity);
     public int MaxOutputReportLength { get; }
-    public ImuCalibration Calibration { get; private set; } = ImuCalibration.Identity;
+    public int MaxFeatureReportLength { get; }
+    public ImuCalibration Calibration => System.Threading.Volatile.Read(ref calibrationBox).Value;
+    void PublishCalibration(ImuCalibration cal) => System.Threading.Volatile.Write(ref calibrationBox, new CalibrationBox(cal));
     public ushort FirmwareUpdateVersion { get; private set; }
     public bool UseVibrationV2 { get; private set; }
     public bool UseLegacyHalfRumble => !UseVibrationV2 && FirmwareUpdateVersion > 0 && FirmwareUpdateVersion < Reports.VibrationV2MinVersion;
     readonly bool isBtTransport;
-    internal InputStream(FileStream exclusiveStream, bool isBt = false, int maxOutputReportLength = 64)
+    internal InputStream(FileStream exclusiveStream, bool isBt = false, int maxOutputReportLength = 64, int maxFeatureReportLength = 64)
     {
         devicePath = "";
         exclusive = exclusiveStream;
         isBtTransport = isBt;
         MaxOutputReportLength = maxOutputReportLength;
+        MaxFeatureReportLength = maxFeatureReportLength;
     }
     InputStream(FileStream sharedAsyncStream, int maxOutputReportLength)
     {
@@ -865,6 +890,7 @@ sealed class InputStream : IDisposable
         btAsyncInitAttempted = true;
         isBtTransport = true;
         MaxOutputReportLength = maxOutputReportLength;
+        MaxFeatureReportLength = 64;
     }
     internal static InputStream CreateSharedAsyncForTesting(FileStream sharedAsyncStream, int maxOutputReportLength = 547) =>
         new(sharedAsyncStream, maxOutputReportLength);
@@ -873,6 +899,9 @@ sealed class InputStream : IDisposable
         int maxOut = 0;
         try { maxOut = device.GetMaxOutputReportLength(); } catch { }
         MaxOutputReportLength = maxOut;
+        int maxFeat = 0;
+        try { maxFeat = device.GetMaxFeatureReportLength(); } catch { }
+        MaxFeatureReportLength = maxFeat;
         bool isBt = false;
         try { isBt = device.GetMaxInputReportLength() > 64; } catch { }
         isBtTransport = isBt;
@@ -892,14 +921,29 @@ sealed class InputStream : IDisposable
         else UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, 0);
     }
     [DllImport("hid.dll")] static extern bool HidD_GetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle handle,[In,Out]byte[] buffer,int length);
-    bool TryGetFeature(byte[] buf, int timeoutMs = 400)
+    internal static int EffectiveFeatureLength(int requestedLen, int maxFeatureLen) =>
+        maxFeatureLen > requestedLen && maxFeatureLen <= 512 ? maxFeatureLen : requestedLen;
+
+    internal Func<byte[], bool>? Feature05OverrideForTesting { get; set; }
+    internal bool IsFeature05InFlightForTesting => System.Threading.Volatile.Read(ref feature05InFlight) != 0;
+
+    bool TryGetFeature(byte[] buf, int timeoutMs = 400) => TryGetFeature(buf, timeoutMs, out _);
+
+    bool TryGetFeature(byte[] buf, int timeoutMs, out System.Threading.Tasks.Task? timedOut)
     {
+        timedOut = null;
+        if (IsDisposed) return false;
         bool ok = false;
-        System.Threading.Tasks.Task? timedOut = null;
-        if (exclusive != null)
-            timedOut = Reports.TryRunBoundedWithTask(() => { ok = HidD_GetFeature(exclusive.SafeFileHandle, buf, buf.Length); }, timeoutMs);
+        int ioLen = EffectiveFeatureLength(buf.Length, MaxFeatureReportLength);
+        byte[] ioBuf = ioLen > buf.Length ? new byte[ioLen] : buf;
+        if (!ReferenceEquals(ioBuf, buf)) ioBuf[0] = buf[0];
+        var testOverride = buf.Length > 0 && buf[0] == 0x05 ? Feature05OverrideForTesting : null;
+        if (testOverride != null)
+            timedOut = Reports.TryRunBoundedWithTask(() => { if (!IsDisposed) ok = testOverride(ioBuf); }, timeoutMs);
+        else if (exclusive != null)
+            timedOut = Reports.TryRunBoundedWithTask(() => { if (!IsDisposed) ok = HidD_GetFeature(exclusive.SafeFileHandle, ioBuf, ioBuf.Length); }, timeoutMs);
         else if (shared != null)
-            timedOut = Reports.TryRunBoundedWithTask(() => { shared.GetFeature(buf); ok = true; }, timeoutMs);
+            timedOut = Reports.TryRunBoundedWithTask(() => { if (!IsDisposed) { shared.GetFeature(ioBuf); ok = true; } }, timeoutMs);
         if (timedOut != null)
         {
             lock (featureOpGate)
@@ -907,6 +951,8 @@ sealed class InputStream : IDisposable
                 pendingFeatureOp = CombineRetiringDrain(pendingFeatureOp, timedOut);
             }
         }
+        if (ok && !ReferenceEquals(ioBuf, buf))
+            Buffer.BlockCopy(ioBuf, 0, buf, 0, buf.Length);
         return ok;
     }
     void InitializeDeviceFeatures(bool isBt, bool isEdge)
@@ -920,12 +966,108 @@ sealed class InputStream : IDisposable
             FirmwareUpdateVersion = Reports.ParseFirmwareUpdateVersion20(fwBuf, isBluetooth: isBt);
         UseVibrationV2 = Reports.ResolveUseVibrationV2(isEdge, isBt, FirmwareUpdateVersion);
     }
-    public void EnableMotion(){
-        var buf=new byte[41];buf[0]=5;
-        if(TryGetFeature(buf, 400))
+    int loggedBtFeature05Fail;
+    int feature05InFlight;
+    int btAsyncPoolRecovering;
+    byte[]? feature05AsyncBuf;
+    internal Func<FileStream?>? BtAsyncRecoveryOpenOverrideForTesting { get; set; }
+    internal bool IsBtAsyncPoolRecoveringForTesting => System.Threading.Volatile.Read(ref btAsyncPoolRecovering) != 0;
+    internal bool IsWriteGateHeldByCurrentThreadForTesting => System.Threading.Monitor.IsEntered(writeGate);
+    public bool EnableMotion()
+    {
+        if (IsDisposed || (exclusive == null && shared == null && Feature05OverrideForTesting == null)) return false;
+        if (System.Threading.Interlocked.CompareExchange(ref feature05InFlight, 1, 0) != 0)
+            return false;
+        bool deferredRelease = false;
+        try
         {
-            var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
-            if (cal.Valid) Calibration = cal;
+            var buf = new byte[EffectiveFeatureLength(41, MaxFeatureReportLength)];
+            buf[0] = 0x05;
+            if (TryGetFeature(buf, 400, out var timedOut))
+            {
+                var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
+                if (cal.Valid) PublishCalibration(cal);
+                return true;
+            }
+            if (timedOut != null)
+            {
+                deferredRelease = true;
+                _ = timedOut.ContinueWith(
+                    _ => System.Threading.Volatile.Write(ref feature05InFlight, 0),
+                    System.Threading.CancellationToken.None,
+                    System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+                    System.Threading.Tasks.TaskScheduler.Default);
+            }
+            if (isBtTransport && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
+                Log.Write($"蓝牙增强报告初始化 (GetFeature 0x05) 失败或超时（MaxFeat={MaxFeatureReportLength}B，Exclusive={exclusive != null}），将稍后重试");
+            return false;
+        }
+        finally
+        {
+            if (!deferredRelease)
+                System.Threading.Volatile.Write(ref feature05InFlight, 0);
+        }
+    }
+
+    // Non-blocking, single-flight off-thread Feature Report 0x05 retry for BT 0x01 -> 0x31 recovery.
+    // Shares feature05InFlight with synchronous EnableMotion() and registers in pendingFeatureOp so
+    // InputStream.Dispose() tracks handle settlement before Takeover.Release cycling.
+    internal bool TryStartEnableMotionAsync()
+    {
+        if (IsDisposed || (exclusive == null && shared == null && Feature05OverrideForTesting == null)) return false;
+        if (System.Threading.Interlocked.CompareExchange(ref feature05InFlight, 1, 0) != 0)
+            return false;
+        lock (featureOpGate)
+        {
+            if (IsDisposed)
+            {
+                System.Threading.Volatile.Write(ref feature05InFlight, 0);
+                return false;
+            }
+            int bufLen = EffectiveFeatureLength(41, MaxFeatureReportLength);
+            var buf = feature05AsyncBuf;
+            if (buf == null || buf.Length < bufLen)
+                feature05AsyncBuf = buf = new byte[bufLen];
+            var testOverride = Feature05OverrideForTesting;
+            var op = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    if (IsDisposed) return;
+                    Array.Clear(buf, 0, buf.Length);
+                    buf[0] = 0x05;
+                    bool ok = false;
+                    if (testOverride != null)
+                        ok = testOverride(buf);
+                    else if (exclusive != null)
+                        ok = HidD_GetFeature(exclusive.SafeFileHandle, buf, buf.Length);
+                    else if (shared != null)
+                    {
+                        shared.GetFeature(buf);
+                        ok = true;
+                    }
+                    if (ok && !IsDisposed)
+                    {
+                        var cal = ImuCalibration.ParseFeature05(buf, isBluetooth: isBtTransport);
+                        if (cal.Valid) PublishCalibration(cal);
+                    }
+                    else if (!ok && isBtTransport && !IsDisposed && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
+                    {
+                        Log.Write($"蓝牙增强报告初始化 (GetFeature 0x05) 失败（MaxFeat={MaxFeatureReportLength}B，Exclusive={exclusive != null}）");
+                    }
+                }
+                catch
+                {
+                    if (isBtTransport && !IsDisposed && System.Threading.Interlocked.Exchange(ref loggedBtFeature05Fail, 1) == 0)
+                        Log.Write($"蓝牙增强报告初始化 (GetFeature 0x05) 异常（MaxFeat={MaxFeatureReportLength}B，Exclusive={exclusive != null}）");
+                }
+                finally
+                {
+                    System.Threading.Volatile.Write(ref feature05InFlight, 0);
+                }
+            });
+            pendingFeatureOp = CombineRetiringDrain(pendingFeatureOp, op);
+            return true;
         }
     }
     internal bool TryGetFeature09(byte[] buf20)
@@ -1011,7 +1153,7 @@ sealed class InputStream : IDisposable
         }
     }
 
-    internal void SetActiveSlotForTesting(int slot, byte reportId, System.Threading.Tasks.Task task, long submitTick, bool cancelling = false, long cancelSinceTick = 0)
+    internal void SetActiveSlotForTesting(int slot, byte reportId, System.Threading.Tasks.Task task, long submitTick, bool cancelling = false, long cancelSinceTick = 0, bool isKeepAlive = false)
     {
         lock (writeGate)
         {
@@ -1020,6 +1162,7 @@ sealed class InputStream : IDisposable
             btAsyncSubmitTicks[slot] = submitTick;
             btAsyncSubmitSeq[slot] = ++btAsyncNextSeq;
             btAsyncReportIds[slot] = reportId;
+            btAsyncIsKeepAlive[slot] = isKeepAlive;
             btAsyncOutcomeRecorded[slot] = false;
             if (cancelling)
             {
@@ -1066,8 +1209,10 @@ sealed class InputStream : IDisposable
         System.Threading.Volatile.Write(ref btAsyncOldestSubmitTick, oldest == long.MaxValue ? 0 : oldest);
     }
 
-    static BtCompletionKind ClassifyReportOutcome(byte reportId, bool failed)
+    static BtCompletionKind ClassifyReportOutcome(byte reportId, bool failed, bool isKeepAlive = false)
     {
+        if (isKeepAlive)
+            return failed ? BtCompletionKind.KeepAliveFailed : BtCompletionKind.KeepAliveOk;
         if (reportId == 0x39)
             return failed ? BtCompletionKind.Audio39Failed : BtCompletionKind.Audio39Ok;
         // 0x32 (haptics-only) and 0x33 (state+haptics) intentionally share the haptics streaming backoff counter
@@ -1082,9 +1227,9 @@ sealed class InputStream : IDisposable
     // Bounded backpressure in TrySubmitBtStreamingWrite guarantees reorderCount + undecidedSlots <= BtReorderCapacity (28)
     // and pendingCompletions.Count + reorderCount + undecidedSlots <= BtStreamCompletionBatch.MaxEvents (32), so
     // ordered completions are strictly lossless with zero per-packet heap allocations.
-    void BufferOrderedOutcomeLocked(long seq, byte reportId, bool failed)
+    void BufferOrderedOutcomeLocked(long seq, byte reportId, bool failed, bool isKeepAlive = false)
     {
-        var kind = ClassifyReportOutcome(reportId, failed);
+        var kind = ClassifyReportOutcome(reportId, failed, isKeepAlive);
         if (kind == BtCompletionKind.None) return;
         if (reorderCount >= BtReorderCapacity)
             FlushOrderedCompletionsLocked();
@@ -1124,30 +1269,30 @@ sealed class InputStream : IDisposable
         }
     }
 
-    void RecordCompletedSlotLocked(long seq, byte reportId, System.Threading.Tasks.Task t, bool alreadyRecorded, bool wasCancelledIntentionally, ref string? firstError)
+    void RecordCompletedSlotLocked(long seq, byte reportId, bool isKeepAlive, System.Threading.Tasks.Task t, bool alreadyRecorded, bool wasCancelledIntentionally, ref string? firstError)
     {
         if (t.IsFaulted)
         {
             var ex = t.Exception;
-            if (firstError == null)
+            if (!isKeepAlive && firstError == null)
                 firstError = (ex?.InnerException ?? ex)?.Message ?? "BT async write faulted";
             if (!alreadyRecorded)
-                BufferOrderedOutcomeLocked(seq, reportId, failed: true);
+                BufferOrderedOutcomeLocked(seq, reportId, failed: true, isKeepAlive: isKeepAlive);
             return;
         }
         if (t.IsCanceled)
         {
             if (!IsDisposed && !wasCancelledIntentionally)
             {
-                if (firstError == null)
+                if (!isKeepAlive && firstError == null)
                     firstError = "BT async write canceled";
                 if (!alreadyRecorded)
-                    BufferOrderedOutcomeLocked(seq, reportId, failed: true);
+                    BufferOrderedOutcomeLocked(seq, reportId, failed: true, isKeepAlive: isKeepAlive);
             }
             return;
         }
         if (!alreadyRecorded)
-            BufferOrderedOutcomeLocked(seq, reportId, failed: false);
+            BufferOrderedOutcomeLocked(seq, reportId, failed: false, isKeepAlive: isKeepAlive);
     }
 
     BtStreamCompletionBatch TakeCompletionsLocked()
@@ -1190,13 +1335,15 @@ sealed class InputStream : IDisposable
             var doneTask = btAsyncSlots[nextDone]!;
             long seq = btAsyncSubmitSeq[nextDone];
             byte rid = btAsyncReportIds[nextDone];
+            bool isKa = btAsyncIsKeepAlive[nextDone];
             bool alreadyRec = btAsyncOutcomeRecorded[nextDone];
             btAsyncSlots[nextDone] = null;
             btAsyncSubmitTicks[nextDone] = 0;
             btAsyncSubmitSeq[nextDone] = 0;
             btAsyncReportIds[nextDone] = 0;
+            btAsyncIsKeepAlive[nextDone] = false;
             btAsyncOutcomeRecorded[nextDone] = false;
-            RecordCompletedSlotLocked(seq, rid, doneTask, alreadyRec, intentionalCancel, ref slotError);
+            RecordCompletedSlotLocked(seq, rid, isKa, doneTask, alreadyRec, intentionalCancel, ref slotError);
         }
 
         for (int i = 0; i < BtAsyncPoolSlots; i++)
@@ -1291,7 +1438,7 @@ sealed class InputStream : IDisposable
                 if (!btAsyncOutcomeRecorded[oldestPendingSlot])
                 {
                     btAsyncOutcomeRecorded[oldestPendingSlot] = true;
-                    BufferOrderedOutcomeLocked(btAsyncSubmitSeq[oldestPendingSlot], btAsyncReportIds[oldestPendingSlot], failed: true);
+                    BufferOrderedOutcomeLocked(btAsyncSubmitSeq[oldestPendingSlot], btAsyncReportIds[oldestPendingSlot], failed: true, isKeepAlive: btAsyncIsKeepAlive[oldestPendingSlot]);
                 }
                 CancelStuckBtAsyncPoolLocked(nowTick);
             }
@@ -1537,6 +1684,7 @@ sealed class InputStream : IDisposable
             btAsyncSubmitTicks[i] = 0;
             btAsyncSubmitSeq[i] = 0;
             btAsyncReportIds[i] = 0;
+            btAsyncIsKeepAlive[i] = false;
             btAsyncOutcomeRecorded[i] = false;
             if (t != null && !t.IsCompleted) pending.Add(t);
             else if (t != null && t.IsFaulted) _ = t.Exception;
@@ -1622,7 +1770,7 @@ sealed class InputStream : IDisposable
             if (anyStuck && !btAsyncCancelling && !btAsyncOutcomeRecorded[oldestPendingSlot])
             {
                 btAsyncOutcomeRecorded[oldestPendingSlot] = true;
-                BufferOrderedOutcomeLocked(btAsyncSubmitSeq[oldestPendingSlot], btAsyncReportIds[oldestPendingSlot], failed: true);
+                BufferOrderedOutcomeLocked(btAsyncSubmitSeq[oldestPendingSlot], btAsyncReportIds[oldestPendingSlot], failed: true, isKeepAlive: btAsyncIsKeepAlive[oldestPendingSlot]);
             }
             CancelStuckBtAsyncPoolLocked();
             long cancelDeadline = Environment.TickCount64 + 40;
@@ -1660,6 +1808,198 @@ sealed class InputStream : IDisposable
         return false;
     }
 
+    // Must be called while holding writeGate. Allocates or sizes the 4-slot pooled BT async write buffers and CTS.
+    void EnsureBtAsyncBuffersLocked()
+    {
+        int bufCap = Math.Max(547, MaxOutputReportLength);
+        if (btAsyncBufs == null)
+        {
+            btAsyncBufs = new byte[BtAsyncPoolSlots][];
+            for (int i = 0; i < BtAsyncPoolSlots; i++)
+                btAsyncBufs[i] = new byte[bufCap];
+        }
+        else
+        {
+            for (int i = 0; i < BtAsyncPoolSlots; i++)
+                if (btAsyncBufs[i].Length < bufCap)
+                    btAsyncBufs[i] = new byte[bufCap];
+        }
+        btAsyncCts ??= new();
+    }
+
+    // Pre-opens the shared async HID write handle (when applicable) and pre-allocates the 4-slot overlapped
+    // buffer pool + CTS once during session setup so HID hot-path keepalive writes perform zero file opens
+    // and zero buffer/CTS allocations.
+    internal void PrewarmBtAsyncPool()
+    {
+        if (!isBtTransport || IsDisposed) return;
+        if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
+        try
+        {
+            if (IsDisposed) return;
+            if (!btAsyncInitAttempted && exclusive == null && shared != null && !string.IsNullOrEmpty(devicePath))
+            {
+                btAsyncInitAttempted = true;
+                FileStream? opened = null;
+                try
+                {
+                    opened = new FileStream(devicePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 0, FileOptions.Asynchronous);
+                    if (IsDisposed)
+                    {
+                        try { opened.Dispose(); }
+                        catch (ObjectDisposedException) { }
+                        catch { System.Threading.Volatile.Write(ref disposeCloseFailed, 1); }
+                        return;
+                    }
+                    btAsyncStream = opened;
+                }
+                catch
+                {
+                    try { opened?.Dispose(); } catch { }
+                    btAsyncStream = null;
+                }
+            }
+            if ((exclusive ?? btAsyncStream) != null)
+                EnsureBtAsyncBuffersLocked();
+        }
+        finally
+        {
+            System.Threading.Monitor.Exit(writeGate);
+        }
+    }
+
+    // Single-flight, off-thread BT async pool recovery after a recoverable 250ms CancelStuckBtAsyncPoolLocked()
+    // (when IRPs unwind cleanly before the 1500ms terminal circuit breaker). Waits for any retiring drain,
+    // re-opens the shared async handle off the HID input thread, rebuilds the 4-slot pooled buffers/CTS, and
+    // registers in pendingFeatureOp so InputStream.Dispose() tracks handle settlement before Takeover.Release.
+    internal bool TryScheduleBtAsyncPoolRecovery()
+    {
+        if (!isBtTransport || IsDisposed || btWriteTransportFaulted) return false;
+        if (System.Threading.Interlocked.CompareExchange(ref btAsyncPoolRecovering, 1, 0) != 0)
+            return false;
+        lock (featureOpGate)
+        {
+            if (IsDisposed || btWriteTransportFaulted)
+            {
+                System.Threading.Volatile.Write(ref btAsyncPoolRecovering, 0);
+                return false;
+            }
+            var openOverride = BtAsyncRecoveryOpenOverrideForTesting;
+            var recoveryOp = System.Threading.Tasks.Task.Run(() =>
+            {
+                FileStream? reopened = null;
+                try
+                {
+                    if (IsDisposed || btWriteTransportFaulted) return;
+                    System.Threading.Tasks.Task? drainToWait = null;
+                    bool needOpenShared = false;
+                    bool canRebuildNow = false;
+                    if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
+                    try
+                    {
+                        if (IsDisposed || btWriteTransportFaulted) return;
+                        if (btRetiringDrain != null)
+                        {
+                            if (!btRetiringDrain.IsCompleted)
+                            {
+                                drainToWait = btRetiringDrain;
+                            }
+                            else
+                            {
+                                if (btRetiringDrain.IsFaulted) _ = btRetiringDrain.Exception;
+                                btRetiringDrain = null;
+                                System.Threading.Volatile.Write(ref btRetiringSinceTick, 0);
+                            }
+                        }
+                        if (drainToWait == null)
+                        {
+                            ReapCompletedSlotsLocked(out _, out _, out _, out _);
+                            if (btAsyncCancelling) return;
+                            needOpenShared = exclusive == null && btAsyncStream == null &&
+                                ((shared != null && !string.IsNullOrEmpty(devicePath)) || openOverride != null);
+                            canRebuildNow = !needOpenShared && (exclusive ?? btAsyncStream) != null;
+                            if (canRebuildNow)
+                                EnsureBtAsyncBuffersLocked();
+                        }
+                    }
+                    finally { System.Threading.Monitor.Exit(writeGate); }
+
+                    if (canRebuildNow) return;
+
+                    if (drainToWait != null)
+                    {
+                        try { drainToWait.Wait((int)BtWriteTerminalStuckMs); } catch { }
+                        if (IsDisposed || btWriteTransportFaulted || !drainToWait.IsCompleted) return;
+                        if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
+                        try
+                        {
+                            if (IsDisposed || btWriteTransportFaulted) return;
+                            if (ReferenceEquals(btRetiringDrain, drainToWait))
+                            {
+                                if (btRetiringDrain.IsFaulted) _ = btRetiringDrain.Exception;
+                                btRetiringDrain = null;
+                                System.Threading.Volatile.Write(ref btRetiringSinceTick, 0);
+                            }
+                            else if (btRetiringDrain != null && !btRetiringDrain.IsCompleted)
+                            {
+                                return;
+                            }
+                            ReapCompletedSlotsLocked(out _, out _, out _, out _);
+                            if (btAsyncCancelling) return;
+                            needOpenShared = exclusive == null && btAsyncStream == null &&
+                                ((shared != null && !string.IsNullOrEmpty(devicePath)) || openOverride != null);
+                            if (!needOpenShared && (exclusive ?? btAsyncStream) != null)
+                            {
+                                EnsureBtAsyncBuffersLocked();
+                                return;
+                            }
+                        }
+                        finally { System.Threading.Monitor.Exit(writeGate); }
+                    }
+
+                    if (!needOpenShared || IsDisposed || btWriteTransportFaulted) return;
+
+                    // Open the replacement shared async HID handle outside writeGate so kernel CreateFile never stalls Write().
+                    try
+                    {
+                        reopened = openOverride != null
+                            ? openOverride()
+                            : new FileStream(devicePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 0, FileOptions.Asynchronous);
+                    }
+                    catch
+                    {
+                        reopened = null;
+                    }
+                    if (reopened == null || IsDisposed || btWriteTransportFaulted) return;
+                    if (!System.Threading.Monitor.TryEnter(writeGate, WriteGateTimeoutMs)) return;
+                    try
+                    {
+                        if (IsDisposed || btWriteTransportFaulted || exclusive != null || btAsyncStream != null ||
+                            (btRetiringDrain != null && !btRetiringDrain.IsCompleted))
+                            return; // Outer finally disposes `reopened` strictly after releasing writeGate.
+                        btAsyncStream = reopened;
+                        btAsyncInitAttempted = true;
+                        reopened = null;
+                        EnsureBtAsyncBuffersLocked();
+                    }
+                    finally { System.Threading.Monitor.Exit(writeGate); }
+                }
+                finally
+                {
+                    if (reopened != null)
+                    {
+                        try { reopened.Dispose(); }
+                        catch (ObjectDisposedException) { }
+                        catch { System.Threading.Volatile.Write(ref disposeCloseFailed, 1); }
+                    }
+                    System.Threading.Volatile.Write(ref btAsyncPoolRecovering, 0);
+                }
+            });
+            pendingFeatureOp = CombineRetiringDrain(pendingFeatureOp, recoveryOp);
+            return true;
+        }
+    }
+
     // Non-blocking 4-slot overlapped HID write pool for stateless Bluetooth audio/haptics streaming (0x39/0x32).
     // State-bearing writes (hasState=true, LIGHT_OUT, Reset) use synchronous Write() for confirmed delivery & strict FIFO ordering.
     // Returns completed outcomes of previously queued slots in `completions` in exact submission order keyed by
@@ -1670,13 +2010,16 @@ sealed class InputStream : IDisposable
         int count,
         out string? error,
         out BtStreamCompletionBatch completions,
-        long nowTickOverride = 0)
+        long nowTickOverride = 0,
+        bool isKeepAlive = false,
+        int tryEnterMs = 5,
+        bool allowLazyInit = true)
     {
         error = null;
         completions = default;
         if (!isBtTransport || count <= 0) return BtStreamWriteResult.FallbackSync;
         if (IsDisposed) { error = "InputStream disposed"; return BtStreamWriteResult.Failed; }
-        if (!System.Threading.Monitor.TryEnter(writeGate, 5))
+        if (!System.Threading.Monitor.TryEnter(writeGate, tryEnterMs))
             return BtStreamWriteResult.PoolFull;
         try
         {
@@ -1716,7 +2059,7 @@ sealed class InputStream : IDisposable
                 btRetiringClose = null;
             }
 
-            if (!btAsyncInitAttempted && exclusive == null && shared != null)
+            if (allowLazyInit && !btAsyncInitAttempted && exclusive == null && shared != null)
             {
                 btAsyncInitAttempted = true;
                 FileStream? opened = null;
@@ -1814,7 +2157,7 @@ sealed class InputStream : IDisposable
                 if (!btAsyncOutcomeRecorded[oldestPendingSlot])
                 {
                     btAsyncOutcomeRecorded[oldestPendingSlot] = true;
-                    BufferOrderedOutcomeLocked(btAsyncSubmitSeq[oldestPendingSlot], btAsyncReportIds[oldestPendingSlot], failed: true);
+                    BufferOrderedOutcomeLocked(btAsyncSubmitSeq[oldestPendingSlot], btAsyncReportIds[oldestPendingSlot], failed: true, isKeepAlive: btAsyncIsKeepAlive[oldestPendingSlot]);
                 }
                 CancelStuckBtAsyncPoolLocked(nowTick);
                 error = $"BT async write slot stuck >={BtAsyncSlotStuckMs}ms";
@@ -1840,21 +2183,43 @@ sealed class InputStream : IDisposable
             int writeLen = isBtTransport && MaxOutputReportLength > count ? MaxOutputReportLength : count;
             if (btAsyncBufs == null)
             {
+                if (!allowLazyInit)
+                {
+                    completions = TakeCompletionsLocked();
+                    return BtStreamWriteResult.FallbackSync;
+                }
                 int bufCap = Math.Max(547, writeLen);
                 btAsyncBufs = new byte[BtAsyncPoolSlots][];
                 for (int i = 0; i < BtAsyncPoolSlots; i++)
                     btAsyncBufs[i] = new byte[bufCap];
             }
             if (btAsyncBufs[freeSlot].Length < writeLen)
+            {
+                if (!allowLazyInit)
+                {
+                    completions = TakeCompletionsLocked();
+                    return BtStreamWriteResult.FallbackSync;
+                }
                 btAsyncBufs[freeSlot] = new byte[writeLen];
+            }
             Buffer.BlockCopy(data, 0, btAsyncBufs[freeSlot], 0, count);
             if (writeLen > count)
                 Array.Clear(btAsyncBufs[freeSlot], count, writeLen - count);
-            var activeBtCts = btAsyncCts ?? (btAsyncCts = new());
+            var activeBtCts = btAsyncCts;
+            if (activeBtCts == null)
+            {
+                if (!allowLazyInit)
+                {
+                    completions = TakeCompletionsLocked();
+                    return BtStreamWriteResult.FallbackSync;
+                }
+                activeBtCts = btAsyncCts = new();
+            }
             var writeTask = targetStream.WriteAsync(btAsyncBufs[freeSlot], 0, writeLen, activeBtCts.Token);
             btAsyncSubmitTicks[freeSlot] = nowTick;
             btAsyncSubmitSeq[freeSlot] = ++btAsyncNextSeq;
             btAsyncReportIds[freeSlot] = reqReportId;
+            btAsyncIsKeepAlive[freeSlot] = isKeepAlive;
             btAsyncOutcomeRecorded[freeSlot] = false;
             btAsyncSlots[freeSlot] = writeTask;
             UpdateOldestActiveSlotTickLocked();
@@ -1863,7 +2228,7 @@ sealed class InputStream : IDisposable
         }
         catch (Exception ex)
         {
-            if (count > 0) BufferOrderedOutcomeLocked(++btAsyncNextSeq, data[0], failed: true);
+            if (count > 0) BufferOrderedOutcomeLocked(++btAsyncNextSeq, data[0], failed: true, isKeepAlive: isKeepAlive);
             error = ex.Message;
             completions = TakeCompletionsLocked();
             return BtStreamWriteResult.Failed;
@@ -1873,6 +2238,13 @@ sealed class InputStream : IDisposable
             System.Threading.Monitor.Exit(writeGate);
         }
     }
+
+    // Strictly non-blocking Bluetooth Anti-Sniff keepalive submission for HID/pacer paths:
+    // reuses pre-allocated 4-slot pool buffers, never opens handles or allocates buffers/CTS on the caller thread
+    // (returns FallbackSync if unprimed/recovering). Pending overlapped FileStream.WriteAsync IRPs use the existing
+    // 4-slot Task completion mechanism (same as 0x39/0x32 streaming) at <= 4-10 Hz.
+    internal BtStreamWriteResult TryWriteBtKeepAliveNonBlocking(byte[] kaBuf, int count, out BtStreamCompletionBatch completions) =>
+        TrySubmitBtStreamingWrite(kaBuf, count, out _, out completions, isKeepAlive: true, tryEnterMs: 0, allowLazyInit: false);
 
     public void Write(byte[] data) => Write(data, data.Length, out _);
     public void Write(byte[] data, int count) => Write(data, count, out _);
@@ -1915,6 +2287,7 @@ sealed class InputStream : IDisposable
                         btAsyncSubmitTicks[0] = Environment.TickCount64;
                         btAsyncSubmitSeq[0] = ++btAsyncNextSeq;
                         btAsyncReportIds[0] = count > 0 ? data[0] : (byte)0;
+                        btAsyncIsKeepAlive[0] = false;
                         btAsyncOutcomeRecorded[0] = true; // Sync TimeoutException is already surfaced to caller.
                         CancelStuckBtAsyncPoolLocked();
                         throw new TimeoutException(L.T("手柄写入超时","Controller write timed out"));
@@ -2052,6 +2425,7 @@ sealed class InputStream : IDisposable
             btAsyncSubmitTicks[i] = 0;
             btAsyncSubmitSeq[i] = 0;
             btAsyncReportIds[i] = 0;
+            btAsyncIsKeepAlive[i] = false;
             btAsyncOutcomeRecorded[i] = false;
             if (t != null && !t.IsCompleted) pendingBtTasks.Add(t);
             else if (t != null && t.IsFaulted) _ = t.Exception;

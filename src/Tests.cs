@@ -4833,6 +4833,7 @@ static class Tests
                           emptyGeneral.RadialTrigger == RadialTrigger.MuteHold &&
                           emptyGeneral.HudPosition == OverlayPosition.BottomCenter &&
                           emptyGeneral.RadialPosition == OverlayPosition.Center &&
+                          emptyGeneral.BtAntiSniff &&
                           emptyGeneral.OnboardingVersion == 0 &&
                           emptyGeneral.HeadphoneSafeCap == null &&
                           emptyGeneral.EffectiveHeadphoneSafeCap == !StoreEnv.IsStoreBuild &&
@@ -4858,6 +4859,7 @@ static class Tests
                           oldGeneral.RadialTrigger == RadialTrigger.MuteHold &&
                           oldGeneral.HudPosition == OverlayPosition.BottomCenter &&
                           oldGeneral.RadialPosition == OverlayPosition.Center &&
+                          oldGeneral.BtAntiSniff &&
                           oldGeneral.OnboardingVersion == 0 &&
                           oldGeneral.Bindings.Length == Shortcut.Count &&
                           oldGeneral.Bindings[0] == new Shortcut(3, 123),
@@ -5018,7 +5020,9 @@ static class Tests
                     var dbgStatus = new DebugStatusSnapshot(
                         "DualSense", "蓝牙", 500, true, 90, false, false, true, true, false,
                         OutputMode.DS5, OutputMode.XInput, null, "DS5", 0, 0,
-                        false, false, false, BtAudioRoute.Headphone, true, "Intel BT", "Registered", "250Hz",
+                        false, false, false, BtAudioRoute.Headphone, true, "Intel BT",
+                        true, 12, 1, "None",
+                        "Registered", "250Hz",
                         new DebugBtSnapshot(true, "Opus 1.5", true, true, true, false, 10, 20, 30, 12, 0, 0, 0, 0, ""),
                         false, true, false, false, "Dark", 1.25, "正常", "");
                     string statusJson = System.Text.Json.JsonSerializer.Serialize(dbgStatus, DebugJsonContext.Relaxed.DebugStatusSnapshot);
@@ -5026,7 +5030,9 @@ static class Tests
                     var stRoot = statusDoc.RootElement;
                     Check(HasExactKeys(stRoot, "Model", "Connection", "Rate", "FullReport", "Battery", "Charging", "Paused", "Manage", "Managed", "Released",
                               "Requested", "UsbMode", "BluetoothMode", "Actual", "ActiveIndex", "EditingIndex", "XboxOneGipActive", "XboxOneGipFallback",
-                              "UsbAudioBridgeActive", "BtAudioRoute", "AllowBtMic", "BtRadio", "UsbipFilter", "Overclock", "BtDebug",
+                              "UsbAudioBridgeActive", "BtAudioRoute", "AllowBtMic", "BtRadio",
+                              "BtAntiSniffEnabled", "BtKeepAliveSent", "BtEnhancedRetries", "BtPollingIssue",
+                              "UsbipFilter", "Overclock", "BtDebug",
                               "GameBar", "Auto", "KeepRunning", "AlwaysAdmin", "Theme", "Scale", "Note", "Warning") &&
                           HasExactKeys(stRoot.GetProperty("BtDebug"), "IsOpusAvailable", "OpusVersion", "AsyncWritePoolActive", "VoiceCoilActive",
                               "AudioStreaming", "MicDuplexActive", "Packets31", "Packets32", "Packets39", "RingLevelMs",
@@ -5035,8 +5041,12 @@ static class Tests
                           stRoot.GetProperty("UsbMode").GetString() == "XInput" &&
                           stRoot.GetProperty("BluetoothMode").ValueKind == System.Text.Json.JsonValueKind.Null &&
                           stRoot.GetProperty("BtAudioRoute").GetString() == "Headphone" &&
+                          stRoot.GetProperty("BtAntiSniffEnabled").GetBoolean() &&
+                          stRoot.GetProperty("BtKeepAliveSent").GetInt64() == 12 &&
+                          stRoot.GetProperty("BtEnhancedRetries").GetInt64() == 1 &&
+                          stRoot.GetProperty("BtPollingIssue").GetString() == "None" &&
                           statusJson.Contains("\"蓝牙\"", StringComparison.Ordinal),
-                          "SourceGen DebugStatusSnapshot preserves all 33 keys, BtDebug 15 keys, explicit null BluetoothMode, string enums, and unescaped CJK");
+                          "SourceGen DebugStatusSnapshot preserves all 37 keys, BtDebug 15 keys, explicit null BluetoothMode, string enums, and unescaped CJK");
 
                     var dbgManifest = new DebugManifest(1, "0.4.2", DateTimeOffset.UtcNow, false, new Dictionary<string, string> { ["helper.log"] = "included" }, 3, 0);
                     string manJson = System.Text.Json.JsonSerializer.Serialize(dbgManifest, DebugJsonContext.Relaxed.DebugManifest);
@@ -8273,6 +8283,660 @@ static class Tests
                               $"70+ min production wraparound & DSP invariants verified (telemetryZeroWrap={telemetryWrapOk}, ds4Wrap={ds4WrapOk}, audRing={prebufHeld}/{popWrapOk}/{popCrossR}/{urCrossOk}/{audTrimWrapOk}, hapTrim={hapTrimWrapOk}, denormal={denormalFlushed})");
                     }
                 }
+
+                // ---- Bluetooth 30-33Hz Sniff Investigation & Anti-Sniff Regression Suite (c_shll82) ----
+                {
+                    // 1) Zero-flag 0x31 BT keepalive packet: valid CRC32(0xA2), rolling seq, zero flag bytes
+                    var kaBuf = new byte[78];
+                    int kaLen = Reports.WriteBtKeepAlive31(kaBuf, 5);
+                    bool kaBodyZero = true;
+                    for (int kaByteIdx = 3; kaByteIdx < 50; kaByteIdx++) if (kaBuf[kaByteIdx] != 0) { kaBodyZero = false; break; }
+                    uint kaExpectedCrc = Reports.Crc(0xa2, kaBuf.AsSpan(0, 74));
+                    uint kaActualCrc = BinaryPrimitives.ReadUInt32LittleEndian(kaBuf.AsSpan(74, 4));
+                    Check(kaLen == 78 && kaBuf[0] == 0x31 && kaBuf[1] == 0x50 && kaBuf[2] == 0x10 &&
+                          kaBodyZero && kaActualCrc == kaExpectedCrc,
+                          "WriteBtKeepAlive31 emits 78B zero-flag 0x31 packet with rolling seq and valid 0xA2 CRC32");
+
+                    // 2) Feature Report buffer sizing for Windows HidD_GetFeature (FeatureReportByteLength = 64B)
+                    Check(InputStream.EffectiveFeatureLength(41, 64) == 64 &&
+                          InputStream.EffectiveFeatureLength(20, 64) == 64 &&
+                          InputStream.EffectiveFeatureLength(64, 64) == 64 &&
+                          InputStream.EffectiveFeatureLength(41, 0) == 41 &&
+                          InputStream.EffectiveFeatureLength(41, 41) == 41 &&
+                          InputStream.EffectiveFeatureLength(41, 1024) == 41,
+                          "InputStream.EffectiveFeatureLength pads 0x05/0x09 feature buffers to MaxFeatureReportLength (64B) with safe bounds");
+
+                    // 3) Bounded BT 0x05 enhanced-report retry state machine (budget consumed ONLY when retry actually starts)
+                    BtEnhancedReportRetry enhRetry = default;
+                    Check(!enhRetry.ShouldRetry(isBluetooth: false, frameFull: false, nowMs: 1000) &&
+                          !enhRetry.ShouldRetry(isBluetooth: true, frameFull: true, nowMs: 1000),
+                          "BtEnhancedReportRetry ignores USB and already-full 0x31 frames");
+                    Check(!enhRetry.IsRetryDue(true, false, 1000) && !enhRetry.IsRetryDue(true, false, 1499) &&
+                          enhRetry.IsRetryDue(true, false, 1500) && enhRetry.Attempts == 0 && enhRetry.TotalRetries == 0,
+                          "BtEnhancedReportRetry waits 500ms and does not consume retry budget before RecordRetryStarted");
+                    enhRetry.RecordRetryStarted(1500);
+                    Check(enhRetry.Attempts == 1 &&
+                          !enhRetry.ShouldRetry(true, false, 2999) &&
+                          enhRetry.ShouldRetry(true, false, 3000) && enhRetry.Attempts == 2 &&
+                          !enhRetry.ShouldRetry(true, false, 5999) &&
+                          enhRetry.ShouldRetry(true, false, 6000) && enhRetry.Attempts == 3 &&
+                          !enhRetry.ShouldRetry(true, false, 20_000) && enhRetry.TotalRetries == 3,
+                          "BtEnhancedReportRetry backs off 500ms -> 1500ms -> 3000ms and caps at 3 retries");
+                    enhRetry.OnFullReportObserved();
+                    Check(enhRetry.Attempts == 0 && !enhRetry.ShouldRetry(true, false, 25_000) &&
+                          enhRetry.ShouldRetry(true, false, 25_500) && enhRetry.TotalRetries == 4,
+                          "BtEnhancedReportRetry resets retry budget after observing a full 0x31 frame");
+
+                    // 4) Activity-gated BT Anti-Sniff keepalive policy (B3 classic rumble gate, B4 bounded probe & expiry, B5 completion backoff)
+                    BtAntiSniffPolicy kaPol = default;
+                    kaPol.RecordUserActivity(1000);
+                    long kaUntilActive = kaPol.ComputeActiveUntilMs(enabled: true, diagnosticsActive: false, nowMs: 1000);
+                    Check(kaUntilActive == 6000 &&
+                          !kaPol.ShouldSend(enabled: false, true, true, true, false, kaUntilActive, 250, 1000) &&
+                          !kaPol.ShouldSend(true, isBluetooth: false, true, true, false, kaUntilActive, 250, 1000) &&
+                          !kaPol.ShouldSend(true, true, frameFull: false, true, false, kaUntilActive, 250, 1000) &&
+                          !kaPol.ShouldSend(true, true, true, startupReady: false, false, kaUntilActive, 250, 1000) &&
+                          !kaPol.ShouldSend(true, true, true, true, classicRumbleActive: true, kaUntilActive, 250, 1000),
+                          "BtAntiSniffPolicy respects enabled, Bluetooth, full 0x31, startup-grace, and classic-rumble inhibition gates");
+                    Check(kaPol.ShouldSend(true, true, true, true, false, kaUntilActive, 250, 1000),
+                          "BtAntiSniffPolicy fires on active user input when no recent outbound write occurred");
+                    kaPol.RecordOutboundWrite(1000);
+                    Check(!kaPol.ShouldSend(true, true, true, true, false, kaUntilActive, 250, 1249) &&
+                          kaPol.ShouldSend(true, true, true, true, false, kaUntilActive, 250, 1250),
+                          "BtAntiSniffPolicy suppresses keepalive when real outbound traffic occurred within 250ms");
+                    Check(!kaPol.ShouldSend(true, true, true, true, false, kaUntilActive, 33, 1099) &&
+                          kaPol.ShouldSend(true, true, true, true, false, kaUntilActive, 33, 1100),
+                          "BtAntiSniffPolicy steps up to 100ms wake cadence when measured BT rate is < 80Hz");
+                    Check(!kaPol.ShouldSend(true, true, true, true, false, kaUntilActive, 33, 6000) &&
+                          kaPol.NextWakeDelayMs(true, true, true, true, false, kaUntilActive, 33, 6000, 5000) == 5000,
+                          "BtAntiSniffPolicy stops sending once absolute activeUntilMs (5s holdover) expires");
+                    // Bounded one-shot QuickFlyout low-rate probe budget (3s max, NEVER self-renews while open)
+                    kaPol.UpdateTelemetryProbe(telemetryRequested: true, lowRate: true, nowMs: 10_000);
+                    long probeUntil1 = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: false, nowMs: 10_000);
+                    kaPol.UpdateTelemetryProbe(telemetryRequested: true, lowRate: true, nowMs: 13_000);
+                    long probeUntilExpired = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: false, nowMs: 13_000);
+                    kaPol.UpdateTelemetryProbe(telemetryRequested: false, lowRate: false, nowMs: 13_500);
+                    kaPol.UpdateTelemetryProbe(telemetryRequested: true, lowRate: true, nowMs: 14_000);
+                    long probeUntilReopened = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: false, nowMs: 14_000);
+                    Check(probeUntil1 == 13_000 && probeUntilExpired == 0 && probeUntilReopened == 17_000,
+                          "BtAntiSniffPolicy caps QuickFlyout low-rate probe to one-shot 3s budget without self-renewal");
+                    // Bounded renewable Hardware Test diagnostics lease (now + 2500ms > 2000ms backoff, never long.MaxValue; immediately reverts on close)
+                    kaPol.RecordUserActivity(19_000); // normal activity holdover until 24_000
+                    long diagUntilWithActivity = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: true, nowMs: 20_000);
+                    long diagUntilIdle = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: true, nowMs: 25_000);
+                    long diagRevokedIdle = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: false, nowMs: 25_100);
+                    Check(BtAntiSniffPolicy.DiagnosticsLeaseMs == 2_500 &&
+                          BtAntiSniffPolicy.DiagnosticsLeaseMs > BtAntiSniffPolicy.FailureBackoffMs &&
+                          diagUntilWithActivity == 24_000 &&
+                          diagUntilIdle == 25_000 + BtAntiSniffPolicy.DiagnosticsLeaseMs &&
+                          diagUntilIdle != long.MaxValue &&
+                          diagRevokedIdle == 0 &&
+                          kaPol.ShouldSend(true, true, true, true, false, diagUntilIdle, 33, 25_000) &&
+                          !kaPol.ShouldSend(true, true, true, true, false, diagUntilIdle, 33, 25_000 + BtAntiSniffPolicy.DiagnosticsLeaseMs),
+                          "BtAntiSniffPolicy grants bounded 2500ms (>2000ms backoff) renewable Hardware Test lease and reverts immediately on close");
+                    // Async completion attribution: KeepAliveFailed -> 2000ms backoff, KeepAliveOk -> SentCount++, and NextWakeDelayMs wakes at backoff expiry (not 5s maxWaitMs)
+                    InputStream.BtStreamCompletionBatch kaBatch = default;
+                    kaBatch.Add(InputStream.BtCompletionKind.KeepAliveOk);
+                    kaBatch.Add(InputStream.BtCompletionKind.KeepAliveFailed);
+                    kaPol.ApplyCompletions(in kaBatch, 25_000, out int kaApplyOk, out int kaApplyFail);
+                    int wakeDiagBackoff = kaPol.NextWakeDelayMs(true, true, true, true, false, diagUntilIdle, 33, 25_000, 5000);
+                    int wakeBoundaryBackoff = kaPol.NextWakeDelayMs(true, true, true, true, false, 27_000, 33, 25_000, 5000);
+                    long diagRenewed = kaPol.ComputeActiveUntilMs(true, diagnosticsActive: true, nowMs: 27_000);
+                    Check(kaApplyOk == 1 && kaApplyFail == 1 && kaPol.SentCount == 1 &&
+                          wakeDiagBackoff == 2000 && wakeBoundaryBackoff == 2000 &&
+                          !kaPol.ShouldSend(true, true, true, true, false, diagRenewed, 33, 26_999) &&
+                          kaPol.ShouldSend(true, true, true, true, false, diagRenewed, 33, 27_000),
+                          $"BtAntiSniffPolicy attributes KeepAliveOk, wakes at 2000ms backoff expiry (wake={wakeDiagBackoff},{wakeBoundaryBackoff}), and resumes cleanly");
+
+                    // 5) InputStream KeepAliveOk / KeepAliveFailed / PoolFull attribution & live BluetoothPacer integration (PipeDirection.InOut, bounded async reads)
+                    {
+                        static (System.IO.Pipes.NamedPipeServerStream Srv, InputStream Stream) MakeKaPipe(string tag)
+                        {
+                            string pipeName = $"DualFusion-{tag}-{Guid.NewGuid():N}";
+                            var kaSrv = new System.IO.Pipes.NamedPipeServerStream(
+                                pipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+                                System.IO.Pipes.PipeTransmissionMode.Byte,
+                                System.IO.Pipes.PipeOptions.Asynchronous);
+                            var kaConn = kaSrv.WaitForConnectionAsync();
+                            var kaCli = new FileStream(@"\\.\pipe\" + pipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                            if (!kaConn.Wait(2000)) { kaCli.Dispose(); kaSrv.Dispose(); throw new TimeoutException("BT keepalive pipe timeout: " + tag); }
+                            return (kaSrv, new InputStream(kaCli, isBt: true, maxOutputReportLength: 547));
+                        }
+
+                        // 5a) InputStream: KeepAliveFailed does NOT emit slotError (zero error pollution), while OtherFailed DOES; PoolFull skips immediately under gate contention
+                        {
+                            var (kaAttrSrv, kaAttrStream) = MakeKaPipe("BtKaAttr");
+                            using (kaAttrSrv)
+                            using (kaAttrStream)
+                            {
+                                kaAttrStream.SetActiveSlotForTesting(0, 0x31, System.Threading.Tasks.Task.FromException(new IOException("ka fault")), Environment.TickCount64, isKeepAlive: true);
+                                kaAttrStream.SetActiveSlotForTesting(1, 0x31, System.Threading.Tasks.Task.CompletedTask, Environment.TickCount64, isKeepAlive: true);
+                                bool drainedKaAttr = kaAttrStream.TryDrainBtStreamingCompletions(out var kaAttrComp, out string? kaAttrErr);
+                                Check(drainedKaAttr && kaAttrErr == null && kaAttrComp.Count == 2 &&
+                                      kaAttrComp[0] == InputStream.BtCompletionKind.KeepAliveFailed &&
+                                      kaAttrComp[1] == InputStream.BtCompletionKind.KeepAliveOk,
+                                      "InputStream attributes KeepAliveFailed/KeepAliveOk in submission order without polluting slotError");
+
+                                kaAttrStream.SetActiveSlotForTesting(0, 0x31, System.Threading.Tasks.Task.FromException(new IOException("other fault")), Environment.TickCount64, isKeepAlive: false);
+                                bool drainedOtherAttr = kaAttrStream.TryDrainBtStreamingCompletions(out var otherAttrComp, out string? otherAttrErr);
+                                Check(drainedOtherAttr && otherAttrErr != null && otherAttrComp.Count == 1 &&
+                                      otherAttrComp[0] == InputStream.BtCompletionKind.OtherFailed,
+                                      "InputStream preserves slotError and OtherFailed for non-keepalive 0x31 faults");
+
+                                // PoolFull check when writeGate is contended (non-blocking 0ms tryEnter)
+                                InputStream.BtStreamWriteResult busyRes = InputStream.BtStreamWriteResult.Queued;
+                                using var heldGateEvt = new ManualResetEventSlim(false);
+                                using var releaseGateEvt = new ManualResetEventSlim(false);
+                                var gateHolder = System.Threading.Tasks.Task.Run(() =>
+                                {
+                                    kaAttrStream.RunWithWriteGateHeldForTesting(() =>
+                                    {
+                                        heldGateEvt.Set();
+                                        releaseGateEvt.Wait(1000);
+                                    });
+                                });
+                                Check(heldGateEvt.Wait(1000), "writeGate holder acquired lock for PoolFull check");
+                                busyRes = kaAttrStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                releaseGateEvt.Set();
+                                gateHolder.Wait(1000);
+                                Check(busyRes == InputStream.BtStreamWriteResult.PoolFull,
+                                      "TryWriteBtKeepAliveNonBlocking returns PoolFull immediately without blocking when writeGate is busy");
+
+                                // R2-B3: Unprimed non-blocking keepalive returns FallbackSync (no lazy open/alloc on HID hot path),
+                                // then queues cleanly once PrewarmBtAsyncPool() runs at session setup.
+                                var unprimedRes = kaAttrStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                kaAttrStream.PrewarmBtAsyncPool();
+                                var primedPipeDrain = System.Threading.Tasks.Task.Run(() =>
+                                {
+                                    var drainBuf = new byte[547];
+                                    int drainedTotal = 0;
+                                    while (drainedTotal < drainBuf.Length)
+                                    {
+                                        int gotByte = kaAttrSrv.Read(drainBuf, drainedTotal, drainBuf.Length - drainedTotal);
+                                        if (gotByte <= 0) break;
+                                        drainedTotal += gotByte;
+                                    }
+                                });
+                                var primedRes = kaAttrStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                primedPipeDrain.Wait(1000);
+                                InputStream.BtStreamCompletionBatch primedComp = default;
+                                bool primedDrained = SpinWait.SpinUntil(() => kaAttrStream.TryDrainBtStreamingCompletions(out primedComp, out _), 1000);
+                                Check(unprimedRes == InputStream.BtStreamWriteResult.FallbackSync &&
+                                      primedRes == InputStream.BtStreamWriteResult.Queued &&
+                                      primedDrained && primedComp.Count == 1 && primedComp[0] == InputStream.BtCompletionKind.KeepAliveOk,
+                                      $"TryWriteBtKeepAliveNonBlocking avoids lazy alloc until PrewarmBtAsyncPool (unprimed={unprimedRes}, primed={primedRes})");
+
+                                // R2-B1: Sync player-LED stream.Write(..., out drained) interleaving drains prior async KeepAliveFailed
+                                // so non-pacer Keyboard/Virtual paths trigger the 2000ms backoff instead of swallowing completions!
+                                kaAttrStream.SetActiveSlotForTesting(0, 0x31, System.Threading.Tasks.Task.FromException(new IOException("interleaved ka fault")), Environment.TickCount64, isKeepAlive: true);
+                                var playerLedSyncBuf = Reports.Make(bt: true, 3, new Profile(), 0, light: false, triggers: false, vibration: false, playerLeds: 0x04);
+                                var syncDrainTask = System.Threading.Tasks.Task.Run(() =>
+                                {
+                                    var drainSyncBuf = new byte[547];
+                                    int gotSync = 0;
+                                    while (gotSync < drainSyncBuf.Length)
+                                    {
+                                        int rd = kaAttrSrv.Read(drainSyncBuf, gotSync, drainSyncBuf.Length - gotSync);
+                                        if (rd <= 0) break;
+                                        gotSync += rd;
+                                    }
+                                });
+                                kaAttrStream.Write(playerLedSyncBuf, playerLedSyncBuf.Length, out var interleavedDrained);
+                                syncDrainTask.Wait(1000);
+                                BtAntiSniffPolicy interleavedPol = default;
+                                long interNow = 50_000;
+                                interleavedPol.RecordUserActivity(interNow);
+                                long interUntil = interleavedPol.ComputeActiveUntilMs(true, false, interNow);
+                                interleavedPol.ApplyCompletions(in interleavedDrained, interNow, out int interOk, out int interFail);
+                                interleavedPol.RecordOutboundWrite(interNow);
+                                Check(interleavedDrained.Count == 1 &&
+                                      interleavedDrained[0] == InputStream.BtCompletionKind.KeepAliveFailed &&
+                                      interOk == 0 && interFail == 1 &&
+                                      !interleavedPol.ShouldSend(true, true, true, true, false, interUntil, 33, interNow + 1999) &&
+                                      interleavedPol.ShouldSend(true, true, true, true, false, interUntil, 33, interNow + 2000),
+                                      "Sync player-LED Write(..., out drained) propagates prior async KeepAliveFailed into 2000ms backoff");
+
+                                // R2-B4: Stuck keepalive IRP trips 250ms cancel + 1500ms terminal fault even after keepalive demand expires
+                                var stuckKaTcs = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                long stuckT0 = 80_000;
+                                kaAttrStream.SetActiveSlotForTesting(0, 0x31, stuckKaTcs.Task, stuckT0, isKeepAlive: true);
+                                bool faultBeforeCancel = kaAttrStream.EvaluateBtWriteTerminalFault(stuckT0 + 249);
+                                bool faultAtCancel = kaAttrStream.EvaluateBtWriteTerminalFault(stuckT0 + 250);
+                                bool faultBeforeTerminal = kaAttrStream.EvaluateBtWriteTerminalFault(stuckT0 + 250 + 1499);
+                                bool faultAtTerminal = kaAttrStream.EvaluateBtWriteTerminalFault(stuckT0 + 250 + 1500);
+                                kaAttrStream.TryDrainBtStreamingCompletions(out var stuckComp, out _);
+                                stuckKaTcs.TrySetResult(0);
+                                Check(!faultBeforeCancel && !faultAtCancel && !faultBeforeTerminal && faultAtTerminal &&
+                                      kaAttrStream.IsBtWriteTransportFaulted &&
+                                      stuckComp.Count == 1 && stuckComp[0] == InputStream.BtCompletionKind.KeepAliveFailed,
+                                      "Stuck BT keepalive IRP cancels at 250ms (KeepAliveFailed) and trips terminal fault at +1500ms even when idle");
+                            }
+                        }
+
+                        // 5a2) R2-B2 + R2-M4: Actual TryStartEnableMotionAsync() unified single-flight, atomic Calibration publish, and Dispose() tracking
+                        {
+                            var (emSrv, emStream) = MakeKaPipe("BtEnableMotion05");
+                            using (emSrv)
+                            using (emStream)
+                            {
+                                using var emStarted = new ManualResetEventSlim(false);
+                                using var emRelease = new ManualResetEventSlim(false);
+                                int emCalls = 0;
+                                emStream.Feature05OverrideForTesting = f05Buf =>
+                                {
+                                    Interlocked.Increment(ref emCalls);
+                                    emStarted.Set();
+                                    emRelease.Wait(2000);
+                                    // Populate a valid synthetic BT Feature 0x05 calibration payload (41B + 0xA3 CRC32)
+                                    f05Buf[0] = 0x05;
+                                    for (int axis = 0; axis < 3; axis++)
+                                    {
+                                        BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(1 + axis * 2, 2), 0); // gyro bias
+                                        BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(7 + axis * 4, 2), 10000); // gyro plus
+                                        BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(9 + axis * 4, 2), -10000); // gyro minus
+                                        BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(23 + axis * 4, 2), 8192); // accel plus
+                                        BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(25 + axis * 4, 2), -8192); // accel minus
+                                    }
+                                    BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(19, 2), 625); // speed plus (speed2x=1250 -> scale=1.0)
+                                    BinaryPrimitives.WriteInt16LittleEndian(f05Buf.AsSpan(21, 2), 625); // speed minus
+                                    BinaryPrimitives.WriteUInt32LittleEndian(f05Buf.AsSpan(37, 4), Reports.Crc(0xa3, f05Buf.AsSpan(0, 37)));
+                                    return true;
+                                };
+                                bool emStart1 = emStream.TryStartEnableMotionAsync();
+                                Check(emStart1 && emStarted.Wait(1000) && emStream.IsFeature05InFlightForTesting,
+                                      "TryStartEnableMotionAsync launches off-thread Feature 0x05 op");
+                                bool emStart2 = emStream.TryStartEnableMotionAsync();
+                                bool emSyncWhileAsync = emStream.EnableMotion();
+                                emRelease.Set();
+                                bool emDone = SpinWait.SpinUntil(() => !emStream.IsFeature05InFlightForTesting, 1500);
+                                var emCalSnap = emStream.Calibration;
+                                Check(!emStart2 && !emSyncWhileAsync && emDone && Volatile.Read(ref emCalls) == 1 && emCalSnap.Valid,
+                                      $"EnableMotion() and TryStartEnableMotionAsync() share strict single-flight gate and publish atomic Calibration (calls={emCalls}, valid={emCalSnap.Valid})");
+                            }
+
+                            // Verify Dispose() tracks still-running TryStartEnableMotionAsync() via unsettled cleanup task
+                            var (emDispSrv, emDispStream) = MakeKaPipe("BtEnableMotionDispose");
+                            using var emDispStarted = new ManualResetEventSlim(false);
+                            using var emDispRelease = new ManualResetEventSlim(false);
+                            emDispStream.Feature05OverrideForTesting = _ =>
+                            {
+                                emDispStarted.Set();
+                                emDispRelease.Wait(3000);
+                                return false;
+                            };
+                            bool emDispStart = emDispStream.TryStartEnableMotionAsync();
+                            Check(emDispStart && emDispStarted.Wait(1000), "TryStartEnableMotionAsync active prior to Dispose()");
+                            emDispStream.Dispose();
+                            bool unsettledDuringBlock = !emDispStream.DisposeHandlesSettled && emDispStream.UnsettledCleanupTask != null;
+                            emDispRelease.Set();
+                            bool settledAfterRelease = emDispStream.UnsettledCleanupTask == null || emDispStream.UnsettledCleanupTask.Wait(1500);
+                            emDispSrv.Dispose();
+                            Check(unsettledDuringBlock && settledAfterRelease,
+                                  "InputStream.Dispose() tracks in-flight TryStartEnableMotionAsync() in UnsettledCleanupTask until settled");
+
+                            // R3-M3: Reverse single-flight — synchronous EnableMotion() timeout keeps gate held until
+                            // background ioctl completes, rejecting async retry during timeout and re-allowing after completion.
+                            var (emRevSrv, emRevStream) = MakeKaPipe("BtEnableMotionSyncTimeout");
+                            using (emRevSrv)
+                            using (emRevStream)
+                            {
+                                using var revStarted = new ManualResetEventSlim(false);
+                                using var revRelease = new ManualResetEventSlim(false);
+                                int revCalls = 0;
+                                emRevStream.Feature05OverrideForTesting = _ =>
+                                {
+                                    int callNum = Interlocked.Increment(ref revCalls);
+                                    if (callNum == 1)
+                                    {
+                                        revStarted.Set();
+                                        revRelease.Wait(3000);
+                                    }
+                                    return false;
+                                };
+                                bool revSyncOk = emRevStream.EnableMotion(); // times out after 400ms while call #1 still blocked
+                                bool revInFlightAfterTimeout = emRevStream.IsFeature05InFlightForTesting;
+                                bool revAsyncRejected = !emRevStream.TryStartEnableMotionAsync();
+                                int revCallsWhileBlocked = Volatile.Read(ref revCalls);
+                                revRelease.Set();
+                                bool revCleared = SpinWait.SpinUntil(() => !emRevStream.IsFeature05InFlightForTesting, 1500);
+                                bool revAsyncAllowedAfter = emRevStream.TryStartEnableMotionAsync();
+                                bool revCall2Done = SpinWait.SpinUntil(() => Volatile.Read(ref revCalls) == 2 && !emRevStream.IsFeature05InFlightForTesting, 1500);
+                                Check(!revSyncOk && revStarted.IsSet && revInFlightAfterTimeout && revAsyncRejected &&
+                                      revCallsWhileBlocked == 1 && revCleared && revAsyncAllowedAfter && revCall2Done,
+                                      $"Sync EnableMotion() timeout blocks concurrent TryStartEnableMotionAsync() until ioctl finishes, then re-allows (calls={revCalls})");
+                            }
+                        }
+
+                        // 5a3) R3-B1: Recoverable 250ms cancel (non-terminal) -> off-thread TryScheduleBtAsyncPoolRecovery() -> Queued -> KeepAliveOk
+                        {
+                            static System.Threading.Tasks.Task DrainOnePacket547Async(System.IO.Pipes.NamedPipeServerStream srv) =>
+                                System.Threading.Tasks.Task.Run(() =>
+                                {
+                                    var pbuf = new byte[547];
+                                    int gotTotal = 0;
+                                    while (gotTotal < pbuf.Length)
+                                    {
+                                        int nRd = srv.Read(pbuf, gotTotal, pbuf.Length - gotTotal);
+                                        if (nRd <= 0) break;
+                                        gotTotal += nRd;
+                                    }
+                                });
+
+                            // Exclusive recoverable 250ms cancel -> IRP unwinds -> FallbackSync -> TryScheduleBtAsyncPoolRecovery -> Queued -> KeepAliveOk
+                            {
+                                var (recSrv, recStream) = MakeKaPipe("BtKaRecoverExcl");
+                                using (recSrv)
+                                using (recStream)
+                                {
+                                    recStream.PrewarmBtAsyncPool();
+                                    var recDrain1 = DrainOnePacket547Async(recSrv);
+                                    var recRes1 = recStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                    recDrain1.Wait(1000);
+                                    InputStream.BtStreamCompletionBatch recComp1 = default;
+                                    bool recOk1 = SpinWait.SpinUntil(() => recStream.TryDrainBtStreamingCompletions(out recComp1, out _), 1000);
+
+                                    // Simulate 250ms recoverable stall, then let IRP unwind cleanly before 1500ms terminal fault
+                                    var recCancelTcs = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                    long recT0 = 100_000;
+                                    recStream.SetActiveSlotForTesting(0, 0x31, recCancelTcs.Task, recT0, isKeepAlive: true);
+                                    bool recNotTerminal = !recStream.EvaluateBtWriteTerminalFault(recT0 + 250);
+                                    recCancelTcs.TrySetCanceled();
+                                    recStream.TryDrainBtStreamingCompletions(out var recCancelComp, out _);
+                                    // Unprimed after CancelStuckBtAsyncPoolLocked detached btAsyncBufs: non-blocking returns FallbackSync
+                                    var recBeforeRecover = recStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                    BtAntiSniffPolicy recPol = default;
+                                    recPol.RecordUserActivity(recT0 + 250);
+                                    long recActiveUntil = recPol.ComputeActiveUntilMs(true, false, recT0 + 250);
+                                    recPol.ApplyCompletions(in recCancelComp, recT0 + 250, out _, out int recFailCnt);
+                                    bool recScheduled = recStream.TryScheduleBtAsyncPoolRecovery();
+                                    bool recRecovered = SpinWait.SpinUntil(() => !recStream.IsBtAsyncPoolRecoveringForTesting, 1500);
+                                    bool recBackoffSuppressed = !recPol.ShouldSend(true, true, true, true, false, recActiveUntil, 33, recT0 + 250 + 1999);
+                                    bool recBackoffExpired = recPol.ShouldSend(true, true, true, true, false, recActiveUntil, 33, recT0 + 250 + 2000);
+                                    var recDrain2 = DrainOnePacket547Async(recSrv);
+                                    var recRes2 = recStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                    recDrain2.Wait(1000);
+                                    InputStream.BtStreamCompletionBatch recComp2 = default;
+                                    bool recOk2 = SpinWait.SpinUntil(() => recStream.TryDrainBtStreamingCompletions(out recComp2, out _), 1000);
+
+                                    Check(recRes1 == InputStream.BtStreamWriteResult.Queued && recOk1 && recComp1[0] == InputStream.BtCompletionKind.KeepAliveOk &&
+                                          recNotTerminal && !recStream.IsBtWriteTransportFaulted && recFailCnt == 1 &&
+                                          recBeforeRecover == InputStream.BtStreamWriteResult.FallbackSync &&
+                                          recScheduled && recRecovered && recBackoffSuppressed && recBackoffExpired &&
+                                          recRes2 == InputStream.BtStreamWriteResult.Queued && recOk2 && recComp2[0] == InputStream.BtCompletionKind.KeepAliveOk,
+                                          $"Exclusive BT async pool recovers off-thread after 250ms cancel and resumes Queued->KeepAliveOk (before={recBeforeRecover}, after={recRes2})");
+                                }
+                            }
+
+                            // Shared-handle recoverable 250ms cancel -> retiring drain unwinds -> off-thread reopen -> Queued -> KeepAliveOk
+                            {
+                                static (System.IO.Pipes.NamedPipeServerStream Srv, FileStream Cli) MakeRawPipePair(string tag)
+                                {
+                                    string pipeNm = $"DualFusion-{tag}-{Guid.NewGuid():N}";
+                                    var srvPipe = new System.IO.Pipes.NamedPipeServerStream(
+                                        pipeNm, System.IO.Pipes.PipeDirection.InOut, 1,
+                                        System.IO.Pipes.PipeTransmissionMode.Byte,
+                                        System.IO.Pipes.PipeOptions.Asynchronous);
+                                    var connT = srvPipe.WaitForConnectionAsync();
+                                    var cliPipe = new FileStream(@"\\.\pipe\" + pipeNm, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                                    if (!connT.Wait(2000)) { cliPipe.Dispose(); srvPipe.Dispose(); throw new TimeoutException("shared pipe timeout: " + tag); }
+                                    return (srvPipe, cliPipe);
+                                }
+                                var (shSrv1, shCli1) = MakeRawPipePair("BtKaRecoverSh1");
+                                var (shSrv2, shCli2) = MakeRawPipePair("BtKaRecoverSh2");
+                                using (shSrv1)
+                                using (shSrv2)
+                                using (var shStream = InputStream.CreateSharedAsyncForTesting(shCli1, 547))
+                                {
+                                    shStream.PrewarmBtAsyncPool();
+                                    shStream.BtAsyncRecoveryOpenOverrideForTesting = () => shCli2;
+                                    var shCancelTcs = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                    long shT0 = 120_000;
+                                    shStream.SetActiveSlotForTesting(0, 0x31, shCancelTcs.Task, shT0, isKeepAlive: true);
+                                    bool shNotTerminal = !shStream.EvaluateBtWriteTerminalFault(shT0 + 250);
+                                    bool shSchedWhileRetiring = shStream.TryScheduleBtAsyncPoolRecovery();
+                                    shCancelTcs.TrySetCanceled();
+                                    bool shRecovered = SpinWait.SpinUntil(() => !shStream.IsBtAsyncPoolRecoveringForTesting, 1500);
+                                    shStream.TryDrainBtStreamingCompletions(out var shCancelComp, out _);
+                                    var shDrain2 = DrainOnePacket547Async(shSrv2);
+                                    var shRes2 = shStream.TryWriteBtKeepAliveNonBlocking(kaBuf, kaLen, out _);
+                                    shDrain2.Wait(1000);
+                                    InputStream.BtStreamCompletionBatch shComp2 = default;
+                                    bool shOk2 = SpinWait.SpinUntil(() => shStream.TryDrainBtStreamingCompletions(out shComp2, out _), 1000);
+                                    Check(shNotTerminal && !shStream.IsBtWriteTransportFaulted && shSchedWhileRetiring && shRecovered &&
+                                          shCancelComp.Count >= 1 && shCancelComp[0] == InputStream.BtCompletionKind.KeepAliveFailed &&
+                                          shRes2 == InputStream.BtStreamWriteResult.Queued && shOk2 && shComp2[0] == InputStream.BtCompletionKind.KeepAliveOk,
+                                          $"Shared BT async pool waits for retiring drain, reopens off-thread, and resumes Queued->KeepAliveOk (res={shRes2})");
+                                }
+
+                                // R4-B1 + R4-M2: When inside-writeGate secondary validation fails during recovery (e.g. concurrent retiring drain),
+                                // the replacement handle must be disposed exactly once strictly AFTER writeGate is released.
+                                var (raceSrv1, raceCli1) = MakeRawPipePair("BtKaRaceSh1");
+                                string racePipe2Name = $"DualFusion-BtKaRaceSh2-{Guid.NewGuid():N}";
+                                var raceSrv2 = new System.IO.Pipes.NamedPipeServerStream(
+                                    racePipe2Name, System.IO.Pipes.PipeDirection.InOut, 1,
+                                    System.IO.Pipes.PipeTransmissionMode.Byte,
+                                    System.IO.Pipes.PipeOptions.Asynchronous);
+                                var raceConn2 = raceSrv2.WaitForConnectionAsync();
+                                int raceDisposeCount = 0;
+                                bool raceDisposedUnderGate = false;
+                                InputStream? raceStreamRef = null;
+                                var raceCli2 = new TrackingRecoveryFileStream(
+                                    @"\\.\pipe\" + racePipe2Name,
+                                    () =>
+                                    {
+                                        Interlocked.Increment(ref raceDisposeCount);
+                                        if (raceStreamRef?.IsWriteGateHeldByCurrentThreadForTesting == true)
+                                            Volatile.Write(ref raceDisposedUnderGate, true);
+                                    });
+                                Check(raceConn2.Wait(2000), "shared race recovery pipe #2 connected");
+                                var raceHandle = raceCli2.SafeFileHandle;
+                                using (raceSrv1)
+                                using (raceSrv2)
+                                using (var raceStream = InputStream.CreateSharedAsyncForTesting(raceCli1, 547))
+                                {
+                                    raceStreamRef = raceStream;
+                                    raceStream.PrewarmBtAsyncPool();
+                                    using var raceOpenEntered = new ManualResetEventSlim(false);
+                                    using var raceOpenRelease = new ManualResetEventSlim(false);
+                                    raceStream.BtAsyncRecoveryOpenOverrideForTesting = () =>
+                                    {
+                                        raceOpenEntered.Set();
+                                        raceOpenRelease.Wait(2000);
+                                        return raceCli2;
+                                    };
+                                    var raceCancelTcs = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                    long raceT0 = 140_000;
+                                    raceStream.SetActiveSlotForTesting(0, 0x31, raceCancelTcs.Task, raceT0, isKeepAlive: true);
+                                    raceStream.EvaluateBtWriteTerminalFault(raceT0 + 250);
+                                    raceCancelTcs.TrySetCanceled();
+                                    bool raceSched = raceStream.TryScheduleBtAsyncPoolRecovery();
+                                    Check(raceSched && raceOpenEntered.Wait(1500), "Recovery thread reached off-lock handle open");
+                                    // Trigger the inside-writeGate secondary validation failure before releasing the reopened handle
+                                    var raceConcurrentDrain = new System.Threading.Tasks.TaskCompletionSource<int>();
+                                    raceStream.SetRetiringDrainForTesting(raceConcurrentDrain.Task, Environment.TickCount64);
+                                    raceOpenRelease.Set();
+                                    bool raceFinished = SpinWait.SpinUntil(() => !raceStream.IsBtAsyncPoolRecoveringForTesting, 1500);
+                                    raceConcurrentDrain.TrySetResult(0);
+                                    Check(raceFinished &&
+                                          Volatile.Read(ref raceDisposeCount) == 1 &&
+                                          !Volatile.Read(ref raceDisposedUnderGate) &&
+                                          raceHandle.IsClosed,
+                                          $"Failed recovery race disposes replacement handle once strictly outside writeGate (disposes={raceDisposeCount}, underGate={raceDisposedUnderGate}, closed={raceHandle.IsClosed})");
+                                }
+                            }
+                        }
+
+                        // 5b) Live BluetoothPacer: bounded pipe reader — verifies idle=0, demand->KeepAliveOk, expiry->stops, classic rumble->inhibited, async fault->backoff w/ 0 WriteErrors
+                        {
+                            var (kaSrv, kaStream) = MakeKaPipe("BtKaPacer");
+                            var kaReceived = new List<byte[]>();
+                            using var kaPacketSignal = new SemaphoreSlim(0, 64);
+                            using var kaReaderCts = new CancellationTokenSource();
+                            var kaReader = System.Threading.Tasks.Task.Run(async () =>
+                            {
+                                var rbuf = new byte[547];
+                                try
+                                {
+                                    while (!kaReaderCts.IsCancellationRequested)
+                                    {
+                                        int got = 0;
+                                        while (got < rbuf.Length)
+                                        {
+                                            int nRead = await kaSrv.ReadAsync(rbuf, got, rbuf.Length - got, kaReaderCts.Token);
+                                            if (nRead <= 0) return;
+                                            got += nRead;
+                                        }
+                                        var packetCopy = new byte[rbuf.Length];
+                                        Buffer.BlockCopy(rbuf, 0, packetCopy, 0, rbuf.Length);
+                                        lock (kaReceived) kaReceived.Add(packetCopy);
+                                        kaPacketSignal.Release();
+                                    }
+                                }
+                                catch (OperationCanceledException) { }
+                            });
+                            using (kaSrv)
+                            using (kaStream)
+                            using (var kaPacer = new BluetoothPacer(kaStream, null, new NoopOpusEncoder(), new NoopOpusDecoder()))
+                            {
+                                // Idle: must emit 0 packets
+                                bool unexpectedIdle = kaPacketSignal.Wait(180);
+                                Check(!unexpectedIdle && kaPacer.PacketsKeepAliveSent == 0,
+                                      "BluetoothPacer emits zero keepalives while controller is idle");
+
+                                // Bounded absolute deadline: emits keepalives, confirms KeepAliveOk, then self-expires even without another hint!
+                                long kaWindowUntil = Environment.TickCount64 + 260;
+                                kaPacer.NotifyAntiSniffHint(enabled: true, activeUntilMs: kaWindowUntil, startupReady: true, measuredHz: 33);
+                                bool gotFirstKa = kaPacketSignal.Wait(1000);
+                                bool gotConfirmed = SpinWait.SpinUntil(() => kaPacer.PacketsKeepAliveSent >= 1, 1000);
+                                byte[]? firstKa = null;
+                                lock (kaReceived) if (kaReceived.Count > 0) firstKa = kaReceived[0];
+                                bool kaBodyClean = firstKa != null && firstKa[0] == 0x31 && firstKa[2] == 0x10;
+                                if (kaBodyClean)
+                                {
+                                    for (int kaIdx = 3; kaIdx < 50; kaIdx++) if (firstKa![kaIdx] != 0) { kaBodyClean = false; break; }
+                                    kaBodyClean = kaBodyClean && BinaryPrimitives.ReadUInt32LittleEndian(firstKa!.AsSpan(74, 4)) == Reports.Crc(0xa2, firstKa.AsSpan(0, 74));
+                                }
+                                // Wait past kaWindowUntil + drain any already-queued packet, then verify pacer self-stops
+                                SpinWait.SpinUntil(() => Environment.TickCount64 >= kaWindowUntil + 120, 1000);
+                                while (kaPacketSignal.Wait(0)) { }
+                                bool emittedAfterExpiry = kaPacketSignal.Wait(280);
+                                var snapKa = kaPacer.GetDebugSnapshot();
+                                Check(gotFirstKa && gotConfirmed && kaBodyClean && !emittedAfterExpiry &&
+                                      snapKa.WriteErrors == 0 && snapKa.PacketsKeepAlive >= 1 &&
+                                      !kaPacer.HasActiveClassicRumble && !kaPacer.HasTouchedTriggers && !kaPacer.HasTouchedLight,
+                                      $"BluetoothPacer confirms KeepAliveOk, stays clean, and self-stops on absolute expiry (sent={snapKa.PacketsKeepAlive}, err={snapKa.WriteErrors})");
+
+                                // Classic rumble latched: must inhibit zero-flag keepalives (B3)
+                                var rumblePkt = Reports.Make(bt: true, 1, new Profile { Rumble = 100 }, 0x6060, light: false, triggers: false, vibration: true);
+                                kaPacer.EnqueueCustomState31(rumblePkt);
+                                bool gotRumblePkt = kaPacketSignal.Wait(1000);
+                                while (kaPacketSignal.Wait(0)) { }
+                                kaPacer.NotifyAntiSniffHint(enabled: true, activeUntilMs: Environment.TickCount64 + 2000, startupReady: true, measuredHz: 33);
+                                bool emittedDuringRumble = kaPacketSignal.Wait(280);
+                                Check(gotRumblePkt && kaPacer.HasActiveClassicRumble && !emittedDuringRumble,
+                                      "BluetoothPacer suppresses zero-flag 0x31 keepalives while classic rumble is latched");
+
+                                // Release classic rumble + inject faulted async keepalive slot -> enters 2000ms backoff with 0 WriteErrors (B5)
+                                // and resumes automatically after 2000ms backoff expires (R2-M4)!
+                                var stopRumblePkt = Reports.Make(bt: true, 2, new Profile { Rumble = 100 }, 0, light: false, triggers: false, vibration: true);
+                                kaPacer.EnqueueCustomState31(stopRumblePkt);
+                                Check(kaPacketSignal.Wait(1000) && SpinWait.SpinUntil(() => !kaPacer.HasActiveClassicRumble, 1000), "BluetoothPacer flushed classic rumble stop");
+                                while (kaPacketSignal.Wait(0)) { }
+                                long failCountBefore = kaPacer.PacketsKeepAliveSent;
+                                kaStream.SetActiveSlotForTesting(0, 0x31, System.Threading.Tasks.Task.FromException(new IOException("injected ka fail")), Environment.TickCount64, isKeepAlive: true);
+                                long backoffTestUntil = Environment.TickCount64 + 4500;
+                                kaPacer.NotifyAntiSniffHint(enabled: true, activeUntilMs: backoffTestUntil, startupReady: true, measuredHz: 33, baseUntilMs: 0);
+                                bool emittedDuringBackoff = kaPacketSignal.Wait(320);
+                                var snapAfterFail = kaPacer.GetDebugSnapshot();
+                                Check(!emittedDuringBackoff && snapAfterFail.WriteErrors == 0,
+                                      $"BluetoothPacer backs off cleanly on async KeepAliveFailed without incrementing WriteErrors (err={snapAfterFail.WriteErrors})");
+
+                                // Wait past 2000ms backoff and confirm keepalive automatically resumes, then verify linearized diagnosticsGen revocation (R2-M1 + R2-M4 + R3-M2)
+                                bool resumedAfterBackoff = kaPacketSignal.Wait(2400);
+                                bool confirmedResumed = SpinWait.SpinUntil(() => kaPacer.PacketsKeepAliveSent > failCountBefore, 1000);
+                                kaPacer.NotifyAntiSniffHint(enabled: true, activeUntilMs: Environment.TickCount64 + 2500, startupReady: true, measuredHz: 33, baseUntilMs: 0, diagnosticsGen: 5);
+                                kaPacer.RevokeDiagnosticsAntiSniffLease(revokedDiagGen: 6);
+                                // Replay a stale hint captured under diagnosticsGen=5 BEFORE revoke(6): must be rejected!
+                                kaPacer.NotifyAntiSniffHint(enabled: true, activeUntilMs: Environment.TickCount64 + 2500, startupReady: true, measuredHz: 33, baseUntilMs: 0, diagnosticsGen: 5);
+                                while (kaPacketSignal.Wait(0)) { }
+                                bool emittedAfterStaleReplay = kaPacketSignal.Wait(260);
+                                // Fresh diagnosticsGen=7 after revoke(6): must resume cleanly!
+                                kaPacer.NotifyAntiSniffHint(enabled: true, activeUntilMs: Environment.TickCount64 + 2500, startupReady: true, measuredHz: 33, baseUntilMs: 0, diagnosticsGen: 7);
+                                bool emittedAfterFreshGen = kaPacketSignal.Wait(1000);
+                                kaPacer.RevokeDiagnosticsAntiSniffLease(revokedDiagGen: 8);
+                                Check(resumedAfterBackoff && confirmedResumed && !emittedAfterStaleReplay && emittedAfterFreshGen,
+                                      $"BluetoothPacer resumes after 2000ms backoff, rejects stale diagnosticsGen after revoke, and accepts newer gen (before={failCountBefore}, after={kaPacer.PacketsKeepAliveSent})");
+                            }
+                            kaReaderCts.Cancel();
+                            try { kaReader.Wait(500); } catch { }
+                        }
+                    }
+
+                    // 6) TelemetryCollector.RecordBatch separates effective windowed 250Hz from real arrival jitter (M2 + M3)
+                    //    and BindDeviceGeneration isolates BT -> disconnect -> BT reconnect (R2-M3)
+                    {
+                        var batchTelem = new TelemetryCollector();
+                        var batchSnap = new TelemetrySnapshot();
+                        const double fakeFreq = 10_000_000.0; // 10 MHz QPC
+                        long curBatchQpc = 100_000_000;
+                        var f250 = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, true);
+                        var batchFrames = new Frame[] { f250, f250, f250, f250 };
+                        batchTelem.BindDeviceGeneration(201);
+                        for (int batchIndex = 0; batchIndex < 20; batchIndex++)
+                        {
+                            // Alternate 14ms and 18ms arrival gaps (true mean = 16ms -> 4 frames / 16ms = 250Hz, real jitter sigma ~= 2.0ms)
+                            if (batchIndex > 0)
+                                curBatchQpc += (batchIndex % 2 == 1) ? 140_000 : 180_000;
+                            batchTelem.RecordBatch(batchFrames, curBatchQpc, 0, fakeFreq, deviceGeneration: 201);
+                        }
+                        batchTelem.CopyTo(batchSnap);
+                        Check(batchSnap.DeviceGeneration == 201 &&
+                              batchSnap.MeasuredHz is >= 245 and <= 255 &&
+                              batchSnap.IntervalCount == 19 &&
+                              batchSnap.JitterSigmaMs >= 1.5 && batchSnap.JitterSigmaMs <= 2.5,
+                              $"TelemetryCollector.RecordBatch preserves true 250Hz AND real ~2.0ms arrival jitter without synthetic interpolation (hz={batchSnap.MeasuredHz}, intervals={batchSnap.IntervalCount}, sigma={batchSnap.JitterSigmaMs:F2}ms)");
+
+                        // Reconnect as a new BT DeviceGeneration -> stale MeasuredHz/TotalSamples must clear immediately
+                        batchTelem.BindDeviceGeneration(202);
+                        batchTelem.CopyTo(batchSnap);
+                        Check(batchSnap.DeviceGeneration == 202 && !batchSnap.HasFrame &&
+                              batchSnap.TotalSamples == 0 && batchSnap.MeasuredHz == 0,
+                              "TelemetryCollector.BindDeviceGeneration clears stale BT MeasuredHz across device generation change");
+                    }
+
+                    // 7) BtPollingAdvisor classification (incl. nullable report format) & Store-aware bilingual guidance (M5 + M9)
+                    {
+                        Check(BtPollingAdvisor.Evaluate(true, isBluetooth: false, 33, true, false) == BtPollingIssue.None &&
+                              BtPollingAdvisor.Evaluate(true, true, 250, true, false) == BtPollingIssue.None &&
+                              BtPollingAdvisor.Evaluate(true, true, 0, true, false) == BtPollingIssue.None &&
+                              BtPollingAdvisor.Evaluate(true, true, 33, isFullReport: false, isDirectMode: true) == BtPollingIssue.DirectBasicReport &&
+                              BtPollingAdvisor.Evaluate(true, true, 33, isFullReport: null, isDirectMode: true) == BtPollingIssue.SuspectedSniff &&
+                              BtPollingAdvisor.Evaluate(true, true, 33, isFullReport: true, isDirectMode: false) == BtPollingIssue.SuspectedSniff &&
+                              BtPollingAdvisor.Evaluate(true, true, 30, isFullReport: true, isDirectMode: true) == BtPollingIssue.SuspectedSniff,
+                              "BtPollingAdvisor accurately distinguishes Direct 0x01 basic report vs unknown/0x31 Suspected Sniff vs normal/USB");
+
+                        var savedLang = L.Current;
+                        try
+                        {
+                            L.Set(AppLanguage.ZhCn);
+                            string zhBody = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.SuspectedSniff, 33, true, true, 12, "Intel Wireless Bluetooth", isStoreBuild: false);
+                            string zhStore = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.SuspectedSniff, 33, null, false, 0, "", isStoreBuild: true);
+                            string zhDirect = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.DirectBasicReport, 33, false, true, 0, "", isStoreBuild: false);
+                            L.Set(AppLanguage.EnUs);
+                            string enBody = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.SuspectedSniff, 33, true, true, 12, "Intel Wireless Bluetooth", isStoreBuild: false);
+                            string enStore = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.SuspectedSniff, 33, null, false, 0, "", isStoreBuild: true);
+                            string enDirect = BtPollingAdvisor.BuildTroubleshootingBody(BtPollingIssue.DirectBasicReport, 33, false, true, 0, "", isStoreBuild: false);
+                            Check(zhBody.Contains("Sniff") && zhBody.Contains("电源管理") && zhBody.Contains("Swift Pair") && !zhBody.Contains("http", StringComparison.OrdinalIgnoreCase) &&
+                                  zhStore.Contains("Windows 更新") && !zhStore.Contains("官网") &&
+                                  zhDirect.Contains("0x01") && zhDirect.Contains("0x31") &&
+                                  enBody.Contains("Sniff") && enBody.Contains("Power Management") && enBody.Contains("Swift Pair") && !enBody.Contains("http", StringComparison.OrdinalIgnoreCase) &&
+                                  enStore.Contains("Windows Update") && !enStore.Contains("vendor") &&
+                                  enDirect.Contains("0x01") && enDirect.Contains("0x31"),
+                                  "BtPollingAdvisor produces probabilistic Store-safe zh-CN & en-US guidance (with Windows Update priority on Store)");
+                        }
+                        finally { L.Set(savedLang); }
+                    }
+                }
             }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
@@ -8501,6 +9165,16 @@ static class Tests
             return 0;
         }catch(Exception e){output.Add(e.ToString());return 1;}
         finally{File.WriteAllLines(Path.Combine(AppContext.BaseDirectory,"test-results.txt"),output);}
+    }
+
+    sealed class TrackingRecoveryFileStream(string path, Action onDispose)
+        : FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous)
+    {
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) onDispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed class NoopOpusEncoder : IOpusFrameEncoder

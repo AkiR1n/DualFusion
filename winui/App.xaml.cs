@@ -814,7 +814,7 @@ public partial class App : Application
                         startupSetupOutcome = await ExecuteElevationSetupPlanOnStartupAsync(setupPlan);
                     LoadTriggers();
                     StartUpdates();
-                    engine = new(autoStart: false) { RadialMode = General.RadialTrigger, BtIdleDisconnectMinutes = General.BtIdleDisconnectMinutes, IsPaused = Paused };
+                    engine = new(autoStart: false) { RadialMode = General.RadialTrigger, BtIdleDisconnectMinutes = General.BtIdleDisconnectMinutes, BtAntiSniffEnabled = General.BtAntiSniff, IsPaused = Paused };
                     if (recoveryLaunch != null && recoveryLaunch.Transfer.BtIdleElapsedMs > 0 && !string.IsNullOrEmpty(recoveryLaunch.Transfer.BtIdleDevicePath))
                         engine.SeedBtIdleTransfer(recoveryLaunch.Transfer.BtIdleDevicePath, recoveryLaunch.Transfer.BtIdleElapsedMs);
                 }
@@ -912,6 +912,7 @@ public partial class App : Application
             if (engine != null)
             {
                 engine.BtIdleDisconnectMinutes = General.BtIdleDisconnectMinutes;
+                engine.BtAntiSniffEnabled = General.BtAntiSniff;
                 engine.RadialOpenRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => OpenRadialFromGamepad(epoch), "RadialOpen");
                 engine.RadialCloseRequested = epoch => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.Close(epoch), "RadialClose");
                 engine.RadialWakeUi = () => TryEnqueueUi(quickWindow.DispatcherQueue, () => radial?.WakeFromReducer(), "RadialWake");
@@ -2636,6 +2637,12 @@ public partial class App : Application
             }
             Quit();
         }
+    }
+
+    internal void OpenTelemetryLinkTab()
+    {
+        OpenCompanion(CompanionRoute.Telemetry, toggleIfSame: false);
+        companion?.SelectTelemetryTab(1);
     }
 
     internal void OpenCompanion(CompanionRoute route, bool toggleIfSame = true, CompanionRoute? returnTo = null)

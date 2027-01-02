@@ -97,6 +97,7 @@ internal sealed record GeneralOptions
     public OverlayPosition HudPosition {get;set;}=OverlayPosition.BottomCenter;
     public OverlayPosition RadialPosition {get;set;}=OverlayPosition.Center;
     public int BtIdleDisconnectMinutes {get;set;}
+    public bool BtAntiSniff {get;set;}=true;
     public int OnboardingVersion {get;set;}
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public bool? HeadphoneSafeCap {get;set;}
@@ -202,6 +203,7 @@ public partial class App
         if(engine!=null){
             engine.RadialMode=next.RadialTrigger;
             engine.BtIdleDisconnectMinutes=next.BtIdleDisconnectMinutes;
+            engine.BtAntiSniffEnabled=next.BtAntiSniff;
         }
         shell?.SetTrayScrollEnabled(next.TrayScroll);
         hud?.SetPosition(next.HudPosition);
@@ -236,7 +238,7 @@ public partial class App
 
 public sealed partial class Dashboard
 {
-    internal ToggleSwitch? LoginToggle,SilentToggle,AdminToggle,HudToggle,TrayScrollToggle;
+    internal ToggleSwitch? LoginToggle,SilentToggle,AdminToggle,HudToggle,TrayScrollToggle,BtAntiSniffToggle;
     bool syncingLoginToggle;
     internal void SyncLoginToggle(){
         if(LoginToggle==null || LoginToggle.IsOn==app.StartAtLogin)return;
@@ -359,7 +361,7 @@ public sealed partial class Dashboard
         BtIdleChoice=new PageComboBox{
             ItemsSource=BtIdleTracker.Labels,
             SelectedIndex=BtIdleTracker.IndexOfMinutes(app.General.BtIdleDisconnectMinutes),
-            MinWidth=156,
+            MinWidth=88,
             HorizontalAlignment=HorizontalAlignment.Right
         };
         Describe(BtIdleChoice,L.T("蓝牙空闲自动关机（仅蓝牙模式生效，忽略轻微摇杆漂移与陀螺仪噪点）","Bluetooth idle auto-off (Bluetooth only; ignores minor stick drift and gyro noise)"));
@@ -369,13 +371,24 @@ public sealed partial class Dashboard
             if(mins==app.General.BtIdleDisconnectMinutes)return;
             app.SaveGeneral(app.General with{BtIdleDisconnectMinutes=mins});
         };
-        var btIdleRow=MakeInlineRow("\uE702",L.T("蓝牙空闲自动关机","BT idle auto-off"),null,BtIdleChoice,compact:true);
-        ToolTipService.SetToolTip(btIdleRow,L.T("蓝牙连接下连续无操作达设定时长后，自动断开蓝牙令手柄熄灯关机（仅蓝牙模式生效）","Disconnects Bluetooth to power off the controller after inactivity (Bluetooth only)"));
+        BtAntiSniffToggle=CreateBoundToggle(L.T("蓝牙防 Sniff 保活","BT anti-sniff keepalive"),app.General.BtAntiSniff,v=>app.SaveGeneral(app.General with{BtAntiSniff=v}));
+
+        var btRow=new Grid{ColumnSpacing=14,MinHeight=32};
+        btRow.ColumnDefinitions.Add(new(){Width=new GridLength(1.25,GridUnitType.Star)});
+        btRow.ColumnDefinitions.Add(new(){Width=new GridLength(1.0,GridUnitType.Star)});
+        var btIdleCell=MakeInlineRow("\uE702",L.T("蓝牙自动关机","BT auto-off"),null,BtIdleChoice,compact:true);
+        ToolTipService.SetToolTip(btIdleCell,L.T("蓝牙连接下连续无操作达设定时长后，自动断开蓝牙令手柄熄灯关机（仅蓝牙模式生效）","Disconnects Bluetooth to power off the controller after inactivity (Bluetooth only)"));
+        var btSniffCell=MakeInlineRow(null,L.T("蓝牙防 Sniff","BT anti-sniff"),null,BtAntiSniffToggle,compact:true);
+        ToolTipService.SetToolTip(btSniffCell,L.T("蓝牙操作期间发送轻量 0x31 保活以减少 30–33Hz Sniff 省电降频；静置 5 秒自动停发不耗电","Sends lightweight 0x31 keepalives during active BT use to mitigate 30–33 Hz Sniff throttling; stops after 5 s idle"));
+        Grid.SetColumn(btIdleCell,0);
+        Grid.SetColumn(btSniffCell,1);
+        btRow.Children.Add(btIdleCell);
+        btRow.Children.Add(btSniffCell);
 
         if(StoreEnv.IsPackaged || StoreEnv.IsStoreBuild)
-            Page.Children.Add(SettingsGroupCardStyled(1,new Thickness(12,3,12,3),langRow,radialRow,btIdleRow));
+            Page.Children.Add(SettingsGroupCardStyled(1,new Thickness(12,3,12,3),langRow,radialRow,btRow));
         else
-            Page.Children.Add(SettingsGroupCardStyled(1,new Thickness(12,3,12,3),langRow,radialRow,btIdleRow,BuildPermissionInlineRow()));
+            Page.Children.Add(SettingsGroupCardStyled(1,new Thickness(12,3,12,3),langRow,radialRow,btRow,BuildPermissionInlineRow()));
 
         var shortcutSec=SettingsSection(Page,L.T("全局快捷键","Global Hotkeys"));
         shortcutSec.Margin=new Thickness(2,1,0,0);
