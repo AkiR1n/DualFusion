@@ -72,7 +72,7 @@ static class Tests
             p.Gyro=3;Check(Read().DX<0,"gyro mouse");
             b[10]=0xc0;p.Keys[21]=4;p.Keys[22]=3;
             Check((Read().Buttons&0xc000)==0xc000,"Edge paddles");
-            var bt=new byte[78];bt[0]=0x31;b.AsSpan(1).CopyTo(bt.AsSpan(2));
+            var bt=new byte[78];bt[0]=0x31;bt[1]=0x01;b.AsSpan(1).CopyTo(bt.AsSpan(2));
             BitConverter.GetBytes(Reports.Crc(0xa1,bt.AsSpan(0,74))).CopyTo(bt,74);
             Check(Frame.Parse(bt,out var f)&&f.BT&&f.Full&&f.Held(1)&&f.LT==255,"Bluetooth full report");
             bt[11]^=1;Check(!Frame.Parse(bt,out _) && !Frame.Parse(b.AsSpan(0,5),out _),"corrupt and short packets");
@@ -191,7 +191,7 @@ static class Tests
             Point(33,0,411,941);Point(37,127,1901,1033);
             Check(Frame.Parse(pad,out var pair) && pair is {Contacts:2,Finger:0,TouchX:411,TouchY:941,Finger2:127,TouchX2:1901,TouchY2:1033}
                 && pair.Held(17) && pair.Held(23) && pair.Held(24),"USB two contacts and both click zones");
-            Array.Clear(bt);bt[0]=0x31;pad.AsSpan(1).CopyTo(bt.AsSpan(2));
+            Array.Clear(bt);bt[0]=0x31;bt[1]=0x01;pad.AsSpan(1).CopyTo(bt.AsSpan(2));
             BitConverter.GetBytes(Reports.Crc(0xa1,bt.AsSpan(0,74))).CopyTo(bt,74);
             Check(Frame.Parse(bt,out var wireless) && wireless==(pair with{BT=true}),"Bluetooth two contact coordinates");
             pad[33]=128;
@@ -3907,7 +3907,7 @@ static class Tests
 
                             // P2-6: DS4 Ex full battery maps DS5 status=2 (0x2A) -> DS4 0x1B (cable + FULL=11) on both USB and BT.
                             var ds5FullUsb = new byte[64]; ds5FullUsb[0] = 0x01; ds5FullUsb[53] = 0x2A;
-                            var ds5FullBt = new byte[78]; ds5FullBt[0] = 0x31; ds5FullBt[54] = 0x2A;
+                            var ds5FullBt = new byte[78]; ds5FullBt[0] = 0x31; ds5FullBt[1] = 0x01; ds5FullBt[54] = 0x2A;
                             var ds4FullUsb = new byte[63]; var ds4FullBt = new byte[63];
                             SonyReport.PackDs4Ex(ds4FullUsb, default, ds5FullUsb, 0, false);
                             SonyReport.PackDs4Ex(ds4FullBt, default, ds5FullBt, 0, false);
@@ -7136,6 +7136,122 @@ static class Tests
                               swFire.Buttons == 0x4002 && swAfterReset.Buttons == 0 && swDone.Buttons == 0,
                               "GamepadCombo integrates cleanly with exact analog trigger threshold, Turbo, Shift layer release, Hold/Tap, ResetTransientState resume recovery, 2-key Chords, and 4-way TouchSwipes");
                     }
+                }
+                {
+                    // Regression (c_qpiry4): Non-gamepad BT 0x31 sub-frames with byte 1 low-nibble tag != 0x01
+                    // (per Linux HID 0x31 tag 1=gamepad / tag 2=mic spec, e.g. 0x31 0x10 0x47 <non-0xD4> silent/DTX/DSP
+                    // sub-frames with byte[9]==0x00) must NEVER be parsed as gamepad reports (where hat==0 decodes as
+                    // phantom D-Pad Up), including through RAWHID batches.
+                    byte[] nonGamepadHeaders = [0x00, 0x10, 0x20, 0xF0, 0x02, 0x12];
+                    bool allNonGamepadRejected = true;
+                    foreach (byte hdr in nonGamepadHeaders)
+                    {
+                        var sub = new byte[78];
+                        sub[0] = 0x31;
+                        sub[1] = hdr;
+                        sub[2] = 0x47;
+                        sub[3] = 0x00; // non-0xD4 payload; sub[9] == 0x00 would decode as D-Pad hat 0 (Up) if parsed!
+                        BinaryPrimitives.WriteUInt32LittleEndian(sub.AsSpan(74, 4), Reports.Crc(0xa1, sub.AsSpan(0, 74)));
+                        if (!Frame.IsNonGamepadBt31(sub) || Frame.Parse(sub, out _))
+                            allNonGamepadRejected = false;
+                    }
+                    Check(allNonGamepadRejected,
+                          "Frame.Parse and IsNonGamepadBt31 reject all BT 0x31 non-gamepad sub-frames (tag != 0x01, non-0xD4) to prevent phantom D-Pad Up");
+
+                    // Legitimate BT 0x31 gamepad reports with rolling high-nibble sequence and low nibble 0x01 parse cleanly as neutral.
+                    byte[] validGamepadHeaders = [0x01, 0x11, 0x71, 0xF1];
+                    var neutralMapper = new Mapper();
+                    var neutralProfile = new Profile { Mode = OutputMode.DS5 };
+                    bool allValidNeutral = true;
+                    foreach (byte hdr in validGamepadHeaders)
+                    {
+                        var gp = new byte[78];
+                        gp[0] = 0x31;
+                        gp[1] = hdr;
+                        gp[2] = gp[3] = gp[4] = gp[5] = 128;
+                        gp[9] = 0x08; // neutral hat
+                        gp[34] = gp[38] = 0x80; // touch inactive
+                        BinaryPrimitives.WriteUInt32LittleEndian(gp.AsSpan(74, 4), Reports.Crc(0xa1, gp.AsSpan(0, 74)));
+                        if (Frame.IsNonGamepadBt31(gp) || !Frame.Parse(gp, out var parsed) || parsed.Held(4) || parsed.Bits != 0)
+                            allValidNeutral = false;
+                        else
+                        {
+                            var mappedOut = neutralMapper.Apply(parsed, neutralProfile, 0.004);
+                            if (mappedOut.Buttons != 0) allValidNeutral = false;
+                        }
+                    }
+                    Check(allValidNeutral,
+                          "BT 0x31 gamepad reports across rolling high-nibble sequences (tag == 0x01) parse as neutral without D-Pad Up");
+
+                    // Positive D-Pad Up press & release on a legitimate BT 0x31 gamepad report (tag 0xF1):
+                    // hat 0x00 -> Held(4), default mapping Buttons bit 0 set, DS5/DS4 hat == 0x00; hat 0x08 -> clean release.
+                    var gpUp = new byte[78];
+                    gpUp[0] = 0x31; gpUp[1] = 0xF1;
+                    gpUp[2] = gpUp[3] = gpUp[4] = gpUp[5] = 128;
+                    gpUp[9] = 0x00; // genuine D-Pad Up (hat 0)
+                    gpUp[34] = gpUp[38] = 0x80; // touch inactive
+                    BinaryPrimitives.WriteUInt32LittleEndian(gpUp.AsSpan(74, 4), Reports.Crc(0xa1, gpUp.AsSpan(0, 74)));
+                    Frame upFrame = default;
+                    bool upParsedOk = !Frame.IsNonGamepadBt31(gpUp) && Frame.Parse(gpUp, out upFrame) &&
+                                      upFrame.Held(4) && upFrame.Bits == (1 << 4);
+                    var upMapped = upParsedOk ? neutralMapper.Apply(upFrame, neutralProfile, 0.004) : default;
+                    var upDs5 = new byte[63];
+                    var upDs4 = new byte[63];
+                    SonyReport.Pack(upDs5, upMapped, gpUp, edge: false, sequence: 1, touch: false);
+                    SonyReport.PackDs4Ex(upDs4, upMapped, gpUp, counter: 1, touch: false);
+
+                    gpUp[9] = 0x08; // release back to neutral hat
+                    BinaryPrimitives.WriteUInt32LittleEndian(gpUp.AsSpan(74, 4), Reports.Crc(0xa1, gpUp.AsSpan(0, 74)));
+                    bool relParsedOk = Frame.Parse(gpUp, out var relFrame) && !relFrame.Held(4) && relFrame.Bits == 0;
+                    var relMapped = relParsedOk ? neutralMapper.Apply(relFrame, neutralProfile, 0.004) : new Output(1, 0, 0, 0, 0, 0, 0);
+                    var relDs5 = new byte[63];
+                    var relDs4 = new byte[63];
+                    SonyReport.Pack(relDs5, relMapped, gpUp, edge: false, sequence: 2, touch: false);
+                    SonyReport.PackDs4Ex(relDs4, relMapped, gpUp, counter: 2, touch: false);
+                    Check(upParsedOk && (upMapped.Buttons & 1) == 1 &&
+                          (upDs5[7] & 0x0F) == 0x00 && (upDs4[4] & 0x0F) == 0x00 &&
+                          relParsedOk && relMapped.Buttons == 0 &&
+                          (relDs5[7] & 0x0F) == 0x08 && (relDs4[4] & 0x0F) == 0x08,
+                          "Legitimate BT 0x31 (0xF1) D-Pad Up press (hat 0x00) and release (hat 0x08) round-trip cleanly across Mapper, DS5, and DS4");
+
+                    // Mixed RAWHID batch: valid neutral BT 0x31 followed by non-gamepad BT 0x31 0x10 (non-0xD4, byte[9]=0x00)
+                    // must ignore the trailing non-gamepad sub-frame and keep only the neutral gamepad frame.
+                    var validBt = new byte[78];
+                    validBt[0] = 0x31; validBt[1] = 0x11;
+                    validBt[2] = validBt[3] = validBt[4] = validBt[5] = 128;
+                    validBt[9] = 0x08; validBt[34] = validBt[38] = 0x80;
+                    BinaryPrimitives.WriteUInt32LittleEndian(validBt.AsSpan(74, 4), Reports.Crc(0xa1, validBt.AsSpan(0, 74)));
+
+                    var bogusBt = new byte[78];
+                    bogusBt[0] = 0x31; bogusBt[1] = 0x10; bogusBt[2] = 0x47; bogusBt[3] = 0xF8;
+                    bogusBt[9] = 0x00; bogusBt[54] = 0x05; // would trigger D-Pad Up if misparsed, and 0x05 battery byte would diverge from fallback 0x1B if copied
+                    BinaryPrimitives.WriteUInt32LittleEndian(bogusBt.AsSpan(74, 4), Reports.Crc(0xa1, bogusBt.AsSpan(0, 74)));
+
+                    var rawHidBatch = new byte[8 + 78 * 2];
+                    BinaryPrimitives.WriteUInt32LittleEndian(rawHidBatch.AsSpan(0, 4), 78u);
+                    BinaryPrimitives.WriteUInt32LittleEndian(rawHidBatch.AsSpan(4, 4), 2u);
+                    validBt.CopyTo(rawHidBatch.AsSpan(8, 78));
+                    bogusBt.CopyTo(rawHidBatch.AsSpan(8 + 78, 78));
+                    var latestOut = new byte[78];
+                    var extractedFrames = new List<Frame>();
+                    int latestLen = GameBarInput.CopyLatestReportAndExtractBatch(rawHidBatch, latestOut, extractedFrames);
+                    var directExtracted = new List<Frame>();
+                    int directCount = GameBarInput.ExtractFrames(rawHidBatch, directExtracted);
+                    Check(latestLen == 78 && latestOut[1] == 0x11 && latestOut[9] == 0x08 &&
+                          extractedFrames.Count == 1 && !extractedFrames[0].Held(4) && extractedFrames[0].Bits == 0 &&
+                          directCount == 1 && directExtracted.Count == 1 && !directExtracted[0].Held(4),
+                          "RAWHID batch helpers ignore trailing non-gamepad BT 0x31 (0x10) sub-frame and preserve neutral gamepad frame");
+
+                    // SonyReport.Pack and PackDs4Ex with neutral Output always emit neutral hat (0x08) and ignore non-gamepad 0x31 raw body.
+                    var packedDs5 = new byte[63];
+                    var packedDs4 = new byte[63];
+                    SonyReport.Pack(packedDs5, default, bogusBt, edge: false, sequence: 1, touch: false);
+                    SonyReport.PackDs4Ex(packedDs4, default, bogusBt, counter: 1, touch: false);
+                    Check((packedDs5[7] & 0x0F) == 0x08 && packedDs5[52] == 0x20 &&
+                          (packedDs5[32] & 0x80) != 0 && (packedDs5[36] & 0x80) != 0 &&
+                          (packedDs4[4] & 0x0F) == 0x08 && packedDs4[29] == 0x1B &&
+                          packedDs4[34] == 0x80 && packedDs4[38] == 0x80,
+                          "SonyReport.Pack and PackDs4Ex keep neutral hat (0x08), inactive touch slots, and fallback battery while ignoring non-gamepad BT 0x31 (0x10) raw body");
                 }
             }
             if(mode=="--gip-test"){
