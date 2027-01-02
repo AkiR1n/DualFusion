@@ -854,9 +854,36 @@ public sealed partial class Dashboard
     // ==================== DIRECT MODE: DUELSENSE NATIVE 4-CHANNEL AUDIO & HAPTICS GUARD ====================
     void DirectGuardPage(Profile p)
     {
-        var bannerCard = SupportGroup(L.T("原生直连已启用", "Native Direct Mode Active"), "\uE703");
-        Hint(bannerCard, L.T("DualFusion 已完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉。下方音频与麦克风护航不占用 HID，直连期间可持续生效。",
-            "DualFusion releases the physical DualSense HID interface with zero translation latency, preserving native adaptive triggers, lightbar, and acoustic haptics. Audio & mic guards run without locking HID."));
+        bool btDirect = app.CurrentTransportIsBt;
+        var bannerCard = SupportGroup(
+            btDirect ? L.T("原生直连已启用（蓝牙）", "Native Direct Mode Active (Bluetooth)") : L.T("原生直连已启用", "Native Direct Mode Active"),
+            "\uE703");
+        if (btDirect)
+        {
+            Hint(bannerCard, L.T("当前为蓝牙原生直连，DualFusion 不接管手柄 HID。Windows 原生蓝牙不支持 4ch 声学触觉，部分游戏在蓝牙直连下也没有震动反馈；如需无线高清触觉/震动与扳机，请切至「DS5 蓝牙全功能」或「Xbox」模式，或改用 USB 有线连接。",
+                "Bluetooth Direct releases the physical HID interface. Native Windows Bluetooth does not provide 4ch USB acoustic haptics, and many PC games do not send rumble over native Bluetooth; switch to Wireless Full Mode (DS5) or Xbox, or connect via USB."));
+            var btSwitchBtn = new Button
+            {
+                Content = L.T("切换至蓝牙全功能（DS5）", "Switch to Wireless Full (DS5)"),
+                Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+            btSwitchBtn.Click += async (_, _) =>
+            {
+                if (app.IsQuitting || !IsLoaded) return;
+                try
+                {
+                    await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
+                }
+                catch { }
+            };
+            bannerCard.Children.Add(btSwitchBtn);
+        }
+        else
+        {
+            Hint(bannerCard, L.T("DualFusion 已完全释放实体手柄 HID 接口，零转换延迟，保留游戏原生自适应扳机、光条与声学触觉。下方音频与麦克风护航不占用 HID，直连期间可持续生效。",
+                "DualFusion releases the physical DualSense HID interface with zero translation latency, preserving native adaptive triggers, lightbar, and acoustic haptics. Audio & mic guards run without locking HID."));
+        }
 
         var refreshBtn = new Button { Content = L.T("刷新", "Refresh"), Height = 28, Padding = new(10, 0, 10, 0), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right };
         var audioCard = SupportGroup(L.T("DualSense 四声道触觉与音频护航（USB）", "DualSense Quad Haptics & Audio Guard (USB)"), "\uE767", refreshBtn);
@@ -947,7 +974,12 @@ public sealed partial class Dashboard
             testFeedback.Visibility = Visibility.Visible;
             testFeedback.Text = L.T("正在向 3/4 声道发送左 → 右触觉脉冲…", "Sending ch3/4 haptic pulse…");
             app.quickView.Orb.FireSignalPulse(false);
-            try { testFeedback.Text = await Task.Run(AudioGuard.PlayQuadHapticsTest); }
+            long startGen = app.CurrentStatusSnapshot.DeviceGeneration;
+            try
+            {
+                testFeedback.Text = await Task.Run(() => AudioGuard.PlayQuadHapticsTest(
+                    () => app.engine?.TryWriteDirectUsbRestoreAudioHaptics(startGen) == true));
+            }
             catch (Exception ex) { testFeedback.Text = L.T("测试失败：", "Test failed: ") + ex.Message; }
             finally { testQuadBtn.IsEnabled = true; }
         };

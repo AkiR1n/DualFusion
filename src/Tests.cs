@@ -11,6 +11,72 @@ namespace DualFusion;
 
 static class Tests
 {
+    sealed class DirectRestoreTestStream : Stream
+    {
+        readonly bool blockWriteUntilCancel;
+        readonly ManualResetEventSlim? disposeGate;
+        readonly bool throwOnDispose;
+        readonly bool throwOnWriteAsyncSync;
+        readonly System.Threading.Tasks.Task? externalWriteTask;
+        public byte[]? LastPacket;
+        public bool Disposed;
+        public ManualResetEventSlim DisposeEntered { get; } = new(false);
+        public ManualResetEventSlim WriteEntered { get; } = new(false);
+
+        public DirectRestoreTestStream(
+            bool blockWriteUntilCancel = false,
+            ManualResetEventSlim? disposeGate = null,
+            bool throwOnDispose = false,
+            bool throwOnWriteAsyncSync = false,
+            System.Threading.Tasks.Task? externalWriteTask = null)
+        {
+            this.blockWriteUntilCancel = blockWriteUntilCancel;
+            this.disposeGate = disposeGate;
+            this.throwOnDispose = throwOnDispose;
+            this.throwOnWriteAsyncSync = throwOnWriteAsyncSync;
+            this.externalWriteTask = externalWriteTask;
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            LastPacket = buffer.AsSpan(offset, count).ToArray();
+        }
+        public override System.Threading.Tasks.ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            LastPacket = buffer.ToArray();
+            WriteEntered.Set();
+            if (throwOnWriteAsyncSync)
+                throw new IOException("simulated sync WriteAsync failure");
+            if (externalWriteTask != null)
+                return new System.Threading.Tasks.ValueTask(externalWriteTask);
+            if (!blockWriteUntilCancel)
+                return System.Threading.Tasks.ValueTask.CompletedTask;
+            var tcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+            return new System.Threading.Tasks.ValueTask(tcs.Task);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                DisposeEntered.Set();
+                disposeGate?.Wait(3000);
+                Disposed = true;
+                if (throwOnDispose) throw new IOException("simulated close failure");
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     // Exercise the actual parent/child pipes and timeout without touching Game Bar or a controller.
     internal static int GameBarStall(string stage)
     {
@@ -2893,33 +2959,45 @@ static class Tests
                         Check(!dSess.IsDirty && dBase.XboxImpulseTriggers, "ProfileDraftSession merges XboxImpulseTriggers false->true cleanly");
 
                         // Hotfix batch: USB 0x02 audio-haptics restore, wired composite voice-coil guard, BT overrideTriggers/overrideLight,
-                        // valid_flag2 (0x04/0x08) enhanced rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
+                        // valid_flag2 (0x04/0x08) enhanced/V2 rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
                         // TryClassifyInstanceId unknown-devnode safety, and default(DefaultAudioSnapshot) safety
                         var usbRestore = Reports.MakeUsbRestoreAudioHaptics();
                         Check(usbRestore.Length == 48 && usbRestore[0] == 0x02 && usbRestore[1] == 0x01 &&
-                              usbRestore[2] == 0x40 && usbRestore[37] == 0x00 && usbRestore[39] == 0x00 &&
+                              usbRestore[2] == 0x40 && usbRestore[3] == 0x00 && usbRestore[4] == 0x00 &&
+                              usbRestore[37] == 0x00 && usbRestore[39] == 0x00 &&
                               Reports.IsAudioHapticsRestore(usbRestore.AsSpan(1, 47)) &&
-                              !Reports.IsClassicRumbleCommand(usbRestore.AsSpan(1, 47)),
-                              "Reports.MakeUsbRestoreAudioHaptics emits explicit 0x01 audio-haptics restore (HAPTICS_SELECT=0) and resets motor power reduction");
+                              !Reports.IsClassicRumbleCommand(usbRestore.AsSpan(1, 47)) &&
+                              !Reports.TryWriteUsbRestoreAudioHaptics("", isBluetooth: false) &&
+                              !Reports.TryWriteUsbRestoreAudioHaptics(@"\\?\hid#vid_054c&pid_0ce6#test", isBluetooth: true),
+                              "Reports.MakeUsbRestoreAudioHaptics emits explicit 0x01 audio-haptics restore (HAPTICS_SELECT=0, f2=0, power=100%) and TryWriteUsbRestoreAudioHaptics rejects BT/empty paths");
 
                         var wiredBody = new byte[47];
-                        wiredBody[0] = 0xFD; // audio routing + triggers + 0x01 explicit audio-haptics restore with motors=(0,0)
+                        wiredBody[0] = 0xFD; // audio routing (0xF0) + triggers (0x0C) + explicit restore bit0 (0x01), bit1 HAPTICS_SELECT=0
                         wiredBody[1] = 0x05; // light + mic LED
                         wiredBody[2] = 0; wiredBody[3] = 0;
                         wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + capability bit (0x04)
-                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
                         var wiredPrep = new byte[47];
                         var wiredPrepNoOv = new byte[47];
+                        var wiredPrepSuppressed = new byte[47];
+                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
                         var wiredClassicZeroPrep = new byte[47];
+                        var v2Flag08Body = new byte[47]; v2Flag08Body[0] = 0x01; v2Flag08Body[2] = 100; v2Flag08Body[3] = 200; v2Flag08Body[38] = 0x08;
+                        var wiredFlag08Scaled = new byte[47];
+                        var wiredFlag08Suppressed = new byte[47];
                         Check(Reports.TryPrepareUsbPassthroughBody47(wiredPrep, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
-                              (wiredPrep[0] & 0x03) == 0x01 && (wiredPrep[0] & 0x0C) == 0 && (wiredPrep[0] & 0xF0) == 0xF0 &&
-                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x03) == 0 &&
+                              (wiredPrep[0] & 0x0F) == 0x01 && (wiredPrep[0] & 0xF0) == 0xF0 &&
                               Reports.IsAudioHapticsRestore(wiredPrep) && !Reports.IsClassicRumbleCommand(wiredPrep) &&
+                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x03) == 0 &&
                               Reports.TryPrepareUsbPassthroughBody47(wiredPrepNoOv, wiredBody, 80, overrideTriggers: false, overrideLight: false, suppressGameMicLed: false, voiceCoilActive: true) &&
-                              (wiredPrepNoOv[38] & 0x02) == 0x02 &&
+                              (wiredPrepNoOv[38] & 0x02) == 0x02 && Reports.IsAudioHapticsRestore(wiredPrepNoOv) &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredPrepSuppressed, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameRumble: true, suppressGameMicLed: true, voiceCoilActive: true) &&
+                              (wiredPrepSuppressed[0] & 0x03) == 0 && (wiredPrepSuppressed[38] & 0x04) == 0 &&
                               Reports.TryPrepareUsbPassthroughBody47(wiredClassicZeroPrep, classicZeroBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
-                              (wiredClassicZeroPrep[0] & 0x0F) == 0 && (wiredClassicZeroPrep[38] & 0x0F) == 0,
-                              "TryPrepareUsbPassthroughBody47 preserves FD/04 explicit HD haptics restore while stripping classic 0xFF idle zero rumble & overridden light/triggers/micLed");
+                              (wiredClassicZeroPrep[0] & 0x0F) == 0 && (wiredClassicZeroPrep[38] & 0x0F) == 0 &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredFlag08Scaled, v2Flag08Body, 50) &&
+                              wiredFlag08Scaled[2] == 50 && wiredFlag08Scaled[3] == 100 && Reports.IsClassicRumbleCommand(wiredFlag08Scaled) &&
+                              !Reports.TryPrepareUsbPassthroughBody47(wiredFlag08Suppressed, v2Flag08Body, 50, suppressGameRumble: true),
+                              "TryPrepareUsbPassthroughBody47 preserves FD/04 explicit HD haptics restore, strips classic 0xFF idle zero rumble & suppresses during test pulse, and handles valid_flag2 0x08");
 
                         var btPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btPrep, wiredBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
@@ -2929,6 +3007,244 @@ static class Tests
                               Reports.IsAudioHapticsRestore(btPrep) && !Reports.IsClassicRumbleCommand(btPrep) &&
                               (btClassicZeroPrep[0] & 0x0F) == 0 && (btClassicZeroPrep[38] & 0x0F) == 0,
                               "PreparePassthroughBody47 preserves FD/04 explicit HD haptics restore while stripping triggers/light/micLed and classic 0xFF idle zero rumble");
+
+                        // B1 + B2 + B3 + M4 regressions: Direct USB restore lifecycle tracking, strict BT/USB path & Raw.BT gating,
+                        // Edge 64B zero-padded payload, timeout cleanup into UnsettledCleanupTracker, and Direct02 RELEASE_LEDS (0x08) + non-zero player LED (0x10) splitting
+                        {
+                            const string usbDs5Path = @"\\?\hid#vid_054c&pid_0ce6&mi_03#7&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                            const string usbEdgePath = @"\\?\hid#vid_054c&pid_0df2&mi_03#7&abcdef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                            const string btEnumPath = @"\\?\hid#bthenum&vid_054c&pid_0ce6#8&112233&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                            const string btUuidPath = @"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#8&445566&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+                            const string nonSonyPath = @"\\?\hid#vid_045e&pid_028e&mi_00#7&000000&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+                            int btOpenCount = 0;
+                            var btRes1 = Reports.TryWriteUsbRestoreAudioHapticsTracked(btEnumPath, isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => { btOpenCount++; return new DirectRestoreTestStream(); });
+                            var btRes2 = Reports.TryWriteUsbRestoreAudioHapticsTracked(btUuidPath, isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => { btOpenCount++; return new DirectRestoreTestStream(); });
+                            var nonSonyRes = Reports.TryWriteUsbRestoreAudioHapticsTracked(nonSonyPath, isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => { btOpenCount++; return new DirectRestoreTestStream(); });
+                            var virtRes = Reports.TryWriteUsbRestoreAudioHapticsTracked(usbDs5Path, isBluetooth: false, isPhysicalCheck: _ => false, openStreamOverride: _ => { btOpenCount++; return new DirectRestoreTestStream(); });
+                            Check(!btRes1.Succeeded && !btRes2.Succeeded && !nonSonyRes.Succeeded && !virtRes.Succeeded && btOpenCount == 0,
+                                  "TryWriteUsbRestoreAudioHapticsTracked strictly rejects BTHENUM, BT HID UUID, non-Sony, and virtual paths with 0 handle opens even if isBluetooth=false");
+
+                            // DualSense Edge 64B zero-tail padding & Standard DualSense 48B exact payload verification
+                            DirectRestoreTestStream? edgeStream = null;
+                            DirectRestoreTestStream? ds5Stream = null;
+                            var edgeRes = Reports.TryWriteUsbRestoreAudioHapticsTracked(usbEdgePath, isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => edgeStream = new DirectRestoreTestStream());
+                            var ds5Res = Reports.TryWriteUsbRestoreAudioHapticsTracked(usbDs5Path, isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => ds5Stream = new DirectRestoreTestStream());
+                            bool edgeTailZero = edgeStream?.LastPacket is { Length: 64 } ep &&
+                                ep[0] == 0x02 && ep[1] == 0x01 && ep[2] == 0x40 && ep[3] == 0 && ep[4] == 0 && ep[37] == 0 && ep[39] == 0 &&
+                                ep.AsSpan(48, 16).IndexOfAnyExcept((byte)0) < 0;
+                            bool ds5PktOk = ds5Stream?.LastPacket is { Length: 48 } dp &&
+                                dp[0] == 0x02 && dp[1] == 0x01 && dp[2] == 0x40 && dp[37] == 0 && dp[39] == 0;
+                            Check(edgeRes.Succeeded && edgeRes.IsSettled && edgeStream!.Disposed && edgeTailZero &&
+                                  ds5Res.Succeeded && ds5Res.IsSettled && ds5Stream!.Disposed && ds5PktOk,
+                                  "TryWriteUsbRestoreAudioHapticsTracked writes exact 48B DS5 and 64B zero-tailed Edge 0x01 restore packets and disposes cleanly");
+
+                            // B2: Engine.CanWriteDirectUsbRestore rejects Raw.BT, ProbedBluetooth, gen mismatch, non-Direct, unreleased, and BT paths
+                            var btRawFrame = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, Full: true, BT: true);
+                            var goodDirectStatus = new Status("DualSense", "直连", null, default, Mode: OutputMode.Direct)
+                            {
+                                Released = true, ProbedConnected = true, ProbedBluetooth = false, DeviceGeneration = 77, DevicePath = usbDs5Path
+                            };
+                            Check(Engine.CanWriteDirectUsbRestore(goodDirectStatus, 77, out string okNorm, _ => true) && okNorm.Equals(usbDs5Path, StringComparison.OrdinalIgnoreCase) &&
+                                  !Engine.CanWriteDirectUsbRestore(goodDirectStatus with { Raw = btRawFrame }, 77, out _, _ => true) &&
+                                  !Engine.CanWriteDirectUsbRestore(goodDirectStatus with { ProbedBluetooth = true }, 77, out _, _ => true) &&
+                                  !Engine.CanWriteDirectUsbRestore(goodDirectStatus, 78, out _, _ => true) &&
+                                  !Engine.CanWriteDirectUsbRestore(goodDirectStatus with { Released = false }, 77, out _, _ => true) &&
+                                  !Engine.CanWriteDirectUsbRestore(goodDirectStatus with { Mode = OutputMode.DS5 }, 77, out _, _ => true) &&
+                                  !Engine.CanWriteDirectUsbRestore(goodDirectStatus with { DevicePath = btEnumPath }, 77, out _, _ => true),
+                                  "Engine.CanWriteDirectUsbRestore strictly gates Released/ProbedConnected/Direct/!Raw.BT/!ProbedBluetooth/gen/physical USB path");
+
+                            // B1 + M4: Timeout deferred handle teardown enters Engine.UnsettledCleanupTracker until close settles,
+                            // and close failure keeps path unsettled until device unplug
+                            using (var duEng = new Engine(autoStart: false))
+                            {
+                                duEng.Desired = new Profile { Mode = OutputMode.Direct };
+                                duEng.Current = goodDirectStatus;
+                                using var closeGate = new ManualResetEventSlim(false);
+                                DirectRestoreTestStream? slowStream = null;
+                                bool timeoutOk = duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 30,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => slowStream = new DirectRestoreTestStream(blockWriteUntilCancel: true, disposeGate: closeGate));
+                                bool enteredDispose = slowStream != null && slowStream.DisposeEntered.Wait(1500);
+                                bool unsettledWhileClosing = duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+                                closeGate.Set();
+                                long settleDeadline = Environment.TickCount64 + 2000;
+                                while (Environment.TickCount64 < settleDeadline && duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true))
+                                    Thread.Sleep(15);
+                                bool settledAfterClose = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+
+                                // Also verify a close failure stays unsettled while device is present and clears once unplugged
+                                using var failGate = new ManualResetEventSlim(true);
+                                bool failCloseWriteOk = duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 150,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => new DirectRestoreTestStream(blockWriteUntilCancel: false, disposeGate: failGate, throwOnDispose: true));
+                                bool failStaysUnsettled = duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+                                bool failClearsOnUnplug = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => false);
+
+                                Check(!timeoutOk && enteredDispose && unsettledWhileClosing && settledAfterClose &&
+                                      failCloseWriteOk && failStaysUnsettled && failClearsOnUnplug,
+                                      "Engine.TryWriteDirectUsbRestoreAudioHapticsCore tracks deferred timeout close and sync close failure in UnsettledCleanupTracker");
+
+                                // B1-R2a + B2-R3: IRP ignoring cancellation completes AFTER Dispose() finishes -> stays unsettled AND keeps
+                                // hardwareOpGate lease held (reclaim refused) until bgWrite truly completes!
+                                var stubbornWriteTcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                DirectRestoreTestStream? stubbornStream = null;
+                                bool stubbornWriteOk = duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 30,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => stubbornStream = new DirectRestoreTestStream(externalWriteTask: stubbornWriteTcs.Task));
+                                bool stubbornDisposed = stubbornStream != null && stubbornStream.DisposeEntered.Wait(1500);
+                                Thread.Sleep(40); // allow Dispose() to finish while stubbornWriteTcs is still pending
+                                bool unsettledAfterDisposeBeforeIrp = duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+                                bool activeLeaseDuringDeferred = duEng.IsDirectUsbRestoreActive;
+                                bool reclaimBlockedDuringDeferred = !duEng.TryAcquireReclaimReservation();
+                                stubbornWriteTcs.TrySetResult();
+                                long irpSettleDeadline = Environment.TickCount64 + 2000;
+                                while (Environment.TickCount64 < irpSettleDeadline && (duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true) || duEng.IsDirectUsbRestoreActive))
+                                    Thread.Sleep(15);
+                                bool settledAfterIrpDone = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true) && !duEng.IsDirectUsbRestoreActive;
+                                bool reclaimAllowedAfterDeferred = duEng.TryAcquireReclaimReservation();
+                                if (reclaimAllowedAfterDeferred) duEng.ReleaseReclaimReservation();
+
+                                // B1-R2b: Sync WriteAsync throw paired with Dispose() throw still records close failure in tracker
+                                bool syncThrowCloseOk = duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 150,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => new DirectRestoreTestStream(throwOnWriteAsyncSync: true, throwOnDispose: true));
+                                bool syncThrowStaysUnsettled = duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => true);
+                                bool syncThrowClearsUnplug = !duEng.HasUnsettledCleanupForTesting(usbDs5Path, _ => false);
+
+                                Check(!stubbornWriteOk && stubbornDisposed && unsettledAfterDisposeBeforeIrp &&
+                                      activeLeaseDuringDeferred && reclaimBlockedDuringDeferred && settledAfterIrpDone && reclaimAllowedAfterDeferred &&
+                                      !syncThrowCloseOk && syncThrowStaysUnsettled && syncThrowClearsUnplug,
+                                      "B1-R2 & B2-R3: DeferredCleanupTask awaits full bgWrite & holds hardwareOpGate lease until completion, and sync WriteAsync+Dispose failures stay unsettled");
+
+                                // B2-R2 + B2-R3: Mutual exclusion under hardwareOpGate between TryWriteDirectUsbRestoreAudioHapticsCore and reclaim / trim / BT disconnect
+                                int reclaimBlockedOpens = 0;
+                                bool reclaimAcquired = duEng.TryAcquireReclaimReservation();
+                                bool blockedByReclaim = !duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 50,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => { reclaimBlockedOpens++; return new DirectRestoreTestStream(); });
+                                duEng.ReleaseReclaimReservation();
+
+                                bool trimAcquired = duEng.TryBeginMemoryTrimOp();
+                                bool blockedByTrim = !duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 50,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => { reclaimBlockedOpens++; return new DirectRestoreTestStream(); });
+                                duEng.EndMemoryTrimOp();
+
+                                bool btDiscAcquired = duEng.TryBeginBtIdleDisconnectOp();
+                                bool blockedByBtDisc = !duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 50,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => { reclaimBlockedOpens++; return new DirectRestoreTestStream(); });
+                                duEng.EndBtIdleDisconnectOp();
+
+                                var inFlightWriteTcs = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                var inFlightStream = new DirectRestoreTestStream(externalWriteTask: inFlightWriteTcs.Task);
+                                var opTask = System.Threading.Tasks.Task.Run(() => duEng.TryWriteDirectUsbRestoreAudioHapticsCore(
+                                    expectedDeviceGen: 77,
+                                    timeoutMs: 2000,
+                                    isPhysicalCheck: _ => true,
+                                    openStreamOverride: _ => inFlightStream));
+                                bool opEnteredWrite = inFlightStream.WriteEntered.Wait(1500);
+                                bool activeFlagWhileInFlight = duEng.IsDirectUsbRestoreActive;
+                                bool reclaimRefusedWhileInFlight = !duEng.TryAcquireReclaimReservation();
+                                inFlightWriteTcs.TrySetResult();
+                                bool opCompletedOk = opTask.Wait(2000) && opTask.Result;
+                                bool reclaimAllowedAfterOp = duEng.TryAcquireReclaimReservation();
+                                if (reclaimAllowedAfterOp) duEng.ReleaseReclaimReservation();
+
+                                // M5-R3: UnsettledCleanupTracker delete+recreate ABA protection (stale present=false must not delete recreated Entry)
+                                var abaTracker = new Engine.UnsettledCleanupTracker();
+                                abaTracker.Record(usbDs5Path, () => false);
+                                bool abaHasProtected = abaTracker.HasUnsettled(usbDs5Path, ignoredPath =>
+                                {
+                                    // Simulate concurrent delete of Entry #1 and recreation of Entry #2 on the exact same path
+                                    abaTracker.HasUnsettled(usbDs5Path, innerPath => false);
+                                    abaTracker.Record(usbDs5Path, () => false);
+                                    return false; // stale outer probe reports not-present
+                                });
+                                bool abaEntrySurvivedHas = abaTracker.TrackedPathCount == 1 && abaTracker.HasUnsettled(usbDs5Path, _ => true);
+
+                                bool abaPruneRan = false;
+                                abaTracker.Prune(ignoredPath =>
+                                {
+                                    abaPruneRan = true;
+                                    abaTracker.HasUnsettled(usbDs5Path, innerPath => false);
+                                    abaTracker.Record(usbDs5Path, () => false);
+                                    return false;
+                                });
+                                bool abaEntrySurvivedPrune = abaPruneRan && abaTracker.TrackedPathCount == 1 && abaTracker.HasUnsettled(usbDs5Path, _ => true);
+
+                                // M6: Strict USB devnode classifier rejects BTH\ / BTHENUM\ / BTHLEDEVICE\ / ROOT\ and #bth paths
+                                int bthOpenCount = 0;
+                                bool m6Rejected = Reports.TryClassifyUsbPhysicalInstanceId(@"BTH\VID_054C&PID_0CE6\0001") == false &&
+                                    Reports.TryClassifyUsbPhysicalInstanceId(@"BTHENUM\DEV_AABBCCDDEEFF\8&1122") == false &&
+                                    Reports.TryClassifyUsbPhysicalInstanceId(@"BTHLEDEVICE\DEV_AABB\0001") == false &&
+                                    Reports.TryClassifyUsbPhysicalInstanceId(@"ROOT\USB\0000") == false &&
+                                    !Reports.TryWriteUsbRestoreAudioHapticsTracked(@"\\?\hid#bth_vid_054c&pid_0ce6#8&1111#{4d1e55b2-f16f-11cf-88cb-001111000030}", isBluetooth: false, isPhysicalCheck: _ => true, openStreamOverride: _ => { bthOpenCount++; return new DirectRestoreTestStream(); }).Succeeded &&
+                                    bthOpenCount == 0;
+
+                                Check(reclaimAcquired && blockedByReclaim && trimAcquired && blockedByTrim && btDiscAcquired && blockedByBtDisc &&
+                                      reclaimBlockedOpens == 0 && opEnteredWrite && activeFlagWhileInFlight && reclaimRefusedWhileInFlight &&
+                                      opCompletedOk && reclaimAllowedAfterOp &&
+                                      abaHasProtected && abaEntrySurvivedHas && abaEntrySurvivedPrune && m6Rejected,
+                                      "B2-R3, M5-R3 & M6: hardwareOpGate mutually excludes restore with reclaim/trim/BT-disconnect, tracker blocks delete+recreate ABA, and strict USB classifier rejects BTH/BTHENUM/ROOT");
+                            }
+
+                            // B3: Direct02 coalesced RELEASE_LEDS (0x08) + non-zero player LED (0x10) splits into ordered packets (0x08 first, then 0x10)
+                            // and requeuing deferred 0x10 underneath a newer release-only 0x08 prevents stale resurrection
+                            var d02SplitPending = new byte[47];
+                            bool d02SplitHasPending = false;
+                            var d02Release = new byte[47]; d02Release[1] = 0x08;
+                            var d02Player = new byte[47]; d02Player[1] = 0x10; d02Player[43] = 0x0A;
+                            BluetoothPacer.MergeStateBody47(d02SplitPending, d02Release);
+                            BluetoothPacer.MergeStateBody47(d02SplitPending, d02Player);
+                            d02SplitHasPending = true;
+
+                            var d02Pkt1 = new byte[47];
+                            var d02Deferred = new byte[47];
+                            bool d02Ok1 = Engine.PrepareDirect02PacketForSend(
+                                d02Pkt1, d02Deferred, d02SplitPending, rumblePct: 100,
+                                overrideTriggers: false, overrideLight: false, suppressGameRumble: false,
+                                suppressGameMicLed: false, voiceCoilActive: false, allowMotorStop: false,
+                                overridePlayerLeds: false, out bool d02HasDef);
+                            // Simulate packet 1 succeeding -> requeue deferred 0x10 into empty pending queue -> packet 2 sends 0x10 cleanly
+                            Array.Clear(d02SplitPending); d02SplitHasPending = false;
+                            if (d02HasDef) BluetoothPacer.RequeueFailedState47(d02SplitPending, ref d02SplitHasPending, d02Deferred);
+                            var d02Pkt2 = new byte[47];
+                            var d02Def2 = new byte[47];
+                            bool d02Ok2 = Engine.PrepareDirect02PacketForSend(
+                                d02Pkt2, d02Def2, d02SplitPending, rumblePct: 100,
+                                overrideTriggers: false, overrideLight: false, suppressGameRumble: false,
+                                suppressGameMicLed: false, voiceCoilActive: false, allowMotorStop: false,
+                                overridePlayerLeds: false, out bool d02HasDef2);
+
+                            // Also verify newer release-only 0x08 arriving while pkt 1 was in flight supersedes deferred 0x10
+                            var d02PendingNewerRel = new byte[47];
+                            d02PendingNewerRel[1] = 0x08;
+                            bool d02HasNewerRel = true;
+                            BluetoothPacer.RequeueFailedState47(d02PendingNewerRel, ref d02HasNewerRel, d02Deferred);
+
+                            Check(d02Ok1 && d02HasDef &&
+                                  (d02Pkt1[1] & 0x08) == 0x08 && (d02Pkt1[1] & 0x10) == 0 && d02Pkt1[43] == 0 &&
+                                  d02Deferred[1] == 0x10 && d02Deferred[43] == 0x0A &&
+                                  d02Ok2 && !d02HasDef2 && (d02Pkt2[1] & 0x10) == 0x10 && (d02Pkt2[1] & 0x08) == 0 && d02Pkt2[43] == 0x0A &&
+                                  (d02PendingNewerRel[1] & 0x08) == 0x08 && (d02PendingNewerRel[1] & 0x10) == 0 && d02PendingNewerRel[43] == 0,
+                                  "Direct02 splits merged RELEASE_LEDS (0x08) + non-zero player LED (0x10) into ordered packets and lets newer 0x08 supersede deferred 0x10");
+                        }
 
                         byte[] srcStereo2 = [1, 2, 3, 4, 5, 6, 7, 8];
                         var dstQuad2 = new byte[16];
