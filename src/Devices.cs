@@ -107,17 +107,24 @@ static class Reports
 
     // DualSense actuator ownership helpers (verified against Sony firmware / DS5_Bridge controller_output_rumble_state.cpp):
     // - Classic rumble emulation is selected by valid_flag0 bit 1 (0x02 HAPTICS_SELECT) or valid_flag2 bit 3 (0x08 USE_RUMBLE_NOT_HAPTICS2).
-    // - Explicit audio/voice-coil haptics restore is valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION) with BOTH classic selectors (0x02 / f2&0x08) clear,
-    //   taking precedence over the improved-emulation capability bit f2&0x04 (matches DS5_Bridge & ds5_membrane_sink.c FD/04 snapshot).
-    // - Classic/enhanced rumble command is any packet with a classic selector (0x02 / f2&0x08) OR enhanced-only f2&0x04 without explicit restore bit 0.
+    // - Explicit audio/voice-coil haptics restore is valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION) with BOTH classic selectors (0x02 / f2&0x08) clear
+    //   AND zero motor amplitudes (motors == 0,0), taking precedence over the improved-emulation capability bit f2&0x04 (matches DS5_Bridge & ds5_membrane_sink.c FD/04 snapshot).
+    // - Classic/enhanced rumble command is any packet with a classic selector (0x02 / f2&0x08), OR bit 0 (0x01) with non-zero motors
+    //   (used by third-party HID mods/libs such as RE4R DualSense mods), OR enhanced-only f2&0x04 without explicit zero-motor restore.
     public static bool HasClassicRumbleSelector(ReadOnlySpan<byte> body47) =>
         body47.Length > 0 && ((body47[0] & 0x02) != 0 || (body47.Length > 38 && (body47[38] & 0x08) != 0));
 
+    public static bool HasNonZeroMotorPayload(ReadOnlySpan<byte> body47) =>
+        body47.Length >= 4 && (body47[2] != 0 || body47[3] != 0);
+
     public static bool IsAudioHapticsRestore(ReadOnlySpan<byte> body47) =>
-        body47.Length > 0 && (body47[0] & 0x01) != 0 && !HasClassicRumbleSelector(body47);
+        body47.Length > 0 && (body47[0] & 0x01) != 0 && !HasClassicRumbleSelector(body47) && !HasNonZeroMotorPayload(body47);
 
     public static bool IsClassicRumbleCommand(ReadOnlySpan<byte> body47) =>
-        body47.Length > 0 && (HasClassicRumbleSelector(body47) || (!IsAudioHapticsRestore(body47) && body47.Length > 38 && (body47[38] & 0x04) != 0));
+        body47.Length > 0 && (
+            HasClassicRumbleSelector(body47) ||
+            ((body47[0] & 0x01) != 0 && HasNonZeroMotorPayload(body47)) ||
+            (!IsAudioHapticsRestore(body47) && body47.Length > 38 && (body47[38] & 0x04) != 0));
 
     // M3a: Prepare a 47-byte common state body from a game's USB 0x02 output report for BT passthrough.
     // Preserves native adaptive triggers, RGB lightbar, and player LEDs while keeping BT audio/haptics/trigger power intact.
@@ -154,10 +161,18 @@ static class Reports
                 int scale = Math.Clamp(rumblePct, 0, 100);
                 dst47[2] = (byte)(dst47[2] * scale / 100);
                 dst47[3] = (byte)(dst47[3] * scale / 100);
-                // Strip idle zero-motor classic/enhanced rumble selector frames during active voice-coil haptics
-                // so firmware never switches out of HD voice-coil mode on an idle zero packet.
-                if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
+                if (dst47[2] != 0 || dst47[3] != 0)
                 {
+                    // Ensure HAPTICS_SELECT (0x02) is asserted whenever a game/MOD requests non-zero rumble
+                    // using only COMPATIBLE_VIBRATION (0x01) or COMPATIBLE_VIBRATION2 (f2&0x04), so firmware
+                    // cleanly switches out of voice-coil HD haptics mode instead of ignoring the motors.
+                    if (!HasClassicRumbleSelector(dst47))
+                        dst47[0] |= 0x02;
+                }
+                else if (voiceCoilActive && !allowMotorStop)
+                {
+                    // Strip idle zero-motor classic/enhanced rumble selector frames during active voice-coil haptics
+                    // so firmware never switches out of HD voice-coil mode on an idle zero packet.
                     dst47[0] = (byte)(dst47[0] & ~0x03);
                     dst47[38] = (byte)(dst47[38] & ~0x0C);
                 }
@@ -165,8 +180,15 @@ static class Reports
         }
         else if (isRestore)
         {
+            if (suppressGameRumble)
+            {
+                // During an active UI rumble test pulse, strip game audio-haptics restore bits (0x01 & f2&0x0C)
+                // so a game's FD/04 or 0x0D packet cannot prematurely cancel the UI test vibration.
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
+            }
             // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x0C = 0, e.g. ZZZ f0=0x0D):
-            // ALWAYS preserve bit 0 with zero motor bytes so DualSense firmware hands actuator control back to voice-coil PCM!
+            // ALWAYS preserve bit 0 (when not suppressed) with zero motor bytes so DualSense firmware hands actuator control back to voice-coil PCM!
             dst47[2] = 0;
             dst47[3] = 0;
         }
@@ -255,7 +277,12 @@ static class Reports
                 int scale = Math.Clamp(rumblePct, 0, 100);
                 dst47[2] = (byte)(dst47[2] * scale / 100);
                 dst47[3] = (byte)(dst47[3] * scale / 100);
-                if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
+                if (dst47[2] != 0 || dst47[3] != 0)
+                {
+                    if (!HasClassicRumbleSelector(dst47))
+                        dst47[0] |= 0x02;
+                }
+                else if (voiceCoilActive && !allowMotorStop)
                 {
                     dst47[0] = (byte)(dst47[0] & ~0x03);
                     dst47[38] = (byte)(dst47[38] & ~0x0C);
@@ -266,19 +293,16 @@ static class Reports
         {
             if (suppressGameRumble)
             {
-                // During UI test pulse, prevent a game's restore packet from cancelling our active test pulse.
-                dst47[0] = (byte)(dst47[0] & ~0x01);
-                dst47[38] = (byte)(dst47[38] & ~0x04);
-                dst47[2] = 0;
-                dst47[3] = 0;
+                // During an active UI rumble test pulse, strip game audio-haptics restore bits (0x01 & f2&0x0C)
+                // so a game's FD/04 or 0x0D packet cannot prematurely cancel the UI test vibration while keeping
+                // independent triggers, audio routing, and lightbar/LEDs intact.
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
             }
-            else
-            {
-                // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x08 clear, e.g. ZZZ f0=0x0D / FD/04):
-                // ALWAYS preserve bit 0 with zero motor bytes so DualSense firmware hands actuator control back to 4ch USB PCM!
-                dst47[2] = 0;
-                dst47[3] = 0;
-            }
+            // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x08 clear, motors = 0,0):
+            // ALWAYS preserve bit 0 (when not suppressed) so DualSense firmware hands actuator control back to 4ch USB voice-coil PCM.
+            dst47[2] = 0;
+            dst47[3] = 0;
         }
         if (overrideTriggers)
             dst47[0] = (byte)(dst47[0] & ~0x0C);
@@ -301,12 +325,12 @@ static class Reports
     // Explicitly restores physical USB DualSense / DualSense Edge out of classic/V2 HID rumble latch
     // back to native 4-channel USB voice-coil audio haptics: sets valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION)
     // with classic selectors (valid_flag0 0x02 / valid_flag2 0x0C) CLEAR, motors=(0,0), and motor_power_reduction=0
-    // (verified against Sony firmware / DS5_Bridge controller_output_rumble_state.cpp & ds5_membrane_sink.c).
+    // so native 4-channel USB audio haptics & speaker work immediately.
     public static byte[] MakeUsbRestoreAudioHaptics()
     {
         var data = new byte[48];
         data[0] = 0x02;
-        data[1] = 0x01;  // valid_flag0: COMPATIBLE_VIBRATION (0x01) with HAPTICS_SELECT (0x02) clear -> explicit audio-haptics restore
+        data[1] = 0x01;  // valid_flag0: COMPATIBLE_VIBRATION (0x01) with HAPTICS_SELECT (0x02) clear -> explicit HD audio-haptics restore
         data[2] = 0x40;  // valid_flag1: motor_power_reduction valid
         data[37] = 0x00; // body[36] = 0x00 -> 100% voice-coil & trigger power
         data[39] = 0x00; // body[38] (valid_flag2): clear COMPATIBLE_VIBRATION2 (0x04) & USE_RUMBLE_NOT_HAPTICS2 (0x08)

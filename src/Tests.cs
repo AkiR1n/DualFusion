@@ -9258,7 +9258,307 @@ static class Tests
                         }
                         finally { L.Set(savedLang); }
                     }
+
+                    // 8) RE4R DualSense Trigger/Rumble MOD regression suite (c_at1g34):
+                    //    - Non-zero f0=0x01 / f0=0x0D (COMPATIBLE_VIBRATION without HAPTICS_SELECT 0x02) & f2=0x04/0x08 rumble classification
+                    //    - BT PreparePassthroughBody47 & USB TryPrepareUsbPassthroughBody47 assert 0x02 on non-zero rumble and preserve triggers
+                    //    - VirtualSense.ExtractUsbOutputBody handles 64B prefixed reports on non-Edge DS5 & 48B prefixed on Edge without shifting
+                    //    - Live BluetoothPacer pipe test: repeated MOD trigger+rumble bursts interleaved with voice-coil init & trigger self-test
+                    {
+                        // 8a) Non-zero COMPATIBLE_VIBRATION (0x01) + adaptive triggers (0x0C) must NOT be misclassified as audio-haptics restore
+                        var modRumble01 = new byte[47];
+                        modRumble01[0] = 0x0D; // 0x01 (COMPATIBLE_VIBRATION) | 0x04 (R2) | 0x08 (L2), NO 0x02 HAPTICS_SELECT
+                        modRumble01[2] = 200;  // motor_right
+                        modRumble01[3] = 160;  // motor_left
+                        modRumble01[10] = 0x26; modRumble01[11] = 0xFF; modRumble01[19] = 25; // R2 vibration trigger
+                        modRumble01[21] = 0x21; modRumble01[22] = 0x3F; // L2 resistance trigger
+                        Check(!Reports.IsAudioHapticsRestore(modRumble01) && Reports.IsClassicRumbleCommand(modRumble01),
+                              "Non-zero f0=0x0D (0x01|0x0C) MOD packet classifies as classic rumble, not audio-haptics restore");
+
+                        var btModOut = new byte[47];
+                        Reports.PreparePassthroughBody47(btModOut, modRumble01, rumblePct: 50, voiceCoilActive: true, ownBtAudio: true);
+                        var usbModOut = new byte[47];
+                        bool usbModOk = Reports.TryPrepareUsbPassthroughBody47(usbModOut, modRumble01, rumblePct: 50, voiceCoilActive: true);
+                        Check((btModOut[0] & 0x0F) == 0x0F && btModOut[2] == 100 && btModOut[3] == 80 &&
+                              btModOut[10] == 0x26 && btModOut[19] == 25 && btModOut[21] == 0x21 &&
+                              usbModOk && (usbModOut[0] & 0x0F) == 0x0F && usbModOut[2] == 100 && usbModOut[3] == 80 &&
+                              usbModOut[10] == 0x26 && usbModOut[21] == 0x21,
+                              "PreparePassthroughBody47 & TryPrepareUsbPassthroughBody47 preserve & scale f0=0x0D non-zero rumble, assert 0x02 HAPTICS_SELECT, and keep L2/R2 triggers");
+
+                        // 8b) Enhanced-only f2=0x04 with non-zero motors & f2=0x08 (USE_RUMBLE_NOT_HAPTICS2) handling on both BT & USB
+                        var v2Only = new byte[47];
+                        v2Only[0] = 0x0C; v2Only[2] = 180; v2Only[3] = 120; v2Only[10] = 0x25; v2Only[38] = 0x04;
+                        var v2Bt = new byte[47];
+                        var v2Usb = new byte[47];
+                        Reports.PreparePassthroughBody47(v2Bt, v2Only, 100, voiceCoilActive: true, ownBtAudio: true);
+                        bool v2UsbOk = Reports.TryPrepareUsbPassthroughBody47(v2Usb, v2Only, 100, voiceCoilActive: true);
+                        var f208Idle = new byte[47];
+                        f208Idle[0] = 0x00; f208Idle[2] = 0; f208Idle[3] = 0; f208Idle[38] = 0x08;
+                        var f208Active = new byte[47];
+                        f208Active[0] = 0x00; f208Active[2] = 200; f208Active[3] = 100; f208Active[38] = 0x08;
+                        var f208UsbOut = new byte[47];
+                        bool f208IdleKept = Reports.TryPrepareUsbPassthroughBody47(f208UsbOut, f208Idle, 100, voiceCoilActive: true, allowMotorStop: false);
+                        bool f208ScaledOk = Reports.TryPrepareUsbPassthroughBody47(f208UsbOut, f208Active, 50, voiceCoilActive: true) &&
+                                            f208UsbOut[2] == 100 && f208UsbOut[3] == 50 && (f208UsbOut[38] & 0x08) == 0x08;
+                        bool f208Suppressed = Reports.TryPrepareUsbPassthroughBody47(f208UsbOut, f208Active, 100, suppressGameRumble: true);
+                        Check((v2Bt[0] & 0x0E) == 0x0E && (v2Bt[38] & 0x04) == 0x04 && v2Bt[2] == 180 && v2Bt[10] == 0x25 &&
+                              v2UsbOk && (v2Usb[0] & 0x0E) == 0x0E && (v2Usb[38] & 0x04) == 0x04 && v2Usb[2] == 180 &&
+                              !f208IdleKept && f208ScaledOk && !f208Suppressed,
+                              "Enhanced f2=0x04 non-zero asserts 0x02 and f2=0x08 (USE_RUMBLE_NOT_HAPTICS2) scales, suppresses, and strips idle zeros cleanly on USB & BT");
+
+                        // 8b2) UI rumble test pulse (suppressGameRumble: true) must strip explicit 0x01 audio-haptics restore (FD/04)
+                        //      so game restore frames cannot cancel an active test vibration while keeping triggers, lightbar, and USB audio intact
+                        var fd04DuringTest = new byte[47];
+                        fd04DuringTest[0] = 0xFD; // 0xF0 audio + 0x0C triggers + 0x01 explicit restore (motors = 0,0)
+                        fd04DuringTest[1] = 0x04; // lightbar
+                        fd04DuringTest[10] = 0x25; fd04DuringTest[21] = 0x21;
+                        fd04DuringTest[38] = 0x06; // 0x02 lightbar setup + 0x04 capability
+                        fd04DuringTest[44] = 0x10; fd04DuringTest[45] = 0x80; fd04DuringTest[46] = 0xFF;
+                        var usbSuppRestore = new byte[47];
+                        var btSuppRestore = new byte[47];
+                        bool usbSuppRestoreOk = Reports.TryPrepareUsbPassthroughBody47(usbSuppRestore, fd04DuringTest, 100, suppressGameRumble: true, voiceCoilActive: true);
+                        Reports.PreparePassthroughBody47(btSuppRestore, fd04DuringTest, 100, voiceCoilActive: true, suppressGameRumble: true, ownBtAudio: true);
+                        Check(usbSuppRestoreOk &&
+                              (usbSuppRestore[0] & 0x03) == 0 && (usbSuppRestore[0] & 0xFC) == 0xFC &&
+                              (usbSuppRestore[1] & 0x04) == 0x04 && (usbSuppRestore[38] & 0x0F) == 0x02 &&
+                              usbSuppRestore[10] == 0x25 && usbSuppRestore[21] == 0x21 &&
+                              !Reports.IsAudioHapticsRestore(usbSuppRestore) && !Reports.IsClassicRumbleCommand(usbSuppRestore) &&
+                              (btSuppRestore[0] & 0x0F) == 0x0C && (btSuppRestore[1] & 0x04) == 0x04 &&
+                              (btSuppRestore[38] & 0x0F) == 0x02 && btSuppRestore[10] == 0x25 &&
+                              !Reports.IsAudioHapticsRestore(btSuppRestore) && !Reports.IsClassicRumbleCommand(btSuppRestore),
+                              "suppressGameRumble=true strips FD/04 explicit 0x01 restore during UI rumble tests while preserving triggers, lightbar, and USB audio");
+
+                        // 8c) ExtractUsbOutputBody handles 64B prefixed reports on non-Edge DS5 and 48B prefixed on Edge without byte-shifting
+                        var ds5Prefixed64 = new byte[64];
+                        ds5Prefixed64[0] = 0x02; ds5Prefixed64[1] = 0x0F; ds5Prefixed64[3] = 0xC8; ds5Prefixed64[11] = 0x26;
+                        var ds5Unprefixed47 = new byte[47];
+                        ds5Unprefixed47[0] = 0x02; ds5Unprefixed47[2] = 0x99; ds5Unprefixed47[10] = 0x25;
+                        var edgePrefixed48 = new byte[48];
+                        edgePrefixed48[0] = 0x02; edgePrefixed48[1] = 0x0D; edgePrefixed48[3] = 0xAA;
+                        var eDs5_64 = VirtualSense.ExtractUsbOutputBody(ds5Prefixed64, edge: false);
+                        var eDs5_47 = VirtualSense.ExtractUsbOutputBody(ds5Unprefixed47, edge: false);
+                        var eEdge_48 = VirtualSense.ExtractUsbOutputBody(edgePrefixed48, edge: true);
+                        Check(eDs5_64.Length == 63 && eDs5_64[0] == 0x0F && eDs5_64[2] == 0xC8 && eDs5_64[10] == 0x26 &&
+                              eDs5_47.Length == 47 && eDs5_47[0] == 0x02 && eDs5_47[2] == 0x99 && eDs5_47[10] == 0x25 &&
+                              eEdge_48.Length == 47 && eEdge_48[0] == 0x0D && eEdge_48[2] == 0xAA,
+                              "VirtualSense.ExtractUsbOutputBody strips 48B/64B report-ID prefix on both DS5 & Edge while preserving 47B/63B unprefixed f0=0x02");
+
+                        // 8d) End-to-end live BluetoothPacer pipe test: repeated RE4R MOD trigger + rumble bursts interleaved with voice-coil init
+                        {
+                            string modPipeName = "DualFusion_Re4Mod_" + Guid.NewGuid().ToString("N");
+                            var modSrv = new System.IO.Pipes.NamedPipeServerStream(
+                                modPipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+                                System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous, 4096, 4096);
+                            var modConn = modSrv.WaitForConnectionAsync();
+                            var modCli = new FileStream(@"\\.\pipe\" + modPipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                            Check(modConn.Wait(2000), "RE4R MOD BluetoothPacer test pipe connected");
+                            var modStream = new InputStream(modCli, isBt: true, maxOutputReportLength: 547);
+                            var modRxQueue = new Queue<byte[]>();
+                            using var modSig = new SemaphoreSlim(0, 128);
+                            using var modCts = new CancellationTokenSource();
+                            var modReader = System.Threading.Tasks.Task.Run(async () =>
+                            {
+                                var modBuf = new byte[547];
+                                try
+                                {
+                                    while (!modCts.IsCancellationRequested)
+                                    {
+                                        int modGot = 0;
+                                        while (modGot < modBuf.Length)
+                                        {
+                                            int modRead = await modSrv.ReadAsync(modBuf, modGot, modBuf.Length - modGot, modCts.Token);
+                                            if (modRead <= 0) return;
+                                            modGot += modRead;
+                                        }
+                                        var modCopy = new byte[modBuf.Length];
+                                        Buffer.BlockCopy(modBuf, 0, modCopy, 0, modBuf.Length);
+                                        lock (modRxQueue) modRxQueue.Enqueue(modCopy);
+                                        modSig.Release();
+                                    }
+                                }
+                                catch (OperationCanceledException) { }
+                            });
+                            bool TryTakeModPacket(int modTimeoutMs, out byte[] modPkt)
+                            {
+                                if (!modSig.Wait(modTimeoutMs)) { modPkt = Array.Empty<byte>(); return false; }
+                                lock (modRxQueue)
+                                {
+                                    if (modRxQueue.Count > 0) { modPkt = modRxQueue.Dequeue(); return true; }
+                                }
+                                modPkt = Array.Empty<byte>();
+                                return false;
+                            }
+                            using (modSrv)
+                            using (modStream)
+                            {
+                                try
+                                {
+                                    using var modPacer = new BluetoothPacer(modStream, null, new NoopOpusEncoder(), new NoopOpusDecoder());
+                                    modPacer.UpdateConfig(new Profile { Mode = OutputMode.DS5, Rumble = 100 }, hidHideActive: true, micMuted: false);
+
+                                    // 1. Initial voice-coil / speaker audio init (0xF1)
+                                    modPacer.ForceVoiceCoilInit();
+                                    Check(TryTakeModPacket(1000, out var initVcPkt) &&
+                                          initVcPkt[0] == 0x31 && initVcPkt[3] == 0xF1 &&
+                                          Reports.IsAudioHapticsRestore(initVcPkt.AsSpan(3, 47)) &&
+                                          !Reports.IsClassicRumbleCommand(initVcPkt.AsSpan(3, 47)),
+                                          $"RE4R MOD pipe received initial 0xF1 voice-coil restore (id=0x{(initVcPkt.Length > 0 ? initVcPkt[0] : 0):X2}, f0=0x{(initVcPkt.Length > 3 ? initVcPkt[3] : 0):X2})");
+
+                                    // 2. Idle trigger-only MOD packet that includes f0=0x0F with motors=(0,0) while in voice-coil mode:
+                                    //    must strip idle 0x03 so triggers (0x0C) arrive WITHOUT knocking controller out of voice-coil mode!
+                                    var idleTrig = new byte[47];
+                                    idleTrig[0] = 0x0F; idleTrig[10] = 0x25; idleTrig[11] = 0x14; idleTrig[21] = 0x21;
+                                    modPacer.EnqueueStatePassthrough(idleTrig);
+                                    Check(TryTakeModPacket(1000, out var idlePkt) &&
+                                          idlePkt[0] == 0x31 && (idlePkt[3] & 0x0F) == 0x0C && idlePkt[13] == 0x25 && idlePkt[24] == 0x21 &&
+                                          !modPacer.HasActiveClassicRumble && modPacer.GetDebugSnapshot().VoiceCoilActive,
+                                          $"RE4R MOD idle f0=0x0F (0,0) delivers triggers without exiting voice-coil mode (f0=0x{(idlePkt.Length > 3 ? idlePkt[3] : 0):X2}, R2=0x{(idlePkt.Length > 13 ? idlePkt[13] : 0):X2})");
+
+                                    // 3. Trigger self-test must invalidate lastPassthrough47 so re-sending identical idleTrig afterwards is NOT dropped!
+                                    modPacer.InjectTriggerTest(durationMs: 400);
+                                    Check(TryTakeModPacket(1000, out var trigStartPkt) &&
+                                          trigStartPkt[0] == 0x31 && (trigStartPkt[3] & 0x0C) == 0x0C &&
+                                          trigStartPkt[13] == 0x21 && trigStartPkt[24] == 0x21 &&
+                                          TryTakeModPacket(1500, out var trigStopPkt) &&
+                                          trigStopPkt[0] == 0x31 && (trigStopPkt[3] & 0x0C) == 0x0C &&
+                                          trigStopPkt[13] == 0x05 && trigStopPkt[24] == 0x05,
+                                          "RE4R MOD pipe verified trigger self-test start (0x21) and release (0x05) packets in order");
+                                    modPacer.EnqueueStatePassthrough(idleTrig);
+                                    Check(TryTakeModPacket(1000, out var resentTrigPkt) &&
+                                          resentTrigPkt[0] == 0x31 && (resentTrigPkt[3] & 0x0F) == 0x0C &&
+                                          resentTrigPkt[13] == 0x25 && resentTrigPkt[24] == 0x21,
+                                          "RE4R MOD re-sent identical trigger packet after InjectTriggerTest is delivered intact (not swallowed by dedup)");
+
+                                    // 4. Four consecutive MOD shot bursts (f0=0x0D non-zero WITHOUT 0x02 + R2=0x26), interleaved with stop + voice-coil init!
+                                    int burstsDelivered = 0;
+                                    for (int shot = 0; shot < 4; shot++)
+                                    {
+                                        var shotOn = new byte[47];
+                                        shotOn[0] = 0x0D; // bit 0 + triggers, NO bit 1 (0x02)
+                                        shotOn[2] = (byte)(180 + shot * 10);
+                                        shotOn[3] = (byte)(140 + shot * 10);
+                                        shotOn[10] = 0x26; shotOn[11] = 0xFF; shotOn[19] = (byte)(20 + shot);
+                                        shotOn[21] = 0x21; shotOn[22] = 0x3F;
+                                        modPacer.EnqueueStatePassthrough(shotOn);
+                                        if (!TryTakeModPacket(1000, out var onPkt)) break;
+                                        if (onPkt[0] == 0x31 && (onPkt[3] & 0x0F) == 0x0F &&
+                                            onPkt[5] == shotOn[2] && onPkt[6] == shotOn[3] &&
+                                            onPkt[13] == 0x26 && onPkt[22] == (byte)(20 + shot) && onPkt[24] == 0x21 &&
+                                            modPacer.HasActiveClassicRumble)
+                                        {
+                                            burstsDelivered++;
+                                        }
+
+                                        // Stop burst + interleave voice-coil audio init before next shot
+                                        var shotOff = new byte[47];
+                                        shotOff[0] = 0x0F; shotOff[2] = 0; shotOff[3] = 0; shotOff[10] = 0x25; shotOff[21] = 0x21;
+                                        modPacer.EnqueueStatePassthrough(shotOff);
+                                        Check(TryTakeModPacket(1000, out var offPkt) &&
+                                              offPkt[0] == 0x31 && (offPkt[3] & 0x0F) == 0x0F &&
+                                              offPkt[5] == 0 && offPkt[6] == 0 && offPkt[13] == 0x25 && offPkt[24] == 0x21 &&
+                                              SpinWait.SpinUntil(() => !modPacer.HasActiveClassicRumble, 1000),
+                                              $"RE4R MOD shot #{shot + 1} stop flushed cleanly with zero motors and preserved triggers");
+                                        modPacer.ForceVoiceCoilInit();
+                                        Check(TryTakeModPacket(1000, out var vcAfterPkt) &&
+                                              vcAfterPkt[0] == 0x31 && vcAfterPkt[3] == 0xF1 &&
+                                              Reports.IsAudioHapticsRestore(vcAfterPkt.AsSpan(3, 47)),
+                                              $"RE4R MOD voice-coil 0xF1 restore after shot #{shot + 1} flushed cleanly");
+                                    }
+                                    var modSnap = modPacer.GetDebugSnapshot();
+                                    int leftoverRx;
+                                    lock (modRxQueue) leftoverRx = modRxQueue.Count;
+                                    Check(burstsDelivered == 4 && modSnap.WriteErrors == 0 && leftoverRx == 0,
+                                          $"RE4R MOD delivered all 4 consecutive trigger+rumble bursts with 0 WriteErrors and exact packet order (bursts={burstsDelivered}/4, err={modSnap.WriteErrors}, leftover={leftoverRx})");
+                                }
+                                finally
+                                {
+                                    modCts.Cancel();
+                                    try { modReader.Wait(500); } catch { }
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            {
+                // ---- TrayRecreatePolicy, TrayCoordinator auto-dismiss guard, HideQuick resolution & PR #36 on-demand scroll hook alignment ----
+                // 1) TrayRecreatePolicy progressive backoff, bounded exhaustion, TaskbarCreated reset, and recovery reset
+                var trayPol = new TrayRecreatePolicy();
+                trayPol.OnTrayState(hasTray: true, nowMs: 1_000);
+                Check(!trayPol.IsRetryArmed && !trayPol.ShouldRetryNow(hasTray: true, nowMs: 5_000) && !trayPol.ShouldRetryNow(hasTray: false, nowMs: 5_000),
+                      "TrayRecreatePolicy stays idle when initial tray creation succeeds");
+
+                trayPol.OnTrayState(hasTray: false, nowMs: 1_000);
+                Check(trayPol.IsRetryArmed && !trayPol.ShouldRetryNow(hasTray: false, nowMs: 1_999) && trayPol.ShouldRetryNow(hasTray: false, nowMs: 2_000),
+                      "TrayRecreatePolicy arms 1s initial retry when cold-start NIM_ADD fails");
+
+                long[] trayExpectedDelays = [2_000, 4_000, 8_000, 15_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000];
+                long trayNow = 2_000;
+                for (int stepIdx = 0; stepIdx < trayExpectedDelays.Length; stepIdx++)
+                {
+                    Check(!trayPol.RecordAttemptResult(succeeded: false, nowMs: trayNow), "TrayRecreatePolicy records failed attempt");
+                    Check(trayPol.Attempts == stepIdx + 1 && trayPol.IsRetryArmed &&
+                          !trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + trayExpectedDelays[stepIdx] - 1) &&
+                          trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + trayExpectedDelays[stepIdx]),
+                          $"TrayRecreatePolicy schedules bounded backoff step {stepIdx + 1} ({trayExpectedDelays[stepIdx]}ms)");
+                    trayNow += trayExpectedDelays[stepIdx];
+                }
+                // 12th failure exhausts automatic background budget
+                Check(!trayPol.RecordAttemptResult(succeeded: false, nowMs: trayNow) &&
+                      trayPol.Attempts == TrayRecreatePolicy.MaxAttempts && trayPol.IsExhausted &&
+                      !trayPol.IsRetryArmed && !trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + 1_000_000),
+                      "TrayRecreatePolicy stops automatic retries cleanly after MaxAttempts");
+
+                // Explorer TaskbarCreated failure re-arms a fresh retry budget; success resets completely
+                trayPol.OnTaskbarCreatedFailed(nowMs: trayNow + 5_000);
+                Check(trayPol.Attempts == 0 && trayPol.IsRetryArmed && !trayPol.IsExhausted &&
+                      !trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + 5_999) &&
+                      trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + 6_000),
+                      "TrayRecreatePolicy resets and re-arms on TaskbarCreated failure");
+                Check(trayPol.RecordAttemptResult(succeeded: true, nowMs: trayNow + 6_000) &&
+                      trayPol.Attempts == 0 && !trayPol.IsRetryArmed && !trayPol.IsExhausted,
+                      "TrayRecreatePolicy clears retry state completely once tray creation succeeds");
+
+                // 2) TrayCoordinator.ShouldAutoDismissOnDeactivate: never hides when pinned or without tray icon
+                Check(TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: false, canAutoDismiss: true) &&
+                      !TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: false, canAutoDismiss: false) &&
+                      !TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: true, canAutoDismiss: true) &&
+                      !TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: true, canAutoDismiss: false),
+                      "TrayCoordinator.ShouldAutoDismissOnDeactivate blocks blur-hide when pinned or when tray icon is unavailable");
+
+                // 3) App.ResolveHideQuickOutcome & ShouldHideMinimizedOnTrayRecovered
+                int trayRestoreCalls = 0;
+                Check(App.ResolveHideQuickOutcome(hasTray: true, () => { trayRestoreCalls++; return true; }) == App.HideQuickOutcome.HideToTray && trayRestoreCalls == 0,
+                      "ResolveHideQuickOutcome hides directly to tray without invoking restore when HasTray is true");
+                Check(App.ResolveHideQuickOutcome(hasTray: false, () => { trayRestoreCalls++; return true; }) == App.HideQuickOutcome.HideToTray && trayRestoreCalls == 1,
+                      "ResolveHideQuickOutcome retries tray restore and hides to tray when restore succeeds");
+                Check(App.ResolveHideQuickOutcome(hasTray: false, () => { trayRestoreCalls++; return false; }) == App.HideQuickOutcome.MinimizeToTaskbar && trayRestoreCalls == 2,
+                      "ResolveHideQuickOutcome falls back to taskbar minimize when HasTray is false and restore fails");
+                Check(App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: false) &&
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: false, isPrimaryMinimized: true, isBusy: false) &&
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: false, isBusy: false) &&
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: true) &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: true, isBusy: true) == App.TrayAvailabilityAction.DeferWhileMinimizedBusy &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: true, isBusy: false) == App.TrayAvailabilityAction.HideMinimizedAndSyncChrome &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: false, isBusy: true) == App.TrayAvailabilityAction.SyncChromeOnly &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: false, isPrimaryMinimized: true, isBusy: true) == App.TrayAvailabilityAction.SyncChromeOnly &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: false, isPrimaryMinimized: true, isBusy: false) == App.TrayAvailabilityAction.SyncChromeOnly,
+                      "ResolveTrayAvailabilityAction defers chrome/hide while minimized+Busy, tucks when Busy clears, and syncs live state otherwise");
+
+                // 4) PR #36 on-demand WH_MOUSE_LL hook alignment across HasTray false -> true -> false transitions
+                var trayScrollPol = new TrayScrollHookPolicy();
+                bool effNoTray = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: false, testingMode: false, hasTray: false, disposed: false);
+                bool effHandoff = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: true, testingMode: false, hasTray: true, disposed: false);
+                bool effRecovered = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: false, testingMode: false, hasTray: true, disposed: false);
+                bool effDisposed = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: false, testingMode: false, hasTray: true, disposed: true);
+                trayScrollPol.SetEnabled(effNoTray);
+                bool blockedWithoutTray = !trayScrollPol.Enabled && !trayScrollPol.OnTrayHover(10_000) && !trayScrollPol.HookActive;
+                bool recoverDoesNotEagerHook = !trayScrollPol.SetEnabled(effRecovered) && trayScrollPol.Enabled && !trayScrollPol.HookActive;
+                bool hoverArmsAfterRecover = trayScrollPol.OnTrayHover(10_500) && trayScrollPol.HookActive;
+                bool lossUnhooksImmediately = trayScrollPol.SetEnabled(effNoTray) && !trayScrollPol.Enabled && !trayScrollPol.HookActive;
+                Check(!effNoTray && !effHandoff && effRecovered && !effDisposed &&
+                      blockedWithoutTray && recoverDoesNotEagerHook && hoverArmsAfterRecover && lossUnhooksImmediately,
+                      "Tray icon recovery re-enables TrayScrollHookPolicy on demand without eager WH_MOUSE_LL installation and unhooks immediately on tray loss");
             }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");

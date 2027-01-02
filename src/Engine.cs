@@ -3675,15 +3675,15 @@ sealed class Engine : IDisposable
                 byte lTrig = body47.Length > 21 ? body47[21] : (byte)0;
                 Log.Write($"{(bt ? "蓝牙" : "有线")}虚拟 DS5 收到首帧游戏 0x02 输出 (f0=0x{body47[0]:X2} f1=0x{body47[1]:X2} R={rTrig:X2} L={lTrig:X2} m={body47[2]},{body47[3]})");
             }
-            bool isClassicRumble = Reports.IsClassicRumbleCommand(body47);
-            bool isExplicitRestore = Reports.IsAudioHapticsRestore(body47);
             bool isZeroFlagRestore = body47[0] == 0 && body47[1] == 0 && (body47.Length <= 38 || body47[38] == 0);
+            bool isExplicitAudioRestore = Reports.IsAudioHapticsRestore(body47);
+            bool isClassicRumble = Reports.IsClassicRumbleCommand(body47);
             lock (direct02Gate)
             {
-                if (isZeroFlagRestore || isExplicitRestore)
+                if (isZeroFlagRestore)
                 {
                     direct02RestoreGen++;
-                    if (direct02HasPending && Reports.IsClassicRumbleCommand(direct02Pending))
+                    if (direct02HasPending)
                     {
                         direct02Pending[0] = (byte)(direct02Pending[0] & ~0x03);
                         direct02Pending[38] = (byte)(direct02Pending[38] & ~0x0C);
@@ -3693,8 +3693,7 @@ sealed class Engine : IDisposable
                             direct02HasPending = false;
                     }
                     direct02RestoreHapticsRequested = true;
-                    if (isZeroFlagRestore)
-                        return;
+                    return;
                 }
                 if (!direct02HasPending) Array.Clear(direct02Pending);
                 if ((body47[1] & 0x10) != 0 && body47.Length > 43)
@@ -3703,7 +3702,12 @@ sealed class Engine : IDisposable
                     Volatile.Write(ref direct02LastGamePlayerLeds, -1);
                 BluetoothPacer.MergeStateBody47(direct02Pending, body47);
                 direct02HasPending = true;
-                if (isClassicRumble)
+                if (isExplicitAudioRestore)
+                {
+                    direct02RestoreGen++;
+                    direct02RestoreHapticsRequested = false;
+                }
+                else if (isClassicRumble)
                 {
                     direct02RumbleGen++;
                     direct02RestoreHapticsRequested = false;
@@ -4006,7 +4010,11 @@ sealed class Engine : IDisposable
                         }
                         if((direct02Prepared[0]&0x0C)!=0)direct02TouchedTriggers=true;
                         if((direct02Prepared[1]&0x1C)!=0)direct02TouchedLight=true;
-                        if(sentRumbleFlag){
+                        if(sentAudioRestore){
+                            direct02TouchedMotors=false;
+                            usbLegacyRumbleLatched=false;
+                            btDirectRumbleLatched=false;
+                        }else if(sentRumbleFlag){
                             if(!sendingNonZeroMotors){
                                 direct02TouchedMotors=false;
                                 if(!bt)usbLegacyRumbleLatched=true;
@@ -4018,10 +4026,6 @@ sealed class Engine : IDisposable
                                     }catch{}
                                 }
                             }
-                        }else if(sentAudioRestore){
-                            direct02TouchedMotors=false;
-                            if(!bt)usbLegacyRumbleLatched=false;
-                            else btDirectRumbleLatched=false;
                         }else if(!bt && usbVoiceCoil && usbLegacyRumbleLatched && !direct02TouchedMotors && !isTestPulse){
                             try{
                                 stream.Write(Reports.MakeUsbRestoreAudioHaptics());
@@ -4096,7 +4100,7 @@ sealed class Engine : IDisposable
                     try{
                         Span<byte> restore47=stackalloc byte[47];
                         restore47.Clear();
-                        restore47[0]=0x01; // explicit audio-haptics ownership restore (COMPATIBLE_VIBRATION=1, HAPTICS_SELECT=0)
+                        restore47[0]=0x01; // COMPATIBLE_VIBRATION (0x01) with HAPTICS_SELECT (0x02) clear -> explicit HD audio-haptics restore
                         restore47[1]=0x40; // motor_power_reduction = 0 (full audio-haptics power), classic/enhanced rumble bits clear
                         int pktLen=Reports.WriteBtState31(outBuf,seq++,restore47);
                         WriteSessionSync(outBuf,pktLen);

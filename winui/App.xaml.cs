@@ -123,7 +123,25 @@ public partial class App : Application
     internal readonly ModeCandidateController ModeCandidate = new();
     internal readonly ProfileDraftSession Draft = new();
     internal Profile? active;
-    internal bool Paused, Busy, Manage;
+    internal bool Paused, Manage;
+    bool busy;
+    bool pendingTrayAvailabilityReconcile;
+    internal bool Busy
+    {
+        get => busy;
+        set
+        {
+            if (busy == value) return;
+            busy = value;
+            if (!value && pendingTrayAvailabilityReconcile && !quitting)
+            {
+                if (quickWindow?.DispatcherQueue is { } dq && !dq.HasThreadAccess)
+                    TryEnqueueUi(dq, OnTrayAvailabilityChanged, "TrayAvailabilityBusyCleared");
+                else
+                    OnTrayAvailabilityChanged();
+            }
+        }
+    }
     internal bool PreviewingProfile { get; private set; }
     Profile? radialTarget;
     long radialEpoch;
@@ -328,7 +346,7 @@ public partial class App : Application
     {
         try
         {
-            if (Coordinator?.IsPrimaryVisible == true) quickView?.InvalidateArrange();
+            if (Coordinator?.IsPrimaryActiveVisible == true) quickView?.InvalidateArrange();
             if (Coordinator?.IsCompanionVisible == true) companion?.InvalidateArrange();
             if (radial?.IsOpen == true) radial.VisualRoot.InvalidateArrange();
             if (onboarding?.IsVisible == true) onboarding.CaptureRoot.InvalidateArrange();
@@ -852,6 +870,7 @@ public partial class App : Application
             Coordinator = new TrayCoordinator(quickWindow, EnsureCompanionWindow, SafeUi)
             {
                 IsModalBusy = () => Busy,
+                CanAutoDismiss = () => shell?.HasTray == true,
                 GroupDeactivated = () =>
                 {
                     if (ModeCandidate.Active && !ModeCandidate.FromTray)
@@ -879,7 +898,7 @@ public partial class App : Application
                     {
                         bool diag = !Paused && Coordinator.IsCompanionVisible && companion?.Route == CompanionRoute.Telemetry;
                         engine.DiagnosticsRequested = diag;
-                        engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
+                        engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryActiveVisible || diag);
                         if (!diag) System.Threading.Interlocked.Exchange(ref engine.TriggerLoadTestUntil, 0);
                     }
                     if (route is CompanionRoute.Log or CompanionRoute.SettingsDebug or CompanionRoute.Telemetry) Tick();
@@ -946,6 +965,8 @@ public partial class App : Application
                 EnsureHud();
                 EnsureRadial();
                 shell = new(_ => { }, testing: true);
+                shell.TrayAvailabilityChanged += _ => OnTrayAvailabilityChanged();
+                SyncQuickWindowTrayChrome(shell.HasTray);
                 RegisterShortcuts();
                 await Smoke(); Quit(); return;
             }
@@ -961,6 +982,7 @@ public partial class App : Application
                     TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
                 };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
+                shell.TrayAvailabilityChanged += _ => TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "TrayAvailabilityChanged");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 shell.ResumeTrayScrollAfterHandoff();
                 if (coldNoTrayHandoff) RegisterShortcuts();
@@ -976,14 +998,12 @@ public partial class App : Application
                     TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
                 };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
+                shell.TrayAvailabilityChanged += _ => TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "TrayAvailabilityChanged");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 RegisterShortcuts();
             }
 
-            if (!shell.HasTray)
-            {
-                try { quickWindow.AppWindow.IsShownInSwitchers = true; } catch (NotImplementedException) { }
-            }
+            SyncQuickWindowTrayChrome(shell.HasTray);
 
             // Phase 1: Win32 SetWinEventHook foreground monitor replaces 240 ms / 700 ms polling.
             foregroundMonitor ??= new ForegroundMonitor(Config);
@@ -1114,10 +1134,10 @@ public partial class App : Application
 
     void EnsureFastTimer()
     {
-        if (timer != null && !timerFast)
+        if (!timerFast)
         {
             timerFast = true;
-            timer.Interval = TimeSpan.FromMilliseconds(40);
+            if (timer != null) timer.Interval = TimeSpan.FromMilliseconds(40);
         }
     }
 
@@ -1165,7 +1185,7 @@ public partial class App : Application
         appWin.Closing += (_, e) =>
         {
             if (quitting) return;
-            if (shell is { HasTray: false }) { window.DispatcherQueue.TryEnqueue(Quit); return; }
+            if (shell is { HasTray: false } && !shell.TryRestoreTrayIcon()) { window.DispatcherQueue.TryEnqueue(Quit); return; }
             e.Cancel = true;
             if (!Busy) HideQuick();
         };
@@ -1533,7 +1553,7 @@ public partial class App : Application
         switch (id)
         {
             case 0:
-                if (Coordinator.IsPrimaryVisible) HideQuick();
+                if (Coordinator.IsPrimaryActiveVisible) HideQuick();
                 else if (Environment.TickCount64 - Coordinator.LastDismissedTick > 260) ShowQuick();
                 break;
             case 1: ShowQuick(); break;
@@ -2659,9 +2679,87 @@ public partial class App : Application
         }
     }
 
+    internal enum HideQuickOutcome
+    {
+        HideToTray,
+        MinimizeToTaskbar
+    }
+
+    internal static HideQuickOutcome ResolveHideQuickOutcome(bool hasTray, Func<bool> tryRestoreTray) =>
+        hasTray || tryRestoreTray() ? HideQuickOutcome.HideToTray : HideQuickOutcome.MinimizeToTaskbar;
+
+    internal enum TrayAvailabilityAction
+    {
+        SyncChromeOnly,
+        HideMinimizedAndSyncChrome,
+        DeferWhileMinimizedBusy
+    }
+
+    internal static TrayAvailabilityAction ResolveTrayAvailabilityAction(bool liveHasTray, bool isPrimaryMinimized, bool isBusy)
+    {
+        if (!liveHasTray || !isPrimaryMinimized) return TrayAvailabilityAction.SyncChromeOnly;
+        return isBusy
+            ? TrayAvailabilityAction.DeferWhileMinimizedBusy
+            : TrayAvailabilityAction.HideMinimizedAndSyncChrome;
+    }
+
+    internal static bool ShouldHideMinimizedOnTrayRecovered(bool liveHasTray, bool isPrimaryMinimized, bool isBusy) =>
+        ResolveTrayAvailabilityAction(liveHasTray, isPrimaryMinimized, isBusy) == TrayAvailabilityAction.HideMinimizedAndSyncChrome;
+
+    void SyncQuickWindowTrayChrome(bool hasTray)
+    {
+        if (quitting || quickWindow == null) return;
+        try { quickWindow.AppWindow.IsShownInSwitchers = !hasTray; } catch { }
+        try
+        {
+            if (quickWindow.AppWindow.Presenter is OverlappedPresenter op)
+                op.IsMinimizable = !hasTray;
+        }
+        catch { }
+    }
+
+    void OnTrayAvailabilityChanged()
+    {
+        if (quitting || shell == null || shell.IsDisposed) return;
+        // Always reconcile against live shell.HasTray rather than a queued event payload so
+        // an older async notification can never override a newer synchronous restore/loss transition.
+        bool hasTray = shell.HasTray;
+        var action = ResolveTrayAvailabilityAction(hasTray, Coordinator?.IsPrimaryMinimized == true, Busy);
+        if (action == TrayAvailabilityAction.DeferWhileMinimizedBusy)
+        {
+            // Keep taskbar entry (IsShownInSwitchers=true) while Busy blocks tray-click open,
+            // and reconcile once Busy clears (or if tray is lost again before Busy clears).
+            pendingTrayAvailabilityReconcile = true;
+        }
+        else
+        {
+            pendingTrayAvailabilityReconcile = false;
+            if (action == TrayAvailabilityAction.HideMinimizedAndSyncChrome)
+                Coordinator?.HideAll(recordDismissTime: false);
+            SyncQuickWindowTrayChrome(hasTray);
+        }
+        if (hasTray)
+        {
+            var s = CurrentStatusSnapshot;
+            shell.SetTrayIcon(CoreRuntime.TrayIconName(s, Paused));
+            SyncTrayTooltip(s, Environment.TickCount64, forceRetry: true);
+        }
+    }
+
     internal void HideQuick()
     {
-        if (shell is { HasTray: false }) return;
+        if (quitting) return;
+        if (shell != null)
+        {
+            var outcome = ResolveHideQuickOutcome(shell.HasTray, shell.TryRestoreTrayIcon);
+            if (outcome == HideQuickOutcome.MinimizeToTaskbar)
+            {
+                SyncQuickWindowTrayChrome(hasTray: false);
+                Coordinator.MinimizePrimary();
+                return;
+            }
+            SyncQuickWindowTrayChrome(hasTray: true);
+        }
         Coordinator.HideAll(recordDismissTime: false);
     }
 
@@ -3109,7 +3207,7 @@ public partial class App : Application
             if (fgMatch != Config.Profiles[0] && fgMatch != Edited)
                 PreviewingProfile = false;
         }
-        var p = PreviewingProfile && Coordinator.IsAnyVisible
+        var p = PreviewingProfile && Coordinator.IsAnyActiveVisible
             ? Edited
             : Config.Resolve(focused, active, IsPathRunningCached);
         if (!force && p == active) return;
@@ -3222,12 +3320,13 @@ public partial class App : Application
             return;
         }
         long now = Environment.TickCount64;
+        Coordinator.SyncPrimaryActiveVisibilityAfterExternalChange();
         if (engine != null)
         {
             engine.IsPaused = Paused;
             bool diag = !Paused && Coordinator.IsCompanionVisible && companion?.Route == CompanionRoute.Telemetry;
             engine.DiagnosticsRequested = diag;
-            engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryVisible || diag);
+            engine.TelemetryRequested = !Paused && (Coordinator.IsPrimaryActiveVisible || diag);
         }
 
         // Reconcile effective USB/BT transport BEFORE candidate timer commits so a transient
@@ -3238,7 +3337,7 @@ public partial class App : Application
 
         if (ModeCandidate.Active)
         {
-            if (Paused || (!ModeCandidate.FromTray && !Coordinator.IsPrimaryVisible))
+            if (Paused || (!ModeCandidate.FromTray && !Coordinator.IsPrimaryActiveVisible))
             {
                 CancelModeCandidate();
             }
@@ -3246,7 +3345,7 @@ public partial class App : Application
             {
                 CommitModeCandidate(targetMode, profileKey, effBt == true);
             }
-            else if (!ModeCandidate.FromTray && Coordinator.IsPrimaryVisible)
+            else if (!ModeCandidate.FromTray && Coordinator.IsPrimaryActiveVisible)
             {
                 quickView.RefreshCandidateVisuals();
             }
@@ -3277,7 +3376,7 @@ public partial class App : Application
             }
         }
 
-        bool quick = Coordinator.IsPrimaryVisible;
+        bool quick = Coordinator.IsPrimaryActiveVisible;
         bool comp = Coordinator.IsCompanionVisible;
         bool wheelOpen = radial?.IsOpen == true;
         bool oobeOpen = onboarding?.IsVisible == true;
@@ -3285,12 +3384,12 @@ public partial class App : Application
         bool visible = quick || comp || wheelOpen || oobeOpen;
         bool anyVisibleWindow = HasVisibleNonIconicUiWindow();
 
-        // Phase 1: Adaptive UI timer cadence — 40 ms (25 Hz) when visible/active, 250 ms (4 Hz) when hidden in tray.
+        // Phase 1: Adaptive UI timer cadence — 40 ms (25 Hz) when visible/active, 250 ms (4 Hz) when hidden in tray or minimized.
         bool needFast = visible || hudOpen || ModeCandidate.Active || logging || opening;
-        if (timer != null && needFast != timerFast)
+        if (needFast != timerFast)
         {
             timerFast = needFast;
-            timer.Interval = TimeSpan.FromMilliseconds(needFast ? 40 : 250);
+            if (timer != null) timer.Interval = TimeSpan.FromMilliseconds(needFast ? 40 : 250);
         }
 
         // WinUI XAML render-pipeline liveness watchdog + two-tier idle memory reclaim:
@@ -3380,6 +3479,8 @@ public partial class App : Application
             }
         }
 
+        if (pendingTrayAvailabilityReconcile && !Busy) OnTrayAvailabilityChanged();
+        if (shell is { HasTray: false }) shell.EnsureTrayIcon();
         string trayState = CoreRuntime.TrayIconName(s, Paused);
         shell?.SetTrayIcon(trayState);
 
