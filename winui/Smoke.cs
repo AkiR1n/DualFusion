@@ -992,6 +992,63 @@ public partial class App
             SetTheme(savedThemeDark, false);
             SaveGeneral(General with { Language = AppLanguage.ZhCn });
             await Task.Delay(60);
+
+            // Bluetooth Direct mode UI clarity + QuickFlyout 392x496 DIP zero-overflow matrix (zh-CN / en-US x Dark / Light)
+            var savedBtDirectMode = Edited.BluetoothMode;
+            var savedBtDirectOverride = smokeStatusOverride;
+            try
+            {
+                static bool HasTreeText(DependencyObject root, string needle)
+                {
+                    if (root is TextBlock tb && tb.Text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (root is ContentControl cc && cc.Content is string cs && cs.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                    int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root);
+                    for (int i = 0; i < count; i++)
+                        if (HasTreeText(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i), needle)) return true;
+                    return false;
+                }
+                Mode(OutputMode.Direct, bluetoothOverride: true);
+                var btDirectSnap = new Status("DualSense", "直连", null, default, Rate: 250, Xbox: false, Name: Edited.Title, Mode: OutputMode.Direct)
+                {
+                    Authoritative = true, Released = true, ProbedConnected = true, ProbedBluetooth = true, DeviceGeneration = 106
+                };
+                smokeStatusOverride = btDirectSnap;
+                foreach (bool themeDark in new[] { true, false })
+                {
+                    SetTheme(themeDark, false);
+                    foreach (var lang in new[] { AppLanguage.ZhCn, AppLanguage.EnUs })
+                    {
+                        SaveGeneral(General with { Language = lang });
+                        quickView.Sync();
+                        quickView.Render(CurrentStatusSnapshot, "");
+                        OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
+                        companion.BuildEditor(force: true);
+                        await Task.Delay(40);
+                        double btDirOv = quickView.GetLayoutOverflowDipForSmoke();
+                        string expBanner = lang == AppLanguage.ZhCn ? "原生直连已启用（蓝牙）" : "Native Direct Mode Active (Bluetooth)";
+                        string expBtn = lang == AppLanguage.ZhCn ? "切换至蓝牙全功能（DS5）" : "Switch to Wireless Full (DS5)";
+                        Check(CurrentTransportIsBt &&
+                              btDirOv == 0.0 &&
+                              quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0 &&
+                              quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                              quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0 &&
+                              quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5 &&
+                              HasTreeText(companion.Page, expBanner) &&
+                              HasTreeText(companion.Page, expBtn),
+                              $"BT Direct preserves QuickFlyout 392x496 DIP zero-overflow ({btDirOv:F1}) & shows BT haptics guidance + DS5 switch ({lang}-{(themeDark ? "Dark" : "Light")})");
+                    }
+                }
+            }
+            finally
+            {
+                smokeStatusOverride = savedBtDirectOverride;
+                Edited.BluetoothMode = savedBtDirectMode;
+                SetTheme(savedThemeDark, false);
+                SaveGeneral(General with { Language = AppLanguage.ZhCn });
+                quickView.Sync();
+                quickView.Render(CurrentStatusSnapshot, "");
+            }
+            await Task.Delay(60);
         }
 
         // ---- Phase 3: Bluetooth Haptics & Audio Debug Panel (Zero-Scroll in zh-CN & en-US + Back Stack) ----

@@ -1098,7 +1098,7 @@ internal sealed partial class QuickFlyout : UserControl
         };
         directBtOnlyText = new TextBlock
         {
-            Text = L.T("蓝牙直连", "Bluetooth Direct"),
+            Text = L.T("蓝牙直连 · 无高清触觉（切 DS5 / Xbox 开震动）", "BT Direct · No HD haptics (use DS5 / Xbox)"),
             FontSize = 12.5,
             Opacity = 0.86,
             VerticalAlignment = VerticalAlignment.Center,
@@ -1130,7 +1130,7 @@ internal sealed partial class QuickFlyout : UserControl
             var ft = new TextBlock
             {
                 Text = isBtBar
-                    ? L.T("全功能模式", "Full Mode")
+                    ? L.T("切至全功能 DS5", "Full Mode (DS5)")
                     : (StoreEnv.IsStoreBuild ? L.T("设四声道 ↗", "Set 4ch ↗") : L.T("一键四声道", "Auto 4ch")),
                 FontSize = 12.5,
                 FontWeight = FontWeights.SemiBold,
@@ -1516,8 +1516,8 @@ internal sealed partial class QuickFlyout : UserControl
         directVolLabel.Text = L.T("音量", "Volume");
         directAutoMuteLabel.Text = L.T("直连自动静音麦", "Auto-mute Mic");
         AutomationProperties.SetName(directAutoMuteToggle, L.T("直连时自动静音麦克风", "Auto-mute mic in Direct mode"));
-        directBtOnlyText.Text = L.T("蓝牙直连", "Bluetooth Direct");
-        directBtFullModeBtnText.Text = L.T("全功能模式", "Full Mode");
+        directBtOnlyText.Text = L.T("蓝牙直连 · 无高清触觉（切 DS5 / Xbox 开震动）", "BT Direct · No HD haptics (use DS5 / Xbox)");
+        directBtFullModeBtnText.Text = L.T("切至全功能 DS5", "Full Mode (DS5)");
         AutomationProperties.SetName(directBtFullModeBtn, L.T("切换至无线全功能模式（DS5）", "Switch to Wireless Full Mode (DS5)"));
         ToolTipService.SetToolTip(directBtFullModeBtn, L.T("切至蓝牙复合 DS5：启用高清触觉、自适应扳机、扬声器/3.5mm 耳机与无线麦", "Switch to Composite DS5 for wireless HD haptics, adaptive triggers, audio & mic"));
         UpdateDirectUsbSetupButton();
@@ -2155,7 +2155,9 @@ internal sealed partial class QuickFlyout : UserControl
         directPrimaryActionBtn.IsEnabled = false;
         directFullModeBtn.IsEnabled = false;
         var targetProfile = Edited;
-        long startGen = app.CurrentStatusSnapshot.DeviceGeneration;
+        var snap = app.CurrentStatusSnapshot;
+        long startGen = snap.DeviceGeneration;
+        string? hidPath = !snap.ProbedBluetooth && snap.DevicePath.Length > 0 ? snap.DevicePath : null;
         var savedDefaults = app.engine?.LastNonDualSenseAudioDefaults ?? default;
         try
         {
@@ -2163,7 +2165,8 @@ internal sealed partial class QuickFlyout : UserControl
                 () => app.CurrentStatusSnapshot.EffectiveHeadphoneState,
                 savedDefaults,
                 expectedDeviceGen: startGen,
-                getDeviceGen: () => app.CurrentStatusSnapshot.DeviceGeneration));
+                getDeviceGen: () => app.CurrentStatusSnapshot.DeviceGeneration,
+                physicalHidPath: hidPath));
             if (IsClosed) return;
             if (!res.Ok)
             {
@@ -2368,9 +2371,11 @@ internal sealed partial class QuickFlyout : UserControl
         audioTestBusy = true;
         directPrimaryActionBtn.IsEnabled = false;
         Orb.TriggerRumbleShake(240);
+        var snap = app.CurrentStatusSnapshot;
+        string? hidPath = !snap.ProbedBluetooth && snap.DevicePath.Length > 0 ? snap.DevicePath : null;
         try
         {
-            string msg = await Task.Run(AudioGuard.PlayQuadHapticsTest);
+            string msg = await Task.Run(() => AudioGuard.PlayQuadHapticsTest(hidPath));
             if (!IsClosed) SetDirectTempStatus(msg, 2400);
         }
         catch (Exception ex)

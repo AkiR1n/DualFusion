@@ -239,14 +239,14 @@ static class Reports
         int copyLen = Math.Min(47, usbBody47.Length);
         usbBody47[..copyLen].CopyTo(dst47);
 
-        bool hasClassicRumble = (dst47[0] & 0x03) != 0;
-        bool hasEnhancedRumble = (dst47[38] & 0x04) != 0;
-        if (hasClassicRumble || hasEnhancedRumble)
+        bool isClassicRumble = IsClassicRumbleCommand(dst47);
+        bool isRestore = IsAudioHapticsRestore(dst47);
+        if (isClassicRumble)
         {
             if (suppressGameRumble)
             {
                 dst47[0] = (byte)(dst47[0] & ~0x03);
-                dst47[38] = (byte)(dst47[38] & ~0x04);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
                 dst47[2] = 0;
                 dst47[3] = 0;
             }
@@ -258,8 +258,26 @@ static class Reports
                 if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
                 {
                     dst47[0] = (byte)(dst47[0] & ~0x03);
-                    dst47[38] = (byte)(dst47[38] & ~0x04);
+                    dst47[38] = (byte)(dst47[38] & ~0x0C);
                 }
+            }
+        }
+        else if (isRestore)
+        {
+            if (suppressGameRumble)
+            {
+                // During UI test pulse, prevent a game's restore packet from cancelling our active test pulse.
+                dst47[0] = (byte)(dst47[0] & ~0x01);
+                dst47[38] = (byte)(dst47[38] & ~0x04);
+                dst47[2] = 0;
+                dst47[3] = 0;
+            }
+            else
+            {
+                // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x08 clear, e.g. ZZZ f0=0x0D / FD/04):
+                // ALWAYS preserve bit 0 with zero motor bytes so DualSense firmware hands actuator control back to 4ch USB PCM!
+                dst47[2] = 0;
+                dst47[3] = 0;
             }
         }
         if (overrideTriggers)
@@ -280,17 +298,18 @@ static class Reports
         return dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0;
     }
 
-    // Restores physical USB DualSense / DualSense Edge out of legacy/enhanced rumble latch
-    // (valid_flag0 bits 0..1 = 0, valid_flag2 bit 2 = 0) and resets motor power reduction to 0x00
-    // so native 4-channel USB audio haptics & speaker work immediately.
+    // Explicitly restores physical USB DualSense / DualSense Edge out of classic/V2 HID rumble latch
+    // back to native 4-channel USB voice-coil audio haptics: sets valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION)
+    // with classic selectors (valid_flag0 0x02 / valid_flag2 0x0C) CLEAR, motors=(0,0), and motor_power_reduction=0
+    // (verified against Sony firmware / DS5_Bridge controller_output_rumble_state.cpp & ds5_membrane_sink.c).
     public static byte[] MakeUsbRestoreAudioHaptics()
     {
         var data = new byte[48];
         data[0] = 0x02;
-        data[1] = 0x00;  // valid_flag0: clear COMPATIBLE_VIBRATION (0x01) & UseRumbleNotHaptics (0x02)
+        data[1] = 0x01;  // valid_flag0: COMPATIBLE_VIBRATION (0x01) with HAPTICS_SELECT (0x02) clear -> explicit audio-haptics restore
         data[2] = 0x40;  // valid_flag1: motor_power_reduction valid
         data[37] = 0x00; // body[36] = 0x00 -> 100% voice-coil & trigger power
-        data[39] = 0x00; // body[38] (valid_flag2): clear COMPATIBLE_VIBRATION2 (0x04)
+        data[39] = 0x00; // body[38] (valid_flag2): clear COMPATIBLE_VIBRATION2 (0x04) & USE_RUMBLE_NOT_HAPTICS2 (0x08)
         return data;
     }
 
@@ -442,6 +461,20 @@ static class Reports
         var padded = new byte[targetLen];
         Buffer.BlockCopy(pkt, 0, padded, 0, pkt.Length);
         return padded;
+    }
+
+    public static bool TryWriteUsbRestoreAudioHaptics(string? devicePath, bool isBluetooth = false)
+    {
+        if (isBluetooth) return false;
+        try
+        {
+            string norm = NormalizeDevicePath(devicePath);
+            if (norm.Length == 0) return false;
+            bool isEdge = norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase);
+            var pkt = PadUsbReportIfNeeded(MakeUsbRestoreAudioHaptics(), isEdge ? 64 : 48);
+            return TryWriteOverlappedBounded(norm, pkt, timeoutMs: 150);
+        }
+        catch { return false; }
     }
 
     public static bool TryWriteTriggerLoad(string? devicePath, bool active, bool isBluetooth = false)

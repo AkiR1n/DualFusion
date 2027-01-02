@@ -2893,30 +2893,48 @@ static class Tests
                         Check(!dSess.IsDirty && dBase.XboxImpulseTriggers, "ProfileDraftSession merges XboxImpulseTriggers false->true cleanly");
 
                         // Hotfix batch: USB 0x02 audio-haptics restore, wired composite voice-coil guard, BT overrideTriggers/overrideLight,
-                        // valid_flag2 (0x04) enhanced rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
+                        // valid_flag2 (0x04/0x08) enhanced/V2 rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
                         // TryClassifyInstanceId unknown-devnode safety, and default(DefaultAudioSnapshot) safety
                         var usbRestore = Reports.MakeUsbRestoreAudioHaptics();
-                        Check(usbRestore.Length == 48 && usbRestore[0] == 0x02 && usbRestore[1] == 0x00 &&
-                              usbRestore[2] == 0x40 && usbRestore[37] == 0x00 && usbRestore[39] == 0x00,
-                              "Reports.MakeUsbRestoreAudioHaptics clears classic (0x03) & enhanced (0x04) rumble latches and restores actuator power");
+                        Check(usbRestore.Length == 48 && usbRestore[0] == 0x02 && usbRestore[1] == 0x01 &&
+                              usbRestore[2] == 0x40 && usbRestore[3] == 0x00 && usbRestore[4] == 0x00 &&
+                              usbRestore[37] == 0x00 && usbRestore[39] == 0x00 &&
+                              Reports.IsAudioHapticsRestore(usbRestore.AsSpan(1, 47)) &&
+                              !Reports.IsClassicRumbleCommand(usbRestore.AsSpan(1, 47)) &&
+                              !Reports.TryWriteUsbRestoreAudioHaptics("", isBluetooth: false) &&
+                              !Reports.TryWriteUsbRestoreAudioHaptics(@"\\?\hid#vid_054c&pid_0ce6#test", isBluetooth: true),
+                              "Reports.MakeUsbRestoreAudioHaptics emits explicit 0x01 audio-haptics restore (HAPTICS_SELECT=0, f2=0, power=100%) and TryWriteUsbRestoreAudioHaptics rejects BT/empty paths");
 
                         var wiredBody = new byte[47];
-                        wiredBody[0] = 0xFD; // audio routing + triggers + 0x01|0x02 with motors=(0,0)
+                        wiredBody[0] = 0xFD; // audio routing (0xF0) + triggers (0x0C) + explicit restore bit0 (0x01), bit1 HAPTICS_SELECT=0
                         wiredBody[1] = 0x05; // light + mic LED
                         wiredBody[2] = 0; wiredBody[3] = 0;
-                        wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + enhanced rumble (0x04)
+                        wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + capability bit (0x04)
                         var wiredPrep = new byte[47];
                         var wiredPrepNoOv = new byte[47];
+                        var wiredPrepSuppressed = new byte[47];
+                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
+                        var wiredClassicZeroPrep = new byte[47];
+                        var v2Flag08Body = new byte[47]; v2Flag08Body[0] = 0x01; v2Flag08Body[2] = 100; v2Flag08Body[3] = 200; v2Flag08Body[38] = 0x08;
+                        var wiredFlag08Scaled = new byte[47];
+                        var wiredFlag08Suppressed = new byte[47];
                         Check(Reports.TryPrepareUsbPassthroughBody47(wiredPrep, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
-                              (wiredPrep[0] & 0x03) == 0 && (wiredPrep[0] & 0x0C) == 0 && (wiredPrep[0] & 0xF0) == 0xF0 &&
-                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x04) == 0 && (wiredPrep[38] & 0x03) == 0 &&
+                              (wiredPrep[0] & 0x0F) == 0x01 && (wiredPrep[0] & 0xF0) == 0xF0 &&
+                              Reports.IsAudioHapticsRestore(wiredPrep) && !Reports.IsClassicRumbleCommand(wiredPrep) &&
+                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x03) == 0 &&
                               Reports.TryPrepareUsbPassthroughBody47(wiredPrepNoOv, wiredBody, 80, overrideTriggers: false, overrideLight: false, suppressGameMicLed: false, voiceCoilActive: true) &&
-                              (wiredPrepNoOv[38] & 0x02) == 0x02,
-                              "TryPrepareUsbPassthroughBody47 strips classic/enhanced zero-motor rumble & f2 lightbar setup under overrideLight while keeping f2&0x02 without overrideLight");
+                              (wiredPrepNoOv[38] & 0x02) == 0x02 && Reports.IsAudioHapticsRestore(wiredPrepNoOv) &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredPrepSuppressed, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameRumble: true, suppressGameMicLed: true, voiceCoilActive: true) &&
+                              (wiredPrepSuppressed[0] & 0x03) == 0 && (wiredPrepSuppressed[38] & 0x04) == 0 &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredClassicZeroPrep, classicZeroBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
+                              (wiredClassicZeroPrep[0] & 0x0F) == 0 && (wiredClassicZeroPrep[38] & 0x0F) == 0 &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredFlag08Scaled, v2Flag08Body, 50) &&
+                              wiredFlag08Scaled[2] == 50 && wiredFlag08Scaled[3] == 100 && Reports.IsClassicRumbleCommand(wiredFlag08Scaled) &&
+                              !Reports.TryPrepareUsbPassthroughBody47(wiredFlag08Suppressed, v2Flag08Body, 50, suppressGameRumble: true),
+                              "TryPrepareUsbPassthroughBody47 preserves FD/04 explicit HD haptics restore, strips classic 0xFF idle zero rumble & suppresses during test pulse, and handles valid_flag2 0x08");
 
                         var btPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btPrep, wiredBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
-                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
                         var btClassicZeroPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btClassicZeroPrep, classicZeroBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
                         Check((btPrep[0] & 0x0F) == 0x01 && (btPrep[1] & 0x0D) == 0 && (btPrep[1] & 0x40) != 0 && (btPrep[38] & 0x03) == 0 &&

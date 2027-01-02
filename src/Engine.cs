@@ -3463,23 +3463,26 @@ sealed class Engine : IDisposable
                 byte lTrig = body47.Length > 21 ? body47[21] : (byte)0;
                 Log.Write($"{(bt ? "蓝牙" : "有线")}虚拟 DS5 收到首帧游戏 0x02 输出 (f0=0x{body47[0]:X2} f1=0x{body47[1]:X2} R={rTrig:X2} L={lTrig:X2} m={body47[2]},{body47[3]})");
             }
+            bool isClassicRumble = Reports.IsClassicRumbleCommand(body47);
+            bool isExplicitRestore = Reports.IsAudioHapticsRestore(body47);
             bool isZeroFlagRestore = body47[0] == 0 && body47[1] == 0 && (body47.Length <= 38 || body47[38] == 0);
             lock (direct02Gate)
             {
-                if (isZeroFlagRestore)
+                if (isZeroFlagRestore || isExplicitRestore)
                 {
                     direct02RestoreGen++;
-                    if (direct02HasPending)
+                    if (direct02HasPending && Reports.IsClassicRumbleCommand(direct02Pending))
                     {
                         direct02Pending[0] = (byte)(direct02Pending[0] & ~0x03);
-                        direct02Pending[38] = (byte)(direct02Pending[38] & ~0x04);
+                        direct02Pending[38] = (byte)(direct02Pending[38] & ~0x0C);
                         direct02Pending[2] = 0;
                         direct02Pending[3] = 0;
                         if (direct02Pending[0] == 0 && direct02Pending[1] == 0 && direct02Pending[38] == 0)
                             direct02HasPending = false;
                     }
                     direct02RestoreHapticsRequested = true;
-                    return;
+                    if (isZeroFlagRestore)
+                        return;
                 }
                 if (!direct02HasPending) Array.Clear(direct02Pending);
                 if ((body47[1] & 0x10) != 0 && body47.Length > 43)
@@ -3488,7 +3491,7 @@ sealed class Engine : IDisposable
                     Volatile.Write(ref direct02LastGamePlayerLeds, -1);
                 BluetoothPacer.MergeStateBody47(direct02Pending, body47);
                 direct02HasPending = true;
-                if ((body47[0] & 0x03) != 0 || (body47.Length > 38 && (body47[38] & 0x04) != 0))
+                if (isClassicRumble)
                 {
                     direct02RumbleGen++;
                     direct02RestoreHapticsRequested = false;
@@ -3758,14 +3761,15 @@ sealed class Engine : IDisposable
                     else if ((direct02Scratch[1] & 0x08) != 0) direct02SuppressedGamePlayerLed = false;
                 }
                 bool keepMicLed=Volatile.Read(ref desiredMicLed)>=0;
-                bool hadGameRumble = (direct02Scratch[0] & 0x03) != 0 || (direct02Scratch[38] & 0x04) != 0;
+                bool hadGameRumble = Reports.IsClassicRumbleCommand(direct02Scratch);
                 bool preparedOk = Reports.TryPrepareUsbPassthroughBody47(direct02Prepared,direct02Scratch,fbProfile.Rumble,
                     overrideTriggers:overrideTrig,overrideLight:overrideLed,
                     suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed,
                     voiceCoilActive:usbVoiceCoil,allowMotorStop:direct02TouchedMotors,
                     overridePlayerLeds:overridePlayerLed);
                 if(preparedOk){
-                    bool sentRumbleFlag = (direct02Prepared[0]&0x03)!=0 || (direct02Prepared[38]&0x04)!=0;
+                    bool sentRumbleFlag = Reports.IsClassicRumbleCommand(direct02Prepared);
+                    bool sentAudioRestore = Reports.IsAudioHapticsRestore(direct02Prepared);
                     bool sendingNonZeroMotors = sentRumbleFlag && (direct02Prepared[2]!=0 || direct02Prepared[3]!=0);
                     // Conservatively latch motor-active BEFORE submitting a non-zero physical write so a late-completing
                     // timed-out exclusive write can never have its subsequent (0,0) stop stripped or skipped on Reset.
@@ -3794,6 +3798,10 @@ sealed class Engine : IDisposable
                                     }catch{}
                                 }
                             }
+                        }else if(sentAudioRestore){
+                            direct02TouchedMotors=false;
+                            if(!bt)usbLegacyRumbleLatched=false;
+                            else btDirectRumbleLatched=false;
                         }else if(!bt && usbVoiceCoil && usbLegacyRumbleLatched && !direct02TouchedMotors && !isTestPulse){
                             try{
                                 stream.Write(Reports.MakeUsbRestoreAudioHaptics());
@@ -3802,12 +3810,12 @@ sealed class Engine : IDisposable
                         }
                     }catch(WriteBusyException){
                         // Prior exclusive write still completing: preserve pending stop/state WITHOUT consuming retry budget,
-                        // stripping stale classic/enhanced rumble if a newer zero-flag restore arrived while in flight.
+                        // stripping stale classic/enhanced rumble if a newer restore arrived while in flight.
                         lastDirect02Write=nowMs;
                         lock(direct02Gate){
-                            if(direct02RestoreGen!=drainedDirect02RestoreGen){
+                            if(direct02RestoreGen!=drainedDirect02RestoreGen && Reports.IsClassicRumbleCommand(direct02Scratch)){
                                 direct02Scratch[0]=(byte)(direct02Scratch[0]&~0x03);
-                                direct02Scratch[38]=(byte)(direct02Scratch[38]&~0x04);
+                                direct02Scratch[38]=(byte)(direct02Scratch[38]&~0x0C);
                                 direct02Scratch[2]=0;
                                 direct02Scratch[3]=0;
                             }
@@ -3822,9 +3830,9 @@ sealed class Engine : IDisposable
                         // Preserve failed stop/state packet underneath any newer incoming 0x02 so transient write errors never leave motors stuck.
                         bool logExhaust = false;
                         lock(direct02Gate){
-                            if(direct02RestoreGen!=drainedDirect02RestoreGen){
+                            if(direct02RestoreGen!=drainedDirect02RestoreGen && Reports.IsClassicRumbleCommand(direct02Scratch)){
                                 direct02Scratch[0]=(byte)(direct02Scratch[0]&~0x03);
-                                direct02Scratch[38]=(byte)(direct02Scratch[38]&~0x04);
+                                direct02Scratch[38]=(byte)(direct02Scratch[38]&~0x0C);
                                 direct02Scratch[2]=0;
                                 direct02Scratch[3]=0;
                             }
@@ -3868,6 +3876,7 @@ sealed class Engine : IDisposable
                     try{
                         Span<byte> restore47=stackalloc byte[47];
                         restore47.Clear();
+                        restore47[0]=0x01; // explicit audio-haptics ownership restore (COMPATIBLE_VIBRATION=1, HAPTICS_SELECT=0)
                         restore47[1]=0x40; // motor_power_reduction = 0 (full audio-haptics power), classic/enhanced rumble bits clear
                         int pktLen=Reports.WriteBtState31(outBuf,seq++,restore47);
                         WriteSessionSync(outBuf,pktLen);
