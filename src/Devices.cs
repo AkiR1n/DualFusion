@@ -423,10 +423,13 @@ static class Reports
     {
         string norm = NormalizeDevicePath(devicePath);
         if (norm.Length == 0) return false;
-        // Strictly reject Bluetooth HID paths (BTHENUM / BTHLEDEVICE / Bluetooth HID Service UUID {00001124-...})
+        // Strictly reject Bluetooth HID paths (BTH / BTHENUM / BTHLEDEVICE / Bluetooth HID Service UUID {00001124-...})
         // even if a caller mistakenly passes isBluetooth: false.
         if (norm.Contains("bthenum", StringComparison.OrdinalIgnoreCase)
             || norm.Contains("bthledevice", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("#bth", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains(@"\bth", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("_bth", StringComparison.OrdinalIgnoreCase)
             || norm.Contains("{00001124-", StringComparison.OrdinalIgnoreCase))
             return false;
         // Require explicit Sony USB DualSense (0CE6) or DualSense Edge (0DF2) VID/PID tokens.
@@ -434,7 +437,7 @@ static class Reports
             || (!norm.Contains("pid_0ce6", StringComparison.OrdinalIgnoreCase)
                 && !norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase)))
             return false;
-        return (isPhysicalCheck ?? IsPhysical)(norm);
+        return (isPhysicalCheck ?? IsPhysicalUsb)(norm);
     }
 
     internal static BoundedWriteOutcome TryWriteOverlappedBoundedCore(
@@ -447,6 +450,7 @@ static class Reports
         Stream? fs = null;
         System.Threading.CancellationTokenSource? cts = null;
         bool handoffToBackground = false;
+        bool syncCloseFailed = false;
         try
         {
             if (openStreamOverride != null)
@@ -476,17 +480,16 @@ static class Reports
             catch { done = false; }
             if (done && writeTask.IsCompletedSuccessfully)
             {
-                bool closeFailed = false;
-                try { fs.Dispose(); } catch { closeFailed = true; }
+                try { fs.Dispose(); } catch { syncCloseFailed = true; }
                 fs = null;
                 try { cts.Dispose(); } catch { }
                 cts = null;
-                return new BoundedWriteOutcome(true, null, closeFailed ? static () => true : null);
+                return new BoundedWriteOutcome(true, null, syncCloseFailed ? static () => true : null);
             }
 
-            // Hard deadline exceeded or faulted: move cancellation & handle teardown off the caller thread
-            // and expose the cleanup task + close-failure probe so Engine.UnsettledCleanupTracker blocks
-            // physical devnode cycling until handle closure settles (AGENTS.md §4.3).
+            // Hard deadline exceeded or faulted: return promptly to the caller while DeferredCleanupTask
+            // cancels, disposes the handle, and awaits real completion of bgWrite so Engine.UnsettledCleanupTracker
+            // NEVER re-enables physical devnode cycling while the kernel IRP is still outstanding (B1-R2 / AGENTS.md §4.3).
             var bgFs = fs;
             var bgCts = cts;
             var bgWrite = writeTask;
@@ -494,27 +497,24 @@ static class Reports
             cts = null;
             handoffToBackground = true;
             int bgCloseFailed = 0;
-            var cleanupTask = System.Threading.Tasks.Task.Run(() =>
+            var cleanupTask = System.Threading.Tasks.Task.Run(async () =>
             {
                 try { bgCts.Cancel(); } catch { }
                 try { bgFs.Dispose(); }
                 catch { System.Threading.Volatile.Write(ref bgCloseFailed, 1); }
-                try { bgWrite.Wait(500); } catch { }
-                if (bgWrite.IsCompleted)
-                {
-                    if (bgWrite.IsFaulted) _ = bgWrite.Exception;
-                    try { bgCts.Dispose(); } catch { }
-                }
-                else
-                {
-                    InputStream.ObserveAndDisposeCts(bgWrite, bgCts);
-                }
+                try { await bgWrite.ConfigureAwait(false); } catch { }
+                try { bgCts.Dispose(); } catch { }
             });
             return new BoundedWriteOutcome(false, cleanupTask, () => System.Threading.Volatile.Read(ref bgCloseFailed) != 0);
         }
         catch
         {
-            return default;
+            if (!handoffToBackground && fs != null)
+            {
+                try { fs.Dispose(); } catch { syncCloseFailed = true; }
+                fs = null;
+            }
+            return new BoundedWriteOutcome(false, null, syncCloseFailed ? static () => true : null);
         }
         finally
         {
@@ -740,6 +740,38 @@ static class Reports
             if (key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")) { sawHardwareRoot = true; break; }
         }
         return sawBus && sawHardwareRoot ? true : null;
+    }
+
+    // Strict USB-only devnode ancestor check: requires a real USB\ bus ancestor + PCI\/ACPI\ hardware root
+    // while explicitly rejecting Bluetooth (BTH\ / BTHENUM\ / BTHLEDEVICE\) and virtual bus ancestors (M6).
+    internal static bool? TryClassifyUsbPhysicalInstanceId(string? instanceId)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId)) return null;
+        string self = instanceId.Trim().ToUpperInvariant();
+        if (IsVirtualBusId(self) || self.StartsWith(@"BTH\") || self.StartsWith(@"BTHENUM\") || self.StartsWith(@"BTHLEDEVICE\"))
+            return false;
+        if (CM_Locate_DevNodeW(out var node, instanceId.Trim(), 0) != 0) return null;
+        var id = new System.Text.StringBuilder(512);
+        bool sawUsbBus = self.StartsWith(@"USB\");
+        bool sawHardwareRoot = false;
+        for (int i = 0; i < 16 && CM_Get_Parent(out var parent, node, 0) == 0; i++)
+        {
+            node = parent;
+            if (CM_Get_Device_IDW(node, id, id.Capacity, 0) != 0) return null;
+            string key = id.ToString().ToUpperInvariant();
+            if (IsVirtualBusId(key) || key.StartsWith(@"BTH\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\"))
+                return false;
+            if (key.StartsWith(@"USB\")) sawUsbBus = true;
+            if (key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")) { sawHardwareRoot = true; break; }
+        }
+        return sawUsbBus && sawHardwareRoot ? true : null;
+    }
+
+    public static bool IsPhysicalUsb(string path)
+    {
+        var parts = path.Split('#');
+        if (parts.Length < 4) return false;
+        return TryClassifyUsbPhysicalInstanceId(@"HID\" + parts[1] + @"\" + parts[2]) == true;
     }
 
     public static bool IsPhysicalInstanceId(string instanceId) => TryClassifyInstanceId(instanceId) == true;
