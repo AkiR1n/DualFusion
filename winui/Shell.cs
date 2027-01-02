@@ -114,6 +114,72 @@ internal sealed class TrayTipHostSync
     }
 }
 
+// Bounded low-frequency backoff policy for recreating the Win32 notification icon when Explorer
+// is not ready at cold startup or transiently rejects NIM_ADD right after TaskbarCreated.
+internal sealed class TrayRecreatePolicy
+{
+    public const int MaxAttempts = 12;
+    public static readonly long[] RetryDelaysMs = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+
+    int attempts;
+    long nextRetryAtMs;
+    bool retryArmed;
+
+    public int Attempts => attempts;
+    public bool IsRetryArmed => retryArmed;
+    public long NextRetryAtMs => retryArmed ? nextRetryAtMs : 0;
+    public bool IsExhausted => !retryArmed && attempts >= MaxAttempts;
+
+    public void OnTrayState(bool hasTray, long nowMs)
+    {
+        if (hasTray)
+        {
+            attempts = 0;
+            retryArmed = false;
+            nextRetryAtMs = 0;
+        }
+        else if (!retryArmed && attempts == 0)
+        {
+            retryArmed = true;
+            nextRetryAtMs = nowMs + RetryDelaysMs[0];
+        }
+    }
+
+    public void OnTaskbarCreatedFailed(long nowMs)
+    {
+        attempts = 0;
+        retryArmed = true;
+        nextRetryAtMs = nowMs + RetryDelaysMs[0];
+    }
+
+    public bool ShouldRetryNow(bool hasTray, long nowMs) =>
+        !hasTray && retryArmed && attempts < MaxAttempts && nowMs >= nextRetryAtMs;
+
+    public bool RecordAttemptResult(bool succeeded, long nowMs)
+    {
+        if (succeeded)
+        {
+            attempts = 0;
+            retryArmed = false;
+            nextRetryAtMs = 0;
+            return true;
+        }
+        attempts++;
+        if (attempts >= MaxAttempts)
+        {
+            retryArmed = false;
+            nextRetryAtMs = 0;
+        }
+        else
+        {
+            int idx = Math.Min(attempts, RetryDelaysMs.Length - 1);
+            retryArmed = true;
+            nextRetryAtMs = nowMs + RetryDelaysMs[idx];
+        }
+        return false;
+    }
+}
+
 // Pure on-demand lifecycle policy for the tray-icon wheel WH_MOUSE_LL hook.
 // Installs the global mouse hook ONLY while the user actually hovers over the tray icon,
 // and unhooks automatically after IdleUnhookMs once the cursor leaves the icon so gameplay
@@ -334,7 +400,9 @@ internal sealed class Shell : IDisposable
     long handledTakeoverId;
     long lastWakeTick;
     readonly TrayTipSyncState tipSync = new();
+    readonly TrayRecreatePolicy recreatePolicy = new();
     readonly TrayScrollHookPolicy trayScrollPolicy = new();
+    Func<bool>? testingRestoreTrayOverride;
     Notice data;
     nint hostHwnd;
     nint mouseHookHandle;
@@ -355,6 +423,7 @@ internal sealed class Shell : IDisposable
 
     public nint Hwnd => hostHwnd;
     public bool HasTray { get; private set; }
+    public bool IsDisposed => disposed;
     public bool IsUiDegraded => uiDegraded;
 
     public void SetUiDegraded(bool degraded, bool canRestartUi = true)
@@ -366,6 +435,7 @@ internal sealed class Shell : IDisposable
     public event Action? DeviceChanged;
     public event Action<int>? AppWake;
     public event Action? TimerTick;
+    public event Action<bool>? TrayAvailabilityChanged;
 
     readonly int[] ids = new int[Shortcut.Count];
     internal bool Bound(int slot) => ids[slot] != 0;
@@ -443,6 +513,7 @@ internal sealed class Shell : IDisposable
         };
         HasTray = Shell_NotifyIcon(0, ref data);
         tipSync.OnIconCreated(HasTray, data.tip);
+        recreatePolicy.OnTrayState(HasTray, Environment.TickCount64);
     }
 
     public void RebindDispatch(Action<int> newDispatch) => dispatch = newDispatch;
@@ -958,6 +1029,10 @@ internal sealed class Shell : IDisposable
     internal static bool PointInWinRect(int x, int y, int left, int top, int right, int bottom) =>
         x >= left && x < right && y >= top && y < bottom;
 
+    internal static bool ComputeEffectiveTrayScrollEnabled(
+        bool requested, bool handoffSuspended, bool testingMode, bool hasTray, bool disposed) =>
+        requested && !handoffSuspended && !testingMode && hasTray && !disposed;
+
     public void SetTrayScrollEnabled(bool enabled)
     {
         trayScrollRequested = enabled;
@@ -966,7 +1041,7 @@ internal sealed class Shell : IDisposable
 
     void ApplyEffectiveTrayScrollPolicy()
     {
-        bool effective = trayScrollRequested && !trayScrollHandoffSuspended && !testingMode && HasTray && !disposed;
+        bool effective = ComputeEffectiveTrayScrollEnabled(trayScrollRequested, trayScrollHandoffSuspended, testingMode, HasTray, disposed);
         if (trayScrollPolicy.SetEnabled(effective) || (!effective && (mouseHookHandle != 0 || trayHookTimerRunning)))
             UnhookTrayScroll();
     }
@@ -1213,16 +1288,107 @@ internal sealed class Shell : IDisposable
     }
 
     string? trayState;
+    string? desiredTrayState;
     int trayPixels;
+
+    nint LoadTrayIconHandle(string? state, int pixels)
+    {
+        nint icon = 0;
+        if (!string.IsNullOrEmpty(state))
+        {
+            string path = Path.Combine(AppContext.BaseDirectory, "tray", state + ".ico");
+            icon = LoadImage(0, path, 1, pixels, pixels, 0x10);
+        }
+        if (icon == 0) icon = LoadImage(0, Icon, 1, pixels, pixels, 0x10);
+        return icon;
+    }
+
+    bool AddTrayIconCore(bool isRetry, bool previousHasTray)
+    {
+        if (disposed || testingMode) return !disposed && HasTray;
+        int pixels = Math.Max(16, (int)Math.Round(16 * GetDpiForWindow(data.hwnd) / 96d));
+        string? targetState = desiredTrayState ?? trayState;
+        nint freshIcon = 0;
+        if (data.icon == 0 || trayState != targetState || trayPixels != pixels)
+            freshIcon = LoadTrayIconHandle(targetState, pixels);
+        nint prevIcon = data.icon;
+        if (freshIcon != 0) data.icon = freshIcon;
+        data.tip = tipSync.PendingTip;
+        if (!Shell_NotifyIcon(0, ref data))
+        {
+            if (freshIcon != 0)
+            {
+                data.icon = prevIcon;
+                DestroyIcon(freshIcon);
+            }
+            return false;
+        }
+        if (freshIcon != 0)
+        {
+            trayState = targetState;
+            trayPixels = pixels;
+            if (prevIcon != 0 && prevIcon != freshIcon) DestroyIcon(prevIcon);
+        }
+        HasTray = true;
+        ClearCachedTrayGeometry();
+        tipSync.OnTaskbarRecreated(true);
+        if (tipSync.NeedsApply) tipSync.RetryPending(true, SendTipToShell);
+        ApplyEffectiveTrayScrollPolicy();
+        if (isRetry || !previousHasTray) Log.Write("托盘图标已重建恢复");
+        if (!previousHasTray) TrayAvailabilityChanged?.Invoke(true);
+        return true;
+    }
+
+    public bool EnsureTrayIcon()
+    {
+        if (disposed) return false;
+        if (HasTray || testingMode) return HasTray;
+        long now = Environment.TickCount64;
+        if (!recreatePolicy.ShouldRetryNow(HasTray, now)) return false;
+        bool ok = AddTrayIconCore(isRetry: true, previousHasTray: false);
+        recreatePolicy.RecordAttemptResult(ok, now);
+        return ok;
+    }
+
+    public bool TryRestoreTrayIcon()
+    {
+        if (disposed) return false;
+        if (HasTray) return true;
+        if (testingMode)
+        {
+            bool restored = testingRestoreTrayOverride?.Invoke() == true;
+            if (restored)
+            {
+                HasTray = true;
+                ApplyEffectiveTrayScrollPolicy();
+                TrayAvailabilityChanged?.Invoke(true);
+            }
+            return restored;
+        }
+        long now = Environment.TickCount64;
+        bool ok = AddTrayIconCore(isRetry: true, previousHasTray: false);
+        if (ok) recreatePolicy.RecordAttemptResult(true, now);
+        else if (!recreatePolicy.IsRetryArmed) recreatePolicy.OnTaskbarCreatedFailed(now);
+        return ok;
+    }
+
+    internal void OverrideHasTrayForTesting(bool hasTray, Func<bool>? restoreOverride = null)
+    {
+        if (!testingMode || disposed) return;
+        testingRestoreTrayOverride = restoreOverride;
+        bool changed = HasTray != hasTray;
+        HasTray = hasTray;
+        ApplyEffectiveTrayScrollPolicy();
+        if (changed) TrayAvailabilityChanged?.Invoke(hasTray);
+    }
 
     public void SetTrayIcon(string state)
     {
-        if (!HasTray || testingMode) return;
+        desiredTrayState = state;
+        if (!HasTray || testingMode || disposed) return;
         int pixels = Math.Max(16, (int)Math.Round(16 * GetDpiForWindow(data.hwnd) / 96d));
         if (trayState == state && trayPixels == pixels) return;
-        string path = Path.Combine(AppContext.BaseDirectory, "tray", state + ".ico");
-        nint icon = LoadImage(0, path, 1, pixels, pixels, 0x10);
-        if (icon == 0) icon = LoadImage(0, Icon, 1, pixels, pixels, 0x10);
+        nint icon = LoadTrayIconHandle(state, pixels);
         if (icon == 0) return;
         var update = data;
         update.flags = 2; // NIF_ICON
@@ -1260,16 +1426,38 @@ internal sealed class Shell : IDisposable
 
     nint Process(nint h, uint msg, nint w, nint l)
     {
-        if (recreated != 0 && msg == recreated)
+        if (recreated != 0 && msg == recreated && !disposed)
         {
-            data.tip = tipSync.PendingTip;
-            HasTray = !testingMode && Shell_NotifyIcon(0, ref data);
-            tipSync.OnTaskbarRecreated(HasTray);
-            if (trayScrollPolicy.ResetForTaskbarRecreate() || mouseHookHandle != 0 || trayHookTimerRunning)
-                UnhookTrayScroll();
-            else
+            if (testingMode)
+            {
                 ClearCachedTrayGeometry();
-            ApplyEffectiveTrayScrollPolicy();
+            }
+            else
+            {
+                bool wasTray = HasTray;
+                HasTray = false;
+                if (trayScrollPolicy.ResetForTaskbarRecreate() || mouseHookHandle != 0 || trayHookTimerRunning)
+                    UnhookTrayScroll();
+                else
+                    ClearCachedTrayGeometry();
+                long now = Environment.TickCount64;
+                bool ok = AddTrayIconCore(isRetry: false, previousHasTray: wasTray);
+                if (ok)
+                {
+                    recreatePolicy.OnTrayState(true, now);
+                }
+                else
+                {
+                    tipSync.OnTaskbarRecreated(false);
+                    ApplyEffectiveTrayScrollPolicy();
+                    recreatePolicy.OnTaskbarCreatedFailed(now);
+                    if (wasTray)
+                    {
+                        Log.Write("TaskbarCreated 重建托盘图标失败，将自动重试");
+                        TrayAvailabilityChanged?.Invoke(false);
+                    }
+                }
+            }
         }
         if (msg == WmDeviceChange)
         {
@@ -1419,7 +1607,11 @@ internal sealed class Shell : IDisposable
         StopTimer();
         SetTrayScrollEnabled(false);
         foreach (int id in ids) if (id != 0 && !testingMode) Native.UnregisterHotKey(data.hwnd, id);
-        if (HasTray) Shell_NotifyIcon(2, ref data);
+        if (HasTray)
+        {
+            Shell_NotifyIcon(2, ref data);
+            HasTray = false;
+        }
         if (data.icon != 0) { DestroyIcon(data.icon); data.icon = 0; }
         nint hwnd = Volatile.Read(ref hostHwnd);
         if (hwnd != 0)

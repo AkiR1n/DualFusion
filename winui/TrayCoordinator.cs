@@ -49,6 +49,8 @@ internal sealed class TrayCoordinator : IDisposable
     const int GwlpHwndParent = -8;
     const uint GaRoot = 2;
     const uint GwOwner = 4;
+    const int SwMinimize = 6;
+    const int SwRestore = 9;
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
     static extern nint SetWindowLongPtrW(nint hwnd, int index, nint value);
@@ -68,6 +70,14 @@ internal sealed class TrayCoordinator : IDisposable
 
     [DllImport("user32.dll")]
     static extern uint GetDpiForWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool ShowWindow(nint hwnd, int cmdShow);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool IsIconic(nint hwnd);
 
     readonly Window primary;
     readonly Func<Window> companionFactory;
@@ -109,6 +119,18 @@ internal sealed class TrayCoordinator : IDisposable
             try { return primary.AppWindow.IsVisible; } catch { return false; }
         }
     }
+    bool IsPrimaryIconic()
+    {
+        if (disposed) return false;
+        try
+        {
+            if (primary.AppWindow.Presenter is OverlappedPresenter op && op.State == OverlappedPresenterState.Minimized)
+                return true;
+            return primaryHwnd != 0 && IsIconic(primaryHwnd);
+        }
+        catch { return false; }
+    }
+    internal bool IsPrimaryMinimized => IsPrimaryVisible && IsPrimaryIconic();
     internal bool IsCompanionVisible
     {
         get
@@ -163,10 +185,14 @@ internal sealed class TrayCoordinator : IDisposable
     }
 
     internal Func<bool>? IsModalBusy;
+    internal Func<bool>? CanAutoDismiss;
     internal Action? GroupDismissing;
     internal Action? GroupDeactivated;
     internal Action<CompanionRoute>? RouteChanged;
     internal Action<bool>? VisibilityChanged;
+
+    internal static bool ShouldAutoDismissOnDeactivate(bool pinned, bool canAutoDismiss) =>
+        !pinned && canAutoDismiss;
 
     internal TrayCoordinator(Window primaryWindow, Func<Window> getCompanionWindow, Action<Action, string>? safeUi = null)
     {
@@ -301,10 +327,30 @@ internal sealed class TrayCoordinator : IDisposable
         }
     }
 
+    void RestorePrimaryFromMinimized()
+    {
+        if (disposed) return;
+        try
+        {
+            if (primary.AppWindow.Presenter is OverlappedPresenter op)
+            {
+                try { op.Restore(); return; } catch { }
+            }
+        }
+        catch { }
+        if (primaryHwnd != 0)
+        {
+            try { ShowWindow(primaryHwnd, SwRestore); } catch { }
+        }
+    }
+
     internal void ShowPrimary(bool activate = true)
     {
+        if (disposed) return;
         using var _ = BeginTransfer();
-        if (!IsPrimaryVisible)
+        bool wasMinimized = IsPrimaryIconic();
+        if (wasMinimized) RestorePrimaryFromMinimized();
+        if (!IsPrimaryVisible || wasMinimized)
         {
             userDragged = false;
             PlacePrimary(preservePosition: false);
@@ -364,7 +410,9 @@ internal sealed class TrayCoordinator : IDisposable
         }
 
         using var _ = BeginTransfer();
-        if (!IsPrimaryVisible)
+        bool wasMinimized = IsPrimaryIconic();
+        if (wasMinimized) RestorePrimaryFromMinimized();
+        if (!IsPrimaryVisible || wasMinimized)
         {
             userDragged = false;
             PlacePrimary(preservePosition: false);
@@ -440,6 +488,43 @@ internal sealed class TrayCoordinator : IDisposable
         try { primary.AppWindow.Hide(); } catch { }
         RouteChanged?.Invoke(CompanionRoute.None);
         VisibilityChanged?.Invoke(false);
+    }
+
+    internal void MinimizePrimary()
+    {
+        if (disposed) return;
+        using var _ = BeginTransfer();
+        CancelDismissCheck();
+        dragging = false;
+        deferredDismissWhileTransfer = false;
+        showGraceUntil = 0;
+        showRecoveryAttempts = 0;
+        nullFgRetries = 0;
+        GroupDeactivated?.Invoke();
+        backRoute = null;
+        currentRoute = CompanionRoute.None;
+        try { companion?.AppWindow.Hide(); } catch { }
+        RouteChanged?.Invoke(CompanionRoute.None);
+        try
+        {
+            if (primary.AppWindow.Presenter is OverlappedPresenter op)
+            {
+                try { op.IsMinimizable = true; } catch { }
+                try { op.Minimize(); }
+                catch { if (primaryHwnd != 0) try { ShowWindow(primaryHwnd, SwMinimize); } catch { } }
+            }
+            else if (primaryHwnd != 0)
+            {
+                try { ShowWindow(primaryHwnd, SwMinimize); } catch { }
+            }
+        }
+        catch
+        {
+            if (primaryHwnd != 0) try { ShowWindow(primaryHwnd, SwMinimize); } catch { }
+        }
+        // Clear any Activated(Deactivated) queued synchronously during Minimize so TransferLease.Dispose()
+        // does not schedule a redundant post-minimize dismiss check.
+        deferredDismissWhileTransfer = false;
     }
 
     internal void SyncCompanionPosition()
@@ -650,9 +735,19 @@ internal sealed class TrayCoordinator : IDisposable
             return;
         }
 
-        // Always notify genuine deactivation (even when Pinned) so any pending 2.5s mode countdown cancels cleanly.
+        // Always notify genuine deactivation (even when Pinned or without a tray icon)
+        // so any pending 2.5s mode countdown cancels cleanly.
         GroupDeactivated?.Invoke();
-        if (!pinned)
+        if (ShouldAutoDismissOnDeactivate(pinned, CanAutoDismiss?.Invoke() ?? true))
+            HideAll(recordDismissTime: true);
+    }
+
+    internal void SimulateExternalDeactivateForTesting()
+    {
+        if (!App.Testing || disposed || !IsAnyVisible) return;
+        if (IsModalBusy?.Invoke() == true) return;
+        GroupDeactivated?.Invoke();
+        if (ShouldAutoDismissOnDeactivate(pinned, CanAutoDismiss?.Invoke() ?? true))
             HideAll(recordDismissTime: true);
     }
 

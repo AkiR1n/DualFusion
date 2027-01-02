@@ -86,6 +86,42 @@ public partial class App
         TrayAction(0); Check(!Coordinator.IsPrimaryVisible, "tray hide");
         TrayAction(0); Check(Coordinator.IsPrimaryVisible, "tray restore");
 
+        // ---- Header Close (x) Button & No-Tray Hide / Blur Consistency ----
+        Click(quickView.HideButtonForSmoke);
+        Check(!Coordinator.IsPrimaryVisible, "hideButton hides primary panel to tray when HasTray is true");
+        ShowQuick();
+        Check(Coordinator.IsPrimaryVisible && Coordinator.CanAutoDismiss?.Invoke() == true, "primary panel restored with CanAutoDismiss enabled");
+
+        shell!.OverrideHasTrayForTesting(false, () => false);
+        Check(Coordinator.CanAutoDismiss?.Invoke() == false, "CanAutoDismiss disables blur-hide when HasTray is false");
+        Coordinator.SimulateExternalDeactivateForTesting();
+        Check(Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized, "external focus loss does not hide window when HasTray is false");
+        Click(quickView.HideButtonForSmoke);
+        Check(Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers, "hideButton minimizes primary to taskbar instead of no-op when HasTray is false");
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized, "ShowQuick restores minimized primary cleanly");
+
+        // Background tray recovery while minimized must tuck cleanly into tray and stay restorable without stuck WS_MINIMIZE
+        Click(quickView.HideButtonForSmoke);
+        Check(Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers, "hideButton re-minimizes primary to taskbar while HasTray is false");
+        shell.OverrideHasTrayForTesting(true, null);
+        Check(shell.HasTray && !Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers,
+            "background tray recovery tucks minimized primary into tray cleanly");
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers,
+            "ShowQuick restores primary cleanly after tray-recovery tuck");
+
+        shell.OverrideHasTrayForTesting(false, () => true);
+        Click(quickView.HideButtonForSmoke);
+        Check(shell.HasTray && !Coordinator.IsPrimaryVisible && !quickWindow.AppWindow.IsShownInSwitchers, "hideButton restores tray icon and hides cleanly when TryRestoreTrayIcon succeeds");
+
+        shell.OverrideHasTrayForTesting(true, null);
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryVisible && shell.HasTray, "primary restored after no-tray consistency checks");
+
         // ---- Unified 5-Mode Protocol Order (Xbox / Direct / DS5 / Keyboard / DS4) across DS5 USB, DS5 BT & DSE ----
         var ds5Modes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: false);
         var ds5BtModes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: true);

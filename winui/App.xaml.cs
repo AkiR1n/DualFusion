@@ -852,6 +852,7 @@ public partial class App : Application
             Coordinator = new TrayCoordinator(quickWindow, EnsureCompanionWindow, SafeUi)
             {
                 IsModalBusy = () => Busy,
+                CanAutoDismiss = () => shell?.HasTray == true,
                 GroupDeactivated = () =>
                 {
                     if (ModeCandidate.Active && !ModeCandidate.FromTray)
@@ -946,6 +947,8 @@ public partial class App : Application
                 EnsureHud();
                 EnsureRadial();
                 shell = new(_ => { }, testing: true);
+                shell.TrayAvailabilityChanged += _ => OnTrayAvailabilityChanged();
+                SyncQuickWindowTrayChrome(shell.HasTray);
                 RegisterShortcuts();
                 await Smoke(); Quit(); return;
             }
@@ -961,6 +964,7 @@ public partial class App : Application
                     TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
                 };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
+                shell.TrayAvailabilityChanged += _ => TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "TrayAvailabilityChanged");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 shell.ResumeTrayScrollAfterHandoff();
                 if (coldNoTrayHandoff) RegisterShortcuts();
@@ -976,14 +980,12 @@ public partial class App : Application
                     TryEnqueueUi(quickWindow.DispatcherQueue, () => onboarding?.OnDeviceChanged(), "OobeDeviceChanged");
                 };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
+                shell.TrayAvailabilityChanged += _ => TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "TrayAvailabilityChanged");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
                 RegisterShortcuts();
             }
 
-            if (!shell.HasTray)
-            {
-                try { quickWindow.AppWindow.IsShownInSwitchers = true; } catch (NotImplementedException) { }
-            }
+            SyncQuickWindowTrayChrome(shell.HasTray);
 
             // Phase 1: Win32 SetWinEventHook foreground monitor replaces 240 ms / 700 ms polling.
             foregroundMonitor ??= new ForegroundMonitor(Config);
@@ -1165,7 +1167,7 @@ public partial class App : Application
         appWin.Closing += (_, e) =>
         {
             if (quitting) return;
-            if (shell is { HasTray: false }) { window.DispatcherQueue.TryEnqueue(Quit); return; }
+            if (shell is { HasTray: false } && !shell.TryRestoreTrayIcon()) { window.DispatcherQueue.TryEnqueue(Quit); return; }
             e.Cancel = true;
             if (!Busy) HideQuick();
         };
@@ -1533,7 +1535,7 @@ public partial class App : Application
         switch (id)
         {
             case 0:
-                if (Coordinator.IsPrimaryVisible) HideQuick();
+                if (Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized) HideQuick();
                 else if (Environment.TickCount64 - Coordinator.LastDismissedTick > 260) ShowQuick();
                 break;
             case 1: ShowQuick(); break;
@@ -2659,9 +2661,61 @@ public partial class App : Application
         }
     }
 
+    internal enum HideQuickOutcome
+    {
+        HideToTray,
+        MinimizeToTaskbar
+    }
+
+    internal static HideQuickOutcome ResolveHideQuickOutcome(bool hasTray, Func<bool> tryRestoreTray) =>
+        hasTray || tryRestoreTray() ? HideQuickOutcome.HideToTray : HideQuickOutcome.MinimizeToTaskbar;
+
+    internal static bool ShouldHideMinimizedOnTrayRecovered(bool liveHasTray, bool isPrimaryMinimized, bool isBusy) =>
+        liveHasTray && !isBusy && isPrimaryMinimized;
+
+    void SyncQuickWindowTrayChrome(bool hasTray)
+    {
+        if (quitting || quickWindow == null) return;
+        try { quickWindow.AppWindow.IsShownInSwitchers = !hasTray; } catch { }
+        try
+        {
+            if (quickWindow.AppWindow.Presenter is OverlappedPresenter op)
+                op.IsMinimizable = !hasTray;
+        }
+        catch { }
+    }
+
+    void OnTrayAvailabilityChanged()
+    {
+        if (quitting || shell == null || shell.IsDisposed) return;
+        // Always reconcile against live shell.HasTray rather than a queued event payload so
+        // an older async notification can never override a newer synchronous restore/loss transition.
+        bool hasTray = shell.HasTray;
+        if (ShouldHideMinimizedOnTrayRecovered(hasTray, Coordinator?.IsPrimaryMinimized == true, Busy))
+            Coordinator?.HideAll(recordDismissTime: false);
+        SyncQuickWindowTrayChrome(hasTray);
+        if (hasTray)
+        {
+            var s = CurrentStatusSnapshot;
+            shell.SetTrayIcon(CoreRuntime.TrayIconName(s, Paused));
+            SyncTrayTooltip(s, Environment.TickCount64, forceRetry: true);
+        }
+    }
+
     internal void HideQuick()
     {
-        if (shell is { HasTray: false }) return;
+        if (quitting) return;
+        if (shell != null)
+        {
+            var outcome = ResolveHideQuickOutcome(shell.HasTray, shell.TryRestoreTrayIcon);
+            if (outcome == HideQuickOutcome.MinimizeToTaskbar)
+            {
+                SyncQuickWindowTrayChrome(hasTray: false);
+                Coordinator.MinimizePrimary();
+                return;
+            }
+            SyncQuickWindowTrayChrome(hasTray: true);
+        }
         Coordinator.HideAll(recordDismissTime: false);
     }
 
@@ -3380,6 +3434,7 @@ public partial class App : Application
             }
         }
 
+        if (shell is { HasTray: false }) shell.EnsureTrayIcon();
         string trayState = CoreRuntime.TrayIconName(s, Paused);
         shell?.SetTrayIcon(trayState);
 
