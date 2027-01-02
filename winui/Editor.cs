@@ -18,8 +18,12 @@ public sealed partial class Dashboard
     TextBlock? diag, diagDetail, readings, readSticks, readTriggers, readButtons, managedState;
     Grid? readingsGrid;
     readonly Dictionary<int, Border> sourceBadges = new();
+    readonly Dictionary<int, Button> mappingTargetButtons = new();
     int mappingLayerIndex;
     bool onlyModifiedFilter;
+
+    internal Button? GetMappingTargetButtonForSmoke(int sourceIndex) =>
+        mappingTargetButtons.TryGetValue(sourceIndex, out var btn) ? btn : null;
 
     static readonly Profile DefaultProfileRef = new();
 
@@ -63,6 +67,7 @@ public sealed partial class Dashboard
     internal Grid? MappingTiles;
     internal ToggleSwitch? SwipeToggle;
     internal ToggleSwitch? PlayerLedBatteryToggle;
+    internal ToggleSwitch? OverrideNativeTriggersToggle;
     internal int FeelLightingRowCountForSmoke { get; private set; }
 
     static void Describe(FrameworkElement view, string text)
@@ -128,7 +133,7 @@ public sealed partial class Dashboard
     }
 
     Button KeyPicker(string label, string[] values, int index, Action<int> update, bool modified = false, bool isModifier = false,
-        Func<int>? getHybrid = null, Action<int>? setHybrid = null, Profile? turboProfile = null, int turboSource = -1)
+        Func<int>? getHybrid = null, Action<int>? setHybrid = null, Profile? turboProfile = null, int turboSource = -1, bool hasInheritOption = false)
     {
         var button = new Button
         {
@@ -137,17 +142,29 @@ public sealed partial class Dashboard
             HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center
         };
-        bool xbox = Edited.Xbox && !isModifier;
+        var effMode = app.ModeOf(Edited);
+        bool sony = effMode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4;
+        bool xbox = effMode == OutputMode.XInput && !isModifier;
         bool allowHybrid = getHybrid != null && setHybrid != null && !isModifier;
+        bool allowCombo = !isModifier;
         bool allowTurbo = turboProfile != null && turboSource >= 0 && !isModifier;
+        int EmptyTargetValue() => hasInheritOption ? -1 : 0;
+        int ToListIndex(int rawVal) => hasInheritOption
+            ? Math.Clamp(rawVal + 1, 0, values.Length - 1)
+            : Math.Clamp(rawVal, 0, values.Length - 1);
+        int FromListIndex(int listIdx) => hasInheritOption ? listIdx - 1 : listIdx;
+
         void Display(int selected, bool isMod)
         {
             index = selected;
             int hybridVk = allowHybrid ? getHybrid!() : 0;
+            bool isCombo = hybridVk == 0 && allowCombo && GamepadCombo.IsCombo(selected);
             bool hasTurbo = allowTurbo && (turboProfile!.TurboMask & (1 << turboSource)) != 0;
-            string shortTxt = hybridVk > 0 ? KeyboardOutput.ShortFormat(hybridVk) : "";
-            UIElement inner = hybridVk > 0
-                ? new TextBlock
+            UIElement inner;
+            if (hybridVk > 0)
+            {
+                string shortTxt = KeyboardOutput.ShortFormat(hybridVk);
+                inner = new TextBlock
                 {
                     Text = shortTxt,
                     FontSize = shortTxt.Length > 5 ? 10 : shortTxt.Length > 3 ? 11 : 12,
@@ -156,8 +173,26 @@ public sealed partial class Dashboard
                     Margin = new Thickness(3, 0, 3, 0),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
-                }
-                : Key(values[index]).Icon(xbox);
+                };
+            }
+            else if (isCombo)
+            {
+                string comboTxt = GamepadCombo.ShortFormat(selected, effMode);
+                inner = new TextBlock
+                {
+                    Text = comboTxt,
+                    FontSize = comboTxt.Length > 7 ? 9.5 : comboTxt.Length > 5 ? 10.5 : comboTxt.Length > 3 ? 11.5 : 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(3, 0, 3, 0),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+            }
+            else
+            {
+                inner = Key(values[ToListIndex(selected)]).Icon(xbox);
+            }
             if (hasTurbo)
             {
                 var overlay = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
@@ -179,7 +214,9 @@ public sealed partial class Dashboard
             }
             string targetDesc = hybridVk > 0
                 ? L.T("键鼠 ", "Key ") + KeyboardOutput.Format(hybridVk)
-                : values[index];
+                : isCombo
+                    ? L.T("组合 ", "Combo ") + GamepadCombo.Format(selected, effMode)
+                    : values[ToListIndex(selected)];
             if (hasTurbo) targetDesc += L.T(" · 连发", " · Turbo");
             Describe(button, label + " → " + targetDesc + (isMod ? L.T("（已修改）", " (Modified)") : ""));
             button.BorderThickness = new Thickness(isMod ? 1.6 : 1);
@@ -188,11 +225,18 @@ public sealed partial class Dashboard
         }
         Display(index, modified);
         var rootPanel = new StackPanel { Spacing = 8, Padding = new(10), CornerRadius = new(8) };
-        var panel = new Grid { ColumnSpacing = 6, RowSpacing = 6 };
-        var hybridPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed };
+        var panel = new Grid { ColumnSpacing = 6, RowSpacing = 6, Tag = "panel-pad" };
+        var comboPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed, Tag = "panel-combo" };
+        var hybridPanel = new StackPanel { Spacing = 6, MaxWidth = 304, Visibility = Visibility.Collapsed, Tag = "panel-kbd" };
         var hybridGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
         Grid? presetStrip = null;
         HotkeyBox.ModifierBar? hybridModBar = null;
+        Border? comboPreviewBox = null;
+        Grid? xboxTouchHintBar = null;
+        TextBlock? comboPreviewText = null, comboCountText = null;
+        Button? comboClearBtn = null, comboApplyBtn = null;
+        var comboToggles = new List<(int TargetId, ToggleButton Btn)>(22);
+        int draftComboMask = 0;
         var flyout = new Flyout
         {
             Content = rootPanel,
@@ -205,14 +249,46 @@ public sealed partial class Dashboard
         int? pendingPick = null;
         int? pendingHybridVk = null;
         bool? pendingTurbo = null;
-        ToggleButton? tabPadBtn = null, tabKbdBtn = null, turboBtn = null;
+        ToggleButton? tabPadBtn = null, tabComboBtn = null, tabKbdBtn = null, turboBtn = null;
 
-        void SwitchTab(bool showHybrid)
+        void SwitchTab(int tabIdx)
         {
-            panel.Visibility = showHybrid ? Visibility.Collapsed : Visibility.Visible;
-            hybridPanel.Visibility = showHybrid ? Visibility.Visible : Visibility.Collapsed;
-            if (tabPadBtn != null) tabPadBtn.IsChecked = !showHybrid;
-            if (tabKbdBtn != null) tabKbdBtn.IsChecked = showHybrid;
+            panel.Visibility = tabIdx == 0 ? Visibility.Visible : Visibility.Collapsed;
+            comboPanel.Visibility = tabIdx == 1 ? Visibility.Visible : Visibility.Collapsed;
+            hybridPanel.Visibility = tabIdx == 2 ? Visibility.Visible : Visibility.Collapsed;
+            if (tabPadBtn != null) tabPadBtn.IsChecked = tabIdx == 0;
+            if (tabComboBtn != null) tabComboBtn.IsChecked = tabIdx == 1;
+            if (tabKbdBtn != null) tabKbdBtn.IsChecked = tabIdx == 2;
+        }
+
+        void RefreshComboUi()
+        {
+            if (comboPreviewText == null || comboCountText == null || comboClearBtn == null || comboApplyBtn == null) return;
+            int count = System.Numerics.BitOperations.PopCount((uint)(draftComboMask & GamepadCombo.ValidMaskBits));
+            bool validCombo = count >= GamepadCombo.MinButtons && count <= GamepadCombo.MaxButtons
+                && !GamepadCombo.HasOpposingDirections(draftComboMask);
+            comboPreviewText.Text = count > 0
+                ? GamepadCombo.FormatMask(draftComboMask, effMode, compact: false)
+                : L.T("请选择 2~4 个手柄按键", "Pick 2–4 gamepad buttons");
+            comboPreviewText.Opacity = count > 0 ? 1.0 : 0.62;
+            comboCountText.Text = $"{count}/{GamepadCombo.MaxButtons}";
+            if (validCombo) comboCountText.Foreground = new SolidColorBrush(app.Accent);
+            else comboCountText.ClearValue(TextBlock.ForegroundProperty);
+            comboClearBtn.IsEnabled = count > 0;
+            comboApplyBtn.IsEnabled = validCombo;
+            if (xboxTouchHintBar != null)
+            {
+                bool hasHiddenTouch = !sony && (draftComboMask & (1 << GamepadCombo.TargetTouchClick)) != 0;
+                xboxTouchHintBar.Visibility = hasHiddenTouch ? Visibility.Visible : Visibility.Collapsed;
+            }
+            foreach (var (tid, tBtn) in comboToggles)
+            {
+                bool on = (draftComboMask & (1 << tid)) != 0;
+                tBtn.IsChecked = on;
+                tBtn.BorderThickness = new Thickness(on ? 2 : 1);
+                if (on) tBtn.BorderBrush = new SolidColorBrush(app.Accent);
+                else tBtn.ClearValue(Control.BorderBrushProperty);
+            }
         }
 
         flyout.Opening += (_, _) =>
@@ -221,23 +297,36 @@ public sealed partial class Dashboard
             pendingHybridVk = null;
             pendingTurbo = null;
             rootPanel.RequestedTheme = ActualTheme;
-            byte tone = ActualTheme == ElementTheme.Dark ? (byte)36 : (byte)246;
+            bool isDark = ActualTheme == ElementTheme.Dark;
+            byte tone = isDark ? (byte)36 : (byte)246;
             rootPanel.Background = new SolidColorBrush(Color.FromArgb(255, tone, tone, tone));
 
             if (rootPanel.Children.Count == 0)
             {
-                if (allowHybrid)
+                if (allowHybrid || allowCombo)
                 {
                     var topBar = new Grid { ColumnSpacing = 6 };
                     topBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                     topBar.ColumnDefinitions.Add(new());
                     topBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-                    tabPadBtn = new ToggleButton { Content = L.T("手柄键", "Gamepad"), Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
-                    tabKbdBtn = new ToggleButton { Content = L.T("键盘/快捷", "Key/Combo"), Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
-                    tabPadBtn.Click += (_, _) => SwitchTab(false);
-                    tabKbdBtn.Click += (_, _) => SwitchTab(true);
-                    topBar.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { tabPadBtn, tabKbdBtn } });
+                    var tabsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+                    tabPadBtn = new ToggleButton { Content = L.T("手柄键", "Pad"), Tag = "tab-pad", Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
+                    tabPadBtn.Click += (_, _) => SwitchTab(0);
+                    tabsRow.Children.Add(tabPadBtn);
+                    if (allowCombo)
+                    {
+                        tabComboBtn = new ToggleButton { Content = L.T("组合键", "Combo"), Tag = "tab-combo", Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
+                        tabComboBtn.Click += (_, _) => SwitchTab(1);
+                        tabsRow.Children.Add(tabComboBtn);
+                    }
+                    if (allowHybrid)
+                    {
+                        tabKbdBtn = new ToggleButton { Content = L.T("键鼠", "Key"), Tag = "tab-kbd", Height = 26, Padding = new(8, 0, 8, 0), FontSize = 11.5, CornerRadius = new(4) };
+                        tabKbdBtn.Click += (_, _) => SwitchTab(2);
+                        tabsRow.Children.Add(tabKbdBtn);
+                    }
+                    topBar.Children.Add(tabsRow);
 
                     if (allowTurbo)
                     {
@@ -266,13 +355,13 @@ public sealed partial class Dashboard
                 for (int i = 0; i < columns; i++) panel.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 for (int i = 0; i < values.Length; i++)
                 {
-                    int item = i;
+                    int rawItem = FromListIndex(i);
                     if (i % columns == 0) panel.RowDefinitions.Add(new() { Height = GridLength.Auto });
-                    var tile = new Button { Width = 40, Height = 40, Padding = new(0), CornerRadius = new(8), Content = Key(values[i]).Icon(xbox) };
+                    var tile = new Button { Width = 40, Height = 40, Padding = new(0), CornerRadius = new(8), Tag = $"pad-{rawItem}", Content = Key(values[i]).Icon(xbox) };
                     Describe(tile, values[i]);
                     tile.Click += (_, _) =>
                     {
-                        pendingPick = item;
+                        pendingPick = rawItem;
                         pendingHybridVk = 0;
                         flyout.Hide();
                     };
@@ -280,6 +369,189 @@ public sealed partial class Dashboard
                     panel.Children.Add(tile);
                 }
                 rootPanel.Children.Add(panel);
+
+                if (allowCombo)
+                {
+                    comboPreviewText = new TextBlock
+                    {
+                        FontSize = 12,
+                        FontWeight = FontWeights.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Tag = "combo-preview"
+                    };
+                    comboCountText = new TextBlock
+                    {
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Opacity = 0.85,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Tag = "combo-count"
+                    };
+                    var previewGrid = new Grid { ColumnSpacing = 8 };
+                    previewGrid.ColumnDefinitions.Add(new());
+                    previewGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                    previewGrid.Children.Add(comboPreviewText);
+                    Grid.SetColumn(comboCountText, 1);
+                    previewGrid.Children.Add(comboCountText);
+                    comboPreviewBox = new Border
+                    {
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(9, 5, 9, 5),
+                        BorderThickness = new Thickness(1),
+                        Child = previewGrid
+                    };
+                    comboPanel.Children.Add(comboPreviewBox);
+
+                    if (effMode == OutputMode.Direct)
+                    {
+                        comboPanel.Children.Add(new TextBlock
+                        {
+                            Text = L.T("提示：原生直连无法改写手柄硬件输入，保存后切至 Xbox / DS5 / DS4 生效。",
+                                "Note: Direct mode cannot rewrite controller HID; switch to Xbox / DS5 / DS4 to activate."),
+                            FontSize = 11,
+                            Opacity = 0.72,
+                            TextWrapping = TextWrapping.Wrap
+                        });
+                    }
+
+                    if (!sony)
+                    {
+                        var removeTouchBtn = new Button
+                        {
+                            Content = L.T("移除触板", "Remove"),
+                            Tag = "combo-remove-touch",
+                            Height = 24,
+                            Padding = new Thickness(8, 0, 8, 0),
+                            FontSize = 11,
+                            CornerRadius = new CornerRadius(4),
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        removeTouchBtn.Click += (_, _) =>
+                        {
+                            GamepadCombo.ToggleMask(draftComboMask, GamepadCombo.TargetTouchClick, out draftComboMask);
+                            RefreshComboUi();
+                        };
+                        xboxTouchHintBar = new Grid
+                        {
+                            ColumnSpacing = 6,
+                            Tag = "combo-xbox-touch-hint",
+                            Visibility = Visibility.Collapsed
+                        };
+                        xboxTouchHintBar.ColumnDefinitions.Add(new());
+                        xboxTouchHintBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                        xboxTouchHintBar.Children.Add(new TextBlock
+                        {
+                            Text = L.T("当前模式不支持「触板按下」，输出时将自动忽略。",
+                                "Touchpad Click is ignored in this mode."),
+                            FontSize = 11,
+                            Opacity = 0.78,
+                            TextWrapping = TextWrapping.Wrap,
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                        Grid.SetColumn(removeTouchBtn, 1);
+                        xboxTouchHintBar.Children.Add(removeTouchBtn);
+                        comboPanel.Children.Add(xboxTouchHintBar);
+                    }
+
+                    int[] mainTargets = sony
+                        ? [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16, 13, 14, 9, 10, 17, GamepadCombo.TargetTouchClick]
+                        : [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16, 13, 14, 9, 10, 17];
+                    var mainGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
+                    const int cCols = 6;
+                    for (int c = 0; c < cCols; c++) mainGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                    for (int i = 0; i < mainTargets.Length; i++)
+                    {
+                        int tid = mainTargets[i];
+                        if (i % cCols == 0) mainGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+                        var cTile = new ToggleButton
+                        {
+                            Content = GamepadCombo.ShortLabel(tid, effMode),
+                            Tag = $"combo-{tid}",
+                            Width = 44, Height = 30, Padding = new(0), FontSize = 11, CornerRadius = new(4)
+                        };
+                        Describe(cTile, GamepadCombo.FullLabel(tid, effMode));
+                        cTile.Click += (_, _) =>
+                        {
+                            GamepadCombo.ToggleMask(draftComboMask, tid, out draftComboMask);
+                            RefreshComboUi();
+                        };
+                        comboToggles.Add((tid, cTile));
+                        Grid.SetRow(cTile, i / cCols); Grid.SetColumn(cTile, i % cCols);
+                        mainGrid.Children.Add(cTile);
+                    }
+                    comboPanel.Children.Add(mainGrid);
+
+                    comboPanel.Children.Add(new TextBlock
+                    {
+                        Text = L.T("左摇杆满偏方向（可选）", "Left Stick Direction (optional)"),
+                        FontSize = 10.5,
+                        Opacity = 0.68,
+                        Margin = new Thickness(1, 2, 0, -2)
+                    });
+                    int[] stickTargets = [GamepadCombo.TargetStickUp, GamepadCombo.TargetStickDown, GamepadCombo.TargetStickLeft, GamepadCombo.TargetStickRight];
+                    var stickGrid = new Grid { ColumnSpacing = 4 };
+                    for (int c = 0; c < 4; c++) stickGrid.ColumnDefinitions.Add(new());
+                    for (int i = 0; i < stickTargets.Length; i++)
+                    {
+                        int tid = stickTargets[i];
+                        var sTile = new ToggleButton
+                        {
+                            Content = GamepadCombo.ShortLabel(tid, effMode),
+                            Tag = $"combo-{tid}",
+                            HorizontalAlignment = HorizontalAlignment.Stretch,
+                            Height = 28, Padding = new(0), FontSize = 11, CornerRadius = new(4)
+                        };
+                        Describe(sTile, GamepadCombo.FullLabel(tid, effMode));
+                        sTile.Click += (_, _) =>
+                        {
+                            GamepadCombo.ToggleMask(draftComboMask, tid, out draftComboMask);
+                            RefreshComboUi();
+                        };
+                        comboToggles.Add((tid, sTile));
+                        Grid.SetColumn(sTile, i);
+                        stickGrid.Children.Add(sTile);
+                    }
+                    comboPanel.Children.Add(stickGrid);
+
+                    comboClearBtn = new Button
+                    {
+                        Content = L.T("清空", "Clear"),
+                        Tag = "combo-clear",
+                        Height = 28, Padding = new(10, 0, 10, 0), FontSize = 11.5, CornerRadius = new(4)
+                    };
+                    comboClearBtn.Click += (_, _) =>
+                    {
+                        draftComboMask = 0;
+                        RefreshComboUi();
+                    };
+                    comboApplyBtn = new Button
+                    {
+                        Content = L.T("应用组合", "Apply Combo"),
+                        Tag = "combo-apply",
+                        Height = 28, Padding = new(12, 0, 12, 0), FontSize = 11.5, CornerRadius = new(4),
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Style = (Style)Application.Current.Resources["AccentButtonStyle"]
+                    };
+                    comboApplyBtn.Click += (_, _) =>
+                    {
+                        int encoded = GamepadCombo.FromMask(draftComboMask);
+                        if (GamepadCombo.IsCombo(encoded))
+                        {
+                            pendingPick = encoded;
+                            pendingHybridVk = 0;
+                            flyout.Hide();
+                        }
+                    };
+                    var comboFooter = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 2, 0, 0) };
+                    comboFooter.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                    comboFooter.ColumnDefinitions.Add(new());
+                    comboFooter.Children.Add(comboClearBtn);
+                    Grid.SetColumn(comboApplyBtn, 1);
+                    comboFooter.Children.Add(comboApplyBtn);
+                    comboPanel.Children.Add(comboFooter);
+                    rootPanel.Children.Add(comboPanel);
+                }
 
                 if (allowHybrid)
                 {
@@ -299,7 +571,7 @@ public sealed partial class Dashboard
                     var captureBtn = HotkeyBox.CreateKeyboardCaptureButton(vk =>
                     {
                         pendingHybridVk = vk;
-                        pendingPick = 0;
+                        pendingPick = EmptyTargetValue();
                         flyout.Hide();
                     }, hostFlyout: flyout);
                     hybridPanel.Children.Add(captureBtn);
@@ -307,7 +579,7 @@ public sealed partial class Dashboard
                     presetStrip = BuildShortcutPresetStrip(getHybrid!(), app.Accent, code =>
                     {
                         pendingHybridVk = code;
-                        pendingPick = 0;
+                        pendingPick = EmptyTargetValue();
                         flyout.Hide();
                     });
                     hybridPanel.Children.Add(presetStrip);
@@ -339,7 +611,7 @@ public sealed partial class Dashboard
                         {
                             int bound = modBar.ApplyToKey(vk);
                             pendingHybridVk = bound;
-                            if (bound > 0) pendingPick = 0;
+                            if (bound > 0) pendingPick = EmptyTargetValue();
                             flyout.Hide();
                         };
                         Grid.SetRow(kTile, i / kCols); Grid.SetColumn(kTile, i % kCols);
@@ -351,10 +623,24 @@ public sealed partial class Dashboard
             }
 
             int curHybrid = allowHybrid ? getHybrid!() : 0;
+            bool curIsCombo = curHybrid == 0 && allowCombo && GamepadCombo.IsCombo(index);
+            if (allowCombo)
+            {
+                if (comboPreviewBox != null)
+                {
+                    comboPreviewBox.Background = GlassBackdrop.CardFill(isDark, app.Look.Glass);
+                    comboPreviewBox.BorderBrush = GlassBackdrop.CardStroke(isDark);
+                }
+                draftComboMask = curIsCombo ? GamepadCombo.MaskOf(index) : 0;
+                RefreshComboUi();
+            }
+            if (allowHybrid || allowCombo)
+            {
+                SwitchTab(curHybrid > 0 ? 2 : curIsCombo ? 1 : 0);
+                if (turboBtn != null && allowTurbo) turboBtn.IsChecked = (turboProfile!.TurboMask & (1 << turboSource)) != 0;
+            }
             if (allowHybrid)
             {
-                SwitchTab(curHybrid > 0);
-                if (turboBtn != null && allowTurbo) turboBtn.IsChecked = (turboProfile!.TurboMask & (1 << turboSource)) != 0;
                 hybridModBar?.SetFromCode(curHybrid, app.Accent);
                 if (presetStrip != null)
                 {
@@ -376,10 +662,11 @@ public sealed partial class Dashboard
                 }
             }
 
+            int singleListIdx = !curIsCombo ? ToListIndex(index) : -1;
             for (int i = 0; i < values.Length; i++)
             {
                 var tile = (Button)panel.Children[i];
-                bool sel = curHybrid == 0 && i == index;
+                bool sel = curHybrid == 0 && !curIsCombo && i == singleListIdx;
                 tile.BorderThickness = new(sel ? 2 : 1);
                 if (sel) tile.BorderBrush = new SolidColorBrush(app.Accent);
                 else tile.ClearValue(Control.BorderBrushProperty);
@@ -457,7 +744,11 @@ public sealed partial class Dashboard
             Background = (Brush)Application.Current.Resources["CardBackgroundFillColorSecondaryBrush"]
         };
         Describe(source, label);
-        if (sourceIndex >= 0) sourceBadges[sourceIndex] = source;
+        if (sourceIndex >= 0)
+        {
+            sourceBadges[sourceIndex] = source;
+            mappingTargetButtons[sourceIndex] = target;
+        }
         var arrow = new FontIcon { Glyph = "\uE72A", FontSize = 11, Opacity = .58, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(arrow, 1); Grid.SetColumn(target, 2);
         row.Children.Add(source); row.Children.Add(arrow); row.Children.Add(target);
@@ -465,12 +756,12 @@ public sealed partial class Dashboard
     }
 
     void Choice(Panel page, string label, string[] values, int index, Action<int> update, int width = 134, int sourceIndex = -1, bool modified = false, bool live = false, bool isModifier = false,
-        Func<int>? getHybrid = null, Action<int>? setHybrid = null, Profile? turboProfile = null)
+        Func<int>? getHybrid = null, Action<int>? setHybrid = null, Profile? turboProfile = null, bool hasInheritOption = false)
     {
         if (sourceIndex >= 0)
         {
             MapRow(page, sourceIndex, label, KeyPicker(label, values, index, update, modified,
-                getHybrid: getHybrid, setHybrid: setHybrid, turboProfile: turboProfile, turboSource: turboProfile != null ? sourceIndex : -1));
+                getHybrid: getHybrid, setHybrid: setHybrid, turboProfile: turboProfile, turboSource: turboProfile != null ? sourceIndex : -1, hasInheritOption: hasInheritOption));
             return;
         }
         if (isModifier)
@@ -1145,7 +1436,7 @@ public sealed partial class Dashboard
                     var picker = KeyPicker(
                         $"{sources[ch.KeyA]} + {sources[ch.KeyB]}",
                         targets,
-                        Math.Clamp(ch.TargetGamepad, 0, targets.Length - 1),
+                        GamepadCombo.IsValid(ch.TargetGamepad) ? ch.TargetGamepad : 0,
                         v => { if (ci < p.Chords.Count && p.Chords[ci].KeyA == ch.KeyA && p.Chords[ci].KeyB == ch.KeyB) p.Chords[ci] = p.Chords[ci] with { TargetGamepad = v, TargetKey = 0 }; },
                         modified: ch.TargetGamepad > 0 || ch.TargetKey > 0,
                         getHybrid: () => ci < p.Chords.Count && p.Chords[ci].KeyA == ch.KeyA && p.Chords[ci].KeyB == ch.KeyB ? p.Chords[ci].TargetKey : 0,
@@ -1217,8 +1508,8 @@ public sealed partial class Dashboard
                     var map = mappingLayerIndex == 1 ? p.Alternate : p.Hold;
                     var hybridArr = mappingLayerIndex == 1 ? p.AltHybridKeys : p.HoldHybridKeys;
                     var list = new[] { mappingLayerIndex == 1 ? L.T("沿用普通", "Inherit") : L.T("无长按", "No Hold") }.Concat(targets).ToArray();
-                    Choice(grid, sources[i], list, map[i] + 1, v => map[key] = v - 1, 84, sourceIndex: i, modified: mod,
-                        getHybrid: () => hybridArr[key], setHybrid: v => hybridArr[key] = v);
+                    Choice(grid, sources[i], list, map[i], v => map[key] = v, 84, sourceIndex: i, modified: mod,
+                        getHybrid: () => hybridArr[key], setHybrid: v => hybridArr[key] = v, hasInheritOption: true);
                 }
             }
             ArrangeTiles(grid, Page.ActualWidth > 0 ? Page.ActualWidth : 396);
@@ -1279,7 +1570,7 @@ public sealed partial class Dashboard
                 var picker = KeyPicker(
                     swipeDirs[dir],
                     targets,
-                    Math.Clamp(p.TouchSwipeTargets[dir], 0, targets.Length - 1),
+                    GamepadCombo.IsValid(p.TouchSwipeTargets[dir]) ? p.TouchSwipeTargets[dir] : 0,
                     v => { p.TouchSwipeTargets[dir] = v; p.TouchSwipeKeys[dir] = 0; },
                     modified: p.TouchSwipeTargets[dir] > 0 || p.TouchSwipeKeys[dir] > 0,
                     getHybrid: () => p.TouchSwipeKeys[dir],
@@ -1336,7 +1627,8 @@ public sealed partial class Dashboard
         if (onlyModifiedFilter && sourceBadges.Count == 0)
             Hint(Page, L.T("当前层级没有修改过任何按键。", "No modified bindings in this layer."));
         else
-            Hint(Page, L.T("按下实体手柄按键可高亮对应源键；已修改的按键带主题色边框。", "Press any physical button to highlight its source tile; edited keys show an accent border."));
+            Hint(Page, L.T("点击任意目标键可设为单键、2~4 键手柄组合（如 ↓+X）或键鼠快捷键；按下实体按键可高亮源键。",
+                "Click any target tile to bind a single button, 2–4 button gamepad combo (e.g. ↓+X), or PC shortcut; press any physical button to highlight its source."));
     }
 
     // ==================== WIN11 SETTINGS FLAT ROW HELPERS (ZERO NESTED BOXES) ====================
@@ -1562,8 +1854,9 @@ public sealed partial class Dashboard
         CheckUpdate = null; InstallUpdate = null; updateText = null; AutoUpdate = null; UpdateChannel = null; DebugExport = null;
         LoginToggle = null; SilentToggle = null; AdminToggle = null; HudToggle = null; TrayScrollToggle = null; swatch = null;
         Array.Clear(BindingButtons);
-        MappingTiles = null; SwipeToggle = null; PlayerLedBatteryToggle = null; FeelLightingRowCountForSmoke = 0; AxisView = null;
+        MappingTiles = null; SwipeToggle = null; PlayerLedBatteryToggle = null; OverrideNativeTriggersToggle = null; FeelLightingRowCountForSmoke = 0; AxisView = null;
         sourceBadges.Clear();
+        mappingTargetButtons.Clear();
         AdaptiveSwitch = GlobalOverride = null; TriggerScope = null; EffectMode = new PageComboBox[2];
         Page.Children.Clear();
         Heading();
@@ -1659,8 +1952,9 @@ public sealed partial class Dashboard
                 BuildEditor(force: true);
             };
             Page.Children.Add(SettingsCard(
-                MakeInlineRow("\uE946", L.T("当前为原生直连，手柄键映射暂未生效", "Direct mode active — gamepad remaps paused"),
-                    L.T("键盘/组合快捷键（如截图、即时回放）直连下也生效", "Keyboard & combo shortcuts (screenshot / replay) work in Direct mode too"), switchBtn, compact: true),
+                MakeInlineRow("\uE946", L.T("当前为原生直连，手柄单键/组合键映射暂未生效", "Direct mode active — gamepad remaps & combos paused"),
+                    L.T("原生直连无法改写手柄硬件输入，请切至 Xbox / DS5 / DS4 生效；键鼠快捷键直连下仍可用",
+                        "Direct mode cannot rewrite controller HID; switch to Xbox / DS5 / DS4 for gamepad remaps & combos (PC shortcuts still work)"), switchBtn, compact: true),
                 new Thickness(10, 6, 10, 6)));
         }
 
@@ -2036,7 +2330,7 @@ public sealed partial class Dashboard
             if (draft.SupportsNativeTriggersFor(app.CurrentTransportIsBt))
             {
                 var overrideBody = new StackPanel { Spacing = 8, Margin = new Thickness(RowIconIndent, 0, 0, 0), Visibility = draft.OverrideNativeTriggers ? Visibility.Visible : Visibility.Collapsed };
-                var overrideToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
+                var overrideToggle = OverrideNativeTriggersToggle = new ToggleSwitch { OffContent = "", OnContent = "", MinWidth = 0, Width = 40, IsOn = draft.OverrideNativeTriggers, HorizontalAlignment = HorizontalAlignment.Right };
                 overrideToggle.Toggled += (_, _) =>
                 {
                     if (syncing) return;

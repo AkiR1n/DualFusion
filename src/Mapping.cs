@@ -102,6 +102,12 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         return (data[0],x,y);
     }
     public bool Held(int i) => (Bits & (1<<i))!=0;
+    // Real Sony DualSense / DualSense Edge BT 0x31 gamepad input reports carry low-nibble tag 0x01 in byte 1
+    // (per Linux HID 0x31 tag 1=gamepad / tag 2=mic patch spec; high nibble carries the rolling BT sequence).
+    // Non-gamepad 0x31 sub-frames (e.g., 0x31 0x10 ... audio/mic/DSP sub-packets with tag 0x00, or tag 0x02 mic)
+    // MUST be ignored so zeroed/audio payload bytes at offset 9 never decode as D-Pad hat 0 (Up).
+    internal static bool IsGamepadBt31Header(byte btHeader) => (btHeader & 0x0F) == 0x01;
+    internal static bool IsNonGamepadBt31(ReadOnlySpan<byte> raw) => raw.Length >= 2 && raw[0] == 0x31 && !IsGamepadBt31Header(raw[1]);
     public static bool Parse(ReadOnlySpan<byte> b,out Frame frame)
     {
         frame=default;
@@ -109,9 +115,7 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
         if(b[0]==1 && b.Length is not (10 or 64 or 78))return false;
         bool bt=b[0]==0x31 || b.Length!=64;
         bool full=b[0]==0x31 || b.Length==64;
-        // Standard DualSense BT 0x31 gamepad input has low nibble 0x01 (high nibble may carry rolling BT seq) or 0x00 in synthetic tests.
-        // Non-gamepad 0x31 sub-frames (e.g., 0x31 0x10 0x47 0xD4 mic audio, or low nibble != 0/1) MUST NOT be parsed as controller input!
-        if(b[0]==0x31 && (b.Length!=78 || (b[1]&0x0F) is not (0x00 or 0x01) || ((b[1]&0x0F)!=0x01 && b[3]==BluetoothPacer.MicSubpacketTag) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
+        if(b[0]==0x31 && (b.Length!=78 || !IsGamepadBt31Header(b[1]) || BinaryPrimitives.ReadUInt32LittleEndian(b[74..])!=Reports.Crc(0xa1,b[..74])))return false;
         b=b[(b[0]==0x31?2:1)..];
         byte f=b[full?7:4], s=b[full?8:5], t=b[full?9:6];
         int bits=(f>>4) | ((f&15) switch {0=>16,1=>144,2=>128,3=>160,4=>32,5=>96,6=>64,7=>80,_=>0});
@@ -148,7 +152,7 @@ readonly record struct Frame(byte LX,byte LY,byte RX,byte RY,byte LT,byte RT,int
     }
 }
 
-readonly record struct Output(ushort Buttons,byte LT,byte RT,short LX,short LY,short RX,short RY,int DX=0,int DY=0,int WheelY=0,int WheelX=0,byte MouseButtons=0);
+readonly record struct Output(ushort Buttons,byte LT,byte RT,short LX,short LY,short RX,short RY,int DX=0,int DY=0,int WheelY=0,int WheelX=0,byte MouseButtons=0,bool TouchClick=false);
 sealed class Mapper
 {
     static readonly int[] Masks=[0,4096,8192,16384,32768,1,2,4,8,32,16,256,512,64,128,0,0,1024];
@@ -920,7 +924,34 @@ sealed class Mapper
         return activeKeyCodes;
     }
 
-    void UpdateTouchSwipe(Frame f, Profile p, double dt, ref int btn, ref int lt, ref int rt, bool touchClickSuppressed = false, bool suppressKeyboardSwipes = false)
+    static void ApplyGamepadTarget(int target, int analogValue, bool isXbox, ref int btn, ref int lt, ref int rt, ref int stickDirMask, ref bool touchClick)
+    {
+        if (target <= 0) return;
+        if (!GamepadCombo.IsCombo(target))
+        {
+            if (target == 15) lt = Math.Max(lt, analogValue);
+            else if (target == 16) rt = Math.Max(rt, analogValue);
+            else if (analogValue >= 128 && target < Masks.Length) btn |= Masks[target];
+            return;
+        }
+        // Multi-button gamepad combos activate atomically once the source reaches the digital threshold (>= 128).
+        if (analogValue < 128) return;
+        int mask = GamepadCombo.MaskOf(target);
+        int digital = mask & GamepadCombo.DigitalMaskBits;
+        while (digital != 0)
+        {
+            int t = System.Numerics.BitOperations.TrailingZeroCount((uint)digital);
+            digital &= digital - 1;
+            if (t < Masks.Length) btn |= Masks[t];
+        }
+        if ((mask & (1 << GamepadCombo.TargetLT)) != 0) lt = 255;
+        if ((mask & (1 << GamepadCombo.TargetRT)) != 0) rt = 255;
+        int stickBits = (mask >> GamepadCombo.TargetStickUp) & 0x0F;
+        if (stickBits != 0) stickDirMask |= stickBits;
+        if (!isXbox && (mask & (1 << GamepadCombo.TargetTouchClick)) != 0) touchClick = true;
+    }
+
+    void UpdateTouchSwipe(Frame f, Profile p, double dt, bool isXbox, ref int btn, ref int lt, ref int rt, ref int stickDirMask, ref bool touchClick, bool touchClickSuppressed = false, bool suppressKeyboardSwipes = false)
     {
         double pulseDt = dt > 0 ? dt : 0.004;
         bool gapStale = dt > 0.1;
@@ -1047,9 +1078,7 @@ sealed class Mapper
             if (!swipeJustFired) swipePadRemaining -= pulseDt;
             if (swipePadRemaining > 0 || swipeJustFired)
             {
-                if (swipePadTarget == 15) lt = 255;
-                else if (swipePadTarget == 16) rt = 255;
-                else if (swipePadTarget > 0 && swipePadTarget < Masks.Length) btn |= Masks[swipePadTarget];
+                ApplyGamepadTarget(swipePadTarget, 255, isXbox, ref btn, ref lt, ref rt, ref stickDirMask, ref touchClick);
             }
             else
             {
@@ -1206,8 +1235,9 @@ sealed class Mapper
                 }
             }
         }
-        int dummyBtn = 0, dummyLt = 0, dummyRt = 0;
-        UpdateTouchSwipe(f, p, dt, ref dummyBtn, ref dummyLt, ref dummyRt, touchClickSuppressed);
+        int dummyBtn = 0, dummyLt = 0, dummyRt = 0, dummyStick = 0;
+        bool dummyTouch = false;
+        UpdateTouchSwipe(f, p, dt, isXbox: false, ref dummyBtn, ref dummyLt, ref dummyRt, ref dummyStick, ref dummyTouch, touchClickSuppressed);
         return activeKeyCodes;
     }
     internal static double Response(double radius,int dead,int curve,int outer=100){
@@ -1258,7 +1288,8 @@ sealed class Mapper
         int rapidRT=p.RapidTrigger?RapidTriggerValue(1,f.RT,p.Trigger):-1;
         if(!p.RapidTrigger){rtActive[0]=rtActive[1]=false;rtPeak[0]=rtPeak[1]=0;rtTrough[0]=rtTrough[1]=0;}
         double turboPeriod=1.0/Math.Clamp(p.TurboHz,4,25);
-        int btn=0,lt=0,rt=0,dx=0,dy=0;
+        int btn=0,lt=0,rt=0,dx=0,dy=0,stickDirMask=0;
+        bool comboTouchClick=false;
         bool ltActive = rapidLT >= 0 ? rapidLT > 0 : TriggerValue(f.LT, p.Trigger) >= 128;
         bool rtActiveNow = rapidRT >= 0 ? rapidRT > 0 : TriggerValue(f.RT, p.Trigger) >= 128;
         // Derive recovery-mask retention strictly from physical deadzone-adjusted analog position (independent of Rapid Trigger oscillation)
@@ -1331,9 +1362,8 @@ sealed class Mapper
                         if (!suppressShortcuts && (shortcutSuppressMask & pairMask) == 0 && !chordKbBlocked)
                             activeKeyCodes.Add(ch.TargetKey);
                     }
-                    else if(ch.TargetGamepad==15)lt=255;
-                    else if(ch.TargetGamepad==16)rt=255;
-                    else if(ch.TargetGamepad>0 && ch.TargetGamepad<Masks.Length)btn|=Masks[ch.TargetGamepad];
+                    else
+                        ApplyGamepadTarget(ch.TargetGamepad, 255, p.Xbox, ref btn, ref lt, ref rt, ref stickDirMask, ref comboTouchClick);
                 }
             }
         }
@@ -1466,17 +1496,36 @@ sealed class Mapper
                 }
                 continue;
             }
-            if(target==15)lt=Math.Max(lt,v);
-            else if(target==16)rt=Math.Max(rt,v);
-            else if(v>=128)btn|=Masks[target];
+            ApplyGamepadTarget(target, v, p.Xbox, ref btn, ref lt, ref rt, ref stickDirMask, ref comboTouchClick);
         }
         if (!suppressShortcuts)
-            UpdateTouchSwipe(f,p,pointerDt,ref btn,ref lt,ref rt,touchClickSuppressed,suppressKeyboardSwipes:suppressKeyboardShortcuts || swipeKbLockUntilRelease);
+            UpdateTouchSwipe(f,p,pointerDt,p.Xbox,ref btn,ref lt,ref rt,ref stickDirMask,ref comboTouchClick,touchClickSuppressed,suppressKeyboardSwipes:suppressKeyboardShortcuts || swipeKbLockUntilRelease);
         else if (p.TouchSwipe && !p.TouchMouse)
         {
             // Still allow gamepad-only swipe targets if any? No: swipeLockUntilRelease is armed while shortcut barrier is active.
             swipePadTarget = 0;
             swipePadRemaining = 0;
+        }
+        // Neutral SOCD for cross-source opposing D-Pad directions so Xbox/GIP matches Sony DS5/DSE/DS4 consistently.
+        if ((btn & 3) == 3) btn &= ~3;
+        if ((btn & 12) == 12) btn &= ~12;
+        if (stickDirMask != 0)
+        {
+            bool up = (stickDirMask & 1) != 0;
+            bool down = (stickDirMask & 2) != 0;
+            bool left = (stickDirMask & 4) != 0;
+            bool right = (stickDirMask & 8) != 0;
+            int cy = (up ? 1 : 0) - (down ? 1 : 0);
+            int cx = (right ? 1 : 0) - (left ? 1 : 0);
+            if (up || down) l.y = cy;
+            if (left || right) l.x = cx;
+            // Normalize blended physical+combo or diagonal combo vector onto the unit circle (||l|| <= 1).
+            double mag = Math.Sqrt(l.x * l.x + l.y * l.y);
+            if (mag > 1.0)
+            {
+                l.x /= mag;
+                l.y /= mag;
+            }
         }
         bool gyroActive=false;
         if(f.Full && p.Gyro>0){
@@ -1526,7 +1575,7 @@ sealed class Mapper
             }
             Pointer(f,p,pointerDt,ref dx,ref dy,out wheelY,out wheelX,out mouseButtons,allowPhysicalClick:mouseClickOwnsPad);
         }
-        return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy,wheelY,wheelX,mouseButtons);
+        return new((ushort)btn,(byte)lt,(byte)rt,Axis(l.x),Axis(l.y),Axis(r.x),Axis(r.y),dx,dy,wheelY,wheelX,mouseButtons,comboTouchClick);
     }
 }
 

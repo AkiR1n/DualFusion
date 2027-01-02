@@ -72,7 +72,7 @@ static class Tests
             p.Gyro=3;Check(Read().DX<0,"gyro mouse");
             b[10]=0xc0;p.Keys[21]=4;p.Keys[22]=3;
             Check((Read().Buttons&0xc000)==0xc000,"Edge paddles");
-            var bt=new byte[78];bt[0]=0x31;b.AsSpan(1).CopyTo(bt.AsSpan(2));
+            var bt=new byte[78];bt[0]=0x31;bt[1]=0x01;b.AsSpan(1).CopyTo(bt.AsSpan(2));
             BitConverter.GetBytes(Reports.Crc(0xa1,bt.AsSpan(0,74))).CopyTo(bt,74);
             Check(Frame.Parse(bt,out var f)&&f.BT&&f.Full&&f.Held(1)&&f.LT==255,"Bluetooth full report");
             bt[11]^=1;Check(!Frame.Parse(bt,out _) && !Frame.Parse(b.AsSpan(0,5),out _),"corrupt and short packets");
@@ -191,7 +191,7 @@ static class Tests
             Point(33,0,411,941);Point(37,127,1901,1033);
             Check(Frame.Parse(pad,out var pair) && pair is {Contacts:2,Finger:0,TouchX:411,TouchY:941,Finger2:127,TouchX2:1901,TouchY2:1033}
                 && pair.Held(17) && pair.Held(23) && pair.Held(24),"USB two contacts and both click zones");
-            Array.Clear(bt);bt[0]=0x31;pad.AsSpan(1).CopyTo(bt.AsSpan(2));
+            Array.Clear(bt);bt[0]=0x31;bt[1]=0x01;pad.AsSpan(1).CopyTo(bt.AsSpan(2));
             BitConverter.GetBytes(Reports.Crc(0xa1,bt.AsSpan(0,74))).CopyTo(bt,74);
             Check(Frame.Parse(bt,out var wireless) && wireless==(pair with{BT=true}),"Bluetooth two contact coordinates");
             pad[33]=128;
@@ -3907,7 +3907,7 @@ static class Tests
 
                             // P2-6: DS4 Ex full battery maps DS5 status=2 (0x2A) -> DS4 0x1B (cable + FULL=11) on both USB and BT.
                             var ds5FullUsb = new byte[64]; ds5FullUsb[0] = 0x01; ds5FullUsb[53] = 0x2A;
-                            var ds5FullBt = new byte[78]; ds5FullBt[0] = 0x31; ds5FullBt[54] = 0x2A;
+                            var ds5FullBt = new byte[78]; ds5FullBt[0] = 0x31; ds5FullBt[1] = 0x01; ds5FullBt[54] = 0x2A;
                             var ds4FullUsb = new byte[63]; var ds4FullBt = new byte[63];
                             SonyReport.PackDs4Ex(ds4FullUsb, default, ds5FullUsb, 0, false);
                             SonyReport.PackDs4Ex(ds4FullBt, default, ds5FullBt, 0, false);
@@ -6849,6 +6849,1015 @@ static class Tests
                     Check(!legacyProfile.PlayerLedBattery && legacyFileOk && rtProfile.PlayerLedBattery &&
                           sameMapDiffContent && draftSyncOk && discardPreservedLive,
                           "Profile.PlayerLedBattery defaults false for legacy single & whole-file profiles.json, round-trips via CoreJsonContext/ProfilesJsonContext, and syncs as a C-tier live field without dirtying drafts");
+
+                    {
+                        // 6) DS5 -> XInput fallback trigger preservation + FooterNotice classification, startupWarning clearing, & dismissal state machine
+                    var fbTrig = new TriggerPair(true, new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15), new TriggerSetting(TriggerStyle.Weapon, 20, 75, 15));
+                    var ds5NativeEff = new Profile { Mode = OutputMode.DS5, TriggerEffects = fbTrig, Resistance = 2, OverrideNativeTriggers = false }.Effective(true, false, fbTrig);
+                    var ds5FallbackXbox = ds5NativeEff.WithFallbackMode(OutputMode.XInput);
+                    var ds5OverrideEff = new Profile { Mode = OutputMode.DS5, TriggerEffects = fbTrig, OverrideNativeTriggers = true }.Effective(true, false, fbTrig);
+                    var ds5OverrideFb = ds5OverrideEff.WithFallbackMode(OutputMode.XInput);
+                    var splitBtDs5 = new Profile { Mode = OutputMode.Direct, BluetoothMode = OutputMode.DS5 };
+                    Check(ds5NativeEff.Adaptive == null && ds5NativeEff.Resistance == 0 &&
+                          ds5FallbackXbox.Mode == OutputMode.XInput && ds5FallbackXbox.Adaptive == fbTrig && ds5FallbackXbox.Resistance == 2 &&
+                          ds5OverrideFb.Mode == OutputMode.XInput && ds5OverrideFb.Adaptive == fbTrig &&
+                          !splitBtDs5.VirtualFor(false) && splitBtDs5.VirtualFor(true),
+                          "WithFallbackMode restores manual Adaptive/Resistance when DS5 falls back to XInput, and VirtualFor resolves per-transport virtuality");
+
+                    // Pure-HID DS5 without optional USB/IP -> OptionalFeature (never "功能未就绪"),
+                    // while arbitrary USB/IP faults & compound pure-HID+audio faults MUST stay real faults (M1)
+                    var pureHidBtZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidBtZh,
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var pureHidUsbEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidUsbEn,
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var genericUsbipFault = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "USB/IP 驱动安装后未就绪，请检查设备管理器",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var compoundPureHidAudioFault = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: FooterNoticeEvaluator.PureHidUsbZh + " 音频：实体声卡不可用",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // HidHide Steam allowlist / busy -> Generic (never "功能未就绪")
+                    var steamAllowZh = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "HidHide 白名单包含 Steam，请在 HidHide 中移除 Steam 避免双输入。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var hidBusyEn = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "HidHide is busy; re-verifying soon.",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // Paused or already-active DS5 with empty warning -> None (never false "功能未就绪")
+                    var pausedDs5 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: true, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var activeDs5 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    // Genuine DS5 admin prerequisite / fallback / missing HidHide -> StoreDs5Admin or DriverSetup
+                    var storeAdmin = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: true,
+                        IsPaused: false, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var desktopAdmin = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "", CommittedMode: OutputMode.DSE, IsBluetooth: false, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: false, ActiveMode: OutputMode.Direct));
+                    var storeFallback = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: true,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.XInput));
+                    var desktopFallback = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "DS5 不可用，已切至 XInput。请检查驱动与管理员权限。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: false, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.XInput));
+                    var missingHidHide = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "未接管 · HidHide 未加载，请安装后重新插拔手柄。",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: false, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var audioNotice = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "虚拟手柄声卡当前为 2 声道，请在声音控制面板改为四声道以启用完整触觉",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    var saveNotice = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+                        Warning: "保存配置失败：磁盘已满",
+                        CommittedMode: OutputMode.DS5, IsBluetooth: true, IsElevated: true, IsStoreBuild: false,
+                        IsPaused: false, OutputActive: true, ActiveMode: OutputMode.DS5));
+                    Check(pureHidBtZh.Kind == FooterNoticeKind.OptionalFeature && pureHidUsbEn.Kind == FooterNoticeKind.OptionalFeature &&
+                          genericUsbipFault.Kind == FooterNoticeKind.DriverSetup &&
+                          compoundPureHidAudioFault.Kind != FooterNoticeKind.OptionalFeature &&
+                          steamAllowZh.Kind == FooterNoticeKind.Generic && hidBusyEn.Kind == FooterNoticeKind.Generic &&
+                          pausedDs5.Kind == FooterNoticeKind.None && activeDs5.Kind == FooterNoticeKind.None &&
+                          storeAdmin.Kind == FooterNoticeKind.StoreDs5Admin && desktopAdmin.Kind == FooterNoticeKind.DriverSetup &&
+                          storeFallback.Kind == FooterNoticeKind.StoreDs5Admin && desktopFallback.Kind == FooterNoticeKind.DriverSetup &&
+                          missingHidHide.Kind == FooterNoticeKind.DriverSetup &&
+                          audioNotice.Kind == FooterNoticeKind.Audio && saveNotice.Kind == FooterNoticeKind.SaveError,
+                          "FooterNoticeEvaluator strictly classifies exact pure-HID advisories vs real USB/IP & compound faults, HidHide advisories, paused/active DS5, Store/Desktop admin prerequisites, audio, and save errors");
+
+                    // B2: Never clear unrecovered HidHide startup warning when Manage is disabled or takeover is unverified;
+                    // clear ONLY on verified Takeover.Recover() or verified active cloaked session with empty FilterWarning.
+                    Check(!FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: false, outputActive: false, filterWarningEmpty: true) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: false, filterWarningEmpty: true) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: true, filterWarningEmpty: false) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: false, managedActive: true, outputActive: true, filterWarningEmpty: true) &&
+                          FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: true, managedActive: false, outputActive: false, filterWarningEmpty: false) &&
+                          !FooterNoticeEvaluator.ShouldClearStartupWarning("", recoveredByTakeover: true, managedActive: true, outputActive: true, filterWarningEmpty: true),
+                          "ShouldClearStartupWarning preserves unrecovered startup warning when cloaking is off or unverified, clearing only after explicit Takeover.Recover() or verified active cloaking");
+
+                    // B2-R2: Engine-serialized takeover recovery boundary refuses execution while filter is active,
+                    // stopping, or quiescing (preserving the pending request without racing), consumes on failed attempt
+                    // without clearing startupWarning, and sets monotonic recoveredFlag only after verified recovery.
+                    int recReq = 1, recDone = 0, recCalls = 0;
+                    bool blockedActive = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: true, stopping: false, quiescing: false, () => { recCalls++; return true; });
+                    bool blockedStopping = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: true, quiescing: false, () => { recCalls++; return true; });
+                    bool blockedQuiescing = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: true, () => { recCalls++; return true; });
+                    bool stillPendingAfterGates = recReq == 1 && recDone == 0 && recCalls == 0;
+                    bool failedAttempt = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return false; });
+                    bool staysUncleanAfterFail = !failedAttempt && recReq == 0 && recDone == 0 && recCalls == 1 &&
+                        !FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: recDone != 0, managedActive: false, outputActive: false, filterWarningEmpty: true);
+                    recReq = 1;
+                    bool okAttempt = Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return true; });
+                    bool clearedAfterSuccess = okAttempt && recReq == 0 && recDone == 1 && recCalls == 2 &&
+                        FooterNoticeEvaluator.ShouldClearStartupWarning("无法恢复 HidHide 规则", recoveredByTakeover: recDone != 0, managedActive: false, outputActive: false, filterWarningEmpty: false);
+                    bool idleNoop = !Engine.TryServiceTakeoverRecovery(ref recReq, ref recDone, filterActive: false, stopping: false, quiescing: false, () => { recCalls++; return true; }) && recCalls == 2;
+                    Check(!blockedActive && !blockedStopping && !blockedQuiescing && stillPendingAfterGates &&
+                          staysUncleanAfterFail && clearedAfterSuccess && idleNoop,
+                          "Engine.TryServiceTakeoverRecovery enforces serialized non-active/non-stopping/non-quiescing boundary and only marks recovery after Takeover.Recover() succeeds");
+
+                    // B1: Real warning / filterWarning / btAudioWarning ALWAYS outrank pure-HID optional advisory,
+                    // and dismissing pure-HID optional advisory MUST NOT suppress a subsequent HidHide failure.
+                    string pureOpt = FooterNoticeEvaluator.PureHidBtZh;
+                    string hidFailMsg = "未接管 · HidHide 规则发生变化，请重新连接。";
+                    string audioFailMsg = "音频：实体声卡不可用";
+                    var b1State = new FooterNoticeDismissState();
+                    string effStep1 = FooterNoticeEvaluator.ResolveEffectiveWarning("", "", "", pureOpt);
+                    var decStep1 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep1, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    b1State.Dismiss(new FooterNoticeDismissKey(decStep1.Kind, decStep1.Message, OutputMode.DS5, true, 7));
+                    bool optDismissed = b1State.ReconcileAndCheckSuppressed(decStep1.Kind, decStep1.Message, OutputMode.DS5, true, 7);
+                    string effStep2 = FooterNoticeEvaluator.ResolveEffectiveWarning("", hidFailMsg, "", pureOpt);
+                    var decStep2 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep2, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    bool hidFailVisible = !b1State.ReconcileAndCheckSuppressed(decStep2.Kind, decStep2.Message, OutputMode.DS5, true, 7);
+                    string effStep3 = FooterNoticeEvaluator.ResolveEffectiveWarning(audioFailMsg, hidFailMsg, "", pureOpt);
+                    var decStep3 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep3, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    string effStep4 = FooterNoticeEvaluator.ResolveEffectiveWarning("", "", "", pureOpt);
+                    var decStep4 = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(effStep4, OutputMode.DS5, true, true, false, false, true, OutputMode.DS5));
+                    bool optReappearedAfterRecovery = !b1State.ReconcileAndCheckSuppressed(decStep4.Kind, decStep4.Message, OutputMode.DS5, true, 7);
+                    Check(effStep1 == pureOpt && decStep1.Kind == FooterNoticeKind.OptionalFeature && optDismissed &&
+                          effStep2 == hidFailMsg && decStep2.Kind == FooterNoticeKind.DriverSetup && hidFailVisible &&
+                          effStep3 == audioFailMsg && decStep3.Kind == FooterNoticeKind.Audio &&
+                          effStep4 == pureOpt && decStep4.Kind == FooterNoticeKind.OptionalFeature && optReappearedAfterRecovery,
+                          "Pure-HID optional advisory yields to real HidHide/audio faults and never masks real failures even after user dismissal");
+
+                    var dismissState = new FooterNoticeDismissState();
+                    var key1 = new FooterNoticeDismissKey(FooterNoticeKind.DriverSetup, "DS5 不可用，已切至 XInput。", OutputMode.DS5, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool staysSuppressed = dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    bool rearmsOnNewMsg = !dismissState.ReconcileAndCheckSuppressed(FooterNoticeKind.DriverSetup, "未接管 · HidHide 未加载", OutputMode.DS5, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool rearmsOnMode = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, OutputMode.DSE, true, 1);
+                    dismissState.Dismiss(key1);
+                    bool rearmsOnReplug = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, OutputMode.DS5, true, 2);
+                    dismissState.Dismiss(key1);
+                    bool clearsOnHealthy = !dismissState.ReconcileAndCheckSuppressed(FooterNoticeKind.None, "", OutputMode.DS5, true, 1) && !dismissState.HasDismissed;
+                    bool rearmsAfterHealthy = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    dismissState.Dismiss(key1);
+                    dismissState.Reset();
+                    bool rearmsOnReset = !dismissState.ReconcileAndCheckSuppressed(key1.Kind, key1.Message, key1.CommittedMode, key1.IsBluetooth, key1.DeviceGeneration);
+                    Check(staysSuppressed && rearmsOnNewMsg && rearmsOnMode && rearmsOnReplug && clearsOnHealthy && rearmsAfterHealthy && rearmsOnReset,
+                          "FooterNoticeDismissState suppresses identical notices and cleanly re-arms on new message, mode switch, device replug, recovery, or explicit reset");
+                    }
+
+                    // ---- Single-Key -> Multi-Button Gamepad Combo (e.g. R1 -> ↓+X Hollow Knight down-slash) ----
+                    {
+                        // 1) Encoding, deduplication, canonicalization, negative sentinel (-1) safety, opposing-direction & max-4 validation, ToggleMask, and bilingual formatting
+                        int downX = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetX);
+                        int downXDup = GamepadCombo.Pack(GamepadCombo.TargetX, GamepadCombo.TargetDpadDown, GamepadCombo.TargetDpadDown);
+                        int stickDownX = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetX);
+                        int fourKey = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetLB, GamepadCombo.TargetDpadDown, GamepadCombo.TargetA);
+                        bool okSingle = GamepadCombo.TryPack([GamepadCombo.TargetX], out int canonicalSingle);
+                        bool okEmpty = GamepadCombo.TryPack([], out int canonicalEmpty);
+                        bool badSingleExt = GamepadCombo.TryPack([GamepadCombo.TargetStickDown], out _);
+                        bool badOppDpadV = GamepadCombo.TryPack([GamepadCombo.TargetDpadUp, GamepadCombo.TargetDpadDown], out _);
+                        bool badOppDpadH = GamepadCombo.TryPack([GamepadCombo.TargetDpadLeft, GamepadCombo.TargetDpadRight], out _);
+                        bool badOppStickV = GamepadCombo.TryPack([GamepadCombo.TargetStickUp, GamepadCombo.TargetStickDown], out _);
+                        bool badOppStickH = GamepadCombo.TryPack([GamepadCombo.TargetStickLeft, GamepadCombo.TargetStickRight], out _);
+                        bool badFiveKeys = GamepadCombo.TryPack([1, 2, 3, 4, 5], out _);
+                        bool badNegative = GamepadCombo.IsValid(-1, allowInherit: false);
+                        bool okInherit = GamepadCombo.IsValid(-1, allowInherit: true);
+                        bool inheritNotCombo = !GamepadCombo.IsCombo(-1) && GamepadCombo.MaskOf(-1) == 0 && GamepadCombo.Count(-1) == 0 &&
+                                               !GamepadCombo.IsCombo(int.MinValue) && GamepadCombo.MaskOf(int.MinValue) == 0;
+                        bool badOneBitCombo = GamepadCombo.IsValid(GamepadCombo.ComboFlag | (1 << 3));
+                        bool badBit0Combo = GamepadCombo.IsValid(GamepadCombo.ComboFlag | 1 | (1 << 3));
+                        bool badOutOfRangeBit = GamepadCombo.IsValid(GamepadCombo.ComboFlag | (1 << 23) | (1 << 3));
+                        bool badSignBitCombo = GamepadCombo.IsValid(unchecked((int)0x8100_0048));
+
+                        // ToggleMask: opposing direction auto-swaps cleanly & max-4 cap rejects 5th button
+                        int comboToggleMask = 0;
+                        bool ct1 = GamepadCombo.ToggleMask(comboToggleMask, GamepadCombo.TargetDpadUp, out comboToggleMask);
+                        bool ct2 = GamepadCombo.ToggleMask(comboToggleMask, GamepadCombo.TargetDpadDown, out comboToggleMask); // replaces Up with Down
+                        bool ct3 = GamepadCombo.ToggleMask(comboToggleMask, GamepadCombo.TargetX, out comboToggleMask);
+                        bool ct4 = GamepadCombo.ToggleMask(comboToggleMask, GamepadCombo.TargetLT, out comboToggleMask);
+                        bool ct5 = GamepadCombo.ToggleMask(comboToggleMask, GamepadCombo.TargetRB, out comboToggleMask);
+                        bool ct6 = GamepadCombo.ToggleMask(comboToggleMask, GamepadCombo.TargetY, out int comboToggleAfter5); // 5th key rejected
+                        bool toggleSwapOk = ct1 && ct2 && ct3 && ct4 && ct5 && !ct6 && comboToggleAfter5 == comboToggleMask
+                            && (comboToggleMask & (1 << GamepadCombo.TargetDpadUp)) == 0
+                            && (comboToggleMask & (1 << GamepadCombo.TargetDpadDown)) != 0
+                            && GamepadCombo.FromMask(comboToggleMask) == GamepadCombo.Pack(15, 12, 6, 3);
+
+                        var prevComboLang = L.Current;
+                        L.Set(AppLanguage.ZhCn);
+                        string zhXboxFmt = GamepadCombo.Format(downX, OutputMode.XInput);
+                        string zhXboxShort = GamepadCombo.ShortFormat(downX, OutputMode.XInput);
+                        string zhDs5Fmt = GamepadCombo.Format(downX, OutputMode.DS5);
+                        string zhStickShort = GamepadCombo.ShortFormat(stickDownX, OutputMode.XInput);
+                        string zhNegShort = GamepadCombo.ShortFormat(-1, OutputMode.XInput);
+                        L.Set(AppLanguage.EnUs);
+                        string enDs5Fmt = GamepadCombo.Format(GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetA), OutputMode.DS5);
+                        L.Set(prevComboLang);
+
+                        Check(GamepadCombo.IsCombo(downX) && downX == downXDup && GamepadCombo.Count(downX) == 2 &&
+                              GamepadCombo.IsValid(fourKey) && GamepadCombo.Count(fourKey) == 4 &&
+                              okSingle && canonicalSingle == GamepadCombo.TargetX && !GamepadCombo.IsCombo(canonicalSingle) &&
+                              okEmpty && canonicalEmpty == 0 &&
+                              !badSingleExt && !badOppDpadV && !badOppDpadH && !badOppStickV && !badOppStickH && !badFiveKeys &&
+                              !badNegative && okInherit && inheritNotCombo && !badOneBitCombo && !badBit0Combo && !badOutOfRangeBit && !badSignBitCombo &&
+                              toggleSwapOk &&
+                              zhXboxFmt == "↓ + X" && zhXboxShort == "↓+X" && zhDs5Fmt == "↓ + □" &&
+                              zhStickShort == "L↓+X" && zhNegShort == "不输出" && enDs5Fmt == "↓ + ×",
+                              "GamepadCombo validates encoding, deduplication, canonicalization, -1 sentinel safety, opposing-direction & max-4 guards, ToggleMask, and Xbox/Sony formatting");
+
+                        // 2) JSON SourceGen round-trip (single profile + full Settings.Load/Save profiles.json) + backward compatibility + corrupt combo rejection + ProfileDraftSession merge/discard
+                        var comboProf = new Profile { Mode = OutputMode.XInput, Shift = 11, HoldMs = 300, TouchSwipe = true };
+                        comboProf.Keys[11] = downX;          // R1 -> ↓ + X
+                        comboProf.Keys[21] = stickDownX;     // DSE L Paddle -> L↓ + X
+                        comboProf.Alternate[11] = fourKey;   // Shift(L1)+R1 -> LT + LB + ↓ + A
+                        comboProf.Hold[11] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetB);
+                        comboProf.Chords.Add(new ChordBinding(12, 13, GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetRT), 0));
+                        comboProf.TouchSwipeTargets[1] = downX;
+                        string comboJson = comboProf.ToSingleJson();
+                        var comboLoaded = Profile.FromSingleJson(comboJson);
+                        var legacyNoCombo = Profile.FromSingleJson("{\"Mode\":1,\"Keys\":[3,1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,9,0,0,0,0,0,0,0]}");
+                        bool corruptSingleThrew = false;
+                        try
+                        {
+                            int badCombo = GamepadCombo.ComboFlag | (1 << GamepadCombo.TargetDpadUp) | (1 << GamepadCombo.TargetDpadDown);
+                            Profile.FromSingleJson($"{{\"Keys\":[{badCombo},1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,9,0,0,0,0,0,0,0]}}");
+                        }
+                        catch (InvalidDataException) { corruptSingleThrew = true; }
+
+                        // Full Settings.Load / Settings.Save profiles.json round-trip + corrupt combo file rejection
+                        string comboSettingsPath = Path.Combine(Path.GetTempPath(), $"dualfusion-combo-settings-{Guid.NewGuid():N}.json");
+                        bool fullSettingsRoundTripOk = false;
+                        bool corruptFileRejected = false;
+                        try
+                        {
+                            var comboSettings = new Settings { Profiles = [comboProf.Copy()] };
+                            comboSettings.Save(comboSettingsPath);
+                            var loadedComboSettings = Settings.Load(comboSettingsPath);
+                            fullSettingsRoundTripOk = loadedComboSettings.Profiles.Count == 1
+                                && loadedComboSettings.Profiles[0].ContentEquals(comboProf)
+                                && loadedComboSettings.Profiles[0].Keys[11] == downX
+                                && loadedComboSettings.Profiles[0].Alternate[11] == fourKey
+                                && loadedComboSettings.Profiles[0].TouchSwipeTargets[1] == downX;
+
+                            int badFiveCombo = GamepadCombo.ComboFlag | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
+                            File.WriteAllText(comboSettingsPath,
+                                $"{{\"Auto\":true,\"KeepRunning\":false,\"Profiles\":[{{\"Exe\":\"\",\"Mode\":1,\"Keys\":[{badFiveCombo},1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,9,0,0,0,0,0,0,0]}}]}}");
+                            try { Settings.Load(comboSettingsPath); }
+                            catch (InvalidDataException) { corruptFileRejected = true; }
+                        }
+                        finally
+                        {
+                            try { File.Delete(comboSettingsPath); } catch { }
+                            try { File.Delete(comboSettingsPath + ".bak"); } catch { }
+                        }
+
+                        var cBase = new Profile { Mode = OutputMode.XInput };
+                        var cDraft = new ProfileDraftSession();
+                        cDraft.Bind(cBase);
+                        cDraft.Working.Keys[11] = downX;
+                        cDraft.Working.Alternate[11] = stickDownX;
+                        cDraft.Working.Hold[11] = fourKey;
+                        cDraft.Working.Chords.Add(new ChordBinding(12, 13, downX, 0));
+                        cDraft.Working.TouchSwipeTargets[0] = downX;
+                        int dirtyComboCount = cDraft.DirtyCount;
+                        cDraft.MergeInto(cBase);
+                        bool draftComboMerged = dirtyComboCount >= 3 && !cDraft.IsDirty &&
+                                                cBase.Keys[11] == downX && cBase.Alternate[11] == stickDownX &&
+                                                cBase.Hold[11] == fourKey && cBase.Chords.Count == 1 &&
+                                                cBase.Chords[0].TargetGamepad == downX && cBase.TouchSwipeTargets[0] == downX;
+                        // Draft Discard reverts dirty combo edits while preserving committed baseline combos
+                        cDraft.Working.Keys[11] = GamepadCombo.TargetRB;
+                        cDraft.Working.Alternate[11] = -1;
+                        bool draftDirtyBeforeDiscard = cDraft.IsDirty;
+                        cDraft.Discard();
+                        bool draftComboDiscarded = draftDirtyBeforeDiscard && !cDraft.IsDirty &&
+                                                   cDraft.Working.Keys[11] == downX && cDraft.Working.Alternate[11] == stickDownX;
+                        Check(comboLoaded.ContentEquals(comboProf) && comboLoaded.Keys[11] == downX &&
+                              comboLoaded.Alternate[11] == fourKey && comboLoaded.Chords[0].TargetGamepad == GamepadCombo.Pack(15, 16) &&
+                              legacyNoCombo.Keys[11] == 12 && corruptSingleThrew &&
+                              fullSettingsRoundTripOk && corruptFileRejected &&
+                              draftComboMerged && draftComboDiscarded,
+                              "GamepadCombo round-trips via single JSON & full Settings.Load/Save, preserves legacy JSON, rejects corrupt combos, and supports ProfileDraftSession merge/discard");
+
+                        // 3) Hollow Knight R1 -> ↓+X & DSE Paddle -> L↓+X across Xbox / XboxOneGip / DS5 / DS4 + TouchpadClick + radial stick normalization
+                        var neutralF = new Frame(128, 128, 128, 128, 0, 0, 0, 0, 0, 80, false, true, false);
+                        var hkProf = new Profile { Mode = OutputMode.XInput };
+                        hkProf.Keys[11] = downX;      // R1 -> D-Pad ↓ + X (0x0002 | 0x4000 = 0x4002)
+                        hkProf.Keys[21] = stickDownX; // DSE Left Paddle -> L-Stick ↓ + X
+                        var hkMap = new Mapper();
+                        var hkOut = hkMap.Apply(neutralF with { Bits = 1 << 11 }, hkProf, 0.004);
+                        var hkRel = hkMap.Apply(neutralF, hkProf, 0.004);
+                        Span<byte> gip15 = stackalloc byte[15];
+                        XboxOneGip.PackState15(gip15, hkOut);
+                        bool gipOk = gip15[0] == 0x40 && gip15[1] == 0x02; // X + D-Pad Down
+
+                        // DS5 & DS4 Sony report bit verification (including TouchpadClick in combo)
+                        var ds5Prof = new Profile { Mode = OutputMode.DS5 };
+                        ds5Prof.Keys[11] = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetX, GamepadCombo.TargetLT, GamepadCombo.TargetTouchClick);
+                        var ds5Out = hkMap.Apply(neutralF with { Bits = 1 << 11 }, ds5Prof, 0.004);
+                        Span<byte> ds5Rpt = stackalloc byte[63];
+                        Span<byte> ds4Rpt = stackalloc byte[63];
+                        SonyReport.Pack(ds5Rpt, ds5Out, ReadOnlySpan<byte>.Empty, edge: false, sequence: 1, touch: ds5Out.TouchClick);
+                        SonyReport.PackDs4Ex(ds4Rpt, ds5Out, ReadOnlySpan<byte>.Empty, counter: 1, touch: ds5Out.TouchClick);
+                        bool ds5Ok = ds5Out.TouchClick && ds5Out.LT == 255 &&
+                                     ds5Rpt[4] == 255 && (ds5Rpt[7] & 0x0F) == 4 && (ds5Rpt[7] & 0x10) != 0 && (ds5Rpt[8] & 0x04) != 0 && (ds5Rpt[9] & 0x02) != 0;
+                        bool ds4Ok = ds4Rpt[7] == 255 && (ds4Rpt[4] & 0x0F) == 4 && (ds4Rpt[4] & 0x10) != 0 && (ds4Rpt[5] & 0x04) != 0 && (ds4Rpt[6] & 0x02) != 0;
+
+                        // Compare physical-stick baseline vs blended DSE Paddle (L↓+X) + physical LX=230 & LX=255 (unit-circle normalized) and exact baseline restoration on release
+                        var physStickBase = hkMap.Apply(neutralF with { LX = 230 }, hkProf, 0.004);
+                        var paddleOut = hkMap.Apply(neutralF with { Bits = 1 << 21, LX = 230 }, hkProf, 0.004);
+                        var paddleMaxX = hkMap.Apply(neutralF with { Bits = 1 << 21, LX = 255 }, hkProf, 0.004);
+                        var paddleRel = hkMap.Apply(neutralF with { LX = 230 }, hkProf, 0.004);
+                        double blendMag = Math.Sqrt((double)paddleOut.LX * paddleOut.LX + (double)paddleOut.LY * paddleOut.LY);
+                        bool blendNormOk = paddleOut.Buttons == 0x4000 && paddleOut.LX > 15000 && paddleOut.LY < -22000 && blendMag <= 32768.0 &&
+                                           Math.Abs(paddleMaxX.LX - 23170) <= 2 && Math.Abs(paddleMaxX.LY + 23170) <= 2 &&
+                                           paddleRel.Buttons == 0 && paddleRel.LX == physStickBase.LX && paddleRel.LY == physStickBase.LY;
+                        Check(hkOut.Buttons == 0x4002 && hkRel.Buttons == 0 && gipOk && ds5Ok && ds4Ok && blendNormOk,
+                              "GamepadCombo R1 -> ↓+X and DSE Paddle -> L↓+X emit exact bits on Xbox, XboxOneGip, DS5, and DS4 with radial normalization and exact physical stick baseline restoration");
+
+                        // 4) Multi-source shared targets, cross-source opposing D-Pad SOCD consistency & opposing-stick cancellation: ZERO premature release, ZERO stuck keys
+                        var shareProf = new Profile { Mode = OutputMode.XInput };
+                        shareProf.Keys[11] = downX;                                                        // R1 -> ↓ + X
+                        shareProf.Keys[10] = GamepadCombo.Pack(GamepadCombo.TargetDpadDown, GamepadCombo.TargetB); // L1 -> ↓ + B
+                        shareProf.Keys[13] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetX);       // R3 -> LT + X
+                        shareProf.Keys[19] = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetX);// FnL -> L↓ + X
+                        shareProf.Keys[20] = GamepadCombo.Pack(GamepadCombo.TargetStickUp, GamepadCombo.TargetY);  // FnR -> L↑ + Y
+                        shareProf.Keys[22] = GamepadCombo.Pack(GamepadCombo.TargetStickDown, GamepadCombo.TargetStickRight, GamepadCombo.TargetA); // R Paddle -> diag L↓+L→+A
+                        var shareMap = new Mapper();
+                        // Hold D-Pad ↓ (5) + R1 (11) -> release R1 -> ↓ must remain held -> release ↓ -> 0
+                        var s1 = shareMap.Apply(neutralF with { Bits = (1 << 5) | (1 << 11) }, shareProf, 0.004);
+                        var s2 = shareMap.Apply(neutralF with { Bits = 1 << 5 }, shareProf, 0.004);
+                        var s3 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Hold R1 (↓+X) + L1 (↓+B) -> release R1 -> ↓+B stays -> release L1 -> 0
+                        var s4 = shareMap.Apply(neutralF with { Bits = (1 << 11) | (1 << 10) }, shareProf, 0.004);
+                        var s5 = shareMap.Apply(neutralF with { Bits = 1 << 10 }, shareProf, 0.004);
+                        var s6 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Cross-source opposing D-Pad SOCD: physical ↑ (4) + R1 (↓+X) cancels ↑+↓ to neutral while keeping X identically on Xbox/GIP/Sony
+                        var socdBoth = shareMap.Apply(neutralF with { Bits = (1 << 4) | (1 << 11) }, shareProf, 0.004);
+                        Span<byte> socdGip = stackalloc byte[15];
+                        XboxOneGip.PackState15(socdGip, socdBoth);
+                        ushort socdSonyBtn = SonyReport.Buttons(socdBoth);
+                        var socdOnlyR1 = shareMap.Apply(neutralF with { Bits = 1 << 11 }, shareProf, 0.004);
+                        var socdOnlyUp = shareMap.Apply(neutralF with { Bits = 1 << 4 }, shareProf, 0.004);
+                        bool socdOk = socdBoth.Buttons == 0x4000 && socdGip[0] == 0x40 && socdGip[1] == 0x00 &&
+                                      (socdSonyBtn & 0x0F) == 8 && (socdSonyBtn & 0x10) != 0 &&
+                                      socdOnlyR1.Buttons == 0x4002 && socdOnlyUp.Buttons == 0x0001;
+                        // Shared trigger: physical L2 half-pull (140) + R3 (LT+X) -> LT=255 -> release R3 -> LT follows L2 -> release L2 -> 0
+                        var s7 = shareMap.Apply(neutralF with { Bits = (1 << 14) | (1 << 13), LT = 140 }, shareProf, 0.004);
+                        var s8 = shareMap.Apply(neutralF with { Bits = 1 << 14, LT = 140 }, shareProf, 0.004);
+                        var s9 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Opposing Left Stick combos (FnL=L↓+X + FnR=L↑+Y) cancel Y axis cleanly to 0 while keeping X+Y; releasing FnR restores L↓
+                        var s10 = shareMap.Apply(neutralF with { Bits = (1 << 19) | (1 << 20) }, shareProf, 0.004);
+                        var s11 = shareMap.Apply(neutralF with { Bits = 1 << 19 }, shareProf, 0.004);
+                        var s12 = shareMap.Apply(neutralF, shareProf, 0.004);
+                        // Diagonal Left Stick combo normalizes cleanly onto unit circle
+                        var s13 = shareMap.Apply(neutralF with { Bits = 1 << 22 }, shareProf, 0.004);
+                        Check(s1.Buttons == 0x4002 && s2.Buttons == 0x0002 && s3.Buttons == 0 &&
+                              s4.Buttons == 0x6002 && s5.Buttons == 0x2002 && s6.Buttons == 0 &&
+                              socdOk &&
+                              s7.LT == 255 && s7.Buttons == 0x4000 && s8.LT > 100 && s8.LT < 200 && s8.Buttons == 0 && s9.LT == 0 &&
+                              s10.LY == 0 && s10.Buttons == 0xC000 && s11.LY == -32767 && s11.Buttons == 0x4000 && s12.LY == 0 && s12.Buttons == 0 &&
+                              s13.Buttons == 0x1000 && Math.Abs(s13.LX - 23170) <= 2 && Math.Abs(s13.LY + 23170) <= 2,
+                              "Multi-source shared targets, overlapping combos, cross-source D-Pad SOCD, analog trigger sharing, opposing stick cancellation, and diagonal normalization never drop active keys or stick");
+
+                        // 5) Exact analog trigger threshold boundary, Turbo + combo, Shift layer switch, Hold/Tap + combo, Chords + TouchSwipe + ResetTransientState(preserveFingerLock, suppressHeldOnResume)
+                        var advProf = new Profile { Mode = OutputMode.XInput, Shift = 11, HoldMs = 300, TurboMask = 1 << 10, TurboHz = 10, TouchSwipe = true };
+                        advProf.Keys[14] = downX;          // L2 analog trigger -> ↓+X (deadzone 3%: LT=131 -> v=127 OFF; LT=132 -> v=128 ON)
+                        advProf.Keys[10] = downX;
+                        advProf.Keys[11] = 12;             // R1 normal -> RB
+                        advProf.Alternate[11] = downX;     // Shift(L1)+R1 -> ↓+X
+                        advProf.Hold[11] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetB); // R1 hold -> LT+B
+                        advProf.Chords.Add(new ChordBinding(12, 13, GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetRT), 0));
+                        advProf.TouchSwipeTargets[1] = downX; // Swipe Down -> ↓+X
+
+                        // Exact analog trigger threshold boundary check (TriggerValue(131,3)=127 < 128 vs TriggerValue(132,3)=128 >= 128)
+                        var advMap = new Mapper();
+                        var ltJustBelow = advMap.Apply(neutralF with { Bits = 1 << 14, LT = 131 }, advProf, 0.004);
+                        var ltExactOn = advMap.Apply(neutralF with { Bits = 1 << 14, LT = 132 }, advProf, 0.004);
+                        var ltOff = advMap.Apply(neutralF, advProf, 0.004);
+
+                        // Turbo + combo lockstep pulsing + shared physical ↓ stays solid during Turbo OFF phase
+                        var turboProf = new Profile { Mode = OutputMode.XInput, TurboMask = 1 << 11, TurboHz = 10 };
+                        turboProf.Keys[11] = downX;
+                        var turboMap = new Mapper();
+                        var tOn = turboMap.Apply(neutralF with { Bits = 1 << 11 }, turboProf, 0.060);              // phase 0.000 < 0.050 -> ON
+                        var tOff = turboMap.Apply(neutralF with { Bits = 1 << 11 }, turboProf, 0.020);             // phase 0.060 >= 0.050 -> OFF
+                        var tOffShared = turboMap.Apply(neutralF with { Bits = (1 << 11) | (1 << 5) }, turboProf, 0.005); // phase 0.080 OFF, physical ↓ still held
+                        var tRel = turboMap.Apply(neutralF, turboProf, 0.004);
+
+                        // Shift layer combo release order (release Shift while still holding R1 -> clean transition to normal RB, no stuck ↓+X)
+                        var shiftProf = new Profile { Mode = OutputMode.XInput, Shift = 11 }; // Shift = L1 (bit 10)
+                        shiftProf.Keys[11] = 12;          // R1 normal = RB (0x0200)
+                        shiftProf.Alternate[11] = downX;  // Shift+R1 = ↓+X (0x4002)
+                        var shiftMap = new Mapper();
+                        var shCombo = shiftMap.Apply(neutralF with { Bits = (1 << 10) | (1 << 11) }, shiftProf, 0.004);
+                        var shDropShift = shiftMap.Apply(neutralF with { Bits = 1 << 11 }, shiftProf, 0.004);
+                        var shDropAll = shiftMap.Apply(neutralF, shiftProf, 0.004);
+
+                        // Hold/Tap with combo on BOTH normal tap (↓+X) and hold (LT+B) + ResetTransientState(preserveFingerLock, suppressHeldOnResume)
+                        var htProf = new Profile { Mode = OutputMode.XInput, HoldMs = 300 };
+                        htProf.Keys[11] = downX;
+                        htProf.Hold[11] = GamepadCombo.Pack(GamepadCombo.TargetLT, GamepadCombo.TargetB);
+                        var htMap = new Mapper();
+                        var htPend = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.100);      // 100ms < 300ms
+                        var htTap1 = htMap.Apply(neutralF, htProf, 0.010);                              // release -> tapFor=0.045->0.035, emits ↓+X
+                        var htTapDrain = htMap.Apply(neutralF, htProf, 0.050);                          // final active pulse frame drains tapFor<=0
+                        var htTapEnd = htMap.Apply(neutralF, htProf, 0.004);                            // next frame -> tapFor<=0, cleanly released to 0
+                        var htHold1 = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.150);     // 150ms
+                        var htHold2 = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.200);     // 350ms >= 300ms -> HoldStarted + LT+B
+                        bool htStarted = (htMap.HoldStarted & (1 << 11)) != 0;
+                        var htHoldRel = htMap.Apply(neutralF, htProf, 0.010);                           // release -> 0 (no tap)
+                        // Focus-loss / radial interruption mid-hold with ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true)
+                        // must latch pending hold key until physical release so resuming while still held does NOT fire stale tap/hold combos
+                        htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.100); // pending hold
+                        htMap.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
+                        var htResumeHeld = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.350); // still held across resume -> suppressed
+                        var htResumeRel = htMap.Apply(neutralF, htProf, 0.004);                          // physical release -> clears latch, no stray tap
+                        var htResumeFresh1 = htMap.Apply(neutralF with { Bits = 1 << 11 }, htProf, 0.100);
+                        var htResumeFreshTap = htMap.Apply(neutralF, htProf, 0.010);                     // fresh press after neutral works again
+
+                        // 2-key Chord -> LT+RT combo & TouchSwipe Down -> ↓+X combo (+ ResetTransientState mid-swipe)
+                        var chordOut = advMap.Apply(neutralF with { Bits = (1 << 12) | (1 << 13) }, advProf, 0.004);
+                        var chordRel = advMap.Apply(neutralF, advProf, 0.004);
+                        var swMap = new Mapper();
+                        swMap.Apply(neutralF with { Finger = 5, TouchX = 960, TouchY = 200 }, advProf, 0.010);
+                        var swFire = swMap.Apply(neutralF with { Finger = 5, TouchX = 960, TouchY = 520 }, advProf, 0.040);
+                        swMap.ResetTransientState(preserveFingerLock: true, suppressHeldOnResume: true);
+                        var swAfterReset = swMap.Apply(neutralF with { Finger = 5, TouchX = 960, TouchY = 520 }, advProf, 0.004);
+                        var swDone = swMap.Apply(neutralF, advProf, 0.010);
+
+                        Check(ltJustBelow.Buttons == 0 && ltExactOn.Buttons == 0x4002 && ltOff.Buttons == 0 &&
+                              tOn.Buttons == 0x4002 && tOff.Buttons == 0 && tOffShared.Buttons == 0x0002 && tRel.Buttons == 0 &&
+                              (shCombo.Buttons & 0x4202) == 0x4002 && shDropShift.Buttons == 0x0200 && shDropAll.Buttons == 0 &&
+                              htPend.Buttons == 0 && htTap1.Buttons == 0x4002 && htTapDrain.Buttons == 0x4002 && htTapEnd.Buttons == 0 &&
+                              htHold1.Buttons == 0 && htHold2.LT == 255 && htHold2.Buttons == 0x2000 && htStarted && htHoldRel.LT == 0 && htHoldRel.Buttons == 0 &&
+                              htResumeHeld.Buttons == 0 && htResumeHeld.LT == 0 && htResumeRel.Buttons == 0 && htResumeFresh1.Buttons == 0 && htResumeFreshTap.Buttons == 0x4002 &&
+                              chordOut.LT == 255 && chordOut.RT == 255 && chordOut.Buttons == 0 && chordRel.LT == 0 && chordRel.RT == 0 &&
+                              swFire.Buttons == 0x4002 && swAfterReset.Buttons == 0 && swDone.Buttons == 0,
+                              "GamepadCombo integrates cleanly with exact analog trigger threshold, Turbo, Shift layer release, Hold/Tap, ResetTransientState resume recovery, 2-key Chords, and 4-way TouchSwipes");
+                    }
+                }
+                {
+                    // Regression (c_qpiry4): Non-gamepad BT 0x31 sub-frames with byte 1 low-nibble tag != 0x01
+                    // (per Linux HID 0x31 tag 1=gamepad / tag 2=mic spec, e.g. 0x31 0x10 0x47 <non-0xD4> silent/DTX/DSP
+                    // sub-frames with byte[9]==0x00) must NEVER be parsed as gamepad reports (where hat==0 decodes as
+                    // phantom D-Pad Up), including through RAWHID batches.
+                    byte[] nonGamepadHeaders = [0x00, 0x10, 0x20, 0xF0, 0x02, 0x12];
+                    bool allNonGamepadRejected = true;
+                    foreach (byte hdr in nonGamepadHeaders)
+                    {
+                        var sub = new byte[78];
+                        sub[0] = 0x31;
+                        sub[1] = hdr;
+                        sub[2] = 0x47;
+                        sub[3] = 0x00; // non-0xD4 payload; sub[9] == 0x00 would decode as D-Pad hat 0 (Up) if parsed!
+                        BinaryPrimitives.WriteUInt32LittleEndian(sub.AsSpan(74, 4), Reports.Crc(0xa1, sub.AsSpan(0, 74)));
+                        if (!Frame.IsNonGamepadBt31(sub) || Frame.Parse(sub, out _))
+                            allNonGamepadRejected = false;
+                    }
+                    Check(allNonGamepadRejected,
+                          "Frame.Parse and IsNonGamepadBt31 reject all BT 0x31 non-gamepad sub-frames (tag != 0x01, non-0xD4) to prevent phantom D-Pad Up");
+
+                    // Legitimate BT 0x31 gamepad reports with rolling high-nibble sequence and low nibble 0x01 parse cleanly as neutral.
+                    byte[] validGamepadHeaders = [0x01, 0x11, 0x71, 0xF1];
+                    var neutralMapper = new Mapper();
+                    var neutralProfile = new Profile { Mode = OutputMode.DS5 };
+                    bool allValidNeutral = true;
+                    foreach (byte hdr in validGamepadHeaders)
+                    {
+                        var gp = new byte[78];
+                        gp[0] = 0x31;
+                        gp[1] = hdr;
+                        gp[2] = gp[3] = gp[4] = gp[5] = 128;
+                        gp[9] = 0x08; // neutral hat
+                        gp[34] = gp[38] = 0x80; // touch inactive
+                        BinaryPrimitives.WriteUInt32LittleEndian(gp.AsSpan(74, 4), Reports.Crc(0xa1, gp.AsSpan(0, 74)));
+                        if (Frame.IsNonGamepadBt31(gp) || !Frame.Parse(gp, out var parsed) || parsed.Held(4) || parsed.Bits != 0)
+                            allValidNeutral = false;
+                        else
+                        {
+                            var mappedOut = neutralMapper.Apply(parsed, neutralProfile, 0.004);
+                            if (mappedOut.Buttons != 0) allValidNeutral = false;
+                        }
+                    }
+                    Check(allValidNeutral,
+                          "BT 0x31 gamepad reports across rolling high-nibble sequences (tag == 0x01) parse as neutral without D-Pad Up");
+
+                    // Positive D-Pad Up press & release on a legitimate BT 0x31 gamepad report (tag 0xF1):
+                    // hat 0x00 -> Held(4), default mapping Buttons bit 0 set, DS5/DS4 hat == 0x00; hat 0x08 -> clean release.
+                    var gpUp = new byte[78];
+                    gpUp[0] = 0x31; gpUp[1] = 0xF1;
+                    gpUp[2] = gpUp[3] = gpUp[4] = gpUp[5] = 128;
+                    gpUp[9] = 0x00; // genuine D-Pad Up (hat 0)
+                    gpUp[34] = gpUp[38] = 0x80; // touch inactive
+                    BinaryPrimitives.WriteUInt32LittleEndian(gpUp.AsSpan(74, 4), Reports.Crc(0xa1, gpUp.AsSpan(0, 74)));
+                    Frame upFrame = default;
+                    bool upParsedOk = !Frame.IsNonGamepadBt31(gpUp) && Frame.Parse(gpUp, out upFrame) &&
+                                      upFrame.Held(4) && upFrame.Bits == (1 << 4);
+                    var upMapped = upParsedOk ? neutralMapper.Apply(upFrame, neutralProfile, 0.004) : default;
+                    var upDs5 = new byte[63];
+                    var upDs4 = new byte[63];
+                    SonyReport.Pack(upDs5, upMapped, gpUp, edge: false, sequence: 1, touch: false);
+                    SonyReport.PackDs4Ex(upDs4, upMapped, gpUp, counter: 1, touch: false);
+
+                    gpUp[9] = 0x08; // release back to neutral hat
+                    BinaryPrimitives.WriteUInt32LittleEndian(gpUp.AsSpan(74, 4), Reports.Crc(0xa1, gpUp.AsSpan(0, 74)));
+                    bool relParsedOk = Frame.Parse(gpUp, out var relFrame) && !relFrame.Held(4) && relFrame.Bits == 0;
+                    var relMapped = relParsedOk ? neutralMapper.Apply(relFrame, neutralProfile, 0.004) : new Output(1, 0, 0, 0, 0, 0, 0);
+                    var relDs5 = new byte[63];
+                    var relDs4 = new byte[63];
+                    SonyReport.Pack(relDs5, relMapped, gpUp, edge: false, sequence: 2, touch: false);
+                    SonyReport.PackDs4Ex(relDs4, relMapped, gpUp, counter: 2, touch: false);
+                    Check(upParsedOk && (upMapped.Buttons & 1) == 1 &&
+                          (upDs5[7] & 0x0F) == 0x00 && (upDs4[4] & 0x0F) == 0x00 &&
+                          relParsedOk && relMapped.Buttons == 0 &&
+                          (relDs5[7] & 0x0F) == 0x08 && (relDs4[4] & 0x0F) == 0x08,
+                          "Legitimate BT 0x31 (0xF1) D-Pad Up press (hat 0x00) and release (hat 0x08) round-trip cleanly across Mapper, DS5, and DS4");
+
+                    // Mixed RAWHID batch: valid neutral BT 0x31 followed by non-gamepad BT 0x31 0x10 (non-0xD4, byte[9]=0x00)
+                    // must ignore the trailing non-gamepad sub-frame and keep only the neutral gamepad frame.
+                    var validBt = new byte[78];
+                    validBt[0] = 0x31; validBt[1] = 0x11;
+                    validBt[2] = validBt[3] = validBt[4] = validBt[5] = 128;
+                    validBt[9] = 0x08; validBt[34] = validBt[38] = 0x80;
+                    BinaryPrimitives.WriteUInt32LittleEndian(validBt.AsSpan(74, 4), Reports.Crc(0xa1, validBt.AsSpan(0, 74)));
+
+                    var bogusBt = new byte[78];
+                    bogusBt[0] = 0x31; bogusBt[1] = 0x10; bogusBt[2] = 0x47; bogusBt[3] = 0xF8;
+                    bogusBt[9] = 0x00; bogusBt[54] = 0x05; // would trigger D-Pad Up if misparsed, and 0x05 battery byte would diverge from fallback 0x1B if copied
+                    BinaryPrimitives.WriteUInt32LittleEndian(bogusBt.AsSpan(74, 4), Reports.Crc(0xa1, bogusBt.AsSpan(0, 74)));
+
+                    var rawHidBatch = new byte[8 + 78 * 2];
+                    BinaryPrimitives.WriteUInt32LittleEndian(rawHidBatch.AsSpan(0, 4), 78u);
+                    BinaryPrimitives.WriteUInt32LittleEndian(rawHidBatch.AsSpan(4, 4), 2u);
+                    validBt.CopyTo(rawHidBatch.AsSpan(8, 78));
+                    bogusBt.CopyTo(rawHidBatch.AsSpan(8 + 78, 78));
+                    var latestOut = new byte[78];
+                    var extractedFrames = new List<Frame>();
+                    int latestLen = GameBarInput.CopyLatestReportAndExtractBatch(rawHidBatch, latestOut, extractedFrames);
+                    var directExtracted = new List<Frame>();
+                    int directCount = GameBarInput.ExtractFrames(rawHidBatch, directExtracted);
+                    Check(latestLen == 78 && latestOut[1] == 0x11 && latestOut[9] == 0x08 &&
+                          extractedFrames.Count == 1 && !extractedFrames[0].Held(4) && extractedFrames[0].Bits == 0 &&
+                          directCount == 1 && directExtracted.Count == 1 && !directExtracted[0].Held(4),
+                          "RAWHID batch helpers ignore trailing non-gamepad BT 0x31 (0x10) sub-frame and preserve neutral gamepad frame");
+
+                    // SonyReport.Pack and PackDs4Ex with neutral Output always emit neutral hat (0x08) and ignore non-gamepad 0x31 raw body.
+                    var packedDs5 = new byte[63];
+                    var packedDs4 = new byte[63];
+                    SonyReport.Pack(packedDs5, default, bogusBt, edge: false, sequence: 1, touch: false);
+                    SonyReport.PackDs4Ex(packedDs4, default, bogusBt, counter: 1, touch: false);
+                    Check((packedDs5[7] & 0x0F) == 0x08 && packedDs5[52] == 0x20 &&
+                          (packedDs5[32] & 0x80) != 0 && (packedDs5[36] & 0x80) != 0 &&
+                          (packedDs4[4] & 0x0F) == 0x08 && packedDs4[29] == 0x1B &&
+                          packedDs4[34] == 0x80 && packedDs4[38] == 0x80,
+                          "SonyReport.Pack and PackDs4Ex keep neutral hat (0x08), inactive touch slots, and fallback battery while ignoring non-gamepad BT 0x31 (0x10) raw body");
+                }
+
+                // BT DS5 Speaker Audio Conditioning, Hardware DAC/Route Decoupling, Game Preamp Sanitization,
+                // DC-Plateau Underrun Pop Guard, 0x39/0xD3 Framing & Graceful Downgrade, Continuous Audio Counter,
+                // Phase-Lock & Post-Submit Spacing, Two-Tier Drift-Trim, 44.1kHz Cross-Chunk/Restart Ingest, and Per-Role Anti-Hijack
+                {
+                    // 1) FillBtVoiceCoilInitBody & decoupled audio-only FillBtAudioRouteAndVolumeBody (Blocker 1)
+                    var spkVc = new byte[47];
+                    Reports.FillBtVoiceCoilInitBody(spkVc, BtAudioRoute.Speaker, 100, micMuted: false);
+                    var hpVc = new byte[47];
+                    Reports.FillBtVoiceCoilInitBody(hpVc, BtAudioRoute.Headphone, 80, micMuted: true);
+                    var hpVolOnly = new byte[47];
+                    Reports.FillBtAudioRouteAndVolumeBody(hpVolOnly, BtAudioRoute.Headphone, 10, micMuted: false, includeVoiceCoilRestore: false);
+                    var mergedOverRumble = new byte[47];
+                    mergedOverRumble[0] = 0x03; mergedOverRumble[2] = 180; mergedOverRumble[3] = 140; mergedOverRumble[38] = 0x04;
+                    BluetoothPacer.MergeStateBody47(mergedOverRumble, hpVolOnly);
+                    bool extractedHp10 = BluetoothPacer.TryExtractConfirmedAudioState(hpVolOnly, out var exRoute, out int exVol, out byte exDac, out bool exMicMuted, out byte exMicVol);
+                    Check(spkVc[0] == 0xF1 && (spkVc[1] & 0x80) != 0 && spkVc[4] == 0 && spkVc[5] == 0x64 && spkVc[7] == 0x39 && spkVc[37] == 0x00 &&
+                          hpVc[0] == 0xF1 && hpVc[4] == (byte)(80 * 0x7F / 100) && hpVc[5] == 0 && hpVc[7] == 0x08 && hpVc[37] == 0x00 &&
+                          hpVolOnly[0] == 0xF0 && !Reports.IsClassicRumbleCommand(hpVolOnly) && !Reports.IsAudioHapticsRestore(hpVolOnly) &&
+                          mergedOverRumble[0] == 0xF3 && mergedOverRumble[2] == 180 && mergedOverRumble[3] == 140 && mergedOverRumble[38] == 0x04 &&
+                          mergedOverRumble[4] == (byte)(10 * 0x7F / 100) && mergedOverRumble[7] == 0x08 && mergedOverRumble[37] == 0x00 &&
+                          extractedHp10 && exRoute == BtAudioRoute.Headphone && exVol == 10 && exDac == (byte)(10 * 0x7F / 100) &&
+                          !exMicMuted && exMicVol == BluetoothPacer.EncodeMicVolumeByte(false, 100),
+                          "FillBtAudioRouteAndVolumeBody uses 0 dB preamp, decouples audio DAC/route from classic rumble, and round-trips confirmed hardware state");
+
+                    // 1b) Atomic stateGate audio config snapshot (no Headphone 10% -> Speaker 100% tearing),
+                    //     mid-send UAC mic-mute generation convergence, & idle sleep eligibility (Round 2 B1 + M2)
+                    {
+                        object cfgGate = new();
+                        var cfgState = BluetoothPacer.BtAudioConfigState.CreateDefault();
+                        cfgState.UpdateProfile(BtAudioRoute.Headphone, 10, micMuted: false, allowBtMic: false);
+                        bool sawTornPair = false;
+                        bool sawNonMonotonicGen = false;
+                        using var startBarrier = new ManualResetEventSlim(false);
+                        var writerThread = new Thread(() =>
+                        {
+                            startBarrier.Wait();
+                            for (int iter = 0; iter < 20000; iter++)
+                            {
+                                bool toSpeaker = (iter & 1) == 0;
+                                lock (cfgGate)
+                                {
+                                    cfgState.UpdateProfile(
+                                        toSpeaker ? BtAudioRoute.Speaker : BtAudioRoute.Headphone,
+                                        toSpeaker ? 100 : 10,
+                                        micMuted: false,
+                                        allowBtMic: false);
+                                }
+                            }
+                        }) { IsBackground = true };
+                        writerThread.Start();
+                        startBarrier.Set();
+                        long prevSnapGen = 0;
+                        for (int iter = 0; iter < 20000; iter++)
+                        {
+                            BluetoothPacer.BtAudioConfigSnapshot snapNow;
+                            lock (cfgGate) snapNow = cfgState.CaptureSnapshot();
+                            bool validPair = (snapNow.Route == BtAudioRoute.Headphone && snapNow.SpeakerVolPct == 10) ||
+                                             (snapNow.Route == BtAudioRoute.Speaker && snapNow.SpeakerVolPct == 100);
+                            if (!validPair) sawTornPair = true;
+                            if (snapNow.Gen < prevSnapGen) sawNonMonotonicGen = true;
+                            prevSnapGen = snapNow.Gen;
+                        }
+                        writerThread.Join(3000);
+
+                        // Mid-flight UAC mic-mute bumps ConfigGen so WriteOutcome.Ok of old gen cannot swallow the mute
+                        var cfgUac = BluetoothPacer.BtAudioConfigState.CreateDefault();
+                        cfgUac.UpdateProfile(BtAudioRoute.Headphone, 50, micMuted: false, allowBtMic: true);
+                        var snapSent = cfgUac.CaptureSnapshot();
+                        var sentBody = new byte[47];
+                        Reports.FillBtAudioRouteAndVolumeBody(sentBody, snapSent.Route, snapSent.SpeakerVolPct, snapSent.MicMuted, snapSent.MicVolPct, includeVoiceCoilRestore: false);
+                        bool uacMuteChanged = cfgUac.UpdateHostControl("microphone", isMute: true, muteValue: true, volumeDb: 0);
+                        var snapAfterUac = cfgUac.CaptureSnapshot();
+                        BluetoothPacer.BtAudioHardwareState hwGenSt = default;
+                        bool exOldOk = BluetoothPacer.TryExtractConfirmedAudioState(sentBody, out var rOld, out int vOld, out byte dOld, out bool mOld, out byte mvOld);
+                        hwGenSt.OnConfirmed(rOld, vOld, dOld, mOld, mvOld, snapSent.Gen);
+                        bool oldMatchesAfterUac = hwGenSt.Matches(snapAfterUac.Route, snapAfterUac.SpeakerVolPct, snapAfterUac.MicMuted, snapAfterUac.MicVolPct, snapAfterUac.Gen);
+                        var resendBody = new byte[47];
+                        Reports.FillBtAudioRouteAndVolumeBody(resendBody, snapAfterUac.Route, snapAfterUac.SpeakerVolPct, snapAfterUac.MicMuted, snapAfterUac.MicVolPct, includeVoiceCoilRestore: false);
+                        bool exNewOk = BluetoothPacer.TryExtractConfirmedAudioState(resendBody, out var rNew, out int vNew, out byte dNew, out bool mNew, out byte mvNew);
+                        hwGenSt.OnConfirmed(rNew, vNew, dNew, mNew, mvNew, snapAfterUac.Gen);
+                        bool convergedAfterResend = hwGenSt.Matches(snapAfterUac.Route, snapAfterUac.SpeakerVolPct, snapAfterUac.MicMuted, snapAfterUac.MicVolPct, snapAfterUac.Gen);
+
+                        // Idle pacer must sleep when audio/haptics/mic are inactive even if config gen is pending (M2)
+                        bool idleAllowsSleep = !BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: false, hasPendingAudioSync: true, retryReady: true);
+                        bool activeBlocksSleep = BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: true, hasPendingAudioSync: true, retryReady: true);
+                        bool convergedAllowsSleep = !BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: true, hasPendingAudioSync: false, retryReady: true);
+                        bool backoffAllowsSleep = !BluetoothPacer.ShouldBlockIdleForAudioConfig(audioActiveOrConfigured: true, hasPendingAudioSync: true, retryReady: false);
+
+                        Check(!sawTornPair && !sawNonMonotonicGen &&
+                              uacMuteChanged && snapAfterUac.Gen == snapSent.Gen + 1 &&
+                              exOldOk && !oldMatchesAfterUac &&
+                              exNewOk && convergedAfterResend && hwGenSt.ConfirmedMicMuted && hwGenSt.ConfirmedMicVolByte == 0 &&
+                              idleAllowsSleep && activeBlocksSleep && convergedAllowsSleep && backoffAllowsSleep,
+                              "Atomic BtAudioConfigState prevents route/volume tearing, preserves mid-send UAC mic-mute updates via ConfigGen, and allows idle pacer sleep when inactive");
+                    }
+
+                    // 2) ComputePcmStreamGain, hardware-aware ComputeSafePcmStreamGain (Blocker 1), & SoftLimitSpeakerSample
+                    double gHp0 = BluetoothPacer.ComputePcmStreamGain(0, BtAudioRoute.Headphone);
+                    double gHp50 = BluetoothPacer.ComputePcmStreamGain(50, BtAudioRoute.Headphone);
+                    double gHp100 = BluetoothPacer.ComputePcmStreamGain(100, BtAudioRoute.Headphone);
+                    double gSpk0 = BluetoothPacer.ComputePcmStreamGain(0, BtAudioRoute.Speaker);
+                    double gSpk10 = BluetoothPacer.ComputePcmStreamGain(10, BtAudioRoute.Speaker);
+                    double gSpk25 = BluetoothPacer.ComputePcmStreamGain(25, BtAudioRoute.Speaker);
+                    double gSpk100 = BluetoothPacer.ComputePcmStreamGain(100, BtAudioRoute.Speaker);
+                    BluetoothPacer.BtAudioHardwareState hwSt = default;
+                    double unconfHp10 = BluetoothPacer.ComputeSafePcmStreamGain(10, BtAudioRoute.Headphone, in hwSt);
+                    double unconfSpk100 = BluetoothPacer.ComputeSafePcmStreamGain(100, BtAudioRoute.Speaker, in hwSt);
+                    hwSt.OnConfirmed(BtAudioRoute.Headphone, 100, 0x7F);
+                    double pendingHpDrop = BluetoothPacer.ComputeSafePcmStreamGain(10, BtAudioRoute.Headphone, in hwSt);
+                    double pendingRouteMismatch = BluetoothPacer.ComputeSafePcmStreamGain(80, BtAudioRoute.Speaker, in hwSt);
+                    hwSt.OnConfirmed(exRoute, exVol, exDac);
+                    bool hwMatchesHp10 = hwSt.Matches(BtAudioRoute.Headphone, 10);
+                    double confirmedHp10 = BluetoothPacer.ComputeSafePcmStreamGain(10, BtAudioRoute.Headphone, in hwSt);
+                    hwSt.OnConfirmed(BtAudioRoute.Speaker, 100, 0x64);
+                    double pendingSpkDrop = BluetoothPacer.ComputeSafePcmStreamGain(20, BtAudioRoute.Speaker, in hwSt);
+                    Check(gHp0 == 0.0 && gHp50 == 1.0 && gHp100 == 1.0 &&
+                          gSpk0 == 0.0 && gSpk10 > 0.25 && gSpk10 < 0.35 &&
+                          gSpk25 == BluetoothPacer.SpeakerHeadroomGain && gSpk100 == BluetoothPacer.SpeakerHeadroomGain &&
+                          Math.Abs(unconfHp10 - 0.10) < 1e-6 && Math.Abs(unconfSpk100 - BluetoothPacer.SpeakerHeadroomGain) < 1e-6 &&
+                          Math.Abs(pendingHpDrop - 0.10) < 1e-6 && pendingRouteMismatch == 0.0 &&
+                          hwMatchesHp10 && confirmedHp10 == 1.0 &&
+                          Math.Abs(pendingSpkDrop - 0.15) < 1e-6 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(12000) == 12000 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(-17500) == -17500 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(32767) is > 18000 and <= 26500 &&
+                          BluetoothPacer.SoftLimitSpeakerSample(-50000) is < -18000 and >= -26500,
+                          "ComputeSafePcmStreamGain conservatively attenuates unconfirmed volume drops, mutes route mismatches, and SoftLimitSpeakerSample caps peaks within -1.8 dBFS");
+
+                    // 2b) Game 0x02 passthrough must NEVER re-enable +6 dB speaker preamp (valid_flag1 0x80 / body[37] bits 0..2)
+                    //     or overwrite BT audio routing/DAC even while classic rumble is active (Blocker 2)
+                    var gamePreampRumble = new byte[47];
+                    gamePreampRumble[0] = 0xF3; gamePreampRumble[1] = 0x84; gamePreampRumble[2] = 100; gamePreampRumble[3] = 80;
+                    gamePreampRumble[5] = 0x64; gamePreampRumble[7] = 0x39; gamePreampRumble[37] = 0x02; gamePreampRumble[44] = 0xAA;
+                    var sanRumble = new byte[47];
+                    Reports.PreparePassthroughBody47(sanRumble, gamePreampRumble, rumblePct: 100, voiceCoilActive: false, ownBtAudio: true);
+                    var gameBeamPreamp = new byte[47];
+                    gameBeamPreamp[1] = 0x80; gameBeamPreamp[37] = 0x12; // bit 4 beamforming + +6 dB preamp
+                    var sanBeam = new byte[47];
+                    Reports.PreparePassthroughBody47(sanBeam, gameBeamPreamp, rumblePct: 100, voiceCoilActive: true, ownBtAudio: true);
+                    Check((sanRumble[0] & 0xF0) == 0 && (sanRumble[0] & 0x03) == 0x03 && sanRumble[2] == 100 && sanRumble[3] == 80 &&
+                          sanRumble[5] == 0 && sanRumble[7] == 0 && (sanRumble[1] & 0x80) == 0 && sanRumble[37] == 0 && sanRumble[44] == 0xAA &&
+                          (sanBeam[1] & 0x80) != 0 && sanBeam[37] == 0x10,
+                          "PreparePassthroughBody47 blocks game 0x02 audio_control2 speaker preamp (+6 dB) and audio routing overrides even during classic rumble while preserving non-preamp bits");
+
+                    // 3) Speaker conditioning: stereo->mono (L+R)*0.5 downmix, ~140 Hz sub-bass HPF, peak cap <= 26500,
+                    //    untouched Headphone stereo, AND zero-pop DC-plateau -> underrun -> silence recovery (Blocker 3)
+                    var leftOnly1k = new short[BluetoothPacer.TickInputFrames * 2];
+                    for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                        leftOnly1k[i * 2] = (short)(Math.Sin(2.0 * Math.PI * 1000.0 * i / 48000.0) * 24000);
+                    var spkOut = new short[BluetoothPacer.OpusInputFrames * 2];
+                    BluetoothPacer.ResamplerState spkSt = default;
+                    BluetoothPacer.ResampleContinuousTo480(leftOnly1k, BluetoothPacer.TickInputFrames, spkOut, BluetoothPacer.SpeakerHeadroomGain, ref spkSt, speakerConditioning: true);
+                    bool exactMono = true;
+                    int monoPeakR = 0;
+                    for (int i = 0; i < BluetoothPacer.OpusInputFrames; i++)
+                    {
+                        if (spkOut[i * 2] != spkOut[i * 2 + 1]) exactMono = false;
+                        int absR = Math.Abs((int)spkOut[i * 2 + 1]);
+                        if (absR > monoPeakR) monoPeakR = absR;
+                    }
+
+                    static int MeasureSpeakerSteadyPeak(double freqHz, double amp, double gain)
+                    {
+                        var blk = new short[BluetoothPacer.TickInputFrames * 2];
+                        var outB = new short[BluetoothPacer.OpusInputFrames * 2];
+                        BluetoothPacer.ResamplerState st = default;
+                        int peak = 0;
+                        int sampleIdx = 0;
+                        for (int blkIdx = 0; blkIdx < 5; blkIdx++)
+                        {
+                            for (int j = 0; j < BluetoothPacer.TickInputFrames; j++, sampleIdx++)
+                            {
+                                short smp = (short)Math.Clamp((int)Math.Round(Math.Sin(2.0 * Math.PI * freqHz * sampleIdx / 48000.0) * amp), -32768, 32767);
+                                blk[j * 2] = smp;
+                                blk[j * 2 + 1] = smp;
+                            }
+                            BluetoothPacer.ResampleContinuousTo480(blk, BluetoothPacer.TickInputFrames, outB, gain, ref st, speakerConditioning: true);
+                            if (blkIdx == 4)
+                            {
+                                for (int j = 0; j < BluetoothPacer.OpusInputFrames; j++)
+                                    peak = Math.Max(peak, Math.Abs((int)outB[j * 2]));
+                            }
+                        }
+                        return peak;
+                    }
+                    int peak40 = MeasureSpeakerSteadyPeak(40.0, 28000.0, BluetoothPacer.SpeakerHeadroomGain);
+                    int peak1k = MeasureSpeakerSteadyPeak(1000.0, 28000.0, BluetoothPacer.SpeakerHeadroomGain);
+                    int peakFullBurst = MeasureSpeakerSteadyPeak(1000.0, 32767.0, 1.0);
+
+                    var leftOnly40 = new short[BluetoothPacer.TickInputFrames * 2];
+                    for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                        leftOnly40[i * 2] = (short)(Math.Sin(2.0 * Math.PI * 40.0 * i / 48000.0) * 20000);
+                    var hpOut = new short[BluetoothPacer.OpusInputFrames * 2];
+                    BluetoothPacer.ResamplerState hpSt = default;
+                    BluetoothPacer.ResampleContinuousTo480(leftOnly40, BluetoothPacer.TickInputFrames, hpOut, 1.0, ref hpSt, speakerConditioning: false);
+                    int hpPeakL = 0, hpPeakR = 0;
+                    for (int i = 0; i < BluetoothPacer.OpusInputFrames; i++)
+                    {
+                        hpPeakL = Math.Max(hpPeakL, Math.Abs((int)hpOut[i * 2]));
+                        hpPeakR = Math.Max(hpPeakR, Math.Abs((int)hpOut[i * 2 + 1]));
+                    }
+
+                    // Blocker 3 regression: DC plateau decays HPF output to 0 while SpkHpX stays ~21000;
+                    // underrun MUST unconditionally clear SpkHpX/SpkHpY so silence recovery emits 0 (not -21787 pop).
+                    var dcPlateau = new short[BluetoothPacer.TickInputFrames * 2];
+                    Array.Fill(dcPlateau, (short)28000);
+                    var dcOut = new short[BluetoothPacer.OpusInputFrames * 2];
+                    BluetoothPacer.ResamplerState dcSt = default;
+                    for (int blkIdx = 0; blkIdx < 4; blkIdx++)
+                        BluetoothPacer.ResampleContinuousTo480(dcPlateau, BluetoothPacer.TickInputFrames, dcOut, BluetoothPacer.SpeakerHeadroomGain, ref dcSt, speakerConditioning: true);
+                    bool decayedDcWithResidualHpf = dcSt.LastOutL == 0 && dcSt.LastOutR == 0 && Math.Abs(dcSt.SpkHpX) > 15000;
+                    BluetoothPacer.HandleAudioGapOrUnderrun(dcOut, ref dcSt);
+                    bool hpfClearedOnZeroLastOut = dcSt.SpkHpX == 0 && dcSt.SpkHpY == 0 && !dcSt.HasHistory;
+                    var zeroBlock = new short[BluetoothPacer.TickInputFrames * 2];
+                    BluetoothPacer.ResampleContinuousTo480(zeroBlock, BluetoothPacer.TickInputFrames, dcOut, BluetoothPacer.SpeakerHeadroomGain, ref dcSt, speakerConditioning: true);
+                    int recoveryMaxAbs = 0;
+                    for (int i = 0; i < dcOut.Length; i++) recoveryMaxAbs = Math.Max(recoveryMaxAbs, Math.Abs((int)dcOut[i]));
+
+                    Check(exactMono && monoPeakR > 6000 &&
+                          peak40 < peak1k / 2 && peak1k > 16000 && peakFullBurst <= 26500 &&
+                          hpPeakL > 17000 && hpPeakR == 0 &&
+                          decayedDcWithResidualHpf && hpfClearedOnZeroLastOut && recoveryMaxAbs == 0,
+                          $"Speaker DSP mono-downmix (R={monoPeakR}), 140Hz HPF (40Hz={peak40} vs 1kHz={peak1k}), burst cap={peakFullBurst}, Headphone stereo (L={hpPeakL}, R={hpPeakR}), and DC-underrun zero-pop recovery (max={recoveryMaxAbs})");
+
+                    // 4) BuildReport39 speaker tag (0xD3), continuous audioPacketCounter, & graceful 0x39->0x32 half-batch completion (Blocker 4)
+                    var p32a = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    var p33 = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    var p39Spk = new byte[BluetoothPacer.Report39LogicalLen];
+                    var p32b = new byte[BluetoothPacer.WindowsBtOutputPadLen];
+                    var hapZero = new byte[64]; hapZero[0] = 0x0A; hapZero[63] = 0x0B;
+                    var st47 = new byte[47]; st47[1] = 0x04; st47[44] = 0x22;
+                    var opA = new byte[200]; opA[0] = 0xFC; opA[199] = 0x11;
+                    var opB = new byte[200]; opB[0] = 0xFC; opB[199] = 0x22;
+                    int cSeq = 0, cAud = 0;
+                    BluetoothPacer.BuildReport32(p32a, ref cSeq, ref cAud, hapZero, duplexMic: false);
+                    BluetoothPacer.BuildReport33WithState(p33, ref cSeq, ref cAud, st47, hapZero, duplexMic: false);
+                    BluetoothPacer.BuildReport39(p39Spk, ref cSeq, ref cAud, hapZero, hapZero, opA, opB, headset: false, duplexMic: true);
+                    BluetoothPacer.BuildReport32(p32b, ref cSeq, ref cAud, hapZero, duplexMic: false);
+                    uint spk39Crc = BinaryPrimitives.ReadUInt32LittleEndian(p39Spk.AsSpan(543, 4));
+                    bool downgradeOdd = BluetoothPacer.ShouldUseReport39ForTick(wantAudioPath: true, wantAudio: true, audioHoldTicks: 0, duplexMic: false, audioSuppressed: false, hasBatchFrame0: false, batchFrame0Headset: false, currentHeadset: false);
+                    bool downgradeEvenCompletes = BluetoothPacer.ShouldUseReport39ForTick(wantAudioPath: true, wantAudio: true, audioHoldTicks: 0, duplexMic: false, audioSuppressed: false, hasBatchFrame0: true, batchFrame0Headset: false, currentHeadset: false);
+                    bool downgradeRouteChanged = BluetoothPacer.ShouldUseReport39ForTick(wantAudioPath: true, wantAudio: true, audioHoldTicks: 0, duplexMic: false, audioSuppressed: false, hasBatchFrame0: true, batchFrame0Headset: false, currentHeadset: true);
+                    bool downgradeSuppressed = BluetoothPacer.ShouldUseReport39ForTick(wantAudioPath: true, wantAudio: true, audioHoldTicks: 0, duplexMic: false, audioSuppressed: true, hasBatchFrame0: true, batchFrame0Headset: false, currentHeadset: false);
+                    bool downgradeMuted = BluetoothPacer.ShouldUseReport39ForTick(wantAudioPath: false, wantAudio: false, audioHoldTicks: 0, duplexMic: false, audioSuppressed: false, hasBatchFrame0: true, batchFrame0Headset: false, currentHeadset: false);
+                    Check(cSeq == 4 && cAud == 5 &&
+                          p32a[10] == 1 && p33[10] == 2 && p39Spk[9] == 4 && p32b[10] == 5 &&
+                          p39Spk[0] == 0x39 && p39Spk[4] == 0x7F && p39Spk[10] == 0xD2 && p39Spk[11] == 0x40 &&
+                          p39Spk[140] == 0xD3 && p39Spk[141] == 0xC8 &&
+                          p39Spk[142] == 0xFC && p39Spk[341] == 0x11 && p39Spk[342] == 0xFC && p39Spk[541] == 0x22 &&
+                          p39Spk[542] == 0x00 && spk39Crc == Reports.Crc(0xa2, p39Spk.AsSpan(0, 543)) &&
+                          !downgradeOdd && downgradeEvenCompletes && !downgradeRouteChanged && !downgradeSuppressed && !downgradeMuted,
+                          "BuildReport39 speaker 0xD3 + continuous audioPacketCounter and graceful 0x39->0x32 half-batch completion preserve staged HD haptics");
+
+                    // 5) AdvanceTickDeadline + ComputePostSubmitNextTick (Major 3) + PopAudioFrame two-tier drift-trim (Major 4 dtPrimed fix)
+                    long dlStep = 10667, minGap = 5867, min39Gap = 14400, maxBehind = dlStep * 3;
+                    long dNormal = BluetoothPacer.AdvanceTickDeadline(100_000, 103_000, dlStep, minGap, maxBehind);
+                    long dCatchUp = BluetoothPacer.AdvanceTickDeadline(100_000, 112_000, dlStep, minGap, maxBehind);
+                    long dReanchor = BluetoothPacer.AdvanceTickDeadline(100_000, 200_000, dlStep, minGap, maxBehind);
+                    long postSubmitNormal = BluetoothPacer.ComputePostSubmitNextTick(110_000, 120_000, dlStep, minGap, min39Gap, prevSubmitTs: 100_000);
+                    long postSubmitClose = BluetoothPacer.ComputePostSubmitNextTick(110_000, 110_000, dlStep, minGap, min39Gap, prevSubmitTs: 100_000);
+                    var dtRing = new short[8192 * 2];
+                    var dtDest = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                    int dtR = 0, dtW = 508; bool dtPrimed = true;
+                    bool ok508 = BluetoothPacer.PopAudioFrame(dtRing, ref dtR, ref dtW, dtDest, streaming: true, ref dtPrimed, out int f508, out bool ur508, out _, out int rem508);
+                    bool primedAfter508 = dtPrimed;
+                    dtR = 0; dtW = 2800; dtPrimed = true;
+                    bool ok2800 = BluetoothPacer.PopAudioFrame(dtRing, ref dtR, ref dtW, dtDest, streaming: true, ref dtPrimed, out int f2800, out _, out bool tr2800, out int rem2800);
+                    Check(dNormal == 110_667 && dCatchUp == 117_867 && dReanchor == 210_667 &&
+                          postSubmitNormal == 125_867 && postSubmitClose == 120_667 &&
+                          ok508 && f508 == 506 && !ur508 && primedAfter508 && rem508 == 2 &&
+                          ok2800 && f2800 == 518 && !tr2800 && dtPrimed && rem2800 == 2282,
+                          "AdvanceTickDeadline + ComputePostSubmitNextTick prevent 0x39 bursting after long sync writes, and PopAudioFrame two-tier drift-trim (506/518) preserves primed state");
+
+                    // 6) IngestAudioChunkToRings: 48 kHz direct + 44.1 kHz->48 kHz per-sample/cross-chunk phase accuracy + cross-stream reset (Major 2 & 4)
+                    var inAudRing = new short[8192 * 2];
+                    var inHapRing = new short[8192 * 2];
+                    int inAw = 0, inHw = 0;
+                    BluetoothPacer.IngestResamplerState inSt = default;
+                    var chunk48 = new byte[100 * 8];
+                    for (int i = 0; i < 100; i++)
+                    {
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8, 2), (short)(1000 + i));
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8 + 2, 2), (short)(-1000 - i));
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8 + 4, 2), (short)(2000 + i));
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk48.AsSpan(i * 8 + 6, 2), (short)(-2000 - i));
+                    }
+                    BluetoothPacer.IngestAudioChunkToRings(chunk48, 4, 48000, inAudRing, 0, ref inAw, inHapRing, 0, ref inHw, ref inSt, out int pA48, out int pH48, streamGen: 1);
+                    bool direct48Ok = inAw == 100 && inHw == 100 && inAudRing[0] == 1000 && inAudRing[1] == -1000 && inHapRing[0] == 2000 && pA48 == 1099 && pH48 == 2099;
+
+                    inAw = 0; inHw = 0; inSt = default;
+                    var chunk44 = new byte[441 * 8];
+                    for (int chkIdx = 0; chkIdx < 10; chkIdx++)
+                    {
+                        for (int i = 0; i < 441; i++)
+                        {
+                            int sampleN = chkIdx * 441 + i;
+                            short smp44 = (short)Math.Round(Math.Sin(2.0 * Math.PI * 440.0 * sampleN / 44100.0) * 16000.0);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8, 2), smp44);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8 + 2, 2), smp44);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8 + 4, 2), smp44);
+                            BinaryPrimitives.WriteInt16LittleEndian(chunk44.AsSpan(i * 8 + 6, 2), smp44);
+                        }
+                        BluetoothPacer.IngestAudioChunkToRings(chunk44, 4, 44100, inAudRing, 0, ref inAw, inHapRing, 0, ref inHw, ref inSt, out _, out _, streamGen: 1);
+                    }
+                    int maxWaveErr = 0;
+                    for (int k = 0; k < inAw; k++)
+                    {
+                        int expected = (int)Math.Round(Math.Sin(2.0 * Math.PI * 440.0 * k / 48000.0) * 16000.0);
+                        int err = Math.Abs(inAudRing[(k & 8191) * 2] - expected);
+                        if (err > maxWaveErr) maxWaveErr = err;
+                    }
+                    // Stream-generation restart: stream 1 ends on +25000 DC, stream 2 (streamGen=2) begins with silence -> zero tail bleed!
+                    var chunk44Dc = new byte[64 * 8];
+                    for (int i = 0; i < 64; i++)
+                    {
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk44Dc.AsSpan(i * 8, 2), 25000);
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk44Dc.AsSpan(i * 8 + 2, 2), 25000);
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk44Dc.AsSpan(i * 8 + 4, 2), 25000);
+                        BinaryPrimitives.WriteInt16LittleEndian(chunk44Dc.AsSpan(i * 8 + 6, 2), 25000);
+                    }
+                    int rsAw = 0, rsHw = 0;
+                    BluetoothPacer.IngestResamplerState rsSt = default;
+                    BluetoothPacer.IngestAudioChunkToRings(chunk44Dc, 4, 44100, inAudRing, 0, ref rsAw, inHapRing, 0, ref rsHw, ref rsSt, out _, out _, streamGen: 1);
+                    int stream2Start = rsAw;
+                    var chunk44Zero = new byte[64 * 8];
+                    BluetoothPacer.IngestAudioChunkToRings(chunk44Zero, 4, 44100, inAudRing, 0, ref rsAw, inHapRing, 0, ref rsHw, ref rsSt, out _, out _, streamGen: 2);
+                    int stream2Bleed = 0;
+                    for (int k = stream2Start; k < rsAw; k++)
+                        stream2Bleed = Math.Max(stream2Bleed, Math.Abs((int)inAudRing[(k & 8191) * 2]));
+                    Check(direct48Ok && inAw is >= 4790 and <= 4805 && inHw == inAw && maxWaveErr <= 100 && rsAw > stream2Start && stream2Bleed == 0,
+                          $"IngestAudioChunkToRings 48kHz direct + 44.1kHz->48kHz per-sample accuracy (maxErr={maxWaveErr}) + clean streamGen reset (bleed={stream2Bleed})");
+
+                    // 6b) Zero-allocation hot-path DSP & 0x39 framing assertion after warmup (Round 2 M3)
+                    {
+                        var zaAudRing = new short[8192 * 2];
+                        var zaHapRing = new short[8192 * 2];
+                        var zaChunk48 = new byte[512 * 8];
+                        var zaChunk44 = new byte[441 * 8];
+                        var zaAudIn = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                        var zaHapIn = new short[BluetoothPacer.MaxDriftInputFrames * 2];
+                        var zaAud480 = new short[BluetoothPacer.OpusInputFrames * 2];
+                        var zaHap64 = new byte[64];
+                        var zaOpusA = new byte[200];
+                        var zaOpusB = new byte[200];
+                        var zaPkt39 = new byte[BluetoothPacer.Report39LogicalLen];
+                        for (int i = 0; i < 512; i++)
+                        {
+                            short smpZ = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 48000.0) * 18000);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8, 2), smpZ);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8 + 2, 2), smpZ);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8 + 4, 2), smpZ);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk48.AsSpan(i * 8 + 6, 2), smpZ);
+                        }
+                        for (int i = 0; i < 441; i++)
+                        {
+                            short smpZ44 = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 44100.0) * 18000);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8, 2), smpZ44);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8 + 2, 2), smpZ44);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8 + 4, 2), smpZ44);
+                            BinaryPrimitives.WriteInt16LittleEndian(zaChunk44.AsSpan(i * 8 + 6, 2), smpZ44);
+                        }
+                        int zaAw = 0, zaAr = 0, zaHw = 0, zaHr = 0, zaSeq = 0, zaAudCnt = 0;
+                        bool zaPrimed = false;
+                        BluetoothPacer.IngestResamplerState zaInSt = default;
+                        BluetoothPacer.ResamplerState zaResSt = default;
+                        BluetoothPacer.BiquadState zaLpfL = default, zaLpfR = default;
+                        long allocBefore = 0;
+                        int zaPopHits = 0;
+                        for (int pass = 0; pass < 26; pass++)
+                        {
+                            // Warm up JIT & static initializers for 6 passes, then measure 20 hot-path passes.
+                            if (pass == 6) allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                            int rateHz = pass < 3 ? 48000 : ((pass & 1) == 0 ? 48000 : 44100);
+                            var srcChunk = rateHz == 48000 ? zaChunk48 : zaChunk44;
+                            BluetoothPacer.IngestAudioChunkToRings(srcChunk, 4, rateHz, zaAudRing, zaAr, ref zaAw, zaHapRing, zaHr, ref zaHw, ref zaInSt, out _, out _, streamGen: 1);
+                            if (BluetoothPacer.PopAudioFrame(zaAudRing, ref zaAr, ref zaAw, zaAudIn, streaming: true, ref zaPrimed, out int zaF, out _, out _, out int zaRem))
+                            {
+                                if (pass >= 6) zaPopHits++;
+                                BluetoothPacer.PopHapticsAligned(zaHapRing, ref zaHr, ref zaHw, zaHapIn, zaF, realignToTarget: false, targetRemainAfterPop: zaRem, hardTrimLimit: BluetoothPacer.AudioHardTrimFrames);
+                                BluetoothPacer.ResampleContinuousTo480(zaAudIn, zaF, zaAud480, BluetoothPacer.SpeakerHeadroomGain, ref zaResSt, speakerConditioning: true);
+                                BluetoothPacer.DownsampleHaptics512To32(zaHapIn, zaHap64, 0.8, ref zaLpfL, ref zaLpfR);
+                            }
+                            else
+                            {
+                                BluetoothPacer.HandleAudioGapOrUnderrun(zaAud480, ref zaResSt);
+                            }
+                            BluetoothPacer.BuildReport39(zaPkt39, ref zaSeq, ref zaAudCnt, zaHap64, zaHap64, zaOpusA, zaOpusB, headset: false, duplexMic: false);
+                        }
+                        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                        Check(allocDelta == 0 && zaPopHits > 0 && zaSeq > 0 && zaPkt39[0] == 0x39,
+                              $"BT DSP hot path (48k/44.1k ingest, pop={zaPopHits}, speaker conditioning, haptics decimation, 0x39 build) allocates 0 bytes after warmup (delta={allocDelta}B)");
+                    }
+
+                    // 7) AudioGuard.MergeDefaultSnapshots, per-role MountAntiHijackGuard (Render + Capture + delayed Quad write), & session-cancel guard (Blocker 5 + Major 1 & 4)
+                    var fallbackSnap = new DefaultAudioSnapshot("pc-con", "pc-mm", "pc-comm", "mic-con", "mic-mm", "mic-comm");
+                    var partialLive = new DefaultAudioSnapshot("", "pc-mm-new", "", "mic-con-new", "", "");
+                    var mergedSnap = AudioGuard.MergeDefaultSnapshots(partialLive, fallbackSnap);
+                    bool mergeOk = mergedSnap.RenderConsole == "pc-con" && mergedSnap.RenderMultimedia == "pc-mm-new" &&
+                                   mergedSnap.RenderCommunications == "pc-comm" && mergedSnap.CaptureConsole == "mic-con-new" &&
+                                   mergedSnap.CaptureMultimedia == "mic-mm" && mergedSnap.CaptureCommunications == "mic-comm";
+
+                    AudioGuard.MountAntiHijackGuard guard1 = default;
+                    var rRoles0 = guard1.GetRenderRolesToCheck(true, "vds-1", 500);
+                    guard1.RecordRenderAttempt(AudioGuard.AudioRoleMask.None); // Nothing hijacked yet at 500ms
+                    var rRoles1 = guard1.GetRenderRolesToCheck(true, "vds-1", 1500); // Still all 3 render roles
+                    guard1.RecordRenderAttempt(AudioGuard.AudioRoleMask.RenderConsole); // Only Console restored!
+                    var rRolesAfterCon = guard1.GetRenderRolesToCheck(true, "vds-1", 2000); // Multimedia & Communications MUST stay armed!
+                    guard1.RecordRenderAttempt(AudioGuard.AudioRoleMask.RenderMultimedia);
+                    var rRolesAfterMm = guard1.GetRenderRolesToCheck(true, "vds-1", 2500); // Communications still armed!
+                    // SetDeviceFormat accepted (even if immediate readback didn't confirm 4ch) -> re-arms AllRender for 2.5s post-Quad grace!
+                    guard1.OnQuadFormatWriteAccepted(3000);
+                    var rRolesPostQuad = guard1.GetRenderRolesToCheck(true, "vds-1", 3100);
+                    bool activePostQuad = guard1.IsAnyWindowActive(5500);
+                    var rRolesAfterQuadGrace = guard1.GetRenderRolesToCheck(true, "vds-1", 5501); // Only unrestored Communications remains until 8500
+                    var rRolesAfterSettle = guard1.GetRenderRolesToCheck(true, "vds-1", 8501); // Fully disarmed past 8s settle
+
+                    // Capture per-role tracking
+                    var cRoles0 = guard1.GetCaptureRolesToCheck(true, "vds-mic-1", 600);
+                    guard1.RecordCaptureAttempt(AudioGuard.AudioRoleMask.CaptureConsole);
+                    var cRolesAfterCon = guard1.GetCaptureRolesToCheck(true, "vds-mic-1", 3000);
+                    var cRolesExpired = guard1.GetCaptureRolesToCheck(true, "vds-mic-1", 8601);
+
+                    // Session cancellation re-check must abort RestoreHijackedDefaultsDetailed immediately
+                    var cancelledRestore = AudioGuard.RestoreHijackedDefaultsDetailed(
+                        fallbackSnap, AudioGuard.AudioRoleMask.All, virtualOnly: true, shouldContinue: () => false);
+
+                    Check(mergeOk &&
+                          rRoles0 == AudioGuard.AudioRoleMask.AllRender &&
+                          rRoles1 == AudioGuard.AudioRoleMask.AllRender &&
+                          rRolesAfterCon == (AudioGuard.AudioRoleMask.RenderMultimedia | AudioGuard.AudioRoleMask.RenderCommunications) &&
+                          rRolesAfterMm == AudioGuard.AudioRoleMask.RenderCommunications &&
+                          rRolesPostQuad == AudioGuard.AudioRoleMask.AllRender &&
+                          activePostQuad &&
+                          rRolesAfterQuadGrace == AudioGuard.AudioRoleMask.RenderCommunications &&
+                          rRolesAfterSettle == AudioGuard.AudioRoleMask.None &&
+                          cRoles0 == AudioGuard.AudioRoleMask.AllCapture &&
+                          cRolesAfterCon == (AudioGuard.AudioRoleMask.CaptureMultimedia | AudioGuard.AudioRoleMask.CaptureCommunications) &&
+                          cRolesExpired == AudioGuard.AudioRoleMask.None &&
+                          !guard1.IsAnyWindowActive(8601) &&
+                          cancelledRestore == AudioGuard.AudioRoleMask.None,
+                          "Per-role MountAntiHijackGuard catches staggered Console/Multimedia/Capture & post-Quad hijacks without fighting user overrides and respects session cancellation");
                 }
 
                 // === Long-Run (70-80 min) Latency/Stutter & Wraparound Regression Suite ===
