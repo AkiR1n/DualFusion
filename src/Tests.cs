@@ -8990,6 +8990,28 @@ static class Tests
                               !f208IdleKept && f208ScaledOk && !f208Suppressed,
                               "Enhanced f2=0x04 non-zero asserts 0x02 and f2=0x08 (USE_RUMBLE_NOT_HAPTICS2) scales, suppresses, and strips idle zeros cleanly on USB & BT");
 
+                        // 8b2) UI rumble test pulse (suppressGameRumble: true) must strip explicit 0x01 audio-haptics restore (FD/04)
+                        //      so game restore frames cannot cancel an active test vibration while keeping triggers, lightbar, and USB audio intact
+                        var fd04DuringTest = new byte[47];
+                        fd04DuringTest[0] = 0xFD; // 0xF0 audio + 0x0C triggers + 0x01 explicit restore (motors = 0,0)
+                        fd04DuringTest[1] = 0x04; // lightbar
+                        fd04DuringTest[10] = 0x25; fd04DuringTest[21] = 0x21;
+                        fd04DuringTest[38] = 0x06; // 0x02 lightbar setup + 0x04 capability
+                        fd04DuringTest[44] = 0x10; fd04DuringTest[45] = 0x80; fd04DuringTest[46] = 0xFF;
+                        var usbSuppRestore = new byte[47];
+                        var btSuppRestore = new byte[47];
+                        bool usbSuppRestoreOk = Reports.TryPrepareUsbPassthroughBody47(usbSuppRestore, fd04DuringTest, 100, suppressGameRumble: true, voiceCoilActive: true);
+                        Reports.PreparePassthroughBody47(btSuppRestore, fd04DuringTest, 100, voiceCoilActive: true, suppressGameRumble: true, ownBtAudio: true);
+                        Check(usbSuppRestoreOk &&
+                              (usbSuppRestore[0] & 0x03) == 0 && (usbSuppRestore[0] & 0xFC) == 0xFC &&
+                              (usbSuppRestore[1] & 0x04) == 0x04 && (usbSuppRestore[38] & 0x0F) == 0x02 &&
+                              usbSuppRestore[10] == 0x25 && usbSuppRestore[21] == 0x21 &&
+                              !Reports.IsAudioHapticsRestore(usbSuppRestore) && !Reports.IsClassicRumbleCommand(usbSuppRestore) &&
+                              (btSuppRestore[0] & 0x0F) == 0x0C && (btSuppRestore[1] & 0x04) == 0x04 &&
+                              (btSuppRestore[38] & 0x0F) == 0x02 && btSuppRestore[10] == 0x25 &&
+                              !Reports.IsAudioHapticsRestore(btSuppRestore) && !Reports.IsClassicRumbleCommand(btSuppRestore),
+                              "suppressGameRumble=true strips FD/04 explicit 0x01 restore during UI rumble tests while preserving triggers, lightbar, and USB audio");
+
                         // 8c) ExtractUsbOutputBody handles 64B prefixed reports on non-Edge DS5 and 48B prefixed on Edge without byte-shifting
                         var ds5Prefixed64 = new byte[64];
                         ds5Prefixed64[0] = 0x02; ds5Prefixed64[1] = 0x0F; ds5Prefixed64[3] = 0xC8; ds5Prefixed64[11] = 0x26;
@@ -9014,95 +9036,130 @@ static class Tests
                             var modConn = modSrv.WaitForConnectionAsync();
                             var modCli = new FileStream(@"\\.\pipe\" + modPipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
                             Check(modConn.Wait(2000), "RE4R MOD BluetoothPacer test pipe connected");
-                            var modStream = InputStream.CreateSharedAsyncForTesting(modCli, 547);
-                            var modRx = new List<byte[]>();
+                            var modStream = new InputStream(modCli, isBt: true, maxOutputReportLength: 547);
+                            var modRxQueue = new Queue<byte[]>();
                             using var modSig = new SemaphoreSlim(0, 128);
                             using var modCts = new CancellationTokenSource();
                             var modReader = System.Threading.Tasks.Task.Run(async () =>
                             {
-                                var rbuf = new byte[547];
+                                var modBuf = new byte[547];
                                 try
                                 {
                                     while (!modCts.IsCancellationRequested)
                                     {
-                                        int got = 0;
-                                        while (got < rbuf.Length)
+                                        int modGot = 0;
+                                        while (modGot < modBuf.Length)
                                         {
-                                            int nRead = await modSrv.ReadAsync(rbuf, got, rbuf.Length - got, modCts.Token);
-                                            if (nRead <= 0) return;
-                                            got += nRead;
+                                            int modRead = await modSrv.ReadAsync(modBuf, modGot, modBuf.Length - modGot, modCts.Token);
+                                            if (modRead <= 0) return;
+                                            modGot += modRead;
                                         }
-                                        var copy = new byte[rbuf.Length];
-                                        Buffer.BlockCopy(rbuf, 0, copy, 0, rbuf.Length);
-                                        lock (modRx) modRx.Add(copy);
+                                        var modCopy = new byte[modBuf.Length];
+                                        Buffer.BlockCopy(modBuf, 0, modCopy, 0, modBuf.Length);
+                                        lock (modRxQueue) modRxQueue.Enqueue(modCopy);
                                         modSig.Release();
                                     }
                                 }
                                 catch (OperationCanceledException) { }
                             });
+                            bool TryTakeModPacket(int modTimeoutMs, out byte[] modPkt)
+                            {
+                                if (!modSig.Wait(modTimeoutMs)) { modPkt = Array.Empty<byte>(); return false; }
+                                lock (modRxQueue)
+                                {
+                                    if (modRxQueue.Count > 0) { modPkt = modRxQueue.Dequeue(); return true; }
+                                }
+                                modPkt = Array.Empty<byte>();
+                                return false;
+                            }
                             using (modSrv)
                             using (modStream)
-                            using (var modPacer = new BluetoothPacer(modStream, null, new NoopOpusEncoder(), new NoopOpusDecoder()))
                             {
-                                modPacer.UpdateConfig(new Profile { Mode = OutputMode.DS5, Rumble = 100 }, hidHideActive: true, micMuted: false);
-
-                                // 1. Initial voice-coil / speaker audio init (0xF1)
-                                modPacer.ForceVoiceCoilInit();
-                                Check(modSig.Wait(1000), "RE4R MOD pipe received initial 0xF1 voice-coil init");
-
-                                // 2. Idle trigger-only MOD packet that includes f0=0x0F with motors=(0,0) while in voice-coil mode:
-                                //    must strip idle 0x03 so triggers (0x0C) arrive WITHOUT knocking controller out of voice-coil mode!
-                                var idleTrig = new byte[47];
-                                idleTrig[0] = 0x0F; idleTrig[10] = 0x25; idleTrig[11] = 0x14; idleTrig[21] = 0x21;
-                                modPacer.EnqueueStatePassthrough(idleTrig);
-                                Check(modSig.Wait(1000), "RE4R MOD pipe received idle trigger packet");
-                                byte[] idlePkt;
-                                lock (modRx) idlePkt = modRx[^1];
-                                Check(idlePkt[0] == 0x31 && (idlePkt[3] & 0x0F) == 0x0C && idlePkt[13] == 0x25 && idlePkt[24] == 0x21 &&
-                                      !modPacer.HasActiveClassicRumble && modPacer.GetDebugSnapshot().VoiceCoilActive,
-                                      $"RE4R MOD idle f0=0x0F (0,0) delivers triggers without exiting voice-coil mode (f0=0x{idlePkt[3]:X2}, R2=0x{idlePkt[13]:X2})");
-
-                                // 3. Trigger self-test must invalidate lastPassthrough47 so re-sending identical idleTrig afterwards is NOT dropped!
-                                modPacer.InjectTriggerTest(durationMs: 400);
-                                Check(modSig.Wait(1000) && modSig.Wait(1500), "RE4R MOD pipe received trigger self-test start and release");
-                                modPacer.EnqueueStatePassthrough(idleTrig);
-                                Check(modSig.Wait(1000), "RE4R MOD re-sent identical trigger packet after InjectTriggerTest is delivered (not swallowed by dedup)");
-
-                                // 4. Four consecutive MOD shot bursts (f0=0x0D non-zero WITHOUT 0x02 + R2=0x26), interleaved with stop + voice-coil init!
-                                int burstsDelivered = 0;
-                                for (int shot = 0; shot < 4; shot++)
+                                try
                                 {
-                                    var shotOn = new byte[47];
-                                    shotOn[0] = 0x0D; // bit 0 + triggers, NO bit 1 (0x02)
-                                    shotOn[2] = (byte)(180 + shot * 10);
-                                    shotOn[3] = (byte)(140 + shot * 10);
-                                    shotOn[10] = 0x26; shotOn[11] = 0xFF; shotOn[19] = (byte)(20 + shot);
-                                    shotOn[21] = 0x21; shotOn[22] = 0x3F;
-                                    modPacer.EnqueueStatePassthrough(shotOn);
-                                    if (!modSig.Wait(1000)) break;
-                                    byte[] onPkt;
-                                    lock (modRx) onPkt = modRx[^1];
-                                    if (onPkt[0] == 0x31 && (onPkt[3] & 0x0F) == 0x0F &&
-                                        onPkt[5] == shotOn[2] && onPkt[6] == shotOn[3] &&
-                                        onPkt[13] == 0x26 && onPkt[22] == (byte)(20 + shot) && onPkt[24] == 0x21 &&
-                                        modPacer.HasActiveClassicRumble)
-                                    {
-                                        burstsDelivered++;
-                                    }
+                                    using var modPacer = new BluetoothPacer(modStream, null, new NoopOpusEncoder(), new NoopOpusDecoder());
+                                    modPacer.UpdateConfig(new Profile { Mode = OutputMode.DS5, Rumble = 100 }, hidHideActive: true, micMuted: false);
 
-                                    // Stop burst + interleave voice-coil audio init before next shot
-                                    var shotOff = new byte[47];
-                                    shotOff[0] = 0x0F; shotOff[2] = 0; shotOff[3] = 0; shotOff[10] = 0x25; shotOff[21] = 0x21;
-                                    modPacer.EnqueueStatePassthrough(shotOff);
-                                    Check(modSig.Wait(1000) && SpinWait.SpinUntil(() => !modPacer.HasActiveClassicRumble, 1000),
-                                          $"RE4R MOD shot #{shot + 1} stop flushed cleanly");
+                                    // 1. Initial voice-coil / speaker audio init (0xF1)
                                     modPacer.ForceVoiceCoilInit();
-                                    Check(modSig.Wait(1000), $"RE4R MOD voice-coil init after shot #{shot + 1} flushed");
+                                    Check(TryTakeModPacket(1000, out var initVcPkt) &&
+                                          initVcPkt[0] == 0x31 && initVcPkt[3] == 0xF1 &&
+                                          Reports.IsAudioHapticsRestore(initVcPkt.AsSpan(3, 47)) &&
+                                          !Reports.IsClassicRumbleCommand(initVcPkt.AsSpan(3, 47)),
+                                          $"RE4R MOD pipe received initial 0xF1 voice-coil restore (id=0x{(initVcPkt.Length > 0 ? initVcPkt[0] : 0):X2}, f0=0x{(initVcPkt.Length > 3 ? initVcPkt[3] : 0):X2})");
+
+                                    // 2. Idle trigger-only MOD packet that includes f0=0x0F with motors=(0,0) while in voice-coil mode:
+                                    //    must strip idle 0x03 so triggers (0x0C) arrive WITHOUT knocking controller out of voice-coil mode!
+                                    var idleTrig = new byte[47];
+                                    idleTrig[0] = 0x0F; idleTrig[10] = 0x25; idleTrig[11] = 0x14; idleTrig[21] = 0x21;
+                                    modPacer.EnqueueStatePassthrough(idleTrig);
+                                    Check(TryTakeModPacket(1000, out var idlePkt) &&
+                                          idlePkt[0] == 0x31 && (idlePkt[3] & 0x0F) == 0x0C && idlePkt[13] == 0x25 && idlePkt[24] == 0x21 &&
+                                          !modPacer.HasActiveClassicRumble && modPacer.GetDebugSnapshot().VoiceCoilActive,
+                                          $"RE4R MOD idle f0=0x0F (0,0) delivers triggers without exiting voice-coil mode (f0=0x{(idlePkt.Length > 3 ? idlePkt[3] : 0):X2}, R2=0x{(idlePkt.Length > 13 ? idlePkt[13] : 0):X2})");
+
+                                    // 3. Trigger self-test must invalidate lastPassthrough47 so re-sending identical idleTrig afterwards is NOT dropped!
+                                    modPacer.InjectTriggerTest(durationMs: 400);
+                                    Check(TryTakeModPacket(1000, out var trigStartPkt) &&
+                                          trigStartPkt[0] == 0x31 && (trigStartPkt[3] & 0x0C) == 0x0C &&
+                                          trigStartPkt[13] == 0x21 && trigStartPkt[24] == 0x21 &&
+                                          TryTakeModPacket(1500, out var trigStopPkt) &&
+                                          trigStopPkt[0] == 0x31 && (trigStopPkt[3] & 0x0C) == 0x0C &&
+                                          trigStopPkt[13] == 0x05 && trigStopPkt[24] == 0x05,
+                                          "RE4R MOD pipe verified trigger self-test start (0x21) and release (0x05) packets in order");
+                                    modPacer.EnqueueStatePassthrough(idleTrig);
+                                    Check(TryTakeModPacket(1000, out var resentTrigPkt) &&
+                                          resentTrigPkt[0] == 0x31 && (resentTrigPkt[3] & 0x0F) == 0x0C &&
+                                          resentTrigPkt[13] == 0x25 && resentTrigPkt[24] == 0x21,
+                                          "RE4R MOD re-sent identical trigger packet after InjectTriggerTest is delivered intact (not swallowed by dedup)");
+
+                                    // 4. Four consecutive MOD shot bursts (f0=0x0D non-zero WITHOUT 0x02 + R2=0x26), interleaved with stop + voice-coil init!
+                                    int burstsDelivered = 0;
+                                    for (int shot = 0; shot < 4; shot++)
+                                    {
+                                        var shotOn = new byte[47];
+                                        shotOn[0] = 0x0D; // bit 0 + triggers, NO bit 1 (0x02)
+                                        shotOn[2] = (byte)(180 + shot * 10);
+                                        shotOn[3] = (byte)(140 + shot * 10);
+                                        shotOn[10] = 0x26; shotOn[11] = 0xFF; shotOn[19] = (byte)(20 + shot);
+                                        shotOn[21] = 0x21; shotOn[22] = 0x3F;
+                                        modPacer.EnqueueStatePassthrough(shotOn);
+                                        if (!TryTakeModPacket(1000, out var onPkt)) break;
+                                        if (onPkt[0] == 0x31 && (onPkt[3] & 0x0F) == 0x0F &&
+                                            onPkt[5] == shotOn[2] && onPkt[6] == shotOn[3] &&
+                                            onPkt[13] == 0x26 && onPkt[22] == (byte)(20 + shot) && onPkt[24] == 0x21 &&
+                                            modPacer.HasActiveClassicRumble)
+                                        {
+                                            burstsDelivered++;
+                                        }
+
+                                        // Stop burst + interleave voice-coil audio init before next shot
+                                        var shotOff = new byte[47];
+                                        shotOff[0] = 0x0F; shotOff[2] = 0; shotOff[3] = 0; shotOff[10] = 0x25; shotOff[21] = 0x21;
+                                        modPacer.EnqueueStatePassthrough(shotOff);
+                                        Check(TryTakeModPacket(1000, out var offPkt) &&
+                                              offPkt[0] == 0x31 && (offPkt[3] & 0x0F) == 0x0F &&
+                                              offPkt[5] == 0 && offPkt[6] == 0 && offPkt[13] == 0x25 && offPkt[24] == 0x21 &&
+                                              SpinWait.SpinUntil(() => !modPacer.HasActiveClassicRumble, 1000),
+                                              $"RE4R MOD shot #{shot + 1} stop flushed cleanly with zero motors and preserved triggers");
+                                        modPacer.ForceVoiceCoilInit();
+                                        Check(TryTakeModPacket(1000, out var vcAfterPkt) &&
+                                              vcAfterPkt[0] == 0x31 && vcAfterPkt[3] == 0xF1 &&
+                                              Reports.IsAudioHapticsRestore(vcAfterPkt.AsSpan(3, 47)),
+                                              $"RE4R MOD voice-coil 0xF1 restore after shot #{shot + 1} flushed cleanly");
+                                    }
+                                    var modSnap = modPacer.GetDebugSnapshot();
+                                    int leftoverRx;
+                                    lock (modRxQueue) leftoverRx = modRxQueue.Count;
+                                    Check(burstsDelivered == 4 && modSnap.WriteErrors == 0 && leftoverRx == 0,
+                                          $"RE4R MOD delivered all 4 consecutive trigger+rumble bursts with 0 WriteErrors and exact packet order (bursts={burstsDelivered}/4, err={modSnap.WriteErrors}, leftover={leftoverRx})");
                                 }
-                                Check(burstsDelivered == 4, $"RE4R MOD delivered all 4 consecutive trigger+rumble bursts across voice-coil transitions (got={burstsDelivered}/4)");
+                                finally
+                                {
+                                    modCts.Cancel();
+                                    try { modReader.Wait(500); } catch { }
+                                }
                             }
-                            modCts.Cancel();
-                            try { modReader.Wait(500); } catch { }
                         }
                     }
                 }

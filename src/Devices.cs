@@ -180,8 +180,15 @@ static class Reports
         }
         else if (isRestore)
         {
+            if (suppressGameRumble)
+            {
+                // During an active UI rumble test pulse, strip game audio-haptics restore bits (0x01 & f2&0x0C)
+                // so a game's FD/04 or 0x0D packet cannot prematurely cancel the UI test vibration.
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
+            }
             // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x0C = 0, e.g. ZZZ f0=0x0D):
-            // ALWAYS preserve bit 0 with zero motor bytes so DualSense firmware hands actuator control back to voice-coil PCM!
+            // ALWAYS preserve bit 0 (when not suppressed) with zero motor bytes so DualSense firmware hands actuator control back to voice-coil PCM!
             dst47[2] = 0;
             dst47[3] = 0;
         }
@@ -284,8 +291,16 @@ static class Reports
         }
         else if (isRestore)
         {
+            if (suppressGameRumble)
+            {
+                // During an active UI rumble test pulse, strip game audio-haptics restore bits (0x01 & f2&0x0C)
+                // so a game's FD/04 or 0x0D packet cannot prematurely cancel the UI test vibration while keeping
+                // independent triggers, audio routing, and lightbar/LEDs intact.
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
+            }
             // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x08 clear, motors = 0,0):
-            // ALWAYS preserve bit 0 so DualSense firmware hands actuator control back to 4ch USB voice-coil PCM.
+            // ALWAYS preserve bit 0 (when not suppressed) so DualSense firmware hands actuator control back to 4ch USB voice-coil PCM.
             dst47[2] = 0;
             dst47[3] = 0;
         }
