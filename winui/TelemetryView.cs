@@ -622,8 +622,12 @@ internal sealed class TelemetryView
                 else if (cur is { Released: true, ProbedConnected: true, ProbedBluetooth: false } && eff?.Mode == OutputMode.Direct && !App.Testing)
                 {
                     ShowTempFooter(L.T("正在触发直连触觉测试…", "Testing direct USB haptics…"), 3000);
-                    string? hidPath = cur.DevicePath.Length > 0 ? cur.DevicePath : null;
-                    try { ShowTempFooter(await System.Threading.Tasks.Task.Run(() => AudioGuard.PlayQuadHapticsTest(hidPath))); }
+                    long startGen = cur.DeviceGeneration;
+                    try
+                    {
+                        ShowTempFooter(await System.Threading.Tasks.Task.Run(() => AudioGuard.PlayQuadHapticsTest(
+                            () => app.engine?.TryWriteDirectUsbRestoreAudioHaptics(startGen) == true)));
+                    }
                     catch (Exception ex) { ShowTempFooter(L.T("触觉测试失败：", "Haptics test failed: ") + ex.Message); }
                 }
                 else if (cur is { ProbedConnected: true, ProbedBluetooth: true })

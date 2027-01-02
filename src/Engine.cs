@@ -816,6 +816,95 @@ sealed class Engine : IDisposable
         if (setPct >= 0) guard.AdoptSavedRenderBaseline(setPct, clampOnly: false);
         if (clampPct <= 100) guard.AdoptSavedRenderBaseline(clampPct, clampOnly: true);
     }
+    internal static bool CanWriteDirectUsbRestore(
+        Status s,
+        long expectedDeviceGen,
+        out string normalizedPath,
+        Func<string, bool>? isPhysicalCheck = null)
+    {
+        normalizedPath = "";
+        if (!s.Released || !s.ProbedConnected || s.Mode != OutputMode.Direct)
+            return false;
+        if (s.ProbedBluetooth || (s.Raw is Frame rf && rf.BT))
+            return false;
+        if (expectedDeviceGen > 0 && s.DeviceGeneration != expectedDeviceGen)
+            return false;
+        if (string.IsNullOrWhiteSpace(s.DevicePath))
+            return false;
+        if (!Reports.IsPhysicalUsbDualSensePath(s.DevicePath, isPhysicalCheck))
+            return false;
+        normalizedPath = Reports.NormalizeDevicePath(s.DevicePath);
+        return normalizedPath.Length > 0;
+    }
+
+    public bool TryWriteDirectUsbRestoreAudioHaptics(long expectedDeviceGen = 0) =>
+        TryWriteDirectUsbRestoreAudioHapticsCore(expectedDeviceGen);
+
+    internal bool TryWriteDirectUsbRestoreAudioHapticsCore(
+        long expectedDeviceGen = 0,
+        int timeoutMs = 150,
+        Func<string, bool>? isPhysicalCheck = null,
+        Func<string, Stream?>? openStreamOverride = null)
+    {
+        if (IsPaused || IsVirtualSessionActive || IsKeyboardSessionActive)
+            return false;
+        lock (hardwareOpGate)
+        {
+            if (disposing) return false;
+        }
+        if (Desired.ForTransport(false).Mode != OutputMode.Direct)
+            return false;
+        if (!CanWriteDirectUsbRestore(Current, expectedDeviceGen, out string normPath, isPhysicalCheck))
+            return false;
+
+        // Register an active handle lease in UnsettledCleanupTracker BEFORE opening the physical HID handle so
+        // concurrent Direct -> Virtual transitions cannot call CM_Disable_DevNode while this handle is open or
+        // awaiting deferred timeout teardown (prevents CR_REMOVE_VETOED = 0x17 / Event 225, AGENTS.md §4.3).
+        int leaseDone = 0;
+        Task? deferredCleanup = null;
+        Func<bool>? deferredFail = null;
+        Func<bool> leaseSettledCheck = () => Volatile.Read(ref leaseDone) != 0 && (Volatile.Read(ref deferredCleanup) is not { } dt || dt.IsCompleted);
+        Func<bool> leaseFailureCheck = () => Volatile.Read(ref deferredFail) is { } df && df();
+        unsettledCleanups.Record(normPath, leaseSettledCheck, leaseFailureCheck);
+
+        try
+        {
+            // Re-verify live Direct USB state & generation after registering the lease and before opening HID.
+            lock (hardwareOpGate)
+            {
+                if (disposing) return false;
+            }
+            if (IsPaused || IsVirtualSessionActive || IsKeyboardSessionActive ||
+                Desired.ForTransport(false).Mode != OutputMode.Direct ||
+                !CanWriteDirectUsbRestore(Current, expectedDeviceGen, out string recheckPath, isPhysicalCheck) ||
+                !recheckPath.Equals(normPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var outcome = Reports.TryWriteUsbRestoreAudioHapticsTracked(
+                normPath,
+                isBluetooth: false,
+                timeoutMs: timeoutMs,
+                isPhysicalCheck: isPhysicalCheck,
+                openStreamOverride: openStreamOverride);
+            // Publish deferred failure probe & cleanup task BEFORE releasing leaseDone so UnsettledCleanupTracker
+            // can never observe leaseDone == 1 with null deferred state during the handoff window.
+            Volatile.Write(ref deferredFail, outcome.HasCloseFailure);
+            Volatile.Write(ref deferredCleanup, outcome.DeferredCleanupTask);
+            return outcome.Succeeded;
+        }
+        finally
+        {
+            Volatile.Write(ref leaseDone, 1);
+            if (Volatile.Read(ref deferredCleanup) == null && Volatile.Read(ref deferredFail) == null)
+                unsettledCleanups.RemoveSettled(normPath, leaseSettledCheck, leaseFailureCheck);
+        }
+    }
+
+    internal bool HasUnsettledCleanupForTesting(string devicePath, Func<string, bool>? isDevicePresent = null) =>
+        unsettledCleanups.HasUnsettled(Reports.NormalizeDevicePath(devicePath), isDevicePresent ?? Reports.IsDevicePresent);
+
     public void SetMicLed(bool muted, bool alreadyWritten = false, bool force = false, bool directWrite = false)
     {
         int next = muted ? 1 : 0;
@@ -1056,7 +1145,7 @@ sealed class Engine : IDisposable
         };
     }
 
-    // Per-device-path unsettled handle cleanup tracker (B1-R3 / B1-R4):
+    // Thread-safe per-device-path unsettled handle cleanup tracker (B1-R3 / B1-R4):
     // Retains independent cleanup records keyed by normalized device path so switching between Controller A and B
     // never drops A's outstanding handle closure, re-evaluates late close failures BOTH before and after observing
     // pending task completion (closing the B1-R4 volatile-flag/IsCompleted interleaving race), prunes abandoned
@@ -1069,20 +1158,37 @@ sealed class Engine : IDisposable
             public readonly List<Func<bool>> FailureChecks = new();
         }
 
+        readonly object gate = new();
         readonly Dictionary<string, Entry> byPath = new(StringComparer.OrdinalIgnoreCase);
 
-        internal int TrackedPathCount => byPath.Count;
+        internal int TrackedPathCount { get { lock (gate) return byPath.Count; } }
 
         public void Record(string normalizedPath, Func<bool>? isSettled, Func<bool>? hasFailure = null)
         {
             if (string.IsNullOrEmpty(normalizedPath)) return;
-            if (!byPath.TryGetValue(normalizedPath, out var entry))
+            lock (gate)
             {
-                entry = new Entry();
-                byPath[normalizedPath] = entry;
+                if (!byPath.TryGetValue(normalizedPath, out var entry))
+                {
+                    entry = new Entry();
+                    byPath[normalizedPath] = entry;
+                }
+                if (isSettled != null) entry.PendingChecks.Add(isSettled);
+                if (hasFailure != null) entry.FailureChecks.Add(hasFailure);
             }
-            if (isSettled != null) entry.PendingChecks.Add(isSettled);
-            if (hasFailure != null) entry.FailureChecks.Add(hasFailure);
+        }
+
+        public void RemoveSettled(string normalizedPath, Func<bool> isSettled, Func<bool>? hasFailure = null)
+        {
+            if (string.IsNullOrEmpty(normalizedPath)) return;
+            lock (gate)
+            {
+                if (!byPath.TryGetValue(normalizedPath, out var entry)) return;
+                entry.PendingChecks.Remove(isSettled);
+                if (hasFailure != null) entry.FailureChecks.Remove(hasFailure);
+                if (entry.PendingChecks.Count == 0 && entry.FailureChecks.Count == 0)
+                    byPath.Remove(normalizedPath);
+            }
         }
 
         public void RecordStream(string normalizedPath, InputStream stream)
@@ -1127,29 +1233,36 @@ sealed class Engine : IDisposable
 
         public bool HasUnsettled(string normalizedPath, Func<string, bool> isDevicePresent)
         {
-            if (string.IsNullOrEmpty(normalizedPath) || !byPath.TryGetValue(normalizedPath, out var entry))
+            if (string.IsNullOrEmpty(normalizedPath)) return false;
+            lock (gate)
+            {
+                if (!byPath.TryGetValue(normalizedPath, out var entry))
+                    return false;
+                if (IsEntryStillUnsettled(normalizedPath, entry, isDevicePresent))
+                    return true;
+                byPath.Remove(normalizedPath);
                 return false;
-            if (IsEntryStillUnsettled(normalizedPath, entry, isDevicePresent))
-                return true;
-            byPath.Remove(normalizedPath);
-            return false;
+            }
         }
 
         public void Prune(Func<string, bool> isDevicePresent, string? skipPath = null)
         {
-            if (byPath.Count == 0) return;
-            List<string>? toRemove = null;
-            foreach (var kv in byPath)
+            lock (gate)
             {
-                if (!string.IsNullOrEmpty(skipPath) && kv.Key.Equals(skipPath, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (!IsEntryStillUnsettled(kv.Key, kv.Value, isDevicePresent))
-                    (toRemove ??= new List<string>()).Add(kv.Key);
-            }
-            if (toRemove != null)
-            {
-                for (int i = 0; i < toRemove.Count; i++)
-                    byPath.Remove(toRemove[i]);
+                if (byPath.Count == 0) return;
+                List<string>? toRemove = null;
+                foreach (var kv in byPath)
+                {
+                    if (!string.IsNullOrEmpty(skipPath) && kv.Key.Equals(skipPath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!IsEntryStillUnsettled(kv.Key, kv.Value, isDevicePresent))
+                        (toRemove ??= new List<string>()).Add(kv.Key);
+                }
+                if (toRemove != null)
+                {
+                    for (int i = 0; i < toRemove.Count; i++)
+                        byPath.Remove(toRemove[i]);
+                }
             }
         }
     }
@@ -1174,6 +1287,7 @@ sealed class Engine : IDisposable
         return wiredSonyRelease && !isBluetooth;
     }
     readonly Takeover filter=new();
+    readonly UnsettledCleanupTracker unsettledCleanups=new();
     readonly object danglingInputGate=new();
     readonly HashSet<int> danglingKeys=new();
     byte danglingMouseButtons;
@@ -1322,6 +1436,38 @@ sealed class Engine : IDisposable
         restoredMask = candidate;
         injected = true;
         return true;
+    }
+
+    // Prepares a coalesced Direct02 body for wire delivery and splits any combined RELEASE_LEDS (0x08) +
+    // non-zero player LEDs (0x10) into ordered packets (0x08 first, then deferred 0x10) per AGENTS.md §4.3.
+    internal static bool PrepareDirect02PacketForSend(
+        Span<byte> prepared47,
+        Span<byte> deferredPlayer47,
+        ReadOnlySpan<byte> scratch47,
+        int rumblePct,
+        bool overrideTriggers,
+        bool overrideLight,
+        bool suppressGameRumble,
+        bool suppressGameMicLed,
+        bool voiceCoilActive,
+        bool allowMotorStop,
+        bool overridePlayerLeds,
+        out bool hasDeferredPlayerLed)
+    {
+        deferredPlayer47.Clear();
+        hasDeferredPlayerLed = false;
+        if (!Reports.TryPrepareUsbPassthroughBody47(
+                prepared47, scratch47, rumblePct,
+                overrideTriggers: overrideTriggers,
+                overrideLight: overrideLight,
+                suppressGameRumble: suppressGameRumble,
+                suppressGameMicLed: suppressGameMicLed,
+                voiceCoilActive: voiceCoilActive,
+                allowMotorStop: allowMotorStop,
+                overridePlayerLeds: overridePlayerLeds))
+            return false;
+        hasDeferredPlayerLed = BluetoothPacer.SplitReleaseLedsAndNonZeroPlayerLed(prepared47, deferredPlayer47);
+        return prepared47[0] != 0 || prepared47[1] != 0 || prepared47[38] != 0;
     }
 
     // Pure zero-alloc decision for standalone Bluetooth startup LIGHT_OUT gate (independent of
@@ -1642,7 +1788,6 @@ sealed class Engine : IDisposable
         ApplyPendingBtIdleSeed(btIdle);
         SyncBtIdleSnapshot(btIdle);
         string lastSelectedPath = "";
-        var unsettledCleanups = new UnsettledCleanupTracker();
 
         bool HasUnsettledCleanupFor(string devPath)
         {
@@ -3762,11 +3907,14 @@ sealed class Engine : IDisposable
                 }
                 bool keepMicLed=Volatile.Read(ref desiredMicLed)>=0;
                 bool hadGameRumble = Reports.IsClassicRumbleCommand(direct02Scratch);
-                bool preparedOk = Reports.TryPrepareUsbPassthroughBody47(direct02Prepared,direct02Scratch,fbProfile.Rumble,
-                    overrideTriggers:overrideTrig,overrideLight:overrideLed,
-                    suppressGameRumble:isTestPulse,suppressGameMicLed:keepMicLed,
-                    voiceCoilActive:usbVoiceCoil,allowMotorStop:direct02TouchedMotors,
-                    overridePlayerLeds:overridePlayerLed);
+                Span<byte> deferredPlayer47 = stackalloc byte[47];
+                bool preparedOk = PrepareDirect02PacketForSend(
+                    direct02Prepared, deferredPlayer47, direct02Scratch, fbProfile.Rumble,
+                    overrideTriggers: overrideTrig, overrideLight: overrideLed,
+                    suppressGameRumble: isTestPulse, suppressGameMicLed: keepMicLed,
+                    voiceCoilActive: usbVoiceCoil, allowMotorStop: direct02TouchedMotors,
+                    overridePlayerLeds: overridePlayerLed,
+                    out bool hasDeferredPlayerLed);
                 if(preparedOk){
                     bool sentRumbleFlag = Reports.IsClassicRumbleCommand(direct02Prepared);
                     bool sentAudioRestore = Reports.IsAudioHapticsRestore(direct02Prepared);
@@ -3783,7 +3931,12 @@ sealed class Engine : IDisposable
                         WriteSessionSync(outBuf,pktLen);
                         lastDirect02Write=nowMs;
                         feedbackError=false;
-                        lock(direct02Gate){ direct02Retries=0; direct02RetryExhaustedLogged=false; }
+                        lock(direct02Gate){
+                            direct02Retries=0;
+                            direct02RetryExhaustedLogged=false;
+                            if(hasDeferredPlayerLed)
+                                BluetoothPacer.RequeueFailedState47(direct02Pending, ref direct02HasPending, deferredPlayer47);
+                        }
                         if((direct02Prepared[0]&0x0C)!=0)direct02TouchedTriggers=true;
                         if((direct02Prepared[1]&0x1C)!=0)direct02TouchedLight=true;
                         if(sentRumbleFlag){

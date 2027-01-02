@@ -1025,17 +1025,22 @@ public partial class App
                         companion.BuildEditor(force: true);
                         await Task.Delay(40);
                         double btDirOv = quickView.GetLayoutOverflowDipForSmoke();
+                        quickView.UpdateLayout();
                         string expBanner = lang == AppLanguage.ZhCn ? "原生直连已启用（蓝牙）" : "Native Direct Mode Active (Bluetooth)";
                         string expBtn = lang == AppLanguage.ZhCn ? "切换至蓝牙全功能（DS5）" : "Switch to Wireless Full (DS5)";
+                        bool btHostVis = quickView.DirectBtHostForSmoke.Visibility == Visibility.Visible;
+                        bool btHintOk = quickView.DirectBtOnlyTextForSmoke.Visibility == Visibility.Visible && !quickView.DirectBtOnlyTextForSmoke.IsTextTrimmed;
+                        bool btFullBtnOk = quickView.DirectBtFullModeBtnForSmoke.Visibility == Visibility.Visible && !quickView.DirectBtFullModeBtnTextForSmoke.IsTextTrimmed;
                         Check(CurrentTransportIsBt &&
                               btDirOv == 0.0 &&
+                              btHostVis && btHintOk && btFullBtnOk &&
                               quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0 &&
                               quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
                               quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0 &&
                               quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5 &&
                               HasTreeText(companion.Page, expBanner) &&
                               HasTreeText(companion.Page, expBtn),
-                              $"BT Direct preserves QuickFlyout 392x496 DIP zero-overflow ({btDirOv:F1}) & shows BT haptics guidance + DS5 switch ({lang}-{(themeDark ? "Dark" : "Light")})");
+                              $"BT Direct preserves QuickFlyout 392x496 DIP zero-overflow ({btDirOv:F1}), non-trimmed BT hint/button (host={btHostVis}, hint={btHintOk}, btn={btFullBtnOk}) & DirectGuardPage BT switch ({lang}-{(themeDark ? "Dark" : "Light")})");
                     }
                 }
             }

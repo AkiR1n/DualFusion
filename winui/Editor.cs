@@ -870,8 +870,12 @@ public sealed partial class Dashboard
             };
             btSwitchBtn.Click += async (_, _) =>
             {
-                await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
-                BuildEditor(force: true);
+                if (app.IsQuitting || !IsLoaded) return;
+                try
+                {
+                    await app.EnableBluetoothFullModeAsync(XamlRoot, RequestedTheme);
+                }
+                catch { }
             };
             bannerCard.Children.Add(btSwitchBtn);
         }
@@ -970,9 +974,12 @@ public sealed partial class Dashboard
             testFeedback.Visibility = Visibility.Visible;
             testFeedback.Text = L.T("正在向 3/4 声道发送左 → 右触觉脉冲…", "Sending ch3/4 haptic pulse…");
             app.quickView.Orb.FireSignalPulse(false);
-            var snap = app.CurrentStatusSnapshot;
-            string? hidPath = !snap.ProbedBluetooth && snap.DevicePath.Length > 0 ? snap.DevicePath : null;
-            try { testFeedback.Text = await Task.Run(() => AudioGuard.PlayQuadHapticsTest(hidPath)); }
+            long startGen = app.CurrentStatusSnapshot.DeviceGeneration;
+            try
+            {
+                testFeedback.Text = await Task.Run(() => AudioGuard.PlayQuadHapticsTest(
+                    () => app.engine?.TryWriteDirectUsbRestoreAudioHaptics(startGen) == true));
+            }
             catch (Exception ex) { testFeedback.Text = L.T("测试失败：", "Test failed: ") + ex.Message; }
             finally { testQuadBtn.IsEnabled = true; }
         };

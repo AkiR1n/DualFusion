@@ -411,33 +411,123 @@ static class Reports
         new TriggerSetting(TriggerStyle.Constant, 10, 50),
         new TriggerSetting(TriggerStyle.Constant, 10, 50));
 
-    static bool TryWriteOverlappedBounded(string normPath, byte[] pkt, int timeoutMs = 150)
+    internal readonly record struct BoundedWriteOutcome(
+        bool Succeeded,
+        System.Threading.Tasks.Task? DeferredCleanupTask,
+        Func<bool>? HasCloseFailure)
+    {
+        public bool IsSettled => DeferredCleanupTask == null && (HasCloseFailure == null || !HasCloseFailure());
+    }
+
+    internal static bool IsPhysicalUsbDualSensePath(string? devicePath, Func<string, bool>? isPhysicalCheck = null)
+    {
+        string norm = NormalizeDevicePath(devicePath);
+        if (norm.Length == 0) return false;
+        // Strictly reject Bluetooth HID paths (BTHENUM / BTHLEDEVICE / Bluetooth HID Service UUID {00001124-...})
+        // even if a caller mistakenly passes isBluetooth: false.
+        if (norm.Contains("bthenum", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("bthledevice", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("{00001124-", StringComparison.OrdinalIgnoreCase))
+            return false;
+        // Require explicit Sony USB DualSense (0CE6) or DualSense Edge (0DF2) VID/PID tokens.
+        if (!norm.Contains("vid_054c", StringComparison.OrdinalIgnoreCase)
+            || (!norm.Contains("pid_0ce6", StringComparison.OrdinalIgnoreCase)
+                && !norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        return (isPhysicalCheck ?? IsPhysical)(norm);
+    }
+
+    internal static BoundedWriteOutcome TryWriteOverlappedBoundedCore(
+        string normPath,
+        byte[] pkt,
+        int timeoutMs = 150,
+        Func<string, Stream?>? openStreamOverride = null)
     {
         const uint FileFlagOverlapped = 0x40000000u;
-        var handle = CreateFileW(normPath, 0x40000000u, 3u, 0, 3u, FileFlagOverlapped, 0);
-        if (handle.IsInvalid) { handle.Dispose(); return false; }
-        var fs = new FileStream(handle, FileAccess.Write, pkt.Length, isAsync: true);
-        var cts = new System.Threading.CancellationTokenSource(timeoutMs);
-        var writeTask = fs.WriteAsync(pkt.AsMemory(), cts.Token).AsTask();
-        bool done;
-        try { done = writeTask.Wait(timeoutMs); }
-        catch { done = false; }
-        if (done && writeTask.IsCompletedSuccessfully)
+        Stream? fs = null;
+        System.Threading.CancellationTokenSource? cts = null;
+        bool handoffToBackground = false;
+        try
         {
-            try { fs.Dispose(); } catch { }
-            try { cts.Dispose(); } catch { }
-            return true;
+            if (openStreamOverride != null)
+            {
+                fs = openStreamOverride(normPath);
+                if (fs == null) return default;
+            }
+            else
+            {
+                var handle = CreateFileW(normPath, 0x40000000u, 3u, 0, 3u, FileFlagOverlapped, 0);
+                if (handle.IsInvalid) { handle.Dispose(); return default; }
+                try
+                {
+                    fs = new FileStream(handle, FileAccess.Write, pkt.Length, isAsync: true);
+                }
+                catch
+                {
+                    try { handle.Dispose(); } catch { }
+                    return default;
+                }
+            }
+
+            cts = new System.Threading.CancellationTokenSource(timeoutMs);
+            var writeTask = fs.WriteAsync(pkt.AsMemory(), cts.Token).AsTask();
+            bool done;
+            try { done = writeTask.Wait(timeoutMs); }
+            catch { done = false; }
+            if (done && writeTask.IsCompletedSuccessfully)
+            {
+                bool closeFailed = false;
+                try { fs.Dispose(); } catch { closeFailed = true; }
+                fs = null;
+                try { cts.Dispose(); } catch { }
+                cts = null;
+                return new BoundedWriteOutcome(true, null, closeFailed ? static () => true : null);
+            }
+
+            // Hard deadline exceeded or faulted: move cancellation & handle teardown off the caller thread
+            // and expose the cleanup task + close-failure probe so Engine.UnsettledCleanupTracker blocks
+            // physical devnode cycling until handle closure settles (AGENTS.md §4.3).
+            var bgFs = fs;
+            var bgCts = cts;
+            var bgWrite = writeTask;
+            fs = null;
+            cts = null;
+            handoffToBackground = true;
+            int bgCloseFailed = 0;
+            var cleanupTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { bgCts.Cancel(); } catch { }
+                try { bgFs.Dispose(); }
+                catch { System.Threading.Volatile.Write(ref bgCloseFailed, 1); }
+                try { bgWrite.Wait(500); } catch { }
+                if (bgWrite.IsCompleted)
+                {
+                    if (bgWrite.IsFaulted) _ = bgWrite.Exception;
+                    try { bgCts.Dispose(); } catch { }
+                }
+                else
+                {
+                    InputStream.ObserveAndDisposeCts(bgWrite, bgCts);
+                }
+            });
+            return new BoundedWriteOutcome(false, cleanupTask, () => System.Threading.Volatile.Read(ref bgCloseFailed) != 0);
         }
-        // Hard deadline exceeded or faulted: move cancellation & handle teardown off the caller thread
-        // so a wedged HID driver can never block Direct-mode / Engine callers during cleanup.
-        _ = System.Threading.Tasks.Task.Run(() =>
+        catch
         {
-            try { cts.Cancel(); } catch { }
-            try { fs.Dispose(); } catch { }
-            _ = writeTask.ContinueWith(_ => { try { cts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
-        });
-        return false;
+            return default;
+        }
+        finally
+        {
+            if (!handoffToBackground)
+            {
+                if (fs != null) { try { fs.Dispose(); } catch { } }
+                if (cts != null) { try { cts.Dispose(); } catch { } }
+            }
+        }
     }
+
+    static bool TryWriteOverlappedBounded(string normPath, byte[] pkt, int timeoutMs = 150) =>
+        TryWriteOverlappedBoundedCore(normPath, pkt, timeoutMs).Succeeded;
 
     // Parses DualSense Feature Report 0x20 (64 bytes): update_version at LE uint16 offset 44..45 (per hid-playstation.c & SDL3).
     // On Bluetooth, verifies the trailing 4-byte feature CRC32 (seed 0xA3 per hid-playstation.c:79,844).
@@ -463,19 +553,27 @@ static class Reports
         return padded;
     }
 
-    public static bool TryWriteUsbRestoreAudioHaptics(string? devicePath, bool isBluetooth = false)
+    internal static BoundedWriteOutcome TryWriteUsbRestoreAudioHapticsTracked(
+        string? devicePath,
+        bool isBluetooth = false,
+        int timeoutMs = 150,
+        Func<string, bool>? isPhysicalCheck = null,
+        Func<string, Stream?>? openStreamOverride = null)
     {
-        if (isBluetooth) return false;
+        if (isBluetooth) return default;
         try
         {
+            if (!IsPhysicalUsbDualSensePath(devicePath, isPhysicalCheck)) return default;
             string norm = NormalizeDevicePath(devicePath);
-            if (norm.Length == 0) return false;
             bool isEdge = norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase);
             var pkt = PadUsbReportIfNeeded(MakeUsbRestoreAudioHaptics(), isEdge ? 64 : 48);
-            return TryWriteOverlappedBounded(norm, pkt, timeoutMs: 150);
+            return TryWriteOverlappedBoundedCore(norm, pkt, timeoutMs, openStreamOverride);
         }
-        catch { return false; }
+        catch { return default; }
     }
+
+    public static bool TryWriteUsbRestoreAudioHaptics(string? devicePath, bool isBluetooth = false) =>
+        TryWriteUsbRestoreAudioHapticsTracked(devicePath, isBluetooth).Succeeded;
 
     public static bool TryWriteTriggerLoad(string? devicePath, bool active, bool isBluetooth = false)
     {
