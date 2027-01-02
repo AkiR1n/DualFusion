@@ -246,8 +246,9 @@ sealed class TelemetryCollector
                 pipelineCount++;
             }
 
-            // 3. Onboard 3 MHz sensor clock packet-loss estimation (1 tick = 1/3 us)
-            if (f.Full && f.SensorTimestamp != 0)
+            // 3. Onboard 3 MHz sensor clock packet-loss estimation (1 tick = 1/3 us).
+            // Once a sensor clock is established (hasPrevSensorTs), exact 0u is a valid 32-bit wraparound tick.
+            if (f.Full && (f.SensorTimestamp != 0 || hasPrevSensorTs))
             {
                 if (hasPrevSensorTs)
                 {

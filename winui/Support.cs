@@ -24,7 +24,7 @@ public sealed partial class Dashboard
             ActualTheme.ToString(),XamlRoot?.RasterizationScale??1,
             bundle?DebugReport.SettingsSnapshot(app):null,history.Rows,history.Dropped,
             app.engine?.GetBtDebugSnapshot()??default,app.engine?.IsUsbAudioBridgeActive==true,
-            app.General.BtAntiSniff,app.engine?.BtKeepAliveSent??0,app.engine?.BtEnhancedRetries??0);
+            app.General.BtAntiSniff,app.engine?.BtKeepAliveSent??0,app.engine?.BtEnhancedRetries??0,app.ForegroundTrackedCount);
     }
     internal Task<string> ExportDebug(string folder,bool operations=true,bool original=false){
         var snapshot=Snapshot(true,operations);

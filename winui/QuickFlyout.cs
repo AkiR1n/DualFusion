@@ -96,9 +96,14 @@ internal sealed partial class QuickFlyout : UserControl
     readonly FontIcon noticeBadgeIcon;
     readonly TextBlock noticeBadgeLabel;
     readonly Flyout noticeFlyout;
+    readonly StackPanel noticeFlyoutStack;
+    readonly StackPanel noticeBtnRow;
     readonly TextBlock noticeFlyoutBody;
     readonly Button noticeActionBtn;
     readonly Button noticeRecheckBtn;
+    readonly Button noticeDismissBtn;
+    readonly FooterNoticeDismissState noticeDismiss = new();
+    FooterNoticeDismissKey? currentNoticeKey;
     Action? noticeActionHandler;
 
     // Frameless Mode-Adaptive Inline Settings: Virtual (Xbox / DS4 / DS5)
@@ -227,6 +232,43 @@ internal sealed partial class QuickFlyout : UserControl
     internal Vector3 RailTranslation => railPanel.Translation;
     internal bool IsOutputOrRailHovered => orbOutputHovered || railHovered;
     internal bool IsHardwareOperationBusy => ocToggleBusy || audioTestBusy || micToggleBusy;
+    internal Button NoticeBadgeBtnForSmoke => noticeBadgeBtn;
+    internal Flyout NoticeFlyoutForSmoke => noticeFlyout;
+    internal StackPanel NoticeFlyoutStackForSmoke => noticeFlyoutStack;
+    internal StackPanel NoticeBtnRowForSmoke => noticeBtnRow;
+    internal Button NoticeDismissBtnForSmoke => noticeDismissBtn;
+    internal Button NoticeRecheckBtnForSmoke => noticeRecheckBtn;
+    internal Button NoticeActionBtnForSmoke => noticeActionBtn;
+    internal string NoticeBadgeTextForSmoke => noticeBadgeLabel.Text;
+    internal bool IsSavedBadgeVisibleForSmoke => savedBadge.Visibility == Visibility.Visible;
+    internal double GetLayoutOverflowDipForSmoke()
+    {
+        UpdateLayout();
+        frameLayout.UpdateLayout();
+        double maxScroll = 0.0;
+        static void WalkScroll(DependencyObject root, ref double maxSv)
+        {
+            if (root is ScrollViewer sv)
+            {
+                if (sv.ScrollableHeight > maxSv) maxSv = sv.ScrollableHeight;
+                if (sv.ScrollableWidth > maxSv) maxSv = sv.ScrollableWidth;
+            }
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+                WalkScroll(VisualTreeHelper.GetChild(root, i), ref maxSv);
+        }
+        WalkScroll(this, ref maxScroll);
+        double w = ActualWidth > 0 ? ActualWidth : TrayCoordinator.PrimaryWidthDip;
+        double h = ActualHeight > 0 ? ActualHeight : TrayCoordinator.PrimaryBaseHeightDip;
+        double desiredOverY = Math.Max(0.0, frameLayout.DesiredSize.Height - h);
+        double desiredOverX = Math.Max(0.0, frameLayout.DesiredSize.Width - w);
+        return Math.Max(maxScroll, Math.Max(desiredOverY, desiredOverX));
+    }
+    internal void ResetNoticeDismissal()
+    {
+        noticeDismiss.Reset();
+        lastStatusKey = default;
+    }
 
     internal QuickFlyout(App owner, Window host)
     {
@@ -579,7 +621,7 @@ internal sealed partial class QuickFlyout : UserControl
         noticeFlyoutBody = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 260,
+            MaxWidth = 280,
             FontSize = 12.5,
             LineHeight = 19
         };
@@ -610,27 +652,48 @@ internal sealed partial class QuickFlyout : UserControl
         };
         noticeRecheckBtn.Click += (_, _) =>
         {
+            noticeDismiss.Reset();
             noticeFlyout?.Hide();
             AudioGuard.InvalidateCache();
             app.engine?.RecheckCompositeAudio();
             nextAudioCheckTick = 0;
             RefreshAudioHealthAsync(force: true);
         };
-        var noticeBtnRow = new StackPanel
+        noticeDismissBtn = new Button
+        {
+            Content = L.T("隐藏提示", "Hide"),
+            Height = 28,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(4),
+            FontSize = 12,
+            Style = (Style)Application.Current.Resources["SubtleButtonStyle"]
+        };
+        AutomationProperties.SetName(noticeDismissBtn, L.T("隐藏此状态提示", "Hide this status notice"));
+        noticeDismissBtn.Click += (_, _) =>
+        {
+            if (currentNoticeKey is { } key)
+                noticeDismiss.Dismiss(key);
+            noticeFlyout?.Hide();
+            noticeBadgeBtn.Visibility = Visibility.Collapsed;
+            savedBadge.Visibility = Visibility.Visible;
+            lastStatusKey = default;
+        };
+        noticeBtnRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Children = { noticeRecheckBtn, noticeActionBtn }
+            Children = { noticeDismissBtn, noticeRecheckBtn, noticeActionBtn }
+        };
+        noticeFlyoutStack = new StackPanel
+        {
+            Spacing = 10,
+            Children = { noticeFlyoutBody, noticeBtnRow }
         };
         noticeFlyout = new Flyout
         {
             Placement = FlyoutPlacementMode.TopEdgeAlignedLeft,
-            Content = new StackPanel
-            {
-                Spacing = 10,
-                Children = { noticeFlyoutBody, noticeBtnRow }
-            }
+            Content = noticeFlyoutStack
         };
         noticeBadgeIcon = new FontIcon
         {
@@ -1300,7 +1363,14 @@ internal sealed partial class QuickFlyout : UserControl
         radialBtn = FooterIcon(KeyVisual.RadialWheelIcon(14), L.T("快捷轮盘", "Radial Menu"), () => app.ToggleRadialOverlay(fromGamepad: false));
         reconnectBtn = FooterGlyph("\uE72C", L.T("重连手柄", "Reconnect controller"), () =>
         {
-            if (app.engine != null) app.engine.Restart = true;
+            noticeDismiss.Reset();
+            lastStatusKey = default;
+            app.RequestStartupTakeoverRecovery();
+            if (app.engine != null)
+            {
+                app.engine.Restart = true;
+                app.engine.Wake();
+            }
             nextOcCheckTick = 0;
             nextAudioCheckTick = 0;
             app.RefreshInfo();
@@ -1419,6 +1489,8 @@ internal sealed partial class QuickFlyout : UserControl
         AutomationProperties.SetName(noticeBadgeBtn, L.T("查看状态提示", "View status notice"));
         ToolTipService.SetToolTip(noticeBadgeBtn, L.T("查看详情", "View details"));
         noticeRecheckBtn.Content = L.T("重新检测", "Re-check");
+        noticeDismissBtn.Content = L.T("隐藏提示", "Hide");
+        AutomationProperties.SetName(noticeDismissBtn, L.T("隐藏此状态提示", "Hide this status notice"));
         AutomationProperties.SetName(RumbleSlider, L.T("震动强度", "Rumble intensity"));
         AutomationProperties.SetName(rumbleTestBtn, L.T("振动测试", "Rumble test"));
         ToolTipService.SetToolTip(rumbleTestBtn, L.T("振动测试", "Rumble test"));
@@ -2661,6 +2733,7 @@ internal sealed partial class QuickFlyout : UserControl
 
         lastVisualKey = default;
         lastTelemetryKey = default;
+        lastStatusKey = default;
         ApplyAudioHealth();
         ApplyMicButtons();
     }
@@ -2799,12 +2872,10 @@ internal sealed partial class QuickFlyout : UserControl
         UpdateWindowTargetSize();
     }
 
-    enum FooterNoticeKind { None, SaveError, Audio, StoreDs5Admin, DriverSetup, Generic }
-
     bool btLowPollingActive;
     (string Model, bool Bt, OutputMode OrbMode, OutputMode Committed, bool Paused, bool Waiting, bool Direct, bool Dark, GlassLevel Glass, Color Accent)? lastVisualKey;
     (string Rate, bool CanOc, bool OcOn, bool OcBusy, BtPollingIssue BtIssue, bool AntiSniff, bool Paused, bool Connected, bool ShowHid, bool Managed, bool ManageOn, string Model, OutputMode OrbMode, bool Dark, int Bat, bool Chg, Color Accent)? lastTelemetryKey;
-    (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, FooterNoticeKind Kind, OutputMode Mode, bool IsBt, bool Problem, bool BtNoUsb, bool CanRumble)? lastStatusKey;
+    (bool Previewing, bool EditingOther, string ActiveTitle, string EditedTitle, string Message, FooterNoticeKind Kind, OutputMode Mode, bool IsBt, bool Problem, bool BtNoUsb, bool CanRumble, bool Dark)? lastStatusKey;
 
     internal void Render(Status s, string warning)
     {
@@ -2987,53 +3058,26 @@ internal sealed partial class QuickFlyout : UserControl
         bool editingOther = app.active != null && Edited != app.active;
         bool btDirectUi = isBtEarly;
         bool canRumble = !paused && !s.Released && s.Virtual && s.Raw != null && Edited.Rumble > 0;
-        // Actionable-only footer badge (Scheme A): classify the exact displayed warning cleanly so save/audio/driver errors
-        // always receive their matching remedy and Store DS5/DSE prerequisite prompts preserve target mode & transport.
-        bool needDs5Admin = committed is OutputMode.DS5 or OutputMode.DSE && !VirtualSense.Elevated;
-        bool problem = warning != "" || needDs5Admin;
-        string message = warning != "" ? warning
-            : needDs5Admin ? (StoreEnv.IsStoreBuild
-                ? L.F("{0} 需要 USB/IP 驱动与管理员权限运行（开始菜单右键 DualFusion → 以管理员身份运行即可尝试自动接管）。",
-                      "{0} requires the USB/IP driver and Administrator privileges (right-click DualFusion in Start → Run as administrator to take over).",
-                      ProtocolTheme.OutputFullName(committed))
-                : L.F("{0} 需要管理员权限与 HIDMaestro 驱动。", "{0} requires Administrator privileges and the HIDMaestro driver.", ProtocolTheme.OutputFullName(committed)))
-            : "";
-
-        FooterNoticeKind noticeKind = FooterNoticeKind.None;
-        if (message != "")
-        {
-            if (warning != "")
-            {
-                bool isSaveMsg = warning.Contains("保存") || warning.Contains("save", StringComparison.OrdinalIgnoreCase);
-                bool isAudioMsg = warning.Contains("音频") || warning.Contains("声音") || warning.Contains("声卡") || warning.Contains("默认音频")
-                    || warning.Contains("扬声器")
-                    || warning.Contains("Sound", StringComparison.OrdinalIgnoreCase)
-                    || warning.Contains("audio", StringComparison.OrdinalIgnoreCase)
-                    || warning.Contains("Quadraphonic", StringComparison.OrdinalIgnoreCase);
-                bool isDs5AdminMsg = StoreEnv.IsStoreBuild && needDs5Admin &&
-                    (warning.Contains("管理员", StringComparison.OrdinalIgnoreCase)
-                     || warning.Contains("Admin", StringComparison.OrdinalIgnoreCase)
-                     || warning.Contains("USB/IP", StringComparison.OrdinalIgnoreCase)
-                     || warning.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
-                     || warning.Contains("DS5", StringComparison.OrdinalIgnoreCase)
-                     || warning.Contains("DSE", StringComparison.OrdinalIgnoreCase));
-                bool isDriverMsg = warning.Contains("HidHide", StringComparison.OrdinalIgnoreCase)
-                    || warning.Contains("ViGEm", StringComparison.OrdinalIgnoreCase)
-                    || warning.Contains("HIDMaestro", StringComparison.OrdinalIgnoreCase)
-                    || warning.Contains("USB/IP", StringComparison.OrdinalIgnoreCase)
-                    || warning.Contains("驱动")
-                    || warning.Contains("driver", StringComparison.OrdinalIgnoreCase);
-                noticeKind = isSaveMsg ? FooterNoticeKind.SaveError
-                    : isDs5AdminMsg ? FooterNoticeKind.StoreDs5Admin
-                    : isDriverMsg ? FooterNoticeKind.DriverSetup
-                    : isAudioMsg ? FooterNoticeKind.Audio
-                    : FooterNoticeKind.Generic;
-            }
-            else if (needDs5Admin)
-            {
-                noticeKind = StoreEnv.IsStoreBuild ? FooterNoticeKind.StoreDs5Admin : FooterNoticeKind.DriverSetup;
-            }
-        }
+        // Actionable-only footer badge (Scheme A): classify the exact displayed warning cleanly so save/audio/driver/optional
+        // notices always receive their matching remedy, working pure-HID/HidHide advisories are not labeled "Setup needed",
+        // and users can dismiss any persistent notice cleanly for the current session/condition.
+        var noticeDecision = FooterNoticeEvaluator.Evaluate(new FooterNoticeInput(
+            Warning: warning,
+            CommittedMode: committed,
+            IsBluetooth: isBtEarly,
+            IsElevated: VirtualSense.Elevated,
+            IsStoreBuild: StoreEnv.IsStoreBuild,
+            IsPaused: paused,
+            OutputActive: OutputReady,
+            ActiveMode: s.Mode));
+        bool noticeSuppressed = noticeDismiss.ReconcileAndCheckSuppressed(
+            noticeDecision.Kind, noticeDecision.Message, committed, isBtEarly, s.DeviceGeneration);
+        currentNoticeKey = noticeDecision.Kind != FooterNoticeKind.None
+            ? new FooterNoticeDismissKey(noticeDecision.Kind, noticeDecision.Message, committed, isBtEarly, s.DeviceGeneration)
+            : null;
+        FooterNoticeKind noticeKind = noticeSuppressed ? FooterNoticeKind.None : noticeDecision.Kind;
+        string message = noticeSuppressed ? "" : noticeDecision.Message;
+        bool problem = noticeKind != FooterNoticeKind.None;
 
         bool btCompositeUi = isBtEarly && committed is OutputMode.DS5 or OutputMode.DSE;
         if (btCompositeUi != lastBtCompositeUi)
@@ -3048,7 +3092,7 @@ internal sealed partial class QuickFlyout : UserControl
             virtualSpeakerVal.Text = FormatVirtualVolumeText(Edited.Speaker, btCompositeUi);
         }
 
-        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, noticeKind, committed, isBtEarly, problem, btDirectUi, canRumble);
+        var statusKey = (app.PreviewingProfile, editingOther, app.active?.Title ?? "", Edited.Title, message, noticeKind, committed, isBtEarly, problem, btDirectUi, canRumble, dark);
         if (lastStatusKey != statusKey)
         {
             lastStatusKey = statusKey;
@@ -3079,11 +3123,13 @@ internal sealed partial class QuickFlyout : UserControl
             if (noticeKind != FooterNoticeKind.None)
             {
                 var warnBrush = new SolidColorBrush(dark ? ProtocolTheme.AmberWarn : ProtocolTheme.AmberWarnDarkText);
+                noticeBadgeIcon.Glyph = noticeKind == FooterNoticeKind.OptionalFeature ? "\uE946" : "\uE7BA";
                 noticeBadgeIcon.Foreground = warnBrush;
                 noticeBadgeLabel.Foreground = warnBrush;
                 noticeBadgeLabel.Text = noticeKind switch
                 {
                     FooterNoticeKind.StoreDs5Admin or FooterNoticeKind.DriverSetup => L.T("功能未就绪", "Setup needed"),
+                    FooterNoticeKind.OptionalFeature => L.T("可选功能", "Optional"),
                     FooterNoticeKind.Audio => L.T("音频提醒", "Audio notice"),
                     FooterNoticeKind.SaveError => L.T("保存失败", "Save failed"),
                     _ => L.T("状态提示", "Notice")
@@ -3108,6 +3154,13 @@ internal sealed partial class QuickFlyout : UserControl
                     noticeActionBtn.Visibility = Visibility.Visible;
                     noticeRecheckBtn.Visibility = Visibility.Collapsed;
                 }
+                else if (noticeKind == FooterNoticeKind.OptionalFeature)
+                {
+                    noticeActionBtn.Content = L.T("驱动设置", "Drivers");
+                    noticeActionHandler = () => { app.CancelModeCandidate(); app.OpenCompanion(CompanionRoute.SettingsDrivers, toggleIfSame: false); };
+                    noticeActionBtn.Visibility = Visibility.Visible;
+                    noticeRecheckBtn.Visibility = Visibility.Collapsed;
+                }
                 else if (noticeKind == FooterNoticeKind.Audio)
                 {
                     noticeActionBtn.Content = L.T("打开声音设置", "Sound Settings");
@@ -3127,7 +3180,7 @@ internal sealed partial class QuickFlyout : UserControl
             }
             else
             {
-                noticeFlyout.Hide();
+                if (noticeFlyout.IsOpen) noticeFlyout.Hide();
                 noticeBadgeBtn.Visibility = Visibility.Collapsed;
                 savedBadge.Visibility = Visibility.Visible;
             }

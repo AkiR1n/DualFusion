@@ -19,7 +19,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
     bool Paused,bool Manage,bool Auto,bool KeepRunning,bool? AlwaysAdmin,bool GameBar,
     TriggerPair Triggers,string Theme,double Scale,string? SettingsJson,InputEntry[]? Operations,long Dropped,
     BtDebugSnapshot BtDebug=default,bool UsbAudioBridgeActive=false,
-    bool BtAntiSniffEnabled=true,long BtKeepAliveSent=0,long BtEnhancedRetries=0)
+    bool BtAntiSniffEnabled=true,long BtKeepAliveSent=0,long BtEnhancedRetries=0,int ForegroundTrackedHandles=0)
 {
     internal static string Version=>System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(CoreRuntime).Assembly)?.InformationalVersion.Split('+')[0]??typeof(CoreRuntime).Assembly.GetName().Version!.ToString(3);
     static string WindowsBuild(){
@@ -54,7 +54,7 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             return oc.ServiceInstalled?L.T("250Hz (已装 hidusbf)","250Hz (hidusbf installed)"):"250Hz";
         }catch{return L.T("未知","Unknown");}
     }
-    internal string Summary(string[] components){
+    internal string Summary(string[] components, DebugSystemInfo? preSampledSystem = null){
         var raw=Status.Raw;
         var pad=raw==null?(Status.Connected?$"{Status.Model} / {Link} / {L.T("直连","Direct")}{(Status.Rate>0?$" / {Status.Rate} Hz":"")}":Link):$"{Status.Model} / {Link} / {(raw.Value.Full?L.T("完整报告","Full Report"):L.T("基础报告","Basic Report"))} / {Status.Rate} Hz";
         var names=Components.Names;
@@ -104,7 +104,12 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             $"- 自适应扳机　{(Triggers.Enabled?"全局覆盖":Active.TriggerEffects?.Enabled==true?"当前方案":Active.Resistance>0?"固定阻力":"关闭")} / Game Bar 接管 {Flag(GameBar)} / 警告 {Flag(Status.Warning.Length!=0)}"
         });
         if(btPollLine.Length>0)lines.Add(btPollLine);
+        var sys=preSampledSystem??SystemInfo();
+        string healthLine=L.IsEnglish
+            ? $"- Runtime Health: Uptime {sys.UptimeSeconds/60}m{sys.UptimeSeconds%60:D2}s / WS {sys.WorkingSet64/(1024*1024)}MB / Private {sys.PrivateMemorySize64/(1024*1024)}MB / Managed {sys.ManagedBytes/(1024*1024)}MB / Handles {sys.HandleCount} (FG {sys.ForegroundTrackedHandles}) / Threads {sys.ThreadCount} / GC {sys.GcGen0}/{sys.GcGen1}/{sys.GcGen2} / CPU {sys.TotalProcessorTimeMs/1000.0:F1}s"
+            : $"- 运行健康度　运行 {sys.UptimeSeconds/60}分{sys.UptimeSeconds%60:D2}秒 / 工作集 {sys.WorkingSet64/(1024*1024)}MB / 私有内存 {sys.PrivateMemorySize64/(1024*1024)}MB / 托管 {sys.ManagedBytes/(1024*1024)}MB / 句柄 {sys.HandleCount} (前景监控 {sys.ForegroundTrackedHandles}) / 线程 {sys.ThreadCount} / GC {sys.GcGen0}/{sys.GcGen1}/{sys.GcGen2} / CPU {sys.TotalProcessorTimeMs/1000.0:F1}秒";
         if(btLine.Length>0)lines.Add(btLine);
+        lines.Add(healthLine);
         return string.Join("\n",lines);
     }
     internal static string SettingsSnapshot(App app){
@@ -127,8 +132,12 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             Keyboard: KeyboardOutput.Labels);
         return JsonSerializer.Serialize(snapshot,DebugJsonContext.Relaxed.DebugSettingsSnapshot);
     }
-    static DebugSystemInfo SystemInfo(){
+    DebugSystemInfo SystemInfo(){
         using var process=Process.GetCurrentProcess();
+        int threads=0;
+        long cpuMs=0;
+        try{threads=process.Threads.Count;}catch{}
+        try{cpuMs=(long)process.TotalProcessorTime.TotalMilliseconds;}catch{}
         return new DebugSystemInfo(
             Version: Version,
             Windows: WindowsBuild(),
@@ -145,7 +154,13 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
             HandleCount: process.HandleCount,
             UptimeSeconds: (long)(DateTime.UtcNow-process.StartTime.ToUniversalTime()).TotalSeconds,
             Elevated: VirtualSense.Elevated,
-            GuideButton: GuideSwitch.SystemEnabled());
+            GuideButton: GuideSwitch.SystemEnabled(),
+            ThreadCount: threads,
+            GcGen0: GC.CollectionCount(0),
+            GcGen1: GC.CollectionCount(1),
+            GcGen2: GC.CollectionCount(2),
+            TotalProcessorTimeMs: cpuMs,
+            ForegroundTrackedHandles: ForegroundTrackedHandles);
     }
     static DebugDevicesInfo Devices(bool original){
         var devices=new List<DebugSonyInterface>();
@@ -206,8 +221,9 @@ internal sealed record DebugReport(Status Status,Profile Active,int ActiveIndex,
                 }
                 void Data<T>(string entry,T value,JsonTypeInfo<T> typeInfo)=>Add(entry,JsonSerializer.Serialize(value,typeInfo));
                 var components=Components.Read();
-                Add("environment.md",Summary(components));
-                Data("system.json",SystemInfo(),DebugJsonContext.Relaxed.DebugSystemInfo);
+                var sysInfo=SystemInfo();
+                Add("environment.md",Summary(components,sysInfo));
+                Data("system.json",sysInfo,DebugJsonContext.Relaxed.DebugSystemInfo);
                 Data("components.json",components.Select((value,i)=>new DebugComponentState(
                     Components.Names[i].Name,Components.Names[i].Feature,value)).ToArray(),DebugJsonContext.Relaxed.DebugComponentStateArray);
                 Data("devices.json",Devices(original),DebugJsonContext.Relaxed.DebugDevicesInfo);
