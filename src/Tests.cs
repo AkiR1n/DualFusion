@@ -3169,20 +3169,20 @@ static class Tests
                                 // M5-R3: UnsettledCleanupTracker delete+recreate ABA protection (stale present=false must not delete recreated Entry)
                                 var abaTracker = new Engine.UnsettledCleanupTracker();
                                 abaTracker.Record(usbDs5Path, () => false);
-                                bool abaHasProtected = abaTracker.HasUnsettled(usbDs5Path, _ =>
+                                bool abaHasProtected = abaTracker.HasUnsettled(usbDs5Path, ignoredPath =>
                                 {
                                     // Simulate concurrent delete of Entry #1 and recreation of Entry #2 on the exact same path
-                                    _ = abaTracker.HasUnsettled(usbDs5Path, __ => false);
+                                    abaTracker.HasUnsettled(usbDs5Path, innerPath => false);
                                     abaTracker.Record(usbDs5Path, () => false);
                                     return false; // stale outer probe reports not-present
                                 });
                                 bool abaEntrySurvivedHas = abaTracker.TrackedPathCount == 1 && abaTracker.HasUnsettled(usbDs5Path, _ => true);
 
                                 bool abaPruneRan = false;
-                                abaTracker.Prune(_ =>
+                                abaTracker.Prune(ignoredPath =>
                                 {
                                     abaPruneRan = true;
-                                    _ = abaTracker.HasUnsettled(usbDs5Path, __ => false);
+                                    abaTracker.HasUnsettled(usbDs5Path, innerPath => false);
                                     abaTracker.Record(usbDs5Path, () => false);
                                     return false;
                                 });
