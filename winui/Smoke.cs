@@ -66,6 +66,13 @@ public partial class App
             var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button);
             ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer).Invoke();
         }
+        Task FlushDispatcherQueueAsync()
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!quickWindow.DispatcherQueue.TryEnqueue(() => tcs.TrySetResult(true)))
+                tcs.TrySetResult(false);
+            return tcs.Task;
+        }
 
         // ---- Recent Foreground & Lazy Companion Editor ----
         Observe(@"D:\Games\Aurora\Game.exe");
@@ -85,6 +92,94 @@ public partial class App
         Check(shell?.HasTray == true, "tray icon");
         TrayAction(0); Check(!Coordinator.IsPrimaryVisible, "tray hide");
         TrayAction(0); Check(Coordinator.IsPrimaryVisible, "tray restore");
+
+        // ---- Header Close (x) Button & No-Tray Hide / Blur Consistency ----
+        Click(quickView.HideButtonForSmoke);
+        Check(!Coordinator.IsPrimaryVisible, "hideButton hides primary panel to tray when HasTray is true");
+        ShowQuick();
+        Check(Coordinator.IsPrimaryVisible && Coordinator.CanAutoDismiss?.Invoke() == true, "primary panel restored with CanAutoDismiss enabled");
+
+        shell!.OverrideHasTrayForTesting(false, () => false);
+        Check(Coordinator.CanAutoDismiss?.Invoke() == false, "CanAutoDismiss disables blur-hide when HasTray is false");
+        Coordinator.SimulateExternalDeactivateForTesting();
+        Check(Coordinator.IsPrimaryVisible && Coordinator.IsPrimaryActiveVisible && !Coordinator.IsPrimaryMinimized, "external focus loss does not hide window when HasTray is false");
+        Click(quickView.HideButtonForSmoke);
+        Tick();
+        Check(Coordinator.IsPrimaryMinimized && !Coordinator.IsPrimaryActiveVisible && !Coordinator.IsAnyActiveVisible &&
+              !timerFast && engine?.TelemetryRequested != true && quickWindow.AppWindow.IsShownInSwitchers,
+            "hideButton minimizes primary to taskbar, stops active telemetry, and drops UI cadence to 250ms when HasTray is false");
+        // M1: external taskbar click restore (outside ShowQuick) re-enters active visibility and 40ms cadence
+        Coordinator.SimulateExternalRestoreForTesting();
+        await Task.Delay(80);
+        Coordinator.SyncPrimaryActiveVisibilityAfterExternalChange();
+        Check(Coordinator.IsPrimaryVisible && Coordinator.IsPrimaryActiveVisible && !Coordinator.IsPrimaryMinimized && timerFast,
+            "external taskbar restore brings minimized primary back to active visibility and 40ms cadence");
+
+        // M2: Busy while minimized defers chrome removal & hide until Busy clears, preserving taskbar entry
+        Click(quickView.HideButtonForSmoke);
+        Check(Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers, "hideButton re-minimizes primary to taskbar while HasTray is false");
+        Busy = true;
+        try
+        {
+            shell.OverrideHasTrayForTesting(true, null);
+            Check(shell.HasTray && Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers && pendingTrayAvailabilityReconcile,
+                "tray recovery while minimized and Busy preserves taskbar entry and arms deferred reconcile");
+        }
+        finally
+        {
+            Busy = false;
+        }
+        Check(shell.HasTray && !Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers && !pendingTrayAvailabilityReconcile,
+            "clearing Busy reconciles deferred tray recovery and tucks minimized primary into tray cleanly");
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryVisible && Coordinator.IsPrimaryActiveVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers,
+            "ShowQuick restores primary cleanly after deferred tray-recovery tuck");
+
+        // Background tray recovery (non-Busy) while minimized must tuck cleanly into tray and stay restorable without stuck WS_MINIMIZE
+        shell.OverrideHasTrayForTesting(false, () => false);
+        Click(quickView.HideButtonForSmoke);
+        Check(Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers, "hideButton minimizes primary before background tray recovery");
+        shell.OverrideHasTrayForTesting(true, null);
+        Check(shell.HasTray && !Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers,
+            "background tray recovery tucks minimized primary into tray cleanly");
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryVisible && Coordinator.IsPrimaryActiveVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers,
+            "ShowQuick restores primary cleanly after tray-recovery tuck");
+
+        // S1: async DispatcherQueue out-of-order notifications converge strictly to live shell.HasTray
+        shell.OverrideHasTrayForTesting(false, () => false);
+        Click(quickView.HideButtonForSmoke);
+        Check(Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers, "minimized primary ready for async tray reconcile checks");
+        // Sequence 1: false -> true -> false before queued callbacks drain must NOT hide minimized primary
+        shell.SetHasTrayRawForTesting(true, () => false);
+        TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "SmokeTrayAsyncFalseTrueFalse_1");
+        shell.SetHasTrayRawForTesting(false, () => false);
+        TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "SmokeTrayAsyncFalseTrueFalse_2");
+        await FlushDispatcherQueueAsync();
+        Check(!shell.HasTray && Coordinator.IsPrimaryMinimized && quickWindow.AppWindow.IsShownInSwitchers,
+            "async DispatcherQueue false->true->false sequence preserves minimized primary and taskbar entry");
+        // Sequence 2: true -> false -> true before queued callbacks drain must converge to tucked tray state
+        shell.SetHasTrayRawForTesting(true, null);
+        shell.SetHasTrayRawForTesting(false, () => false);
+        TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "SmokeTrayAsyncTrueFalseTrue_1");
+        shell.SetHasTrayRawForTesting(true, null);
+        TryEnqueueUi(quickWindow.DispatcherQueue, OnTrayAvailabilityChanged, "SmokeTrayAsyncTrueFalseTrue_2");
+        await FlushDispatcherQueueAsync();
+        Check(shell.HasTray && !Coordinator.IsPrimaryVisible && !Coordinator.IsPrimaryMinimized && !quickWindow.AppWindow.IsShownInSwitchers,
+            "async DispatcherQueue true->false->true sequence converges to live HasTray and tucks minimized primary");
+        ShowQuick();
+        await Task.Delay(80);
+
+        shell.OverrideHasTrayForTesting(false, () => true);
+        Click(quickView.HideButtonForSmoke);
+        Check(shell.HasTray && !Coordinator.IsPrimaryVisible && !quickWindow.AppWindow.IsShownInSwitchers, "hideButton restores tray icon and hides cleanly when TryRestoreTrayIcon succeeds");
+
+        shell.OverrideHasTrayForTesting(true, null);
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryVisible && Coordinator.IsPrimaryActiveVisible && shell.HasTray, "primary restored after no-tray consistency checks");
 
         // ---- Unified 5-Mode Protocol Order (Xbox / Direct / DS5 / Keyboard / DS4) across DS5 USB, DS5 BT & DSE ----
         var ds5Modes = ProtocolTheme.ModesFor("DualSense", OutputMode.Direct, bluetooth: false);
@@ -277,6 +372,18 @@ public partial class App
         Check(PreviewingProfile && active == Edited, "preview override activates edited profile");
         TogglePreviewProfile();
         Check(!PreviewingProfile, "stop preview override");
+        // B1 regression: previewing profile -> tray lost -> restore fails -> minimize via hideButton -> preview ends & active profile restores
+        TogglePreviewProfile();
+        Check(PreviewingProfile && active == Edited, "preview override re-activated before trayless minimize check");
+        shell!.OverrideHasTrayForTesting(false, () => false);
+        Click(quickView.HideButtonForSmoke);
+        Check(Coordinator.IsPrimaryMinimized && !Coordinator.IsPrimaryActiveVisible && !PreviewingProfile && active == Config.Profiles[0],
+            "minimizing without tray runs GroupDismissing, ends preview profile, and restores active profile");
+        shell.OverrideHasTrayForTesting(true, null);
+        ShowQuick();
+        await Task.Delay(80);
+        Check(Coordinator.IsPrimaryActiveVisible && !PreviewingProfile && active == Config.Profiles[0],
+            "restoring primary after trayless preview-minimize keeps preview disabled and active profile intact");
         Select(0);
 
         // ---- Theme Loop: Dark & Light Visual Captures for Tray-First Primary + All Companion Popouts ----
@@ -991,6 +1098,68 @@ public partial class App
                   "Telemetry Link tab clears stale BT 33Hz warning immediately when switching to USB");
             SetTheme(savedThemeDark, false);
             SaveGeneral(General with { Language = AppLanguage.ZhCn });
+            await Task.Delay(60);
+
+            // Bluetooth Direct mode UI clarity + QuickFlyout 392x496 DIP zero-overflow matrix (zh-CN / en-US x Dark / Light)
+            var savedBtDirectMode = Edited.BluetoothMode;
+            var savedBtDirectOverride = smokeStatusOverride;
+            try
+            {
+                static bool HasTreeText(DependencyObject root, string needle)
+                {
+                    if (root is TextBlock tb && tb.Text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (root is ContentControl cc && cc.Content is string cs && cs.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+                    int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root);
+                    for (int i = 0; i < count; i++)
+                        if (HasTreeText(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i), needle)) return true;
+                    return false;
+                }
+                Mode(OutputMode.Direct, bluetoothOverride: true);
+                var btDirectSnap = new Status("DualSense", "直连", null, default, Rate: 250, Xbox: false, Name: Edited.Title, Mode: OutputMode.Direct)
+                {
+                    Authoritative = true, Released = true, ProbedConnected = true, ProbedBluetooth = true, DeviceGeneration = 106
+                };
+                smokeStatusOverride = btDirectSnap;
+                foreach (bool themeDark in new[] { true, false })
+                {
+                    SetTheme(themeDark, false);
+                    foreach (var lang in new[] { AppLanguage.ZhCn, AppLanguage.EnUs })
+                    {
+                        SaveGeneral(General with { Language = lang });
+                        quickView.Sync();
+                        quickView.Render(CurrentStatusSnapshot, "");
+                        OpenCompanion(CompanionRoute.Feel, toggleIfSame: false);
+                        companion.BuildEditor(force: true);
+                        await Task.Delay(40);
+                        double btDirOv = quickView.GetLayoutOverflowDipForSmoke();
+                        quickView.UpdateLayout();
+                        string expBanner = lang == AppLanguage.ZhCn ? "原生直连已启用（蓝牙）" : "Native Direct Mode Active (Bluetooth)";
+                        string expBtn = lang == AppLanguage.ZhCn ? "切换至蓝牙全功能（DS5）" : "Switch to Wireless Full (DS5)";
+                        bool btHostVis = quickView.DirectBtHostForSmoke.Visibility == Visibility.Visible;
+                        bool btHintOk = quickView.DirectBtOnlyTextForSmoke.Visibility == Visibility.Visible && !quickView.DirectBtOnlyTextForSmoke.IsTextTrimmed;
+                        bool btFullBtnOk = quickView.DirectBtFullModeBtnForSmoke.Visibility == Visibility.Visible && !quickView.DirectBtFullModeBtnTextForSmoke.IsTextTrimmed;
+                        Check(CurrentTransportIsBt &&
+                              btDirOv == 0.0 &&
+                              btHostVis && btHintOk && btFullBtnOk &&
+                              quickView.ActualWidth >= TrayCoordinator.PrimaryWidthDip - 2.0 &&
+                              quickView.ActualWidth <= TrayCoordinator.PrimaryWidthDip + 0.5 &&
+                              quickView.ActualHeight >= TrayCoordinator.PrimaryBaseHeightDip - 2.0 &&
+                              quickView.ActualHeight <= TrayCoordinator.PrimaryBaseHeightDip + 0.5 &&
+                              HasTreeText(companion.Page, expBanner) &&
+                              HasTreeText(companion.Page, expBtn),
+                              $"BT Direct preserves QuickFlyout 392x496 DIP zero-overflow ({btDirOv:F1}), non-trimmed BT hint/button (host={btHostVis}, hint={btHintOk}, btn={btFullBtnOk}) & DirectGuardPage BT switch ({lang}-{(themeDark ? "Dark" : "Light")})");
+                    }
+                }
+            }
+            finally
+            {
+                smokeStatusOverride = savedBtDirectOverride;
+                Edited.BluetoothMode = savedBtDirectMode;
+                SetTheme(savedThemeDark, false);
+                SaveGeneral(General with { Language = AppLanguage.ZhCn });
+                quickView.Sync();
+                quickView.Render(CurrentStatusSnapshot, "");
+            }
             await Task.Delay(60);
         }
 

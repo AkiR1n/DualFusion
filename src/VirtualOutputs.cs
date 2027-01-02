@@ -300,12 +300,11 @@ sealed class VirtualSense : ITarget
         return profile;
     }
     // HIDMaestro already separates ReportId (2) into packet.ReportId, leaving raw payload bytes (47B for DualSense, 63B for DualSense Edge).
-    // Only strip a leading report-ID 0x02 byte when the buffer actually includes the full report-ID prefix (48B for DS5, 64B for Edge);
-    // never strip byte 0 from a 63-byte Edge payload whose valid_flag0 happens to equal 0x02 (HAPTICS_SELECT)!
+    // Only strip a leading report-ID 0x02 byte when the buffer actually carries a report-ID-prefixed USB report (48B DS5 or 64B Edge/padded);
+    // never strip byte 0 from a 47-byte DS5 or 63-byte Edge payload whose valid_flag0 happens to equal 0x02 (HAPTICS_SELECT)!
     internal static ReadOnlySpan<byte> ExtractUsbOutputBody(ReadOnlySpan<byte> rawData, bool edge)
     {
-        int expectedWithId = edge ? 64 : 48;
-        if (rawData.Length == expectedWithId && rawData[0] == 2)
+        if ((rawData.Length == 48 || rawData.Length == 64) && rawData[0] == 2)
             return rawData[1..];
         return rawData;
     }
@@ -331,7 +330,8 @@ sealed class VirtualSense : ITarget
             pad.OutputReceived+=(_,packet)=>{
                 if(packet.ReportId!=2 || packet.Source!=HMOutputSource.HidOutput)return;
                 var body=ExtractUsbOutputBody(packet.Data.Span, edge);
-                if(body.Length>=4 && ((body[0]&3)!=0 || (body.Length>38 && (body[38]&0x04)!=0)))motors=(body[3]<<8)|body[2];
+                if(body.Length>=4 && Reports.IsClassicRumbleCommand(body))motors=(body[3]<<8)|body[2];
+                else if(body.Length>=4 && Reports.IsAudioHapticsRestore(body))motors=0;
                 if(body.Length>=4){
                     FullOutputReceived?.Invoke(body.Length > 47 ? body[..47] : body);
                 }

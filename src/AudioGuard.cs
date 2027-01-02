@@ -1216,7 +1216,8 @@ internal sealed class AudioGuard : IDisposable
         Func<bool?> getHeadphoneState,
         DefaultAudioSnapshot savedDefaults,
         long expectedDeviceGen = 0,
-        Func<long>? getDeviceGen = null)
+        Func<long>? getDeviceGen = null,
+        Func<bool>? restoreUsbAudioHaptics = null)
     {
         InvalidateCache();
         var before = Inspect(preferVirtual: false, strictScope: true);
@@ -1309,6 +1310,9 @@ internal sealed class AudioGuard : IDisposable
         if (after.VolumeValid)
             finalVol = after.VolumePercent;
 
+        if (isQuad && restoreUsbAudioHaptics != null)
+            restoreUsbAudioHaptics();
+
         string msg;
         if (isQuad)
         {
@@ -1365,7 +1369,9 @@ internal sealed class AudioGuard : IDisposable
         }
     }
 
-    public static string PlayQuadHapticsTest()
+    public static string PlayQuadHapticsTest() => PlayQuadHapticsTest(null);
+
+    public static string PlayQuadHapticsTest(Func<bool>? restoreUsbAudioHaptics)
     {
         for (int pass = 0; pass < 2; pass++)
         {
@@ -1389,6 +1395,10 @@ internal sealed class AudioGuard : IDisposable
                 var vol = speaker.AudioEndpointVolume;
                 if (vol.Mute || vol.MasterVolumeLevelScalar <= 0f)
                     return L.T("手柄音频已静音或音量为零，请调高音量。", "Controller audio is muted or at 0%. Increase volume first.");
+
+                // Clear any stale HID classic/V2 rumble latch via Engine's lifecycle-tracked Direct USB lease so ch3/ch4 PCM is audible immediately.
+                if (pass == 0 && restoreUsbAudioHaptics != null)
+                    restoreUsbAudioHaptics();
 
                 uint playMask = (mask == 0u || (mask & 0x33u) == 0x33u) ? 0x33u : 0x603u;
                 var waveFormat = new QuadPcmWaveFormat(48000, 16, 4, playMask);

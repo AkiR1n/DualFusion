@@ -107,17 +107,24 @@ static class Reports
 
     // DualSense actuator ownership helpers (verified against Sony firmware / DS5_Bridge controller_output_rumble_state.cpp):
     // - Classic rumble emulation is selected by valid_flag0 bit 1 (0x02 HAPTICS_SELECT) or valid_flag2 bit 3 (0x08 USE_RUMBLE_NOT_HAPTICS2).
-    // - Explicit audio/voice-coil haptics restore is valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION) with BOTH classic selectors (0x02 / f2&0x08) clear,
-    //   taking precedence over the improved-emulation capability bit f2&0x04 (matches DS5_Bridge & ds5_membrane_sink.c FD/04 snapshot).
-    // - Classic/enhanced rumble command is any packet with a classic selector (0x02 / f2&0x08) OR enhanced-only f2&0x04 without explicit restore bit 0.
+    // - Explicit audio/voice-coil haptics restore is valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION) with BOTH classic selectors (0x02 / f2&0x08) clear
+    //   AND zero motor amplitudes (motors == 0,0), taking precedence over the improved-emulation capability bit f2&0x04 (matches DS5_Bridge & ds5_membrane_sink.c FD/04 snapshot).
+    // - Classic/enhanced rumble command is any packet with a classic selector (0x02 / f2&0x08), OR bit 0 (0x01) with non-zero motors
+    //   (used by third-party HID mods/libs such as RE4R DualSense mods), OR enhanced-only f2&0x04 without explicit zero-motor restore.
     public static bool HasClassicRumbleSelector(ReadOnlySpan<byte> body47) =>
         body47.Length > 0 && ((body47[0] & 0x02) != 0 || (body47.Length > 38 && (body47[38] & 0x08) != 0));
 
+    public static bool HasNonZeroMotorPayload(ReadOnlySpan<byte> body47) =>
+        body47.Length >= 4 && (body47[2] != 0 || body47[3] != 0);
+
     public static bool IsAudioHapticsRestore(ReadOnlySpan<byte> body47) =>
-        body47.Length > 0 && (body47[0] & 0x01) != 0 && !HasClassicRumbleSelector(body47);
+        body47.Length > 0 && (body47[0] & 0x01) != 0 && !HasClassicRumbleSelector(body47) && !HasNonZeroMotorPayload(body47);
 
     public static bool IsClassicRumbleCommand(ReadOnlySpan<byte> body47) =>
-        body47.Length > 0 && (HasClassicRumbleSelector(body47) || (!IsAudioHapticsRestore(body47) && body47.Length > 38 && (body47[38] & 0x04) != 0));
+        body47.Length > 0 && (
+            HasClassicRumbleSelector(body47) ||
+            ((body47[0] & 0x01) != 0 && HasNonZeroMotorPayload(body47)) ||
+            (!IsAudioHapticsRestore(body47) && body47.Length > 38 && (body47[38] & 0x04) != 0));
 
     // M3a: Prepare a 47-byte common state body from a game's USB 0x02 output report for BT passthrough.
     // Preserves native adaptive triggers, RGB lightbar, and player LEDs while keeping BT audio/haptics/trigger power intact.
@@ -154,10 +161,18 @@ static class Reports
                 int scale = Math.Clamp(rumblePct, 0, 100);
                 dst47[2] = (byte)(dst47[2] * scale / 100);
                 dst47[3] = (byte)(dst47[3] * scale / 100);
-                // Strip idle zero-motor classic/enhanced rumble selector frames during active voice-coil haptics
-                // so firmware never switches out of HD voice-coil mode on an idle zero packet.
-                if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
+                if (dst47[2] != 0 || dst47[3] != 0)
                 {
+                    // Ensure HAPTICS_SELECT (0x02) is asserted whenever a game/MOD requests non-zero rumble
+                    // using only COMPATIBLE_VIBRATION (0x01) or COMPATIBLE_VIBRATION2 (f2&0x04), so firmware
+                    // cleanly switches out of voice-coil HD haptics mode instead of ignoring the motors.
+                    if (!HasClassicRumbleSelector(dst47))
+                        dst47[0] |= 0x02;
+                }
+                else if (voiceCoilActive && !allowMotorStop)
+                {
+                    // Strip idle zero-motor classic/enhanced rumble selector frames during active voice-coil haptics
+                    // so firmware never switches out of HD voice-coil mode on an idle zero packet.
                     dst47[0] = (byte)(dst47[0] & ~0x03);
                     dst47[38] = (byte)(dst47[38] & ~0x0C);
                 }
@@ -165,8 +180,15 @@ static class Reports
         }
         else if (isRestore)
         {
+            if (suppressGameRumble)
+            {
+                // During an active UI rumble test pulse, strip game audio-haptics restore bits (0x01 & f2&0x0C)
+                // so a game's FD/04 or 0x0D packet cannot prematurely cancel the UI test vibration.
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
+            }
             // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x0C = 0, e.g. ZZZ f0=0x0D):
-            // ALWAYS preserve bit 0 with zero motor bytes so DualSense firmware hands actuator control back to voice-coil PCM!
+            // ALWAYS preserve bit 0 (when not suppressed) with zero motor bytes so DualSense firmware hands actuator control back to voice-coil PCM!
             dst47[2] = 0;
             dst47[3] = 0;
         }
@@ -239,14 +261,14 @@ static class Reports
         int copyLen = Math.Min(47, usbBody47.Length);
         usbBody47[..copyLen].CopyTo(dst47);
 
-        bool hasClassicRumble = (dst47[0] & 0x03) != 0;
-        bool hasEnhancedRumble = (dst47[38] & 0x04) != 0;
-        if (hasClassicRumble || hasEnhancedRumble)
+        bool isClassicRumble = IsClassicRumbleCommand(dst47);
+        bool isRestore = IsAudioHapticsRestore(dst47);
+        if (isClassicRumble)
         {
             if (suppressGameRumble)
             {
                 dst47[0] = (byte)(dst47[0] & ~0x03);
-                dst47[38] = (byte)(dst47[38] & ~0x04);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
                 dst47[2] = 0;
                 dst47[3] = 0;
             }
@@ -255,12 +277,32 @@ static class Reports
                 int scale = Math.Clamp(rumblePct, 0, 100);
                 dst47[2] = (byte)(dst47[2] * scale / 100);
                 dst47[3] = (byte)(dst47[3] * scale / 100);
-                if (voiceCoilActive && !allowMotorStop && dst47[2] == 0 && dst47[3] == 0)
+                if (dst47[2] != 0 || dst47[3] != 0)
+                {
+                    if (!HasClassicRumbleSelector(dst47))
+                        dst47[0] |= 0x02;
+                }
+                else if (voiceCoilActive && !allowMotorStop)
                 {
                     dst47[0] = (byte)(dst47[0] & ~0x03);
-                    dst47[38] = (byte)(dst47[38] & ~0x04);
+                    dst47[38] = (byte)(dst47[38] & ~0x0C);
                 }
             }
+        }
+        else if (isRestore)
+        {
+            if (suppressGameRumble)
+            {
+                // During an active UI rumble test pulse, strip game audio-haptics restore bits (0x01 & f2&0x0C)
+                // so a game's FD/04 or 0x0D packet cannot prematurely cancel the UI test vibration while keeping
+                // independent triggers, audio routing, and lightbar/LEDs intact.
+                dst47[0] = (byte)(dst47[0] & ~0x03);
+                dst47[38] = (byte)(dst47[38] & ~0x0C);
+            }
+            // Explicit audio-haptics ownership restore (f0 bit 0 = 1, classic selectors 0x02 / f2&0x08 clear, motors = 0,0):
+            // ALWAYS preserve bit 0 (when not suppressed) so DualSense firmware hands actuator control back to 4ch USB voice-coil PCM.
+            dst47[2] = 0;
+            dst47[3] = 0;
         }
         if (overrideTriggers)
             dst47[0] = (byte)(dst47[0] & ~0x0C);
@@ -280,17 +322,18 @@ static class Reports
         return dst47[0] != 0 || dst47[1] != 0 || dst47[38] != 0;
     }
 
-    // Restores physical USB DualSense / DualSense Edge out of legacy/enhanced rumble latch
-    // (valid_flag0 bits 0..1 = 0, valid_flag2 bit 2 = 0) and resets motor power reduction to 0x00
+    // Explicitly restores physical USB DualSense / DualSense Edge out of classic/V2 HID rumble latch
+    // back to native 4-channel USB voice-coil audio haptics: sets valid_flag0 bit 0 (0x01 COMPATIBLE_VIBRATION)
+    // with classic selectors (valid_flag0 0x02 / valid_flag2 0x0C) CLEAR, motors=(0,0), and motor_power_reduction=0
     // so native 4-channel USB audio haptics & speaker work immediately.
     public static byte[] MakeUsbRestoreAudioHaptics()
     {
         var data = new byte[48];
         data[0] = 0x02;
-        data[1] = 0x00;  // valid_flag0: clear COMPATIBLE_VIBRATION (0x01) & UseRumbleNotHaptics (0x02)
+        data[1] = 0x01;  // valid_flag0: COMPATIBLE_VIBRATION (0x01) with HAPTICS_SELECT (0x02) clear -> explicit HD audio-haptics restore
         data[2] = 0x40;  // valid_flag1: motor_power_reduction valid
         data[37] = 0x00; // body[36] = 0x00 -> 100% voice-coil & trigger power
-        data[39] = 0x00; // body[38] (valid_flag2): clear COMPATIBLE_VIBRATION2 (0x04)
+        data[39] = 0x00; // body[38] (valid_flag2): clear COMPATIBLE_VIBRATION2 (0x04) & USE_RUMBLE_NOT_HAPTICS2 (0x08)
         return data;
     }
 
@@ -394,33 +437,123 @@ static class Reports
         new TriggerSetting(TriggerStyle.Constant, 10, 50),
         new TriggerSetting(TriggerStyle.Constant, 10, 50));
 
-    static bool TryWriteOverlappedBounded(string normPath, byte[] pkt, int timeoutMs = 150)
+    internal readonly record struct BoundedWriteOutcome(
+        bool Succeeded,
+        System.Threading.Tasks.Task? DeferredCleanupTask,
+        Func<bool>? HasCloseFailure)
+    {
+        public bool IsSettled => DeferredCleanupTask == null && (HasCloseFailure == null || !HasCloseFailure());
+    }
+
+    internal static bool IsPhysicalUsbDualSensePath(string? devicePath, Func<string, bool>? isPhysicalCheck = null)
+    {
+        string norm = NormalizeDevicePath(devicePath);
+        if (norm.Length == 0) return false;
+        // Strictly reject Bluetooth HID paths (BTH / BTHENUM / BTHLEDEVICE / Bluetooth HID Service UUID {00001124-...})
+        // even if a caller mistakenly passes isBluetooth: false.
+        if (norm.Contains("bthenum", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("bthledevice", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("#bth", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains(@"\bth", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("_bth", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("{00001124-", StringComparison.OrdinalIgnoreCase))
+            return false;
+        // Require explicit Sony USB DualSense (0CE6) or DualSense Edge (0DF2) VID/PID tokens.
+        if (!norm.Contains("vid_054c", StringComparison.OrdinalIgnoreCase)
+            || (!norm.Contains("pid_0ce6", StringComparison.OrdinalIgnoreCase)
+                && !norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        return (isPhysicalCheck ?? IsPhysicalUsb)(norm);
+    }
+
+    internal static BoundedWriteOutcome TryWriteOverlappedBoundedCore(
+        string normPath,
+        byte[] pkt,
+        int timeoutMs = 150,
+        Func<string, Stream?>? openStreamOverride = null)
     {
         const uint FileFlagOverlapped = 0x40000000u;
-        var handle = CreateFileW(normPath, 0x40000000u, 3u, 0, 3u, FileFlagOverlapped, 0);
-        if (handle.IsInvalid) { handle.Dispose(); return false; }
-        var fs = new FileStream(handle, FileAccess.Write, pkt.Length, isAsync: true);
-        var cts = new System.Threading.CancellationTokenSource(timeoutMs);
-        var writeTask = fs.WriteAsync(pkt.AsMemory(), cts.Token).AsTask();
-        bool done;
-        try { done = writeTask.Wait(timeoutMs); }
-        catch { done = false; }
-        if (done && writeTask.IsCompletedSuccessfully)
+        Stream? fs = null;
+        System.Threading.CancellationTokenSource? cts = null;
+        bool handoffToBackground = false;
+        bool syncCloseFailed = false;
+        try
         {
-            try { fs.Dispose(); } catch { }
-            try { cts.Dispose(); } catch { }
-            return true;
+            if (openStreamOverride != null)
+            {
+                fs = openStreamOverride(normPath);
+                if (fs == null) return default;
+            }
+            else
+            {
+                var handle = CreateFileW(normPath, 0x40000000u, 3u, 0, 3u, FileFlagOverlapped, 0);
+                if (handle.IsInvalid) { handle.Dispose(); return default; }
+                try
+                {
+                    fs = new FileStream(handle, FileAccess.Write, pkt.Length, isAsync: true);
+                }
+                catch
+                {
+                    try { handle.Dispose(); } catch { }
+                    return default;
+                }
+            }
+
+            cts = new System.Threading.CancellationTokenSource(timeoutMs);
+            var writeTask = fs.WriteAsync(pkt.AsMemory(), cts.Token).AsTask();
+            bool done;
+            try { done = writeTask.Wait(timeoutMs); }
+            catch { done = false; }
+            if (done && writeTask.IsCompletedSuccessfully)
+            {
+                try { fs.Dispose(); } catch { syncCloseFailed = true; }
+                fs = null;
+                try { cts.Dispose(); } catch { }
+                cts = null;
+                return new BoundedWriteOutcome(true, null, syncCloseFailed ? static () => true : null);
+            }
+
+            // Hard deadline exceeded or faulted: return promptly to the caller while DeferredCleanupTask
+            // cancels, disposes the handle, and awaits real completion of bgWrite so Engine.UnsettledCleanupTracker
+            // NEVER re-enables physical devnode cycling while the kernel IRP is still outstanding (B1-R2 / AGENTS.md §4.3).
+            var bgFs = fs;
+            var bgCts = cts;
+            var bgWrite = writeTask;
+            fs = null;
+            cts = null;
+            handoffToBackground = true;
+            int bgCloseFailed = 0;
+            var cleanupTask = System.Threading.Tasks.Task.Run(async () =>
+            {
+                try { bgCts.Cancel(); } catch { }
+                try { bgFs.Dispose(); }
+                catch { System.Threading.Volatile.Write(ref bgCloseFailed, 1); }
+                try { await bgWrite.ConfigureAwait(false); } catch { }
+                try { bgCts.Dispose(); } catch { }
+            });
+            return new BoundedWriteOutcome(false, cleanupTask, () => System.Threading.Volatile.Read(ref bgCloseFailed) != 0);
         }
-        // Hard deadline exceeded or faulted: move cancellation & handle teardown off the caller thread
-        // so a wedged HID driver can never block Direct-mode / Engine callers during cleanup.
-        _ = System.Threading.Tasks.Task.Run(() =>
+        catch
         {
-            try { cts.Cancel(); } catch { }
-            try { fs.Dispose(); } catch { }
-            _ = writeTask.ContinueWith(_ => { try { cts.Dispose(); } catch { } }, System.Threading.Tasks.TaskScheduler.Default);
-        });
-        return false;
+            if (!handoffToBackground && fs != null)
+            {
+                try { fs.Dispose(); } catch { syncCloseFailed = true; }
+                fs = null;
+            }
+            return new BoundedWriteOutcome(false, null, syncCloseFailed ? static () => true : null);
+        }
+        finally
+        {
+            if (!handoffToBackground)
+            {
+                if (fs != null) { try { fs.Dispose(); } catch { } }
+                if (cts != null) { try { cts.Dispose(); } catch { } }
+            }
+        }
     }
+
+    static bool TryWriteOverlappedBounded(string normPath, byte[] pkt, int timeoutMs = 150) =>
+        TryWriteOverlappedBoundedCore(normPath, pkt, timeoutMs).Succeeded;
 
     // Parses DualSense Feature Report 0x20 (64 bytes): update_version at LE uint16 offset 44..45 (per hid-playstation.c & SDL3).
     // On Bluetooth, verifies the trailing 4-byte feature CRC32 (seed 0xA3 per hid-playstation.c:79,844).
@@ -445,6 +578,28 @@ static class Reports
         Buffer.BlockCopy(pkt, 0, padded, 0, pkt.Length);
         return padded;
     }
+
+    internal static BoundedWriteOutcome TryWriteUsbRestoreAudioHapticsTracked(
+        string? devicePath,
+        bool isBluetooth = false,
+        int timeoutMs = 150,
+        Func<string, bool>? isPhysicalCheck = null,
+        Func<string, Stream?>? openStreamOverride = null)
+    {
+        if (isBluetooth) return default;
+        try
+        {
+            if (!IsPhysicalUsbDualSensePath(devicePath, isPhysicalCheck)) return default;
+            string norm = NormalizeDevicePath(devicePath);
+            bool isEdge = norm.Contains("pid_0df2", StringComparison.OrdinalIgnoreCase);
+            var pkt = PadUsbReportIfNeeded(MakeUsbRestoreAudioHaptics(), isEdge ? 64 : 48);
+            return TryWriteOverlappedBoundedCore(norm, pkt, timeoutMs, openStreamOverride);
+        }
+        catch { return default; }
+    }
+
+    public static bool TryWriteUsbRestoreAudioHaptics(string? devicePath, bool isBluetooth = false) =>
+        TryWriteUsbRestoreAudioHapticsTracked(devicePath, isBluetooth).Succeeded;
 
     public static bool TryWriteTriggerLoad(string? devicePath, bool active, bool isBluetooth = false)
     {
@@ -611,6 +766,38 @@ static class Reports
             if (key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")) { sawHardwareRoot = true; break; }
         }
         return sawBus && sawHardwareRoot ? true : null;
+    }
+
+    // Strict USB-only devnode ancestor check: requires a real USB\ bus ancestor + PCI\/ACPI\ hardware root
+    // while explicitly rejecting Bluetooth (BTH\ / BTHENUM\ / BTHLEDEVICE\) and virtual bus ancestors (M6).
+    internal static bool? TryClassifyUsbPhysicalInstanceId(string? instanceId)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId)) return null;
+        string self = instanceId.Trim().ToUpperInvariant();
+        if (IsVirtualBusId(self) || self.StartsWith(@"BTH\") || self.StartsWith(@"BTHENUM\") || self.StartsWith(@"BTHLEDEVICE\"))
+            return false;
+        if (CM_Locate_DevNodeW(out var node, instanceId.Trim(), 0) != 0) return null;
+        var id = new System.Text.StringBuilder(512);
+        bool sawUsbBus = self.StartsWith(@"USB\");
+        bool sawHardwareRoot = false;
+        for (int i = 0; i < 16 && CM_Get_Parent(out var parent, node, 0) == 0; i++)
+        {
+            node = parent;
+            if (CM_Get_Device_IDW(node, id, id.Capacity, 0) != 0) return null;
+            string key = id.ToString().ToUpperInvariant();
+            if (IsVirtualBusId(key) || key.StartsWith(@"BTH\") || key.StartsWith(@"BTHENUM\") || key.StartsWith(@"BTHLEDEVICE\"))
+                return false;
+            if (key.StartsWith(@"USB\")) sawUsbBus = true;
+            if (key.StartsWith(@"PCI\") || key.StartsWith(@"ACPI\")) { sawHardwareRoot = true; break; }
+        }
+        return sawUsbBus && sawHardwareRoot ? true : null;
+    }
+
+    public static bool IsPhysicalUsb(string path)
+    {
+        var parts = path.Split('#');
+        if (parts.Length < 4) return false;
+        return TryClassifyUsbPhysicalInstanceId(@"HID\" + parts[1] + @"\" + parts[2]) == true;
     }
 
     public static bool IsPhysicalInstanceId(string instanceId) => TryClassifyInstanceId(instanceId) == true;
