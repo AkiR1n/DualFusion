@@ -159,11 +159,289 @@ sealed record TriggerPair(bool Enabled,TriggerSetting Left,TriggerSetting Right)
         pair:throw new InvalidDataException(L.T("扳机设置无效","Invalid trigger settings"));
 }
 
+static class GamepadCombo
+{
+    // Bit-packed multi-button gamepad combo encoding (100% backward-compatible with legacy 0..17 single targets):
+    //   0               : None (unmapped / no output)
+    //   1..17           : Legacy single gamepad target (exact index into Profile.Targets)
+    //   ComboFlag | mask: Multi-button gamepad combo (2..MaxButtons targets pressed simultaneously)
+    //     bit 24 (0x0100_0000) : ComboFlag (positive int, always > 0)
+    //     bits 1..17           : Standard targets (bit t = Profile.Targets[t]: 1=A/× .. 17=Guide/PS)
+    //     bits 18..21          : Left Stick full analog directions (18=L↑, 19=L↓, 20=L←, 21=L→)
+    //     bit 22               : Touchpad Click (22=Touchpad, active in DS5/DSE/DS4 modes)
+    public const int ComboFlag = 0x0100_0000;
+    public const int MinButtons = 2;
+    public const int MaxButtons = 4;
+
+    public const int TargetNone = 0;
+    public const int TargetA = 1;
+    public const int TargetB = 2;
+    public const int TargetX = 3;
+    public const int TargetY = 4;
+    public const int TargetDpadUp = 5;
+    public const int TargetDpadDown = 6;
+    public const int TargetDpadLeft = 7;
+    public const int TargetDpadRight = 8;
+    public const int TargetBack = 9;
+    public const int TargetStart = 10;
+    public const int TargetLB = 11;
+    public const int TargetRB = 12;
+    public const int TargetLS = 13;
+    public const int TargetRS = 14;
+    public const int TargetLT = 15;
+    public const int TargetRT = 16;
+    public const int TargetGuide = 17;
+
+    // Extended combo-capable analog/Sony targets (18..22)
+    public const int TargetStickUp = 18;
+    public const int TargetStickDown = 19;
+    public const int TargetStickLeft = 20;
+    public const int TargetStickRight = 21;
+    public const int TargetTouchClick = 22;
+
+    public const int MaxTargetId = TargetTouchClick;
+    public const int ValidMaskBits = ((1 << (MaxTargetId + 1)) - 1) & ~1; // bits 1..22
+    // Standard digital button bits in Mapper.Masks (1..14 and 17; excludes analog LT=15, RT=16)
+    public const int DigitalMaskBits = 0x0002_7FFE;
+
+    public const int DpadVerticalPair = (1 << TargetDpadUp) | (1 << TargetDpadDown);
+    public const int DpadHorizontalPair = (1 << TargetDpadLeft) | (1 << TargetDpadRight);
+    public const int StickVerticalPair = (1 << TargetStickUp) | (1 << TargetStickDown);
+    public const int StickHorizontalPair = (1 << TargetStickLeft) | (1 << TargetStickRight);
+
+    // Ergonomic display order: Triggers -> Bumpers -> D-Pad -> Left Stick -> Face -> Sticks -> System/Touchpad
+    public static readonly int[] DisplayOrder =
+    [
+        TargetLT, TargetRT,
+        TargetLB, TargetRB,
+        TargetDpadUp, TargetDpadDown, TargetDpadLeft, TargetDpadRight,
+        TargetStickUp, TargetStickDown, TargetStickLeft, TargetStickRight,
+        TargetA, TargetB, TargetX, TargetY,
+        TargetLS, TargetRS,
+        TargetBack, TargetStart, TargetTouchClick, TargetGuide
+    ];
+
+    public static bool IsCombo(int value) => value > 0 && (value & ComboFlag) != 0;
+
+    public static int MaskOf(int value)
+    {
+        if (value is >= 1 and < 18) return 1 << value;
+        if (IsCombo(value)) return value & ~ComboFlag;
+        return 0;
+    }
+
+    public static int Count(int value)
+    {
+        int mask = MaskOf(value) & ValidMaskBits;
+        return System.Numerics.BitOperations.PopCount((uint)mask);
+    }
+
+    public static bool HasOpposingDirections(int mask) =>
+        (mask & DpadVerticalPair) == DpadVerticalPair
+        || (mask & DpadHorizontalPair) == DpadHorizontalPair
+        || (mask & StickVerticalPair) == StickVerticalPair
+        || (mask & StickHorizontalPair) == StickHorizontalPair;
+
+    public static int OpposingTarget(int target) => target switch
+    {
+        TargetDpadUp => TargetDpadDown,
+        TargetDpadDown => TargetDpadUp,
+        TargetDpadLeft => TargetDpadRight,
+        TargetDpadRight => TargetDpadLeft,
+        TargetStickUp => TargetStickDown,
+        TargetStickDown => TargetStickUp,
+        TargetStickLeft => TargetStickRight,
+        TargetStickRight => TargetStickLeft,
+        _ => 0
+    };
+
+    public static bool IsValid(int value, bool allowInherit = false)
+    {
+        if (allowInherit && value == -1) return true;
+        if (value is >= 0 and < 18) return true;
+        if (!IsCombo(value)) return false;
+        int mask = value & ~ComboFlag;
+        if ((mask & ~ValidMaskBits) != 0) return false;
+        int count = System.Numerics.BitOperations.PopCount((uint)mask);
+        if (count < MinButtons || count > MaxButtons) return false;
+        return !HasOpposingDirections(mask);
+    }
+
+    public static bool TryPack(ReadOnlySpan<int> targets, out int encoded)
+    {
+        int mask = 0;
+        for (int i = 0; i < targets.Length; i++)
+        {
+            int t = targets[i];
+            if (t == 0) continue;
+            if (t < 1 || t > MaxTargetId) { encoded = 0; return false; }
+            mask |= 1 << t;
+        }
+        if (mask == 0) { encoded = 0; return true; }
+        if (HasOpposingDirections(mask)) { encoded = 0; return false; }
+        int count = System.Numerics.BitOperations.PopCount((uint)mask);
+        if (count == 1)
+        {
+            int single = System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
+            if (single < 18) { encoded = single; return true; }
+            encoded = 0;
+            return false;
+        }
+        if (count > MaxButtons) { encoded = 0; return false; }
+        encoded = ComboFlag | mask;
+        return true;
+    }
+
+    public static int Pack(params int[] targets) =>
+        TryPack(targets, out int encoded)
+            ? encoded
+            : throw new ArgumentException("Invalid gamepad combo targets.");
+
+    public static int FromMask(int mask)
+    {
+        mask &= ValidMaskBits;
+        if (mask == 0 || HasOpposingDirections(mask)) return 0;
+        int count = System.Numerics.BitOperations.PopCount((uint)mask);
+        if (count == 1)
+        {
+            int single = System.Numerics.BitOperations.TrailingZeroCount((uint)mask);
+            return single < 18 ? single : 0;
+        }
+        if (count > MaxButtons) return 0;
+        return ComboFlag | mask;
+    }
+
+    // Toggles a target bit inside a builder mask while enforcing opposing-direction mutual exclusion and MaxButtons cap.
+    public static bool ToggleMask(int currentMask, int targetId, out int nextMask)
+    {
+        nextMask = currentMask & ValidMaskBits;
+        if (targetId < 1 || targetId > MaxTargetId) return false;
+        int bit = 1 << targetId;
+        if ((nextMask & bit) != 0)
+        {
+            nextMask &= ~bit;
+            return true;
+        }
+        int opp = OpposingTarget(targetId);
+        int candidate = opp > 0 ? (nextMask & ~(1 << opp)) | bit : (nextMask | bit);
+        if (System.Numerics.BitOperations.PopCount((uint)candidate) > MaxButtons)
+            return false;
+        nextMask = candidate;
+        return true;
+    }
+
+    public static int GetTargets(int value, Span<int> dst)
+    {
+        int mask = MaskOf(value) & ValidMaskBits;
+        if (mask == 0) return 0;
+        int n = 0;
+        for (int i = 0; i < DisplayOrder.Length && n < dst.Length; i++)
+        {
+            int t = DisplayOrder[i];
+            if ((mask & (1 << t)) != 0) dst[n++] = t;
+        }
+        return n;
+    }
+
+    public static string ShortLabel(int targetId, OutputMode mode)
+    {
+        bool sony = mode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4;
+        return targetId switch
+        {
+            TargetA => sony ? "×" : "A",
+            TargetB => sony ? "○" : "B",
+            TargetX => sony ? "□" : "X",
+            TargetY => sony ? "△" : "Y",
+            TargetDpadUp => "↑",
+            TargetDpadDown => "↓",
+            TargetDpadLeft => "←",
+            TargetDpadRight => "→",
+            TargetBack => mode == OutputMode.DS4 ? "Share" : sony ? L.T("创建", "Create") : "Back",
+            TargetStart => sony ? L.T("选项", "Opt") : "Start",
+            TargetLB => sony ? "L1" : "LB",
+            TargetRB => sony ? "R1" : "RB",
+            TargetLS => sony ? "L3" : "LS",
+            TargetRS => sony ? "R3" : "RS",
+            TargetLT => sony ? "L2" : "LT",
+            TargetRT => sony ? "R2" : "RT",
+            TargetGuide => sony ? "PS" : "Guide",
+            TargetStickUp => "L↑",
+            TargetStickDown => "L↓",
+            TargetStickLeft => "L←",
+            TargetStickRight => "L→",
+            TargetTouchClick => L.T("触板", "Pad"),
+            _ => L.T("无", "None")
+        };
+    }
+
+    public static string FullLabel(int targetId, OutputMode mode)
+    {
+        bool sony = mode is OutputMode.DSE or OutputMode.DS5 or OutputMode.DS4;
+        return targetId switch
+        {
+            TargetA => sony ? L.T("× 叉", "× Cross") : "A",
+            TargetB => sony ? L.T("○ 圆圈", "○ Circle") : "B",
+            TargetX => sony ? L.T("□ 方块", "□ Square") : "X",
+            TargetY => sony ? L.T("△ 三角", "△ Triangle") : "Y",
+            TargetDpadUp => L.T("方向 ↑", "D-Pad ↑"),
+            TargetDpadDown => L.T("方向 ↓", "D-Pad ↓"),
+            TargetDpadLeft => L.T("方向 ←", "D-Pad ←"),
+            TargetDpadRight => L.T("方向 →", "D-Pad →"),
+            TargetBack => mode == OutputMode.DS4 ? "Share" : sony ? L.T("创建", "Create") : "Back",
+            TargetStart => sony ? L.T("选项", "Options") : "Start",
+            TargetLB => sony ? "L1" : "LB",
+            TargetRB => sony ? "R1" : "RB",
+            TargetLS => sony ? "L3" : "LS",
+            TargetRS => sony ? "R3" : "RS",
+            TargetLT => sony ? "L2" : "LT",
+            TargetRT => sony ? "R2" : "RT",
+            TargetGuide => sony ? "PS" : "Guide",
+            TargetStickUp => L.T("左摇杆 ↑", "L-Stick ↑"),
+            TargetStickDown => L.T("左摇杆 ↓", "L-Stick ↓"),
+            TargetStickLeft => L.T("左摇杆 ←", "L-Stick ←"),
+            TargetStickRight => L.T("左摇杆 →", "L-Stick →"),
+            TargetTouchClick => L.T("触板按下", "Touchpad Click"),
+            _ => L.T("不输出", "None")
+        };
+    }
+
+    public static string FormatMask(int mask, OutputMode mode, bool compact = false)
+    {
+        mask &= ValidMaskBits;
+        if (mask == 0) return "";
+        Span<int> items = stackalloc int[MaxButtons];
+        int n = 0;
+        for (int i = 0; i < DisplayOrder.Length && n < items.Length; i++)
+        {
+            int t = DisplayOrder[i];
+            if ((mask & (1 << t)) != 0) items[n++] = t;
+        }
+        if (n == 0) return "";
+        var parts = new string[n];
+        for (int i = 0; i < n; i++) parts[i] = ShortLabel(items[i], mode);
+        return string.Join(compact ? "+" : " + ", parts);
+    }
+
+    public static string ShortFormat(int value, OutputMode mode)
+    {
+        if (value <= 0) return L.T("不输出", "None");
+        if (!IsCombo(value)) return ShortLabel(value, mode);
+        return FormatMask(MaskOf(value), mode, compact: true);
+    }
+
+    public static string Format(int value, OutputMode mode)
+    {
+        if (value <= 0) return L.T("不输出", "None");
+        if (!IsCombo(value)) return FullLabel(value, mode);
+        return FormatMask(MaskOf(value), mode, compact: false);
+    }
+}
+
 sealed record ChordBinding(int KeyA, int KeyB, int TargetGamepad = 0, int TargetKey = 0)
 {
     public bool Valid =>
         KeyA is >= 0 and < 25 && KeyB is >= 0 and < 25 && KeyA != KeyB
-        && TargetGamepad is >= 0 and < 18
+        && GamepadCombo.IsValid(TargetGamepad)
         && KeyboardOutput.IsValidBinding(TargetKey);
 }
 
@@ -476,12 +754,12 @@ sealed record Profile
             || AltHybridKeys.Length!=Sources.Length || AltHybridKeys.Any(key=>!KeyboardOutput.IsValidBinding(key))
             || HoldHybridKeys.Length!=Sources.Length || HoldHybridKeys.Any(key=>!KeyboardOutput.IsValidBinding(key))
             || Chords.Count > MaxChords || Chords.Any(c => c == null || !c.Valid)
-            || TouchSwipeTargets.Length != 4 || TouchSwipeTargets.Any(x => x < 0 || x >= Targets.Length)
+            || TouchSwipeTargets.Length != 4 || TouchSwipeTargets.Any(x => !GamepadCombo.IsValid(x))
             || TouchSwipeKeys.Length != 4 || TouchSwipeKeys.Any(key => !KeyboardOutput.IsValidBinding(key))
             || ImpulseStrength is < 0 or > 100
-            || Keys == null || Keys.Length != Sources.Length || Keys.Any(x => x < 0 || x >= Targets.Length)
+            || Keys == null || Keys.Length != Sources.Length || Keys.Any(x => !GamepadCombo.IsValid(x))
             || Alternate==null || Hold==null || Alternate.Length!=Keys.Length || Hold.Length!=Keys.Length
-            || Alternate.Concat(Hold).Any(x=>x< -1 || x>=Targets.Length) || Shift<0 || Shift>Sources.Length || HoldMs is <150 or >1200
+            || Alternate.Concat(Hold).Any(x=>!GamepadCombo.IsValid(x, allowInherit: true)) || Shift<0 || Shift>Sources.Length || HoldMs is <150 or >1200
             || TurboHz is <4 or >25
             || Left is <0 or >50 || Right is <0 or >50 || LeftOuter is <60 or >100 || RightOuter is <60 or >100
             || LeftOuter <= Left || RightOuter <= Right
