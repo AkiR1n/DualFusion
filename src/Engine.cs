@@ -32,6 +32,7 @@ sealed record Status(string Model="",string Note="",Frame? Raw=null,Output Mappe
     public bool? PassiveHeadphoneState {get;init;}
     public long DeviceGeneration {get;init;}
     public string DevicePath {get;init;} = "";
+    public string FilterWarning {get;init;} = "";
     public bool XboxOneGipActive {get;init;}
     public bool XboxOneGipFallback {get;init;}
     public int ActiveImpulseStrength {get;init;}
@@ -285,6 +286,31 @@ sealed class Engine : IDisposable
     public volatile Action? PhysicalHeadphonePluggedRequested;
     int pendingHeadphonePlug;
     public bool ConsumePendingHeadphonePlug() => Interlocked.Exchange(ref pendingHeadphonePlug, 0) != 0;
+    int takeoverRecoveryRequested;
+    int takeoverRecoveredByEngine;
+    public bool TakeoverRecoveredByEngine => Volatile.Read(ref takeoverRecoveredByEngine) != 0;
+    bool IsTakeoverRecoveryPending => Volatile.Read(ref takeoverRecoveryRequested) != 0;
+    public void RequestTakeoverRecovery()
+    {
+        Interlocked.Exchange(ref takeoverRecoveryRequested, 1);
+        Wake();
+    }
+    internal static bool TryServiceTakeoverRecovery(
+        ref int requestFlag,
+        ref int recoveredFlag,
+        bool filterActive,
+        bool stopping,
+        bool quiescing,
+        Func<bool> recover)
+    {
+        if (filterActive || stopping || quiescing) return false;
+        if (Interlocked.Exchange(ref requestFlag, 0) == 0) return false;
+        bool ok = false;
+        try { ok = recover(); }
+        catch { ok = false; }
+        if (ok) Volatile.Write(ref recoveredFlag, 1);
+        return ok;
+    }
     void RaisePhysicalHeadphonePlugged()
     {
         AudioGuard.SetPhysicalHeadphoneSafetyState(1);
@@ -1667,6 +1693,14 @@ sealed class Engine : IDisposable
                 // Defensive cleanup of any stale HidHide lease on outer loop entry (non-cycling; intentional
                 // Direct/wired-Sony devnode cycling runs in the session outer finally after all handles close).
                 if(filter.Active)filter.Release(cycleOnRelease: false);
+                // Safe serialized boundary: no active HidHide lease, no open physical HID handles, outside quiescence/shutdown.
+                TryServiceTakeoverRecovery(
+                    ref takeoverRecoveryRequested,
+                    ref takeoverRecoveredByEngine,
+                    filterActive: filter.Active,
+                    stopping: stop.WaitOne(0),
+                    quiescing: IsReclaimQuiescePending,
+                    recover: () => Takeover.Recover());
                 if(initial.Mode==OutputMode.Direct){
                     wiredSonyLatch.Clear();
                     using var directAudio=new AudioGuard();
@@ -2030,7 +2064,7 @@ sealed class Engine : IDisposable
                     try{
                     while(!Restart && !stop.WaitOne(0)){
                         PauseIfReclaimQuiescing();
-                        if (stop.WaitOne(0)) break;
+                        if (stop.WaitOne(0) || IsTakeoverRecoveryPending) break;
                         var rawDesired = Desired;
                         Profile desired = ReferenceEquals(rawDesired, lastRawProfile)
                             ? currentProfile
@@ -2334,7 +2368,7 @@ sealed class Engine : IDisposable
 
                         // Coalesce idle Direct-mode polling cleanly in the kernel (wakes immediately on stop/Desired/WM_DEVICECHANGE).
                         bool wantFastAfter = radialOpen || radialOpening || radialDetector.IsHolding || muteTap.IsHolding || DiagnosticsRequested || directLoadActive;
-                        if (!wantFastAfter && !Restart)
+                        if (!wantFastAfter && !Restart && !IsTakeoverRecoveryPending)
                         {
                             int sleepMs = directMapper.HasActiveTransientPulse ? 12 : !needPassive ? 100 : !probe.Connected ? 60 : wantShortcuts ? 12 : wantTelem ? 16 : 24;
                             if (directKeyReleasePending || directMouseReleasePending || HasDanglingInputs) sleepMs = Math.Min(sleepMs, 50);
@@ -2396,7 +2430,7 @@ sealed class Engine : IDisposable
                     WaitHandle[] waitHandles = [stop, engineWake];
                     while (!Restart && !stop.WaitOne(0) && ReferenceEquals(Desired, rawRef))
                     {
-                        if (IsReclaimQuiescePending) break;
+                        if (IsReclaimQuiescePending || IsTakeoverRecoveryPending) break;
                         if (!Reports.IsDevicePresent(dev.DevicePath)) return true;
                         if (Volatile.Read(ref deviceChangeEpoch) != seenEpoch) break;
                         if (isDevBt && Reports.HasPhysicalUsb()) break;
@@ -2720,7 +2754,7 @@ sealed class Engine : IDisposable
                 var failed=Desired;
                 for(int retry=0;retry<26 && !Restart && ReferenceEquals(Desired,failed);retry++)
                 {
-                    if (IsReclaimQuiescePending) break;
+                    if (IsReclaimQuiescePending || IsTakeoverRecoveryPending) break;
                     RetryDanglingInputs(Environment.TickCount64);
                     if(stop.WaitOne(50))break;
                 }
@@ -2998,6 +3032,7 @@ sealed class Engine : IDisposable
         }
         try{
         while(!Restart && !btIdleExit && !stop.WaitOne(0)){
+            if (IsTakeoverRecoveryPending) break;
             RetryDanglingInputs(Environment.TickCount64, keys, mouse);
             var rawDesired = Desired;
             Profile desired = ReferenceEquals(rawDesired, lastRawDesired) ? p : rawDesired.ForTransport(bt);
@@ -3157,9 +3192,10 @@ sealed class Engine : IDisposable
             var rxAt=ObserveInput==null?default:DateTimeOffset.UtcNow;
             if(len==0)throw new IOException(L.T("连接已断开","Controller disconnected"));
             if(Restart || stop.WaitOne(0) || Desired.ForTransport(bt).Mode != OutputMode.Keyboard)break;
-            // Silently ignore Bluetooth 0xD4 wireless mic uplink & non-gamepad 0x31 sub-frames without resetting held keys,
-            // while still advancing silence/focus-loss checks so held keys/mouse cannot stick if gamepad frames cease.
-            if(bt && (BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out _) || (len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01)))){
+            // Silently ignore Bluetooth 0xD4 wireless mic uplink & non-gamepad 0x31 sub-frames (byte 1 low-nibble tag != 0x01,
+            // per Linux HID 0x31 tag 1=gamepad / tag 2=mic spec) without resetting held keys, while still advancing
+            // silence/focus-loss checks so held keys/mouse cannot stick if gamepad frames cease.
+            if(bt && (BluetoothPacer.TryExtractBtMicPacket(raw.AsSpan(0,len),out _) || Frame.IsNonGamepadBt31(raw.AsSpan(0,len)))){
                 long nonGameTick = Environment.TickCount64;
                 if(kbQuietSince<0) kbQuietSince=nonGameTick;
                 RetryDanglingInputs(nonGameTick, keys, mouse);
@@ -3344,8 +3380,9 @@ sealed class Engine : IDisposable
         var clock=Stopwatch.StartNew();
         long start=0,ui=-100,feedback=-100,calEnd=0,prev=0;
         string warning="";
+        string optionalAdvisory="";
         btAudioWarning="";
-        string EffectiveWarning()=>warning!=""?warning:filterWarning!=""?filterWarning:btAudioWarning;
+        string EffectiveWarning()=>FooterNoticeEvaluator.ResolveEffectiveWarning(warning,filterWarning,btAudioWarning,optionalAdvisory);
         bool lit=false,resist=false,feedbackError=false,loadTestActive=false,impulseTestActive=false;
         bool btLightbarInitDone=!bt;
         long btLightbarInitNextRetryMs=0;
@@ -3800,6 +3837,7 @@ sealed class Engine : IDisposable
         void Reset()
         {
             btAudioWarning = "";
+            optionalAdvisory = "";
             direct02Active = false;
             lastImpL = 0;
             lastImpR = 0;
@@ -3909,6 +3947,7 @@ sealed class Engine : IDisposable
                 // receives IsInputRedirectedChanged. Keep the virtual slot across it.
                 var loopDesired=ResolveDesired();
                 if(!loopDesired.Virtual)break;
+                if(IsTakeoverRecoveryPending && !loopDesired.Managed)break;
                 if(bt){
                     int curEpoch=Volatile.Read(ref deviceChangeEpoch);
                     long nowPreempt=Environment.TickCount64;
@@ -3994,7 +4033,7 @@ sealed class Engine : IDisposable
                         if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                             ui=clock.ElapsedMilliseconds;
                             string idleNote=GameBarFocused?effective.ModeName+" · Game Bar":effective.ModeName+L.T(" · 已连接"," · Connected");
-                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
+                            Current=new(model,idleNote,lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=GameBarFocused,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,FilterWarning=filterWarning,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
                         }
                         continue;
                     }
@@ -4056,7 +4095,7 @@ sealed class Engine : IDisposable
                             }
                             if(clock.ElapsedMilliseconds-ui>=120 && target!=null){
                                 ui=clock.ElapsedMilliseconds;
-                                Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
+                                Current=new(model,effective.ModeName+" · Game Bar",lastFrame,default,rate,effective.Xbox,effective.Title,EffectiveWarning(),effective.Mode,filter.Active,false){OverlayInput=true,ProbedConnected=true,ProbedBluetooth=bt,DeviceGeneration=devGen,DevicePath=devPath,FilterWarning=filterWarning,XboxOneGipActive=target is XboxOneGip,XboxOneGipFallback=effective.Xbox && effective.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,ActiveImpulseStrength=effective.ImpulseStrength,ActiveHasCustomResistance=effective.HasResistance,ActiveProfileKey=effective.RuntimeKey,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
                             }
                             continue;
                         }
@@ -4115,8 +4154,9 @@ sealed class Engine : IDisposable
                     }
                     continue;
                 }
-                // Silently drop other non-gamepad BT 0x31 DSP/audio sub-frames (low nibble != 0x00/0x01) without counting as parse errors!
-                if(bt && len>=2 && raw[0]==0x31 && (raw[1]&0x0F) is not (0x00 or 0x01)){
+                // Silently drop other non-gamepad BT 0x31 DSP/audio sub-frames (byte 1 low-nibble tag != 0x01,
+                // per Linux HID 0x31 tag 1=gamepad / tag 2=mic spec) without counting as parse errors!
+                if(bt && Frame.IsNonGamepadBt31(raw.AsSpan(0,len))){
                     btPacer?.ObserveNonGamepad31(raw.AsSpan(0,len));
                     long nonGameTick = Environment.TickCount64;
                     CheckVirtualSilenceZeroing(nonGameTick);
@@ -4222,7 +4262,7 @@ sealed class Engine : IDisposable
                     if (liveOnlyDelta)
                     {
                         bool fallbackActive = IsXboxTarget(target) && !desired.Xbox;
-                        effective = fallbackActive ? desired with { Mode = OutputMode.XInput } : desired;
+                        effective = fallbackActive ? desired.WithFallbackMode(OutputMode.XInput) : desired;
                         if (desired.MuteMic != last!.MuteMic) audio.ClearManualMicOverride();
                         if (!bt && (effective.Speaker != last.Speaker || effective.MuteMic != last.MuteMic))
                         {
@@ -4624,15 +4664,15 @@ sealed class Engine : IDisposable
                                         {
                                             Log.Write("复合 DS5 音频监控启动失败（手柄输出仍继续运行）：" + monEx.Message);
                                         }
+                                        optionalAdvisory = "";
                                     }else{
-                                        if(bt){
-                                            warning = L.T("蓝牙全功能需安装 USB/IP 驱动（设置 → 驱动）","Install USB/IP driver in Settings → Drivers for wireless full features");
-                                        }else{
-                                            warning = L.T("有线 DS5 喇叭与 4ch 触觉需 USB/IP 驱动（设置 → 驱动），或切回直连模式","Wired DS5 speaker & 4ch haptics need USB/IP driver (Settings → Drivers), or use Direct mode");
+                                        optionalAdvisory = FooterNoticeEvaluator.PureHidOptionalMessage(bt);
+                                        if(!bt){
                                             Log.Write($"有线虚拟 {desired.ModeName} 已启动（纯 HID 模式，未装 USB/IP，无虚拟声卡桥接）");
                                         }
                                     }
                                 }else{
+                                    optionalAdvisory = "";
                                     target=desired.Mode switch {
                                         OutputMode.XInput=>CreateXboxTarget(desired),
                                         OutputMode.DS4=>new DualShock(),
@@ -4684,7 +4724,8 @@ sealed class Engine : IDisposable
                             }
                         }
                         if(IsXboxTarget(target) && !desired.Xbox){
-                            effective=desired with{Mode=OutputMode.XInput};
+                            optionalAdvisory="";
+                            effective=desired.WithFallbackMode(OutputMode.XInput);
                             warning=L.F("{0} 不可用，已切至 XInput。请检查驱动与管理员权限。","{0} unavailable; fell back to XInput. Check drivers and admin privileges.", desired.ModeName);
                         }
                         if(!desired.Managed || target==null){
@@ -4693,7 +4734,7 @@ sealed class Engine : IDisposable
                         }
                         if(!bt && (last==null || effective.Speaker!=last.Speaker || effective.MuteMic!=last.MuteMic)){
                             if (last != null && effective.MuteMic != last.MuteMic) audio.ClearManualMicOverride();
-                            try{audio.Apply(effective);}catch(Exception e){warning+=L.T(" 音频："," Audio: ")+e.Message;Log.Write(e.Message);}
+                            try{audio.Apply(effective);}catch(Exception e){warning = warning == "" ? L.T("音频：","Audio: ")+e.Message : warning+L.T(" 音频："," Audio: ")+e.Message;Log.Write(e.Message);}
                         }
                         usbBridge?.SetRumblePct(effective.Rumble);
                         bool carryUniversal = mapper.HasSuppressedUniversalShortcuts;
@@ -4782,7 +4823,7 @@ sealed class Engine : IDisposable
                     if(now-start>=1000){rate=(int)Math.Round(count*1000d/(now-start));count=0;start=now;}
                     if(now-ui>=32){
                         string note=target==null?L.T("转换未就绪","Output not ready"):p.ModeName+L.T(" · 轮盘菜单"," · Radial Menu");
-                        Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,EffectiveWarning(),target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
+                        Current=new(model,note,f,default,rate,target!=null && p.Xbox,p.Title,EffectiveWarning(),target==null?OutputMode.Direct:p.Mode,filter.Active,false){OverlayInput=fromOverlay,DeviceGeneration=devGen,DevicePath=devPath,FilterWarning=filterWarning,StabilizedBattery=lastStableBat,StabilizedCharging=lastStableChg,ChargeEta=lastChargeEta};
                         ui=now;
                     }
                     continue;
@@ -4830,7 +4871,7 @@ sealed class Engine : IDisposable
                     if(pressed)Interlocked.Exchange(ref GuideUntil,Environment.TickCount64+1100);
                     bool open=pressed && GuideSwitch.NeedsShortcut(p.Guide,!UseGameBarShortcut);
                     bool suppressRawTouchClick = touchSuppressed || mapper.SuppressNativeTouchClick;
-                    touch = !p.Xbox && !suppressRawTouchClick && guarded.Held(17);
+                    touch = !p.Xbox && ((!suppressRawTouchClick && guarded.Held(17)) || mapped.TouchClick);
                     var sent=p.Xbox?GuideSwitch.Report(mapped,p.Guide):mapped;
                     ReadOnlySpan<byte> submitRaw = raw.AsSpan(0, len);
                     bool suppressRawTouchFingers = touchSuppressed || p.TouchMouse || p.TouchSwipe;
@@ -5185,6 +5226,7 @@ sealed class Engine : IDisposable
                         OverlayInput = fromOverlay,
                         DeviceGeneration = devGen,
                         DevicePath = devPath,
+                        FilterWarning = filterWarning,
                         XboxOneGipActive = target is XboxOneGip,
                         XboxOneGipFallback = p.Xbox && p.XboxImpulseTriggers && gipFailedPersistent && target is Xbox,
                         ActiveImpulseStrength = p.ImpulseStrength,
