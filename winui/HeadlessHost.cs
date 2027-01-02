@@ -525,7 +525,7 @@ internal static class HeadlessHost
                 UpdateRequest = updateRequest = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\DualFusion.Update." + Environment.ProcessId),
                 Engine = engine,
                 Shell = null!,
-                Foreground = fgMon = new ForegroundMonitor(),
+                Foreground = fgMon = new ForegroundMonitor(config),
                 Config = config,
                 General = general,
                 Triggers = triggers,
@@ -1025,6 +1025,7 @@ internal static class HeadlessHost
             takeoverGate.CompleteLoopExitOnSta(wantQuit, paused, () => shell.BeginAdminTakeoverHandoff());
 
             shell.StopTimer();
+            shell.SuspendTrayScrollForHandoff();
             if (wantQuit)
             {
                 try { updateRequest.Dispose(); } catch { }

@@ -113,6 +113,7 @@ public partial class App : Application
     Mutex? elevatedMutex;
     EventWaitHandle? updateRequest;
     ForegroundMonitor? foregroundMonitor;
+    internal int ForegroundTrackedCount => foregroundMonitor?.TrackedCount ?? 0;
     GameBarMonitor? gameBarMonitor;
     bool gameBarRedirected;
     bool trayLaunch;
@@ -960,6 +961,7 @@ public partial class App : Application
                 };
                 shell.TrayScrolled += delta => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnTrayIconScrolled(delta), "TrayScroll");
                 shell.SetTrayScrollEnabled(General.TrayScroll);
+                shell.ResumeTrayScrollAfterHandoff();
                 if (coldNoTrayHandoff) RegisterShortcuts();
             }
             else
@@ -983,7 +985,8 @@ public partial class App : Application
             }
 
             // Phase 1: Win32 SetWinEventHook foreground monitor replaces 240 ms / 700 ms polling.
-            foregroundMonitor ??= new ForegroundMonitor();
+            foregroundMonitor ??= new ForegroundMonitor(Config);
+            foregroundMonitor.SyncWatchPaths(Config);
             foregroundMonitor.ForegroundChanged += path => TryEnqueueUi(quickWindow.DispatcherQueue, () => OnForegroundChanged(path), "ForegroundChanged");
 
             timer = quickWindow.DispatcherQueue.CreateTimer();
@@ -2746,6 +2749,8 @@ public partial class App : Application
 
     internal void Reload(int i)
     {
+        foregroundMonitor?.SyncWatchPaths(Config);
+        nextProcessSweep = 0;
         index = i;
         Select(i);
     }
@@ -3084,6 +3089,7 @@ public partial class App : Application
 
     void Apply(bool force = false)
     {
+        foregroundMonitor?.SyncWatchPaths(Config);
         if (radial?.IsOpen == true && radialTarget != null && Config.Profiles.Contains(radialTarget))
         {
             if (force && engine != null) engine.Desired = radialTarget.Effective(Manage, Paused, Triggers);
@@ -3252,6 +3258,9 @@ public partial class App : Application
             }
             else if (foregroundMonitor.PruneExitedTracked())
             {
+                // Run immediate replacement check (bypasses 5s throttle via urgentSweepNeeded) before Apply()
+                // so a surviving sibling multi-instance process prevents false profile fallback.
+                foregroundMonitor.SweepMissingWatchPaths(Config, now);
                 Apply();
             }
             if (opening || !foregroundMonitor.HookInstalled)
@@ -3457,6 +3466,20 @@ public partial class App : Application
             PreviewingProfile: PreviewingProfile);
     }
 
+    static bool ShouldAllowBlockingIdleCompact(bool initialAllow, Engine? eng)
+    {
+        if (!initialAllow) return false;
+        if (eng == null) return true;
+        var s = eng.Current;
+        return !s.Virtual
+            && !s.Xbox
+            && !s.XboxOneGipActive
+            && !eng.IsVirtualSessionActive
+            && !eng.IsKeyboardSessionActive
+            && !eng.IsUsbAudioBridgeActive
+            && !eng.IsBtPacerActive;
+    }
+
     internal void TrimInProcessMemoryForIdle(bool allowBlockingCompact)
     {
         if (quitting) return;
@@ -3534,7 +3557,8 @@ public partial class App : Application
                             deferred = !quitting;
                             return;
                         }
-                        if (allowBlockingCompact)
+                        bool effectiveCompact = ShouldAllowBlockingIdleCompact(allowBlockingCompact, eng);
+                        if (effectiveCompact)
                         {
                             System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
                             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
@@ -3543,7 +3567,10 @@ public partial class App : Application
                         {
                             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
                         }
-                        if (!quitting) CoreRuntime.TryTrimWorkingSet();
+                        // Re-check live session activity right before evicting OS working-set pages so a newly activated
+                        // virtual controller, keyboard, or audio bridge never suffers forced page-fault stalls.
+                        if (!quitting && ShouldAllowBlockingIdleCompact(effectiveCompact, eng))
+                            CoreRuntime.TryTrimWorkingSet();
                     }
                     catch { }
                     finally

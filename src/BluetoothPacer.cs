@@ -2406,6 +2406,18 @@ internal sealed class BluetoothPacer : IDisposable
                 out64[outIdx++] = unchecked((byte)(sbyte)qR);
             }
         }
+
+        // Flush decaying IIR states to zero well above the IEEE 754 double subnormal threshold (~2.225e-308).
+        // Per-block attenuation of hpR=0.9992 is 0.6638 and biquad pole radius^512 is ~2.6e-24, so flushing
+        // below 1e-18 (-360 dBFS) guarantees zero subnormal FP stalls during silent stretches with zero audio impact.
+        const double flushZero = 1e-18;
+        if (Math.Abs(stL.HpY) < flushZero) stL.HpY = 0.0;
+        if (Math.Abs(stL.Y1) < flushZero) stL.Y1 = 0.0;
+        if (Math.Abs(stL.Y2) < flushZero) stL.Y2 = 0.0;
+        if (Math.Abs(stR.HpY) < flushZero) stR.HpY = 0.0;
+        if (Math.Abs(stR.Y1) < flushZero) stR.Y1 = 0.0;
+        if (Math.Abs(stR.Y2) < flushZero) stR.Y2 = 0.0;
+
         return active;
     }
 

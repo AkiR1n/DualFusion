@@ -827,6 +827,8 @@ sealed class InputStream : IDisposable
     int disposeCloseFailed;
     bool readActive;
     bool readDisposed;
+    byte[]? exclusiveReadBuf;
+    internal int ExclusiveReadBufAllocCountForTesting { get; private set; }
     internal const int WriteGateTimeoutMs = 250;
     public bool Locked=>exclusive!=null;
     public bool IsDisposed => System.Threading.Volatile.Read(ref disposedFlag) != 0;
@@ -1364,6 +1366,7 @@ sealed class InputStream : IDisposable
         }
         System.Threading.CancellationTokenSource localCts;
         bool ownsSharedReadCts;
+        byte[] opBuf;
         lock (readGate)
         {
             if (readDisposed || IsDisposed) throw new ObjectDisposedException(nameof(InputStream));
@@ -1377,10 +1380,24 @@ sealed class InputStream : IDisposable
             localCts = readTimeout ?? (readTimeout = new());
             readActive = true;
             ownsSharedReadCts = true;
+            // Transfer sole ownership of the reusable buffer to this active ReadAsync so hot-path
+            // 250-1000 Hz reads incur zero per-report heap allocations, while a timed-out/detached
+            // IRP keeps exclusive ownership of its detached buffer without aliasing future reads.
+            if (exclusiveReadBuf != null && exclusiveReadBuf.Length == data.Length)
+            {
+                opBuf = exclusiveReadBuf;
+                exclusiveReadBuf = null;
+            }
+            else
+            {
+                exclusiveReadBuf = null;
+                opBuf = new byte[data.Length];
+                ExclusiveReadBufAllocCountForTesting++;
+            }
         }
-        var opBuf = new byte[data.Length];
         System.Threading.Tasks.Task<int>? readTask = null;
         bool detached = false;
+        bool completedCleanly = false;
         try
         {
             localCts.CancelAfter(wait);
@@ -1429,6 +1446,7 @@ sealed class InputStream : IDisposable
                 throw new TimeoutException(L.T("手柄读取超时","Controller read timed out"));
             }
             int got = readTask.Result;
+            completedCleanly = true;
             if (got > 0) Buffer.BlockCopy(opBuf, 0, data, 0, Math.Min(got, data.Length));
             return got;
         }
@@ -1442,6 +1460,8 @@ sealed class InputStream : IDisposable
                     lock (readGate)
                     {
                         readActive = false;
+                        if (completedCleanly && !readDisposed && !IsDisposed)
+                            exclusiveReadBuf = opBuf;
                         if (readDisposed || IsDisposed)
                         {
                             if (ReferenceEquals(readTimeout, localCts))
@@ -2110,6 +2130,7 @@ sealed class InputStream : IDisposable
         lock (readGate)
         {
             readDisposed = true;
+            exclusiveReadBuf = null;
             readCtsToCancel = readTimeout;
             if (!readActive)
             {

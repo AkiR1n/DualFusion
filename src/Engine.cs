@@ -393,6 +393,18 @@ sealed class Engine : IDisposable
         SignalCompositeAudioWake();
         Wake();
     }
+
+    // Backoff schedule for composite DS5 virtual audio endpoint monitoring:
+    // fast retries during initial 20 s mount window, moderate retries for 1 min while still mounting
+    // or showing a warning, and low-churn steady-state polling thereafter (WM_DEVICECHANGE / RecheckCompositeAudio still wake immediately).
+    internal static int ComputeCompositeAudioPollMs(bool stillMounting, long elapsedSinceMountMs, bool hasWarning)
+    {
+        if (stillMounting)
+            return elapsedSinceMountMs < 20_000 ? 1500 : elapsedSinceMountMs < 60_000 ? 5000 : 15000;
+        if (hasWarning)
+            return elapsedSinceMountMs < 60_000 ? 5000 : 15000;
+        return 60000;
+    }
     public BtDebugSnapshot GetBtDebugSnapshot() => activeBtPacer?.GetDebugSnapshot() ?? default;
     volatile bool activeUsbBridge;
     volatile bool activeVirtualSession;
@@ -4414,7 +4426,15 @@ sealed class Engine : IDisposable
                                             {
                                                 bool StillCurrent() => !sessionToken.IsCancellationRequested && Interlocked.Read(ref compositeSessionGen) == mySessionGen;
                                                 WaitHandle[] waits = [sessionToken.WaitHandle, localWake];
-                                                bool WaitOrCancel(int ms) => !StillCurrent() || WaitHandle.WaitAny(waits, ms) == 0 || !StillCurrent();
+                                                // Returns: 0 = canceled/stale, 1 = woken by device change or manual recheck, 2 = poll timer elapsed.
+                                                int WaitOrCancelResult(int ms)
+                                                {
+                                                    if (!StillCurrent()) return 0;
+                                                    int idx = WaitHandle.WaitAny(waits, ms);
+                                                    if (idx == 0 || !StillCurrent()) return 0;
+                                                    return idx == 1 ? 1 : 2;
+                                                }
+                                                bool WaitOrCancel(int ms) => WaitOrCancelResult(ms) == 0;
                                                 string mountedVirtualRenderId = "";
                                                 string mountedVirtualCaptureId = "";
                                                 bool allowSystemAudioConfig = !StoreEnv.IsStoreBuild && !StoreEnv.IsPackaged;
@@ -4633,13 +4653,21 @@ sealed class Engine : IDisposable
                                                 while (StillCurrent())
                                                 {
                                                     long pollNow = Environment.TickCount64;
-                                                    bool fastMountRetry = stillMounting && (pollNow - monitorStartTick < 20_000);
+                                                    long elapsedMs = pollNow - monitorStartTick;
+                                                    bool fastMountRetry = stillMounting && elapsedMs < 20_000;
                                                     bool antiHijackActive = allowSystemAudioConfig && antiHijack.IsAnyWindowActive(pollNow);
-                                                    int pollMs = antiHijackActive ? 1000 : fastMountRetry ? 1500 : btAudioWarning.Length > 0 ? 3500 : 15000;
-                                                    if (WaitOrCancel(pollMs)) return;
+                                                    int pollMs = antiHijackActive
+                                                        ? 1000
+                                                        : ComputeCompositeAudioPollMs(stillMounting, elapsedMs, btAudioWarning.Length > 0);
+                                                    int waitRes = WaitOrCancelResult(pollMs);
+                                                    if (waitRes == 0) return;
                                                     try
                                                     {
-                                                        AudioGuard.InvalidateCache();
+                                                        // Keep AudioGuard's static hardware-meta cache warm on steady-state timer polls
+                                                        // (Inspect still reads live MixFormat/State/Volume), and only wipe cache during
+                                                        // initial mount or explicit device-change/recheck wakeups.
+                                                        if (fastMountRetry || waitRes == 1)
+                                                            AudioGuard.InvalidateCache();
                                                         stillMounting = RefreshCompositeWarning(ref volOk);
                                                     }
                                                     catch (OperationCanceledException) { return; }

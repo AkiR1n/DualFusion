@@ -23,7 +23,7 @@ public sealed partial class Dashboard
             app.Config.KeepRunning,app.AlwaysAdmin,app.engine?.GameBarFocused==true,app.Triggers,
             ActualTheme.ToString(),XamlRoot?.RasterizationScale??1,
             bundle?DebugReport.SettingsSnapshot(app):null,history.Rows,history.Dropped,
-            app.engine?.GetBtDebugSnapshot()??default,app.engine?.IsUsbAudioBridgeActive==true);
+            app.engine?.GetBtDebugSnapshot()??default,app.engine?.IsUsbAudioBridgeActive==true,app.ForegroundTrackedCount);
     }
     internal Task<string> ExportDebug(string folder,bool operations=true,bool original=false){
         var snapshot=Snapshot(true,operations);
