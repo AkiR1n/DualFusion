@@ -8938,6 +8938,86 @@ static class Tests
                     }
                 }
             }
+            {
+                // ---- TrayRecreatePolicy, TrayCoordinator auto-dismiss guard, HideQuick resolution & PR #36 on-demand scroll hook alignment ----
+                // 1) TrayRecreatePolicy progressive backoff, bounded exhaustion, TaskbarCreated reset, and recovery reset
+                var trayPol = new TrayRecreatePolicy();
+                trayPol.OnTrayState(hasTray: true, nowMs: 1_000);
+                Check(!trayPol.IsRetryArmed && !trayPol.ShouldRetryNow(hasTray: true, nowMs: 5_000) && !trayPol.ShouldRetryNow(hasTray: false, nowMs: 5_000),
+                      "TrayRecreatePolicy stays idle when initial tray creation succeeds");
+
+                trayPol.OnTrayState(hasTray: false, nowMs: 1_000);
+                Check(trayPol.IsRetryArmed && !trayPol.ShouldRetryNow(hasTray: false, nowMs: 1_999) && trayPol.ShouldRetryNow(hasTray: false, nowMs: 2_000),
+                      "TrayRecreatePolicy arms 1s initial retry when cold-start NIM_ADD fails");
+
+                long[] trayExpectedDelays = [2_000, 4_000, 8_000, 15_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000];
+                long trayNow = 2_000;
+                for (int stepIdx = 0; stepIdx < trayExpectedDelays.Length; stepIdx++)
+                {
+                    Check(!trayPol.RecordAttemptResult(succeeded: false, nowMs: trayNow), "TrayRecreatePolicy records failed attempt");
+                    Check(trayPol.Attempts == stepIdx + 1 && trayPol.IsRetryArmed &&
+                          !trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + trayExpectedDelays[stepIdx] - 1) &&
+                          trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + trayExpectedDelays[stepIdx]),
+                          $"TrayRecreatePolicy schedules bounded backoff step {stepIdx + 1} ({trayExpectedDelays[stepIdx]}ms)");
+                    trayNow += trayExpectedDelays[stepIdx];
+                }
+                // 12th failure exhausts automatic background budget
+                Check(!trayPol.RecordAttemptResult(succeeded: false, nowMs: trayNow) &&
+                      trayPol.Attempts == TrayRecreatePolicy.MaxAttempts && trayPol.IsExhausted &&
+                      !trayPol.IsRetryArmed && !trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + 1_000_000),
+                      "TrayRecreatePolicy stops automatic retries cleanly after MaxAttempts");
+
+                // Explorer TaskbarCreated failure re-arms a fresh retry budget; success resets completely
+                trayPol.OnTaskbarCreatedFailed(nowMs: trayNow + 5_000);
+                Check(trayPol.Attempts == 0 && trayPol.IsRetryArmed && !trayPol.IsExhausted &&
+                      !trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + 5_999) &&
+                      trayPol.ShouldRetryNow(hasTray: false, nowMs: trayNow + 6_000),
+                      "TrayRecreatePolicy resets and re-arms on TaskbarCreated failure");
+                Check(trayPol.RecordAttemptResult(succeeded: true, nowMs: trayNow + 6_000) &&
+                      trayPol.Attempts == 0 && !trayPol.IsRetryArmed && !trayPol.IsExhausted,
+                      "TrayRecreatePolicy clears retry state completely once tray creation succeeds");
+
+                // 2) TrayCoordinator.ShouldAutoDismissOnDeactivate: never hides when pinned or without tray icon
+                Check(TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: false, canAutoDismiss: true) &&
+                      !TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: false, canAutoDismiss: false) &&
+                      !TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: true, canAutoDismiss: true) &&
+                      !TrayCoordinator.ShouldAutoDismissOnDeactivate(pinned: true, canAutoDismiss: false),
+                      "TrayCoordinator.ShouldAutoDismissOnDeactivate blocks blur-hide when pinned or when tray icon is unavailable");
+
+                // 3) App.ResolveHideQuickOutcome & ShouldHideMinimizedOnTrayRecovered
+                int trayRestoreCalls = 0;
+                Check(App.ResolveHideQuickOutcome(hasTray: true, () => { trayRestoreCalls++; return true; }) == App.HideQuickOutcome.HideToTray && trayRestoreCalls == 0,
+                      "ResolveHideQuickOutcome hides directly to tray without invoking restore when HasTray is true");
+                Check(App.ResolveHideQuickOutcome(hasTray: false, () => { trayRestoreCalls++; return true; }) == App.HideQuickOutcome.HideToTray && trayRestoreCalls == 1,
+                      "ResolveHideQuickOutcome retries tray restore and hides to tray when restore succeeds");
+                Check(App.ResolveHideQuickOutcome(hasTray: false, () => { trayRestoreCalls++; return false; }) == App.HideQuickOutcome.MinimizeToTaskbar && trayRestoreCalls == 2,
+                      "ResolveHideQuickOutcome falls back to taskbar minimize when HasTray is false and restore fails");
+                Check(App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: false) &&
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: false, isPrimaryMinimized: true, isBusy: false) &&
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: false, isBusy: false) &&
+                      !App.ShouldHideMinimizedOnTrayRecovered(liveHasTray: true, isPrimaryMinimized: true, isBusy: true) &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: true, isBusy: true) == App.TrayAvailabilityAction.DeferWhileMinimizedBusy &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: true, isBusy: false) == App.TrayAvailabilityAction.HideMinimizedAndSyncChrome &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: true, isPrimaryMinimized: false, isBusy: true) == App.TrayAvailabilityAction.SyncChromeOnly &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: false, isPrimaryMinimized: true, isBusy: true) == App.TrayAvailabilityAction.SyncChromeOnly &&
+                      App.ResolveTrayAvailabilityAction(liveHasTray: false, isPrimaryMinimized: true, isBusy: false) == App.TrayAvailabilityAction.SyncChromeOnly,
+                      "ResolveTrayAvailabilityAction defers chrome/hide while minimized+Busy, tucks when Busy clears, and syncs live state otherwise");
+
+                // 4) PR #36 on-demand WH_MOUSE_LL hook alignment across HasTray false -> true -> false transitions
+                var trayScrollPol = new TrayScrollHookPolicy();
+                bool effNoTray = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: false, testingMode: false, hasTray: false, disposed: false);
+                bool effHandoff = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: true, testingMode: false, hasTray: true, disposed: false);
+                bool effRecovered = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: false, testingMode: false, hasTray: true, disposed: false);
+                bool effDisposed = Shell.ComputeEffectiveTrayScrollEnabled(requested: true, handoffSuspended: false, testingMode: false, hasTray: true, disposed: true);
+                trayScrollPol.SetEnabled(effNoTray);
+                bool blockedWithoutTray = !trayScrollPol.Enabled && !trayScrollPol.OnTrayHover(10_000) && !trayScrollPol.HookActive;
+                bool recoverDoesNotEagerHook = !trayScrollPol.SetEnabled(effRecovered) && trayScrollPol.Enabled && !trayScrollPol.HookActive;
+                bool hoverArmsAfterRecover = trayScrollPol.OnTrayHover(10_500) && trayScrollPol.HookActive;
+                bool lossUnhooksImmediately = trayScrollPol.SetEnabled(effNoTray) && !trayScrollPol.Enabled && !trayScrollPol.HookActive;
+                Check(!effNoTray && !effHandoff && effRecovered && !effDisposed &&
+                      blockedWithoutTray && recoverDoesNotEagerHook && hoverArmsAfterRecover && lossUnhooksImmediately,
+                      "Tray icon recovery re-enables TrayScrollHookPolicy on demand without eager WH_MOUSE_LL installation and unhooks immediately on tray loss");
+            }
             if(mode=="--gip-test"){
                 Check(VirtualSense.Elevated && VirtualSense.IsUsbipAvailable(), $"GIP prerequisites ready (elev={VirtualSense.Elevated}, usbip={VirtualSense.IsUsbipAvailable()})");
                 int before = Native.Count();

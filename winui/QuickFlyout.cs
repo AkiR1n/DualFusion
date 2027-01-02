@@ -158,6 +158,7 @@ internal sealed partial class QuickFlyout : UserControl
     internal MenuFlyout BtAudioMenuForSmoke => btAudioMenu;
     internal MenuFlyout DirectMoreMenuForSmoke => directMoreMenu;
     internal Button DirectMoreButtonForSmoke => directMoreBtn;
+    internal Button HideButtonForSmoke => hideButton;
     readonly MenuFlyoutItem directChimeMenuItem;
     readonly MenuFlyoutItem directRefreshMenuItem;
     readonly MenuFlyoutItem directSoundMenuItem;

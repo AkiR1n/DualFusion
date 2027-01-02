@@ -712,6 +712,7 @@ internal static class HeadlessHost
             void SyncTray()
             {
                 if (shell == null) return;
+                if (!shell.HasTray) shell.EnsureTrayIcon();
                 var s = engine.Current;
                 bool? rawBt = s.Connected ? (s.Raw is Frame rf ? rf.BT : s.ProbedBluetooth) : null;
                 bool? effBt = ReconcileTransportState(s, Environment.TickCount64);
