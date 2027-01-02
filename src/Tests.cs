@@ -2893,30 +2893,36 @@ static class Tests
                         Check(!dSess.IsDirty && dBase.XboxImpulseTriggers, "ProfileDraftSession merges XboxImpulseTriggers false->true cleanly");
 
                         // Hotfix batch: USB 0x02 audio-haptics restore, wired composite voice-coil guard, BT overrideTriggers/overrideLight,
-                        // valid_flag2 (0x04) enhanced rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
+                        // valid_flag2 (0x04/0x08) enhanced rumble suppression, UsbAudioBridge 4ch/2ch packing, Weapon (0x25) & Bow (0x22) exact bytes,
                         // TryClassifyInstanceId unknown-devnode safety, and default(DefaultAudioSnapshot) safety
                         var usbRestore = Reports.MakeUsbRestoreAudioHaptics();
-                        Check(usbRestore.Length == 48 && usbRestore[0] == 0x02 && usbRestore[1] == 0x00 &&
-                              usbRestore[2] == 0x40 && usbRestore[37] == 0x00 && usbRestore[39] == 0x00,
-                              "Reports.MakeUsbRestoreAudioHaptics clears classic (0x03) & enhanced (0x04) rumble latches and restores actuator power");
+                        Check(usbRestore.Length == 48 && usbRestore[0] == 0x02 && usbRestore[1] == 0x01 &&
+                              usbRestore[2] == 0x40 && usbRestore[37] == 0x00 && usbRestore[39] == 0x00 &&
+                              Reports.IsAudioHapticsRestore(usbRestore.AsSpan(1, 47)) &&
+                              !Reports.IsClassicRumbleCommand(usbRestore.AsSpan(1, 47)),
+                              "Reports.MakeUsbRestoreAudioHaptics emits explicit 0x01 audio-haptics restore (HAPTICS_SELECT=0) and resets motor power reduction");
 
                         var wiredBody = new byte[47];
-                        wiredBody[0] = 0xFD; // audio routing + triggers + 0x01|0x02 with motors=(0,0)
+                        wiredBody[0] = 0xFD; // audio routing + triggers + 0x01 explicit audio-haptics restore with motors=(0,0)
                         wiredBody[1] = 0x05; // light + mic LED
                         wiredBody[2] = 0; wiredBody[3] = 0;
-                        wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + enhanced rumble (0x04)
+                        wiredBody[38] = 0x06; // valid_flag2: lightbar setup (0x02) + capability bit (0x04)
+                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
                         var wiredPrep = new byte[47];
                         var wiredPrepNoOv = new byte[47];
+                        var wiredClassicZeroPrep = new byte[47];
                         Check(Reports.TryPrepareUsbPassthroughBody47(wiredPrep, wiredBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
-                              (wiredPrep[0] & 0x03) == 0 && (wiredPrep[0] & 0x0C) == 0 && (wiredPrep[0] & 0xF0) == 0xF0 &&
-                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x04) == 0 && (wiredPrep[38] & 0x03) == 0 &&
+                              (wiredPrep[0] & 0x03) == 0x01 && (wiredPrep[0] & 0x0C) == 0 && (wiredPrep[0] & 0xF0) == 0xF0 &&
+                              (wiredPrep[1] & 0x0D) == 0 && (wiredPrep[38] & 0x03) == 0 &&
+                              Reports.IsAudioHapticsRestore(wiredPrep) && !Reports.IsClassicRumbleCommand(wiredPrep) &&
                               Reports.TryPrepareUsbPassthroughBody47(wiredPrepNoOv, wiredBody, 80, overrideTriggers: false, overrideLight: false, suppressGameMicLed: false, voiceCoilActive: true) &&
-                              (wiredPrepNoOv[38] & 0x02) == 0x02,
-                              "TryPrepareUsbPassthroughBody47 strips classic/enhanced zero-motor rumble & f2 lightbar setup under overrideLight while keeping f2&0x02 without overrideLight");
+                              (wiredPrepNoOv[38] & 0x02) == 0x02 &&
+                              Reports.TryPrepareUsbPassthroughBody47(wiredClassicZeroPrep, classicZeroBody, 80, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true, voiceCoilActive: true) &&
+                              (wiredClassicZeroPrep[0] & 0x0F) == 0 && (wiredClassicZeroPrep[38] & 0x0F) == 0,
+                              "TryPrepareUsbPassthroughBody47 preserves FD/04 explicit HD haptics restore while stripping classic 0xFF idle zero rumble & overridden light/triggers/micLed");
 
                         var btPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btPrep, wiredBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
-                        var classicZeroBody = new byte[47]; classicZeroBody[0] = 0xFF; classicZeroBody[1] = 0x05; classicZeroBody[38] = 0x06;
                         var btClassicZeroPrep = new byte[47];
                         Reports.PreparePassthroughBody47(btClassicZeroPrep, classicZeroBody, 80, voiceCoilActive: true, preserveMic: true, overrideTriggers: true, overrideLight: true, suppressGameMicLed: true);
                         Check((btPrep[0] & 0x0F) == 0x01 && (btPrep[1] & 0x0D) == 0 && (btPrep[1] & 0x40) != 0 && (btPrep[38] & 0x03) == 0 &&
@@ -8935,6 +8941,169 @@ static class Tests
                                   "BtPollingAdvisor produces probabilistic Store-safe zh-CN & en-US guidance (with Windows Update priority on Store)");
                         }
                         finally { L.Set(savedLang); }
+                    }
+
+                    // 8) RE4R DualSense Trigger/Rumble MOD regression suite (c_at1g34):
+                    //    - Non-zero f0=0x01 / f0=0x0D (COMPATIBLE_VIBRATION without HAPTICS_SELECT 0x02) & f2=0x04/0x08 rumble classification
+                    //    - BT PreparePassthroughBody47 & USB TryPrepareUsbPassthroughBody47 assert 0x02 on non-zero rumble and preserve triggers
+                    //    - VirtualSense.ExtractUsbOutputBody handles 64B prefixed reports on non-Edge DS5 & 48B prefixed on Edge without shifting
+                    //    - Live BluetoothPacer pipe test: repeated MOD trigger+rumble bursts interleaved with voice-coil init & trigger self-test
+                    {
+                        // 8a) Non-zero COMPATIBLE_VIBRATION (0x01) + adaptive triggers (0x0C) must NOT be misclassified as audio-haptics restore
+                        var modRumble01 = new byte[47];
+                        modRumble01[0] = 0x0D; // 0x01 (COMPATIBLE_VIBRATION) | 0x04 (R2) | 0x08 (L2), NO 0x02 HAPTICS_SELECT
+                        modRumble01[2] = 200;  // motor_right
+                        modRumble01[3] = 160;  // motor_left
+                        modRumble01[10] = 0x26; modRumble01[11] = 0xFF; modRumble01[19] = 25; // R2 vibration trigger
+                        modRumble01[21] = 0x21; modRumble01[22] = 0x3F; // L2 resistance trigger
+                        Check(!Reports.IsAudioHapticsRestore(modRumble01) && Reports.IsClassicRumbleCommand(modRumble01),
+                              "Non-zero f0=0x0D (0x01|0x0C) MOD packet classifies as classic rumble, not audio-haptics restore");
+
+                        var btModOut = new byte[47];
+                        Reports.PreparePassthroughBody47(btModOut, modRumble01, rumblePct: 50, voiceCoilActive: true, ownBtAudio: true);
+                        var usbModOut = new byte[47];
+                        bool usbModOk = Reports.TryPrepareUsbPassthroughBody47(usbModOut, modRumble01, rumblePct: 50, voiceCoilActive: true);
+                        Check((btModOut[0] & 0x0F) == 0x0F && btModOut[2] == 100 && btModOut[3] == 80 &&
+                              btModOut[10] == 0x26 && btModOut[19] == 25 && btModOut[21] == 0x21 &&
+                              usbModOk && (usbModOut[0] & 0x0F) == 0x0F && usbModOut[2] == 100 && usbModOut[3] == 80 &&
+                              usbModOut[10] == 0x26 && usbModOut[21] == 0x21,
+                              "PreparePassthroughBody47 & TryPrepareUsbPassthroughBody47 preserve & scale f0=0x0D non-zero rumble, assert 0x02 HAPTICS_SELECT, and keep L2/R2 triggers");
+
+                        // 8b) Enhanced-only f2=0x04 with non-zero motors & f2=0x08 (USE_RUMBLE_NOT_HAPTICS2) handling on both BT & USB
+                        var v2Only = new byte[47];
+                        v2Only[0] = 0x0C; v2Only[2] = 180; v2Only[3] = 120; v2Only[10] = 0x25; v2Only[38] = 0x04;
+                        var v2Bt = new byte[47];
+                        var v2Usb = new byte[47];
+                        Reports.PreparePassthroughBody47(v2Bt, v2Only, 100, voiceCoilActive: true, ownBtAudio: true);
+                        bool v2UsbOk = Reports.TryPrepareUsbPassthroughBody47(v2Usb, v2Only, 100, voiceCoilActive: true);
+                        var f208Idle = new byte[47];
+                        f208Idle[0] = 0x00; f208Idle[2] = 0; f208Idle[3] = 0; f208Idle[38] = 0x08;
+                        var f208Active = new byte[47];
+                        f208Active[0] = 0x00; f208Active[2] = 200; f208Active[3] = 100; f208Active[38] = 0x08;
+                        var f208UsbOut = new byte[47];
+                        bool f208IdleKept = Reports.TryPrepareUsbPassthroughBody47(f208UsbOut, f208Idle, 100, voiceCoilActive: true, allowMotorStop: false);
+                        bool f208ScaledOk = Reports.TryPrepareUsbPassthroughBody47(f208UsbOut, f208Active, 50, voiceCoilActive: true) &&
+                                            f208UsbOut[2] == 100 && f208UsbOut[3] == 50 && (f208UsbOut[38] & 0x08) == 0x08;
+                        bool f208Suppressed = Reports.TryPrepareUsbPassthroughBody47(f208UsbOut, f208Active, 100, suppressGameRumble: true);
+                        Check((v2Bt[0] & 0x0E) == 0x0E && (v2Bt[38] & 0x04) == 0x04 && v2Bt[2] == 180 && v2Bt[10] == 0x25 &&
+                              v2UsbOk && (v2Usb[0] & 0x0E) == 0x0E && (v2Usb[38] & 0x04) == 0x04 && v2Usb[2] == 180 &&
+                              !f208IdleKept && f208ScaledOk && !f208Suppressed,
+                              "Enhanced f2=0x04 non-zero asserts 0x02 and f2=0x08 (USE_RUMBLE_NOT_HAPTICS2) scales, suppresses, and strips idle zeros cleanly on USB & BT");
+
+                        // 8c) ExtractUsbOutputBody handles 64B prefixed reports on non-Edge DS5 and 48B prefixed on Edge without byte-shifting
+                        var ds5Prefixed64 = new byte[64];
+                        ds5Prefixed64[0] = 0x02; ds5Prefixed64[1] = 0x0F; ds5Prefixed64[3] = 0xC8; ds5Prefixed64[11] = 0x26;
+                        var ds5Unprefixed47 = new byte[47];
+                        ds5Unprefixed47[0] = 0x02; ds5Unprefixed47[2] = 0x99; ds5Unprefixed47[10] = 0x25;
+                        var edgePrefixed48 = new byte[48];
+                        edgePrefixed48[0] = 0x02; edgePrefixed48[1] = 0x0D; edgePrefixed48[3] = 0xAA;
+                        var eDs5_64 = VirtualSense.ExtractUsbOutputBody(ds5Prefixed64, edge: false);
+                        var eDs5_47 = VirtualSense.ExtractUsbOutputBody(ds5Unprefixed47, edge: false);
+                        var eEdge_48 = VirtualSense.ExtractUsbOutputBody(edgePrefixed48, edge: true);
+                        Check(eDs5_64.Length == 63 && eDs5_64[0] == 0x0F && eDs5_64[2] == 0xC8 && eDs5_64[10] == 0x26 &&
+                              eDs5_47.Length == 47 && eDs5_47[0] == 0x02 && eDs5_47[2] == 0x99 && eDs5_47[10] == 0x25 &&
+                              eEdge_48.Length == 47 && eEdge_48[0] == 0x0D && eEdge_48[2] == 0xAA,
+                              "VirtualSense.ExtractUsbOutputBody strips 48B/64B report-ID prefix on both DS5 & Edge while preserving 47B/63B unprefixed f0=0x02");
+
+                        // 8d) End-to-end live BluetoothPacer pipe test: repeated RE4R MOD trigger + rumble bursts interleaved with voice-coil init
+                        {
+                            string modPipeName = "DualFusion_Re4Mod_" + Guid.NewGuid().ToString("N");
+                            var modSrv = new System.IO.Pipes.NamedPipeServerStream(
+                                modPipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+                                System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous, 4096, 4096);
+                            var modConn = modSrv.WaitForConnectionAsync();
+                            var modCli = new FileStream(@"\\.\pipe\" + modPipeName, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0, FileOptions.Asynchronous);
+                            Check(modConn.Wait(2000), "RE4R MOD BluetoothPacer test pipe connected");
+                            var modStream = InputStream.CreateSharedAsyncForTesting(modCli, 547);
+                            var modRx = new List<byte[]>();
+                            using var modSig = new SemaphoreSlim(0, 128);
+                            using var modCts = new CancellationTokenSource();
+                            var modReader = System.Threading.Tasks.Task.Run(async () =>
+                            {
+                                var rbuf = new byte[547];
+                                try
+                                {
+                                    while (!modCts.IsCancellationRequested)
+                                    {
+                                        int got = 0;
+                                        while (got < rbuf.Length)
+                                        {
+                                            int nRead = await modSrv.ReadAsync(rbuf, got, rbuf.Length - got, modCts.Token);
+                                            if (nRead <= 0) return;
+                                            got += nRead;
+                                        }
+                                        var copy = new byte[rbuf.Length];
+                                        Buffer.BlockCopy(rbuf, 0, copy, 0, rbuf.Length);
+                                        lock (modRx) modRx.Add(copy);
+                                        modSig.Release();
+                                    }
+                                }
+                                catch (OperationCanceledException) { }
+                            });
+                            using (modSrv)
+                            using (modStream)
+                            using (var modPacer = new BluetoothPacer(modStream, null, new NoopOpusEncoder(), new NoopOpusDecoder()))
+                            {
+                                modPacer.UpdateConfig(new Profile { Mode = OutputMode.DS5, Rumble = 100 }, hidHideActive: true, micMuted: false);
+
+                                // 1. Initial voice-coil / speaker audio init (0xF1)
+                                modPacer.ForceVoiceCoilInit();
+                                Check(modSig.Wait(1000), "RE4R MOD pipe received initial 0xF1 voice-coil init");
+
+                                // 2. Idle trigger-only MOD packet that includes f0=0x0F with motors=(0,0) while in voice-coil mode:
+                                //    must strip idle 0x03 so triggers (0x0C) arrive WITHOUT knocking controller out of voice-coil mode!
+                                var idleTrig = new byte[47];
+                                idleTrig[0] = 0x0F; idleTrig[10] = 0x25; idleTrig[11] = 0x14; idleTrig[21] = 0x21;
+                                modPacer.EnqueueStatePassthrough(idleTrig);
+                                Check(modSig.Wait(1000), "RE4R MOD pipe received idle trigger packet");
+                                byte[] idlePkt;
+                                lock (modRx) idlePkt = modRx[^1];
+                                Check(idlePkt[0] == 0x31 && (idlePkt[3] & 0x0F) == 0x0C && idlePkt[13] == 0x25 && idlePkt[24] == 0x21 &&
+                                      !modPacer.HasActiveClassicRumble && modPacer.GetDebugSnapshot().VoiceCoilActive,
+                                      $"RE4R MOD idle f0=0x0F (0,0) delivers triggers without exiting voice-coil mode (f0=0x{idlePkt[3]:X2}, R2=0x{idlePkt[13]:X2})");
+
+                                // 3. Trigger self-test must invalidate lastPassthrough47 so re-sending identical idleTrig afterwards is NOT dropped!
+                                modPacer.InjectTriggerTest(durationMs: 400);
+                                Check(modSig.Wait(1000) && modSig.Wait(1500), "RE4R MOD pipe received trigger self-test start and release");
+                                modPacer.EnqueueStatePassthrough(idleTrig);
+                                Check(modSig.Wait(1000), "RE4R MOD re-sent identical trigger packet after InjectTriggerTest is delivered (not swallowed by dedup)");
+
+                                // 4. Four consecutive MOD shot bursts (f0=0x0D non-zero WITHOUT 0x02 + R2=0x26), interleaved with stop + voice-coil init!
+                                int burstsDelivered = 0;
+                                for (int shot = 0; shot < 4; shot++)
+                                {
+                                    var shotOn = new byte[47];
+                                    shotOn[0] = 0x0D; // bit 0 + triggers, NO bit 1 (0x02)
+                                    shotOn[2] = (byte)(180 + shot * 10);
+                                    shotOn[3] = (byte)(140 + shot * 10);
+                                    shotOn[10] = 0x26; shotOn[11] = 0xFF; shotOn[19] = (byte)(20 + shot);
+                                    shotOn[21] = 0x21; shotOn[22] = 0x3F;
+                                    modPacer.EnqueueStatePassthrough(shotOn);
+                                    if (!modSig.Wait(1000)) break;
+                                    byte[] onPkt;
+                                    lock (modRx) onPkt = modRx[^1];
+                                    if (onPkt[0] == 0x31 && (onPkt[3] & 0x0F) == 0x0F &&
+                                        onPkt[5] == shotOn[2] && onPkt[6] == shotOn[3] &&
+                                        onPkt[13] == 0x26 && onPkt[22] == (byte)(20 + shot) && onPkt[24] == 0x21 &&
+                                        modPacer.HasActiveClassicRumble)
+                                    {
+                                        burstsDelivered++;
+                                    }
+
+                                    // Stop burst + interleave voice-coil audio init before next shot
+                                    var shotOff = new byte[47];
+                                    shotOff[0] = 0x0F; shotOff[2] = 0; shotOff[3] = 0; shotOff[10] = 0x25; shotOff[21] = 0x21;
+                                    modPacer.EnqueueStatePassthrough(shotOff);
+                                    Check(modSig.Wait(1000) && SpinWait.SpinUntil(() => !modPacer.HasActiveClassicRumble, 1000),
+                                          $"RE4R MOD shot #{shot + 1} stop flushed cleanly");
+                                    modPacer.ForceVoiceCoilInit();
+                                    Check(modSig.Wait(1000), $"RE4R MOD voice-coil init after shot #{shot + 1} flushed");
+                                }
+                                Check(burstsDelivered == 4, $"RE4R MOD delivered all 4 consecutive trigger+rumble bursts across voice-coil transitions (got={burstsDelivered}/4)");
+                            }
+                            modCts.Cancel();
+                            try { modReader.Wait(500); } catch { }
+                        }
                     }
                 }
             }

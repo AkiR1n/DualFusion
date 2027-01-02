@@ -922,10 +922,6 @@ internal sealed class BluetoothPacer : IDisposable
                 hapticsCoilActive = false;
                 voiceCoilActive = false;
             }
-            else if (hasClassicRumbleCmd)
-            {
-                classicRumbleModeLatched = true;
-            }
             if ((usbBody47[1] & 0x10) != 0 && usbBody47.Length > 43)
             {
                 lastGamePlayerLeds = usbBody47[43] & 0x1F;
@@ -936,9 +932,10 @@ internal sealed class BluetoothPacer : IDisposable
                 lastGamePlayerLeds = -1;
                 if (cfgOverridePlayerLeds) suppressedGamePlayerLed = false;
             }
-            // Allow (0,0) motor stops whenever classic rumble is latched OR 4ch voice-coil haptics are NOT active
-            // (so speaker-only games like Days Gone never strip motor stops while ZZZ's active 4ch haptics still strip idle zeros).
-            bool allowStop = classicRumbleLatched || !hapticsCoilActive;
+            // Allow (0,0) motor stops whenever classic rumble is actively latched OR controller is still in classic
+            // mode without active 4ch voice-coil haptics — never let an idle (0,0) frame kick an already-voice-coil
+            // controller into classic rumble mode!
+            bool allowStop = classicRumbleLatched || (!hapticsCoilActive && classicRumbleModeLatched);
             Reports.PreparePassthroughBody47(prepared, usbBody47, cfgRumblePct,
                 voiceCoilActive: voiceCoilActive,
                 preserveMic: IsMicDuplexActive && !(cfgMicMuted || hostMicMuted),
@@ -948,6 +945,8 @@ internal sealed class BluetoothPacer : IDisposable
                 allowMotorStop: allowStop,
                 overridePlayerLeds: cfgOverridePlayerLeds,
                 ownBtAudio: true);
+            if (!nonZeroRumble && Reports.IsClassicRumbleCommand(prepared))
+                classicRumbleModeLatched = true;
             if (prepared[0] != 0 || prepared[1] != 0 || prepared[38] != 0)
             {
                 // If only cosmetic RGB (bytes 44..46) changed while ownership/triggers/other flags are already applied
@@ -1818,6 +1817,7 @@ internal sealed class BluetoothPacer : IDisposable
                 {
                     testTriggerActive = true;
                     touchedTriggers = true;
+                    lock (stateGate) hasLastPassthrough = false;
                     Array.Clear(scratch47);
                     scratch47[0] = 0x04 | 0x08;
                     scratch47[1] = 0x40; // motor_power_reduction = 0x00 (100% trigger force)
@@ -1832,6 +1832,7 @@ internal sealed class BluetoothPacer : IDisposable
                 else if (rem == 1)
                 {
                     testTriggerActive = false;
+                    lock (stateGate) hasLastPassthrough = false;
                     Array.Clear(scratch47);
                     scratch47[0] = 0x04 | 0x08;
                     scratch47[10] = 0x05;
@@ -2072,7 +2073,9 @@ internal sealed class BluetoothPacer : IDisposable
             // - Actuator ownership restore (0x01) still respects classicRumbleLatched so active classic rumble is never killed.
             // - Audio routing & DAC volume updates (0xF0 + audio_control2=0x00) are DECOUPLED from classicRumbleLatched so
             //   headphone/speaker volume adjustments & route switches transmit immediately even during continuous classic rumble!
-            hapticsCoilActive = hapNonSilent || testingHaptics || hapHoldTicks > 0;
+            if (classicRumbleLatched)
+                hapHoldTicks = 0;
+            hapticsCoilActive = !classicRumbleLatched && (hapNonSilent || testingHaptics || hapHoldTicks > 0);
             if ((hapNonSilent || testingHaptics) && classicRumbleModeLatched && !classicRumbleLatched)
                 needVoiceCoilInit = true;
             bool tickHasLiveClassicRumble = hasState && Reports.IsClassicRumbleCommand(tickState47);
@@ -2086,22 +2089,26 @@ internal sealed class BluetoothPacer : IDisposable
             long sentAudioConfigGen = 0;
             if (wantVoiceCoilInit)
             {
-                bool restoredSinceDrain;
+                bool commitVoiceCoilInit = false;
+                // Linearize voice-coil ownership transition under stateGate so a concurrent non-zero classic rumble
+                // arriving on EnqueueStatePassthrough can never have its voiceCoilActive=false clobbered back to true.
                 lock (stateGate)
                 {
-                    restoredSinceDrain = restoreGen != drainedRestoreGen;
+                    bool restoredSinceDrain = restoreGen != drainedRestoreGen;
+                    bool staleOrZeroTickRumble = !tickHasLiveClassicRumble || restoredSinceDrain || (tickState47[2] == 0 && tickState47[3] == 0);
+                    bool newerNonZeroRumble = rumbleGen != drainedRumbleGen;
+                    bool allowCommit = explicitVoiceCoilRestore || (!classicRumbleLatched && !newerNonZeroRumble);
+                    if (staleOrZeroTickRumble && allowCommit)
+                    {
+                        if (explicitVoiceCoilRestore)
+                            drainedRumbleGen = rumbleGen;
+                        voiceCoilActive = true;
+                        needVoiceCoilInit = false;
+                        explicitVoiceCoilRestore = false;
+                        commitVoiceCoilInit = true;
+                    }
                 }
-                if (tickHasLiveClassicRumble && restoredSinceDrain)
-                {
-                    tickState47[0] = (byte)(tickState47[0] & ~0x03);
-                    tickState47[38] = (byte)(tickState47[38] & ~0x0C);
-                    tickState47[2] = 0;
-                    tickState47[3] = 0;
-                    tickHasLiveClassicRumble = false;
-                }
-                // Never strip or clobber a legitimate live non-zero classic rumble command (e.g., UI rumble test or active game rumble);
-                // only merge voice-coil init when no non-zero classic rumble is active on this tick.
-                if (!tickHasLiveClassicRumble || (tickState47[2] == 0 && tickState47[3] == 0))
+                if (commitVoiceCoilInit)
                 {
                     if (tickHasLiveClassicRumble)
                     {
@@ -2109,11 +2116,8 @@ internal sealed class BluetoothPacer : IDisposable
                         tickState47[38] = (byte)(tickState47[38] & ~0x0C);
                         tickState47[2] = 0;
                         tickState47[3] = 0;
+                        tickHasLiveClassicRumble = false;
                     }
-                    // Clear flags BEFORE applying our unified tick snapshot so any concurrent callback re-arms for next tick.
-                    voiceCoilActive = true;
-                    needVoiceCoilInit = false;
-                    explicitVoiceCoilRestore = false;
                     Reports.FillBtAudioRouteAndVolumeBody(
                         scratch47,
                         tickRoute,
@@ -2386,7 +2390,7 @@ internal sealed class BluetoothPacer : IDisposable
             hasBatchFrame0 = false;
 
             bool haptics32Suppressed = streamBackoff.IsHaptics32Suppressed(tickNowMs);
-            if ((hapNonSilent || hapHoldTicks > 0 || duplexMic) && !haptics32Suppressed)
+            if ((duplexMic || (!classicRumbleLatched && (hapNonSilent || hapHoldTicks > 0))) && !haptics32Suppressed)
             {
                 silentTicks = 0;
                 int nextSeq32 = seqBt;
@@ -2427,7 +2431,7 @@ internal sealed class BluetoothPacer : IDisposable
                 if (outcome == WriteOutcome.Ok) seqBt = nextSeq31;
                 HandleStateWriteOutcome(outcome);
             }
-            else if (!haptics32Suppressed && silentTicks < 12 && (packets32 > 0 || packets36 > 0 || packets39 > 0))
+            else if (!haptics32Suppressed && !classicRumbleLatched && silentTicks < 12 && (packets32 > 0 || packets36 > 0 || packets39 > 0))
             {
                 // Trailing zero frames let voice coils settle cleanly before pausing BT traffic.
                 silentTicks++;
