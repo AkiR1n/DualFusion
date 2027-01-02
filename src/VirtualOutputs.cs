@@ -28,7 +28,7 @@ static class SonyReport
     public static void Pack(Span<byte> data,Output o,ReadOnlySpan<byte> raw,bool edge,byte sequence,bool touch)
     {
         // Strip the Bluetooth transport byte and CRC. USB and enhanced BT share the common body.
-        bool full=raw.Length==64 || (raw.Length==78 && raw[0]==0x31);
+        bool full=(raw.Length==64 && raw[0]==0x01) || (raw.Length==78 && raw[0]==0x31 && Frame.IsGamepadBt31Header(raw[1]));
         if(full)raw.Slice(raw[0]==0x31?2:1,63).CopyTo(data);
         else {data.Clear();data[32]=data[36]=128;data[52]=0x20;}
         data[0]=Axis(o.LX);data[1]=Axis(-o.LY);data[2]=Axis(o.RX);data[3]=Axis(-o.RY);
@@ -75,7 +75,7 @@ static class SonyReport
         dst63[7] = o.LT;
         dst63[8] = o.RT;
 
-        bool full = raw.Length == 64 || (raw.Length == 78 && raw[0] == 0x31);
+        bool full = (raw.Length == 64 && raw[0] == 0x01) || (raw.Length == 78 && raw[0] == 0x31 && Frame.IsGamepadBt31Header(raw[1]));
         if (full)
         {
             var body = raw.Slice(raw[0] == 0x31 ? 2 : 1, 63);
