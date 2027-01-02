@@ -54,12 +54,16 @@ internal sealed class BluetoothPacer : IDisposable
     public const int HapticOutFrames = 32;       // 512 / 16 = 32 stereo frames @ 3 kHz (64 bytes)
     public const int AudioPrebufFrames = 1280;   // ~26.7 ms pre-buffer cushion before starting BT audio playback
     public const int AudioTargetCushionFrames = 1024; // ~21.3 ms target post-drain ring cushion
+    public const int AudioEmergencyLowWaterFrames = 640; // < 13.3 ms pre-drain: consume 506 (-1.17%) to prevent underrun
     public const int AudioLowWaterFrames = 896;  // < 18.7 ms pre-drain: consume 510 (-0.39%) to rebuild cushion
     public const int AudioHighWaterFrames = 2048; // > 42.7 ms pre-drain: consume 514 (+0.39%) to trim drift
+    public const int AudioFastTrimWaterFrames = 2560; // > 53.3 ms pre-drain: consume 518 (+1.17%) to drain backlog 3x faster before hard trim
     public const int AudioHardTrimFrames = 3584; // > 74.7 ms severe stall: trim back to 512 + 1024 cushion (never 0!)
-    public const int MaxDriftInputFrames = 514;
-    public const int AudioFadeInSamples = 960;   // 20 ms smooth fade-in at 48 kHz on stream start / recovery
-    public const int AudioUnderrunFadeSamples = 96; // 2 ms smooth fade-to-zero on true underrun (zero click)
+    public const int MaxDriftInputFrames = 518;
+    public const double SpeakerHeadroomGain = 0.75; // -2.5 dB nominal speaker headroom (paired with 0 dB hardware preamp to eliminate Class-D clipping)
+    public const double SpeakerHpfPole = 0.981;     // 1st-order ~140 Hz HPF @ 45 kHz internal speaker clock (strips sub-bass cone buzz)
+    public const int AudioFadeInSamples = 960;   // 20 ms smooth fade-in at 48 kHz on cold stream start / backoff resume
+    public const int AudioUnderrunFadeSamples = 96; // 2 ms smooth de-click fade on underrun / trim / mid-stream recovery (zero volume pumping)
     public const int Report32LogicalLen = 142;
     public const int Report33LogicalLen = 206;
     public const int Report36LogicalLen = 398;
@@ -159,6 +163,7 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool lightbarInitSent;
     long lightbarInitNextRetryMs;
     volatile bool needVoiceCoilInit;
+    int hwAudioInvalidateGen;
     volatile bool explicitVoiceCoilRestore;
     volatile bool voiceCoilActive;
     volatile bool hapticsCoilActive;
@@ -168,8 +173,7 @@ internal sealed class BluetoothPacer : IDisposable
     volatile bool touchedLight;
     volatile bool disposeJoinTimedOut;
     volatile int cfgRumblePct = 80;
-    volatile int cfgSpeakerVol = -1; // -1 = Auto, 0 = Haptics-only (0x32), 1..100 = Audio+Haptics (0x36)
-    volatile int cfgAudioRoute;      // 0 = Speaker, 1 = Headphone
+    BtAudioConfigState audioCfg = BtAudioConfigState.CreateDefault();
     volatile bool cfgMicMuted;
     volatile bool cfgAllowBtMic;
     volatile bool cfgHidHideActive;
@@ -182,8 +186,6 @@ internal sealed class BluetoothPacer : IDisposable
     int playerLedDropGen;
     volatile bool audioStreaming;
     volatile bool micStreaming;
-    volatile int hostSpeakerPct = 85;
-    volatile bool hostSpeakerMuted;
     volatile int hostMicPct = 80;
     volatile bool hostMicMuted;
 
@@ -196,6 +198,8 @@ internal sealed class BluetoothPacer : IDisposable
 
     // 2nd-order Butterworth LPF state (fc = 1150 Hz @ 48 kHz) for stereo HD haptics decimation
     BiquadState lpfL, lpfR;
+    IngestResamplerState ingestResampler;
+    int ingestStreamGen;
 
     // Live diagnostics counters (raw values stored lock-free; strings formatted lazily only in GetDebugSnapshot)
     long hid02Count, audioChunks, packets31, packets32, packets39, writeErrors, micPackets, micDecoded;
@@ -388,6 +392,7 @@ internal sealed class BluetoothPacer : IDisposable
 
     public void InjectSpeakerTest(int durationMs = 800)
     {
+        lock (stateGate) { audioCfg.BumpGen(); }
         testPhaseAud = 0;
         testSpeakerTicksLeft = Math.Clamp(durationMs / 10, 10, 300);
         needVoiceCoilInit = true;
@@ -402,14 +407,16 @@ internal sealed class BluetoothPacer : IDisposable
 
     public void ForceVoiceCoilInit()
     {
+        lock (stateGate) { audioCfg.BumpGen(); }
         voiceCoilActive = false;
         needVoiceCoilInit = true;
+        Interlocked.Increment(ref hwAudioInvalidateGen);
         SignalWake();
     }
 
     public void UpdateConfig(Profile p, bool hidHideActive, bool micMuted, bool overrideTriggers = false, bool overrideLight = false, bool suppressGameMicLed = false, bool overridePlayerLeds = false)
     {
-        bool routeOrVolChanged = cfgAudioRoute != (int)p.BtAudio || cfgSpeakerVol != p.Speaker || cfgMicMuted != micMuted || cfgAllowBtMic != p.AllowBtMic;
+        bool routeOrVolChanged;
         bool needZeroClassicRumble = false;
         lock (stateGate)
         {
@@ -428,8 +435,7 @@ internal sealed class BluetoothPacer : IDisposable
                 needZeroClassicRumble = true;
             }
             cfgRumblePct = newRumble;
-            cfgSpeakerVol = p.Speaker;
-            cfgAudioRoute = (int)p.BtAudio;
+            routeOrVolChanged = audioCfg.UpdateProfile(p.BtAudio, p.Speaker, micMuted, p.AllowBtMic);
             cfgMicMuted = micMuted;
             cfgAllowBtMic = p.AllowBtMic;
             cfgHidHideActive = hidHideActive;
@@ -439,9 +445,9 @@ internal sealed class BluetoothPacer : IDisposable
             cfgSuppressGameMicLed = suppressGameMicLed;
             hasLastPassthrough = false;
         }
-        if (routeOrVolChanged && (voiceCoilActive || IsMicDuplexActive))
+        if (routeOrVolChanged)
         {
-            needVoiceCoilInit = true;
+            if (voiceCoilActive || IsMicDuplexActive) needVoiceCoilInit = true;
             SignalWake();
         }
         else if (needZeroClassicRumble)
@@ -656,7 +662,8 @@ internal sealed class BluetoothPacer : IDisposable
                 overrideLight: cfgOverrideLight,
                 suppressGameMicLed: cfgSuppressGameMicLed,
                 allowMotorStop: allowStop,
-                overridePlayerLeds: cfgOverridePlayerLeds);
+                overridePlayerLeds: cfgOverridePlayerLeds,
+                ownBtAudio: true);
             if (prepared[0] != 0 || prepared[1] != 0 || prepared[38] != 0)
             {
                 // If only cosmetic RGB (bytes 44..46) changed while ownership/triggers/other flags are already applied
@@ -747,8 +754,10 @@ internal sealed class BluetoothPacer : IDisposable
     void OnOutputStreamingChanged(HMAudioOutput sender, bool streaming)
     {
         audioStreaming = streaming;
+        Interlocked.Increment(ref ingestStreamGen);
         if (streaming)
         {
+            lock (stateGate) { audioCfg.BumpGen(); }
             needVoiceCoilInit = true;
             SignalWake();
         }
@@ -786,26 +795,173 @@ internal sealed class BluetoothPacer : IDisposable
 
     void OnAudioControlChanged(object? sender, HMAudioControlChangedEventArgs e)
     {
-        bool changed = false;
-        if (string.Equals(e.Function, "microphone", StringComparison.OrdinalIgnoreCase))
+        bool changed;
+        lock (stateGate)
         {
-            if (e.IsMute) { changed = hostMicMuted != e.MuteValue; hostMicMuted = e.MuteValue; }
-            else { int pct = MapHostMicDbToPct(e.VolumeDb); changed = hostMicPct != pct; hostMicPct = pct; }
-        }
-        else if (string.Equals(e.Function, "speaker", StringComparison.OrdinalIgnoreCase))
-        {
-            if (e.IsMute) { changed = hostSpeakerMuted != e.MuteValue; hostSpeakerMuted = e.MuteValue; }
-            else { int pct = MapHostSpeakerDbToPct(e.VolumeDb); changed = hostSpeakerPct != pct; hostSpeakerPct = pct; }
-        }
-        else
-        {
-            changed = true;
+            changed = audioCfg.UpdateHostControl(e.Function, e.IsMute, e.MuteValue, e.VolumeDb);
+            hostMicMuted = audioCfg.HostMicMuted;
+            hostMicPct = audioCfg.HostMicPct;
         }
         if (changed)
         {
-            needVoiceCoilInit = true;
+            if (voiceCoilActive || IsMicDuplexActive) needVoiceCoilInit = true;
             SignalWake();
         }
+    }
+
+    internal struct IngestResamplerState
+    {
+        public int StreamGen;
+        public int LastRate;
+        public int LastChannels;
+        public double Phase;
+        public short PrevAL, PrevAR, PrevHL, PrevHR;
+        public bool HasPrev;
+    }
+
+    internal static void IngestAudioChunkToRings(
+        ReadOnlySpan<byte> span,
+        int channels,
+        int sampleRateHz,
+        short[] audRing,
+        int ar,
+        ref int aw,
+        short[] hapRing,
+        int hr,
+        ref int hw,
+        ref IngestResamplerState st,
+        out int peakA,
+        out int peakH,
+        int streamGen = 0)
+    {
+        peakA = 0;
+        peakH = 0;
+        channels = Math.Max(2, channels);
+        int frameBytes = channels * 2;
+        int frames = span.Length / frameBytes;
+        if (frames <= 0) return;
+
+        bool hasHaptics = channels >= 4;
+        if (sampleRateHz <= 0 || sampleRateHz == 48000)
+        {
+            if (st.LastRate != 0 || st.StreamGen != streamGen) st = new IngestResamplerState { StreamGen = streamGen };
+            for (int i = 0; i < frames; i++)
+            {
+                int off = i * frameBytes;
+                short aL = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off, 2));
+                short aR = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off + 2, 2));
+                int aa = Math.Max(Math.Abs((int)aL), Math.Abs((int)aR));
+                if (aa > peakA) peakA = aa;
+
+                bool canWrite = hasHaptics
+                    ? (aw - ar < RingFrames && hw - hr < RingFrames)
+                    : (aw - ar < RingFrames);
+                if (canWrite)
+                {
+                    int aIdx = (aw & RingMask) * 2;
+                    audRing[aIdx] = aL;
+                    audRing[aIdx + 1] = aR;
+                    aw++;
+
+                    if (hasHaptics)
+                    {
+                        short hL = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off + 4, 2));
+                        short hR = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off + 6, 2));
+                        int ah = Math.Max(Math.Abs((int)hL), Math.Abs((int)hR));
+                        if (ah > peakH) peakH = ah;
+                        int hIdx = (hw & RingMask) * 2;
+                        hapRing[hIdx] = hL;
+                        hapRing[hIdx + 1] = hR;
+                        hw++;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Non-48 kHz fallback (e.g., 44.1 kHz virtual endpoint): zero-alloc phase-continuous linear resample into 48 kHz rings.
+        // Reset cleanly whenever streamGen, sampleRateHz, or channel count changes so a previous stream's tail never contaminates a new stream.
+        if (st.StreamGen != streamGen || st.LastRate != sampleRateHz || st.LastChannels != channels)
+        {
+            st = new IngestResamplerState { StreamGen = streamGen, LastRate = sampleRateHz, LastChannels = channels };
+        }
+        double step = (double)sampleRateHz / 48000.0;
+        double pos = st.Phase;
+        while (pos < frames)
+        {
+            int i0 = (int)Math.Floor(pos);
+            double frac = pos - i0;
+            int i1 = i0 + 1;
+            if (i1 >= frames) break;
+
+            short a0L, a0R, a1L, a1R;
+            int off1 = i1 * frameBytes;
+            a1L = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off1, 2));
+            a1R = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off1 + 2, 2));
+            if (i0 < 0)
+            {
+                a0L = st.HasPrev ? st.PrevAL : a1L;
+                a0R = st.HasPrev ? st.PrevAR : a1R;
+            }
+            else
+            {
+                int off0 = i0 * frameBytes;
+                a0L = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off0, 2));
+                a0R = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off0 + 2, 2));
+            }
+            short aL = (short)Math.Clamp((int)Math.Round(a0L + (a1L - a0L) * frac), -32768, 32767);
+            short aR = (short)Math.Clamp((int)Math.Round(a0R + (a1R - a0R) * frac), -32768, 32767);
+            int aa = Math.Max(Math.Abs((int)aL), Math.Abs((int)aR));
+            if (aa > peakA) peakA = aa;
+
+            bool canWrite = hasHaptics
+                ? (aw - ar < RingFrames && hw - hr < RingFrames)
+                : (aw - ar < RingFrames);
+            if (canWrite)
+            {
+                int aIdx = (aw & RingMask) * 2;
+                audRing[aIdx] = aL;
+                audRing[aIdx + 1] = aR;
+                aw++;
+
+                if (hasHaptics)
+                {
+                    short h1L = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off1 + 4, 2));
+                    short h1R = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off1 + 6, 2));
+                    short h0L, h0R;
+                    if (i0 < 0)
+                    {
+                        h0L = st.HasPrev ? st.PrevHL : h1L;
+                        h0R = st.HasPrev ? st.PrevHR : h1R;
+                    }
+                    else
+                    {
+                        int off0 = i0 * frameBytes;
+                        h0L = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off0 + 4, 2));
+                        h0R = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off0 + 6, 2));
+                    }
+                    short hL = (short)Math.Clamp((int)Math.Round(h0L + (h1L - h0L) * frac), -32768, 32767);
+                    short hR = (short)Math.Clamp((int)Math.Round(h0R + (h1R - h0R) * frac), -32768, 32767);
+                    int ah = Math.Max(Math.Abs((int)hL), Math.Abs((int)hR));
+                    if (ah > peakH) peakH = ah;
+                    int hIdx = (hw & RingMask) * 2;
+                    hapRing[hIdx] = hL;
+                    hapRing[hIdx + 1] = hR;
+                    hw++;
+                }
+            }
+            pos += step;
+        }
+        int lastOff = (frames - 1) * frameBytes;
+        st.PrevAL = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(lastOff, 2));
+        st.PrevAR = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(lastOff + 2, 2));
+        if (hasHaptics)
+        {
+            st.PrevHL = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(lastOff + 4, 2));
+            st.PrevHR = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(lastOff + 6, 2));
+        }
+        st.HasPrev = true;
+        st.Phase = Math.Max(-1.0, pos - frames);
     }
 
     // Receives 4-channel 16-bit LE 48 kHz PCM from HIDMaestro's virtual DualSense USB Audio endpoint:
@@ -829,38 +985,9 @@ internal sealed class BluetoothPacer : IDisposable
         int ar = Volatile.Read(ref audRead);
 
         bool hasHaptics = channels >= 4;
-        int peakA = 0, peakH = 0;
-        for (int i = 0; i < frames; i++)
-        {
-            int off = i * frameBytes;
-            short aL = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off, 2));
-            short aR = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off + 2, 2));
-            int aa = Math.Max(Math.Abs((int)aL), Math.Abs((int)aR));
-            if (aa > peakA) peakA = aa;
-
-            bool canWrite = hasHaptics
-                ? (aw - ar < RingFrames && hw - hr < RingFrames)
-                : (aw - ar < RingFrames);
-            if (canWrite)
-            {
-                int aIdx = (aw & RingMask) * 2;
-                audioRing[aIdx] = aL;
-                audioRing[aIdx + 1] = aR;
-                aw++;
-
-                if (hasHaptics)
-                {
-                    short hL = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off + 4, 2));
-                    short hR = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(off + 6, 2));
-                    int ah = Math.Max(Math.Abs((int)hL), Math.Abs((int)hR));
-                    if (ah > peakH) peakH = ah;
-                    int hIdx = (hw & RingMask) * 2;
-                    hapticRing[hIdx] = hL;
-                    hapticRing[hIdx + 1] = hR;
-                    hw++;
-                }
-            }
-        }
+        int curStreamGen = Volatile.Read(ref ingestStreamGen);
+        IngestAudioChunkToRings(span, channels, sender.SampleRateHz, audioRing, ar, ref aw, hapticRing, hr, ref hw,
+            ref ingestResampler, out int peakA, out int peakH, streamGen: curStreamGen);
         audioPeakPct = Math.Clamp(peakA * 100 / 32767, 0, 100);
         if (hasHaptics) hapticPeakPct = Math.Clamp(peakH * 100 / 32767, 0, 100);
         // Publish audWrite & hapWrite atomically under ringCursorGate so RunLoop snapshots both cursors
@@ -1123,6 +1250,47 @@ internal sealed class BluetoothPacer : IDisposable
         }
     }
 
+    // Phase-preserving pacer deadline advancement:
+    // - Normal wakeup / moderate OS timer jitter (<= 4.8 ms): stays strictly phase-locked on prevDeadline + tickStep.
+    // - Moderate stall (e.g., odd-tick SafeWriteSync 5..30 ms): clamps to now + minTickGap (~5.87 ms) instead of
+    //   re-anchoring to now + tickStep, recovering lost phase smoothly without bursting back-to-back 0x39 packets.
+    // - Severe pause (> maxBehindTicks, e.g., > 32 ms): re-anchors cleanly to now + tickStep.
+    internal static long AdvanceTickDeadline(long prevDeadline, long now, long tickStep, long minTickGap, long maxBehindTicks)
+    {
+        if (now - prevDeadline > maxBehindTicks)
+            return now + tickStep;
+        long next = prevDeadline + tickStep;
+        long floor = now + minTickGap;
+        return next >= floor ? next : floor;
+    }
+
+    // Enforces minimum spacing after an actual 0x39 submission (e.g. following a long synchronous 0x31 state write)
+    // so two 547B 2-frame 0x39 packets never burst back-to-back closer than minReport39Gap (~14.4 ms).
+    internal static long ComputePostSubmitNextTick(long currentNextTick, long submitTs, long tickStep, long minTickGap, long minReport39Gap, long prevSubmitTs)
+    {
+        long floor = submitTs + minTickGap;
+        if (prevSubmitTs != 0 && submitTs - prevSubmitTs < minReport39Gap)
+            floor = Math.Max(floor, submitTs + tickStep);
+        return currentNextTick >= floor ? currentNextTick : floor;
+    }
+
+    // Decides whether this tick transmits via Report 0x39:
+    // On graceful silence downgrade (audioHoldTicks == 0 while wantAudioPath && !audioSuppressed), if a half-batch
+    // frame 0 is already staged (hasBatchFrame0 == true on the same route), finish sending the final 2-frame 0x39
+    // packet before switching to 0x32 so the staged batchHap0 HD haptics frame is never dropped.
+    internal static bool ShouldUseReport39ForTick(
+        bool wantAudioPath,
+        bool wantAudio,
+        int audioHoldTicks,
+        bool duplexMic,
+        bool audioSuppressed,
+        bool hasBatchFrame0,
+        bool batchFrame0Headset,
+        bool currentHeadset) =>
+        !audioSuppressed && (
+            (wantAudio && (audioHoldTicks > 0 || duplexMic))
+            || (wantAudioPath && hasBatchFrame0 && batchFrame0Headset == currentHeadset));
+
     void RunLoop()
     {
         nint mmcssHandle = 0;
@@ -1131,8 +1299,11 @@ internal sealed class BluetoothPacer : IDisposable
 
         double tickTicks = Stopwatch.Frequency * (TickInputFrames / 48000.0); // exact 10.6667 ms
         long tickStep = (long)Math.Round(tickTicks);
-        long minTickGap = (long)Math.Round(tickTicks * 0.75); // >= 8.0 ms floor: never burst back-to-back 0x36!
+        long minTickGap = (long)Math.Round(tickTicks * 0.55); // ~5.87 ms floor: preserves phase across <=4.8 ms jitter & catches up stalls without bursting 0x39
+        long minReport39Gap = (long)Math.Round(tickTicks * 1.35); // ~14.4 ms minimum physical gap between consecutive 2-frame 0x39 submissions
+        long maxBehindTicks = tickStep * 3; // > ~32 ms pause re-anchors cleanly
         long nextTick = Stopwatch.GetTimestamp();
+        long lastReport39SubmitTs = 0;
 
         var hap512 = new short[TickInputFrames * 2];
         var audInBuf = new short[MaxDriftInputFrames * 2];
@@ -1149,7 +1320,7 @@ internal sealed class BluetoothPacer : IDisposable
         WaitHandle[] idleWaits = [stop, wakeEvent];
         WaitHandle[]? tickWaits = waitTimer != null ? [stop, waitTimer] : null;
         bool idleSleep = false;
-        const int SpeakerHoldoverTicks = 140;   // ~1.5 s: keeps 0x39 steady across speaker pauses
+        const int SpeakerHoldoverTicks = 188;   // ~2.0 s: keeps 0x39 steady across speaker pauses, then drops to 0x32 when silent (matches DS5Dongle)
         const int HeadphoneHoldoverTicks = 375; // ~4.0 s: prevents 0x39<->0x32 pops during game menu/loading gaps
         const int HapticsHoldoverTicks = 140;   // ~1.5 s: keeps DSP voice-coil buffer warm across hoofbeats/footsteps
         int audioHoldTicks = 0;
@@ -1157,6 +1328,13 @@ internal sealed class BluetoothPacer : IDisposable
         bool wasTestingSpeaker = false;
         bool hapFilterActive = false;
         bool audioPrimed = false;
+        bool recoveringFromUnderrun = false;
+        int lastAudioRoute;
+        lock (stateGate) lastAudioRoute = (int)audioCfg.CaptureSnapshot().Route;
+        int seenHwAudioInvalidateGen = Volatile.Read(ref hwAudioInvalidateGen);
+        BtAudioHardwareState hwAudioState = default;
+        long nextAudioConfigRetryMs = 0;
+        long lastAttemptedAudioConfigGen = 0;
         ResamplerState resamplerState = default;
         BtStreamBackoffPolicy streamBackoff = default;
         bool wasAudioSuppressed = false;
@@ -1232,11 +1410,7 @@ internal sealed class BluetoothPacer : IDisposable
                     }
                     continue;
                 }
-                // Drop-vs-Repaid cadence policy: stay phase-locked on normal jitter (<= 2.6 ms),
-                // but NEVER burst-repay missed ticks back-to-back because DualSense BT firmware drops burst audio packets!
-                nextTick += tickStep;
-                if (nextTick < now + minTickGap)
-                    nextTick = now + tickStep;
+                nextTick = AdvanceTickDeadline(nextTick, now, tickStep, minTickGap, maxBehindTicks);
             }
             if (stream.IsBtWriteTransportFaulted)
                 break;
@@ -1327,12 +1501,31 @@ internal sealed class BluetoothPacer : IDisposable
                 }
             }
 
-            // 2. Drain audio (ring-cushion + proportional drift-trim 510..514 -> 480, zero partial zero-pad!)
-            // and haptics (locked to audio's frame count & trim when 4ch audio+haptics are both streaming so ch0/1 & ch2/3 stay in phase!).
-            int effSpeakerVol = cfgSpeakerVol >= 0 ? Math.Clamp(cfgSpeakerVol, 0, 100) : (hostSpeakerMuted ? 0 : hostSpeakerPct);
-            bool effMicMuted = cfgMicMuted || hostMicMuted;
+            // 2. Capture ONE atomic per-tick audio/routing/mic snapshot under stateGate so concurrent
+            // UpdateConfig / UAC callbacks can never tear route vs volume (e.g. Headphone 10% -> Speaker 100%)
+            // or lose a mid-flight mic-mute update. Lock is released immediately before any DSP/Opus/HID I/O.
+            int curInvGen = Volatile.Read(ref hwAudioInvalidateGen);
+            if (curInvGen != seenHwAudioInvalidateGen)
+            {
+                seenHwAudioInvalidateGen = curInvGen;
+                hwAudioState.Invalidate();
+            }
             bool testingHaptics = testHapticsTicksLeft > 0;
             bool testingSpeaker = testSpeakerTicksLeft > 0;
+            BtAudioConfigSnapshot tickAudioSnap;
+            lock (stateGate)
+            {
+                if (wasTestingSpeaker && !testingSpeaker)
+                    audioCfg.BumpGen();
+                tickAudioSnap = audioCfg.CaptureSnapshot();
+            }
+            var tickRoute = tickAudioSnap.Route;
+            int tickRouteInt = (int)tickRoute;
+            bool tickIsHeadset = tickRoute == BtAudioRoute.Headphone;
+            int effSpeakerVol = tickAudioSnap.SpeakerVolPct;
+            bool effMicMuted = tickAudioSnap.MicMuted;
+            int tickMicPct = tickAudioSnap.MicVolPct;
+            int tickAudioVolTarget = testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol;
             if (wasTestingSpeaker && !testingSpeaker)
             {
                 // Restore configured speaker routing/volume and reset resampler BEFORE PopAudioFrame primes fresh audio
@@ -1363,21 +1556,36 @@ internal sealed class BluetoothPacer : IDisposable
                 gotAud = PopAudioFrame(audioRing, ref audRead, ref snapAw, audInBuf, audioStreaming, ref audioPrimed,
                     out audFrames, out bool audUnderrun, out audTrimmed, out audRemain);
                 ringLevelMs = audRemain * 1000 / 48000;
-                if (audUnderrun) Interlocked.Increment(ref audioUnderruns);
+                if (audUnderrun)
+                {
+                    Interlocked.Increment(ref audioUnderruns);
+                    recoveringFromUnderrun = true;
+                    // Unconditionally reset HPF & cubic history on real underrun even if LastOutL/R already decayed to 0
+                    // (prevents DC-plateau residual SpkHpX from exploding on the first recovery sample).
+                    resamplerState.HasHistory = false;
+                    resamplerState.SpkHpX = 0;
+                    resamplerState.SpkHpY = 0;
+                }
                 if (audTrimmed)
                 {
                     Interlocked.Increment(ref audioTrims);
                     // Hard jump skipped PCM samples: reset cubic interpolation history, flush staged half-pair, and apply a 2 ms de-click fade.
                     hasBatchFrame0 = false;
                     resamplerState.HasHistory = false;
+                    resamplerState.SpkHpX = 0;
+                    resamplerState.SpkHpY = 0;
                     resamplerState.FadeInRemaining = AudioUnderrunFadeSamples;
                     resamplerState.FadeInTotal = AudioUnderrunFadeSamples;
                 }
                 audJustPrimed = !wasPrimed && audioPrimed;
                 if (audJustPrimed)
                 {
-                    resamplerState.FadeInRemaining = AudioFadeInSamples;
-                    resamplerState.FadeInTotal = AudioFadeInSamples;
+                    // Mid-stream underrun recovery uses a crisp 2 ms de-click ramp instead of a 20 ms fade-in swell
+                    // so brief USB/scheduler jitter never causes audible volume-pumping ("时大时小").
+                    int fadeLen = recoveringFromUnderrun ? AudioUnderrunFadeSamples : AudioFadeInSamples;
+                    resamplerState.FadeInRemaining = fadeLen;
+                    resamplerState.FadeInTotal = fadeLen;
+                    recoveringFromUnderrun = false;
                 }
             }
             else if (testingSpeaker)
@@ -1385,6 +1593,7 @@ internal sealed class BluetoothPacer : IDisposable
                 // Keep discarding incoming game audio while speaker self-test plays so stale audio cannot accumulate.
                 Volatile.Write(ref audRead, snapAw);
                 audioPrimed = false;
+                recoveringFromUnderrun = false;
                 ringLevelMs = 0;
             }
             else if (!wantAudioPath)
@@ -1392,6 +1601,7 @@ internal sealed class BluetoothPacer : IDisposable
                 // Speaker/headphone muted (0%) or Opus unavailable: keep audio ring drained so idleSleep isn't blocked.
                 Volatile.Write(ref audRead, snapAw);
                 audioPrimed = false;
+                recoveringFromUnderrun = false;
                 resamplerState = default;
                 ringLevelMs = 0;
             }
@@ -1479,51 +1689,61 @@ internal sealed class BluetoothPacer : IDisposable
             bool audioSuppressed = streamBackoff.IsAudioSuppressed(tickNowMs);
             if (wasAudioSuppressed && !audioSuppressed)
             {
-                // Arm a 20 ms fade-in BEFORE resampling frame 0 when 0x39 audio resumes after a backoff cooldown.
+                // Arm a 20 ms fade-in and unconditionally clear HPF/cubic history when 0x39 audio resumes after backoff.
                 resamplerState.HasHistory = false;
+                resamplerState.SpkHpX = 0;
+                resamplerState.SpkHpY = 0;
                 resamplerState.FadeInRemaining = AudioFadeInSamples;
                 resamplerState.FadeInTotal = AudioFadeInSamples;
             }
             wasAudioSuppressed = audioSuppressed;
+            if (tickRouteInt != lastAudioRoute)
+            {
+                lastAudioRoute = tickRouteInt;
+                resamplerState.SpkHpX = 0;
+                resamplerState.SpkHpY = 0;
+            }
             bool wantAudio = wantAudioPath && (gotAud || audioStreaming || audioHoldTicks > 0);
             bool audNonSilent = false;
             if (wantAudio && gotAud && audFrames > 0)
             {
-                double volGain = (testingSpeaker && effSpeakerVol == 0 ? 85 : effSpeakerVol) * 0.01;
-                audNonSilent = ResampleContinuousTo480(audInBuf, audFrames, aud480, volGain, ref resamplerState);
-            }
-            else if (resamplerState.LastOutL != 0 || resamplerState.LastOutR != 0)
-            {
-                // Smooth 2 ms fade-to-zero on underrun or stop so headphones never hear a DC step click.
-                EmitUnderrunFadeTo480(aud480, ref resamplerState);
+                double volGain = ComputeSafePcmStreamGain(tickAudioVolTarget, tickRoute, in hwAudioState);
+                audNonSilent = ResampleContinuousTo480(audInBuf, audFrames, aud480, volGain, ref resamplerState,
+                    speakerConditioning: tickRoute == BtAudioRoute.Speaker);
             }
             else
             {
-                Array.Clear(aud480);
-                if (!audioStreaming && audioHoldTicks == 0) resamplerState = default;
+                HandleAudioGapOrUnderrun(aud480, ref resamplerState, clearAll: !audioStreaming && audioHoldTicks == 0);
             }
             bool duplexMic = IsMicDuplexActive;
 
-            int activeAudioHoldover = (BtAudioRoute)cfgAudioRoute == BtAudioRoute.Headphone
+            int activeAudioHoldover = tickIsHeadset
                 ? HeadphoneHoldoverTicks
                 : SpeakerHoldoverTicks;
             if (!wantAudioPath) audioHoldTicks = 0;
-            else if (audNonSilent || testingSpeaker || (audioStreaming && audioPrimed)) audioHoldTicks = activeAudioHoldover;
+            else if (audNonSilent || testingSpeaker) audioHoldTicks = activeAudioHoldover;
             else if (audioHoldTicks > 0) audioHoldTicks--;
 
             if (hapNonSilent || testingHaptics) hapHoldTicks = HapticsHoldoverTicks;
             else if (hapHoldTicks > 0) hapHoldTicks--;
 
-            // 3. Merge voice-coil & audio routing init (with explicit 0x01 HD ownership restore!) when HD haptics/audio activates.
-            // Keep hapticsCoilActive strictly bounded to active 4ch voice-coil haptics (expiring once hapHoldTicks==0),
-            // never sticky from speaker-only or mic audio! If classicRumbleModeLatched is still true after a motor stop
-            // (!classicRumbleLatched) and real HD haptics arrive, re-arm needVoiceCoilInit so firmware exits classic mode cleanly.
+            // 3. Merge voice-coil & audio routing/DAC updates:
+            // - Actuator ownership restore (0x01) still respects classicRumbleLatched so active classic rumble is never killed.
+            // - Audio routing & DAC volume updates (0xF0 + audio_control2=0x00) are DECOUPLED from classicRumbleLatched so
+            //   headphone/speaker volume adjustments & route switches transmit immediately even during continuous classic rumble!
             hapticsCoilActive = hapNonSilent || testingHaptics || hapHoldTicks > 0;
             if ((hapNonSilent || testingHaptics) && classicRumbleModeLatched && !classicRumbleLatched)
                 needVoiceCoilInit = true;
             bool tickHasLiveClassicRumble = hasState && Reports.IsClassicRumbleCommand(tickState47);
             bool allowVoiceCoilNow = (!classicRumbleLatched && (!voiceCoilActive || needVoiceCoilInit)) || explicitVoiceCoilRestore;
-            if ((hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit || explicitVoiceCoilRestore) && allowVoiceCoilNow)
+            bool audioActiveOrConfigured = wantAudio || audioHoldTicks > 0 || duplexMic || testingSpeaker || hwAudioState.Confirmed;
+            bool hwMismatch = audioActiveOrConfigured && !hwAudioState.Matches(tickRoute, tickAudioVolTarget, effMicMuted, tickMicPct, tickAudioSnap.Gen);
+            bool freshAudioConfigGen = tickAudioSnap.Gen != lastAttemptedAudioConfigGen;
+            bool wantVoiceCoilInit = (hapNonSilent || audNonSilent || duplexMic || needVoiceCoilInit || explicitVoiceCoilRestore) && allowVoiceCoilNow;
+            bool wantAudioOnlyConfig = audioActiveOrConfigured && hwMismatch && (freshAudioConfigGen || tickNowMs >= nextAudioConfigRetryMs);
+            bool didVoiceCoilInit = false;
+            long sentAudioConfigGen = 0;
+            if (wantVoiceCoilInit)
             {
                 bool restoredSinceDrain;
                 lock (stateGate)
@@ -1549,23 +1769,41 @@ internal sealed class BluetoothPacer : IDisposable
                         tickState47[2] = 0;
                         tickState47[3] = 0;
                     }
-                    // Clear needVoiceCoilInit BEFORE reading live audio/mic routing parameters so any concurrent
-                    // UAC volume/mute callback arriving after our read reasserts needVoiceCoilInit for the next tick.
+                    // Clear flags BEFORE applying our unified tick snapshot so any concurrent callback re-arms for next tick.
                     voiceCoilActive = true;
                     needVoiceCoilInit = false;
                     explicitVoiceCoilRestore = false;
-                    int liveSpeakerVol = cfgSpeakerVol >= 0 ? Math.Clamp(cfgSpeakerVol, 0, 100) : (hostSpeakerMuted ? 0 : hostSpeakerPct);
-                    bool liveMicMuted = cfgMicMuted || hostMicMuted;
-                    Reports.FillBtVoiceCoilInitBody(
+                    Reports.FillBtAudioRouteAndVolumeBody(
                         scratch47,
-                        (BtAudioRoute)cfgAudioRoute,
-                        testingSpeaker && liveSpeakerVol == 0 ? 85 : liveSpeakerVol,
-                        liveMicMuted,
-                        hostMicPct);
+                        tickRoute,
+                        tickAudioVolTarget,
+                        effMicMuted,
+                        tickMicPct,
+                        includeVoiceCoilRestore: true);
                     if (!hasState) Array.Clear(tickState47);
                     MergeStateBody47(tickState47, scratch47);
                     hasState = true;
+                    didVoiceCoilInit = true;
+                    sentAudioConfigGen = tickAudioSnap.Gen;
+                    lastAttemptedAudioConfigGen = tickAudioSnap.Gen;
                 }
+            }
+            if (!didVoiceCoilInit && wantAudioOnlyConfig)
+            {
+                // Classic rumble is active/latched, so do NOT touch actuator ownership bits (0x01/0x02/motors),
+                // but still push audio routing, DAC volumes (b[4]/b[5]), mic state, and 0 dB speaker preamp (b[37]=0)!
+                Reports.FillBtAudioRouteAndVolumeBody(
+                    scratch47,
+                    tickRoute,
+                    tickAudioVolTarget,
+                    effMicMuted,
+                    tickMicPct,
+                    includeVoiceCoilRestore: false);
+                if (!hasState) Array.Clear(tickState47);
+                MergeStateBody47(tickState47, scratch47);
+                hasState = true;
+                sentAudioConfigGen = tickAudioSnap.Gen;
+                lastAttemptedAudioConfigGen = tickAudioSnap.Gen;
             }
 
             // Enforce physical packet separation between RELEASE_LEDS (0x08) and non-zero player LEDs (0x10):
@@ -1578,7 +1816,15 @@ internal sealed class BluetoothPacer : IDisposable
                 bool stateWasClassicRumble = Reports.IsClassicRumbleCommand(tickState47);
                 bool stateWasAudioRestore = Reports.IsAudioHapticsRestore(tickState47);
                 bool stateWasMotorStop = stateWasClassicRumble && tickState47[2] == 0 && tickState47[3] == 0;
-                bool stateWasVoiceCoilInit = !stateWasClassicRumble && (tickState47[0] & 0xF0) == 0xF0;
+                bool stateWasVoiceCoilInit = stateWasAudioRestore && (tickState47[0] & 0xF0) == 0xF0;
+                bool stateHadAudioConfig = (tickState47[0] & 0xF0) == 0xF0;
+                // Only physically confirmed synchronous delivery (WriteOutcome.Ok) advances confirmed hardware audio DAC/route/mic!
+                if (outcome == WriteOutcome.Ok &&
+                    TryExtractConfirmedAudioState(tickState47, out var confRoute, out int confVolPct, out byte confDacByte, out bool confMicMuted, out byte confMicVolByte))
+                {
+                    hwAudioState.OnConfirmed(confRoute, confVolPct, confDacByte, confMicMuted, confMicVolByte, sentAudioConfigGen);
+                    nextAudioConfigRetryMs = 0;
+                }
                 if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
                 {
                     lock (stateGate)
@@ -1645,6 +1891,7 @@ internal sealed class BluetoothPacer : IDisposable
                             else
                             {
                                 if (stateWasVoiceCoilInit) voiceCoilActive = false;
+                                if (stateHadAudioConfig) nextAudioConfigRetryMs = Environment.TickCount64 + 1000;
                                 if ((tickState47[1] & 0x10) != 0) Interlocked.Increment(ref playerLedDropGen);
                                 if (!loggedStateRetryExhausted)
                                 {
@@ -1665,8 +1912,10 @@ internal sealed class BluetoothPacer : IDisposable
             // State updates (0x31) ride in the quiet 10.67 ms odd-tick gap between 0x39 carriers (matches DS5_Bridge output_scheduler).
             bool stateNeedsSync = hasState && !IsCosmeticRgbOnlyState47(tickState47);
             bool deferEvenToOdd = hasState && !hasDeferredPlayerLed && ShouldDeferToOddTick47(tickState47);
-            bool useAudioReport39 = wantAudio && (audioHoldTicks > 0 || duplexMic) && !audioSuppressed;
-            if (!wantAudio || (audioHoldTicks == 0 && !duplexMic))
+            bool useAudioReport39 = ShouldUseReport39ForTick(
+                wantAudioPath, wantAudio, audioHoldTicks, duplexMic, audioSuppressed,
+                hasBatchFrame0, batchFrame0Headset, tickIsHeadset);
+            if (!useAudioReport39 && !audioSuppressed)
                 streamBackoff.RecordAudio39Inactive();
             if (useAudioReport39)
             {
@@ -1674,7 +1923,7 @@ internal sealed class BluetoothPacer : IDisposable
                 int encoded = encoder.Encode48kStereo10ms(aud480, opus200);
                 if (encoded > 0)
                 {
-                    bool isHeadset = (BtAudioRoute)cfgAudioRoute == BtAudioRoute.Headphone;
+                    bool isHeadset = tickIsHeadset;
                     if (!hasBatchFrame0 || batchFrame0Headset != isHeadset)
                     {
                         Buffer.BlockCopy(hap64, 0, batchHap0, 0, hap64.Length);
@@ -1704,7 +1953,7 @@ internal sealed class BluetoothPacer : IDisposable
                     {
                         if (!deferEvenToOdd)
                         {
-                            // Urgent state (triggers/rumble/voice-coil init/RELEASE_LEDS): send 0x31 BEFORE 0x39 so 0x39 stays async in the pool.
+                            // Urgent state (triggers/rumble/voice-coil init/audio config/RELEASE_LEDS): send 0x31 BEFORE 0x39 so 0x39 stays async in the pool.
                             Array.Clear(txBuf);
                             int nextSeq = seqBt;
                             Reports.WriteBtState31(txBuf, nextSeq++, tickState47);
@@ -1737,6 +1986,27 @@ internal sealed class BluetoothPacer : IDisposable
 
                     if (!audioSuppressedAfterState)
                     {
+                        // Enforce minimum physical submission spacing between consecutive 2-frame 0x39 packets even after a long sync 0x31 write.
+                        if (lastReport39SubmitTs != 0)
+                        {
+                            long nowPre39 = Stopwatch.GetTimestamp();
+                            long gapRemain = (lastReport39SubmitTs + minReport39Gap) - nowPre39;
+                            if (gapRemain > 0)
+                            {
+                                double gapMs = gapRemain * 1000.0 / Stopwatch.Frequency;
+                                if (gapMs > 0.2)
+                                {
+                                    if (waitTimer != null && tickWaits != null && waitTimer.ArmRelativeMs(gapMs))
+                                    {
+                                        if (WaitHandle.WaitAny(tickWaits) == 0) break;
+                                    }
+                                    else if (stop.WaitOne(Math.Max(1, (int)Math.Ceiling(gapMs))))
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         int nextSeq39 = seqBt;
                         int nextAudioCnt = audioPacketCounter;
                         BuildReport39(txBuf, ref nextSeq39, ref nextAudioCnt, batchHap0, hap64, batchOpus0, opus200, isHeadset, duplexMic);
@@ -1745,6 +2015,9 @@ internal sealed class BluetoothPacer : IDisposable
                         ApplyStreamingCompletions(in c39, after39Ms);
                         if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
                         {
+                            long submitTs = Stopwatch.GetTimestamp();
+                            nextTick = ComputePostSubmitNextTick(nextTick, submitTs, tickStep, minTickGap, minReport39Gap, lastReport39SubmitTs);
+                            lastReport39SubmitTs = submitTs;
                             seqBt = nextSeq39;
                             audioPacketCounter = nextAudioCnt;
                             // Only confirmed synchronous delivery (FallbackSync -> Ok) advances 0x39 Ok immediately;
@@ -1776,12 +2049,13 @@ internal sealed class BluetoothPacer : IDisposable
             {
                 silentTicks = 0;
                 int nextSeq32 = seqBt;
-                // 0x32 (haptics-only) and 0x33 (state+haptics) intentionally share the 0x32 haptics backoff streak
-                // so persistent haptics failures back off 1000 ms while pending state falls through to standalone 0x31.
+                int nextAudioCnt32 = audioPacketCounter;
+                // 0x32 (haptics-only) and 0x33 (state+haptics) share both the 0x32 haptics backoff streak and the
+                // monotonic audioPacketCounter with 0x39 so 0x32 <-> 0x39 transitions never jump the controller DSP counter.
                 if (hasState)
-                    BuildReport33WithState(txBuf, ref nextSeq32, tickState47, hap64, duplexMic);
+                    BuildReport33WithState(txBuf, ref nextSeq32, ref nextAudioCnt32, tickState47, hap64, duplexMic);
                 else
-                    BuildReport32(txBuf, ref nextSeq32, hap64, duplexMic);
+                    BuildReport32(txBuf, ref nextSeq32, ref nextAudioCnt32, hap64, duplexMic);
                 InputStream.BtStreamCompletionBatch c32 = default;
                 var outcome = stateNeedsSync
                     ? SafeWriteSync(txBuf, btWriteLen, ref packets32, out c32)
@@ -1792,6 +2066,7 @@ internal sealed class BluetoothPacer : IDisposable
                 if (outcome is WriteOutcome.Ok or WriteOutcome.Queued)
                 {
                     seqBt = nextSeq32;
+                    audioPacketCounter = nextAudioCnt32;
                     if (outcome == WriteOutcome.Ok)
                         streamBackoff.RecordHaptics32Ok(after32Ms);
                 }
@@ -1817,13 +2092,15 @@ internal sealed class BluetoothPacer : IDisposable
                 silentTicks++;
                 Array.Clear(hap64);
                 int nextSeqTail = seqBt;
-                BuildReport32(txBuf, ref nextSeqTail, hap64, duplexMic: false);
+                int nextAudioCntTail = audioPacketCounter;
+                BuildReport32(txBuf, ref nextSeqTail, ref nextAudioCntTail, hap64, duplexMic: false);
                 var tailOutcome = SafeWriteStreaming(txBuf, btWriteLen, ref packets32, out var cTail);
                 long afterTailMs = Environment.TickCount64;
                 ApplyStreamingCompletions(in cTail, afterTailMs);
                 if (tailOutcome is WriteOutcome.Ok or WriteOutcome.Queued)
                 {
                     seqBt = nextSeqTail;
+                    audioPacketCounter = nextAudioCntTail;
                     if (tailOutcome == WriteOutcome.Ok)
                         streamBackoff.RecordHaptics32Ok(afterTailMs);
                 }
@@ -1841,6 +2118,7 @@ internal sealed class BluetoothPacer : IDisposable
                     audioPeakPct = 0;
                 }
                 // Enter zero-CPU event-driven sleep once silent, with instant wake on new audio/haptics/state/mic.
+                // Never block idle sleep on an unactionable audio config sync when audio/haptics/mic are inactive.
                 if (!audioStreaming && !duplexMic && !explicitVoiceCoilRestore && !(needVoiceCoilInit && !classicRumbleLatched) &&
                     !(needLightbarInit && Environment.TickCount64 >= Volatile.Read(ref lightbarInitNextRetryMs)) &&
                     audioHoldTicks == 0 && hapHoldTicks == 0 &&
@@ -1849,11 +2127,22 @@ internal sealed class BluetoothPacer : IDisposable
                     Volatile.Read(ref audWrite) == Volatile.Read(ref audRead))
                 {
                     bool pendingNow;
-                    lock (stateGate) pendingNow = hasPendingState;
-                    if (!pendingNow)
+                    bool newerAudioConfigArrived;
+                    lock (stateGate)
+                    {
+                        pendingNow = hasPendingState;
+                        newerAudioConfigArrived = audioCfg.ConfigGen != tickAudioSnap.Gen;
+                    }
+                    bool audioSyncStillNeeded = newerAudioConfigArrived ||
+                        !hwAudioState.Matches(tickRoute, tickAudioVolTarget, effMicMuted, tickMicPct, tickAudioSnap.Gen);
+                    bool audioRetryReady = newerAudioConfigArrived ||
+                        tickAudioSnap.Gen != lastAttemptedAudioConfigGen ||
+                        Environment.TickCount64 >= nextAudioConfigRetryMs;
+                    if (!pendingNow && !ShouldBlockIdleForAudioConfig(audioActiveOrConfigured, audioSyncStillNeeded, audioRetryReady))
                     {
                         if (hapFilterActive) { lpfL = default; lpfR = default; hapFilterActive = false; }
                         audioPrimed = false;
+                        recoveringFromUnderrun = false;
                         resamplerState = default;
                         ringLevelMs = 0;
                         streamBackoff.RecordAudio39Inactive();
@@ -1984,8 +2273,10 @@ internal sealed class BluetoothPacer : IDisposable
             }
         }
 
-        int want = avail > AudioHighWaterFrames ? 514
-            : (avail < AudioLowWaterFrames ? 510 : TickInputFrames);
+        int want = avail > AudioFastTrimWaterFrames ? 518
+            : (avail > AudioHighWaterFrames ? 514
+            : (avail < AudioEmergencyLowWaterFrames ? 506
+            : (avail < AudioLowWaterFrames ? 510 : TickInputFrames)));
         if (avail < want)
         {
             if (avail >= TickInputFrames)
@@ -1994,7 +2285,7 @@ internal sealed class BluetoothPacer : IDisposable
             }
             else
             {
-                // True underrun (< 512 frames): keep partial frames in ring to seed next pre-buffer cushion instead of zero-padding!
+                // True underrun (< 506 frames): keep partial frames in ring to seed next pre-buffer cushion instead of zero-padding!
                 primed = false;
                 underrun = streaming;
                 if (!streaming)
@@ -2133,6 +2424,234 @@ internal sealed class BluetoothPacer : IDisposable
         return (short)Math.Clamp(val, -32768, 32767);
     }
 
+    internal readonly record struct BtAudioConfigSnapshot(
+        BtAudioRoute Route,
+        int SpeakerVolPct,
+        bool MicMuted,
+        int MicVolPct,
+        long Gen);
+
+    internal struct BtAudioConfigState
+    {
+        public BtAudioRoute CfgAudioRoute;
+        public int CfgSpeakerVol;
+        public bool CfgMicMuted;
+        public bool CfgAllowBtMic;
+        public int HostSpeakerPct;
+        public bool HostSpeakerMuted;
+        public int HostMicPct;
+        public bool HostMicMuted;
+        public long ConfigGen;
+
+        public static BtAudioConfigState CreateDefault() => new()
+        {
+            CfgAudioRoute = BtAudioRoute.Speaker,
+            CfgSpeakerVol = -1,
+            CfgMicMuted = false,
+            CfgAllowBtMic = false,
+            HostSpeakerPct = 85,
+            HostSpeakerMuted = false,
+            HostMicPct = 80,
+            HostMicMuted = false,
+            ConfigGen = 1
+        };
+
+        public bool UpdateProfile(BtAudioRoute route, int speakerVol, bool micMuted, bool allowBtMic)
+        {
+            bool changed = CfgAudioRoute != route || CfgSpeakerVol != speakerVol || CfgMicMuted != micMuted || CfgAllowBtMic != allowBtMic;
+            CfgAudioRoute = route;
+            CfgSpeakerVol = speakerVol;
+            CfgMicMuted = micMuted;
+            CfgAllowBtMic = allowBtMic;
+            if (changed) ConfigGen++;
+            return changed;
+        }
+
+        public bool UpdateHostControl(string? function, bool isMute, bool muteValue, double volumeDb)
+        {
+            bool changed;
+            if (string.Equals(function, "microphone", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isMute) { changed = HostMicMuted != muteValue; HostMicMuted = muteValue; }
+                else { int pct = MapHostMicDbToPct(volumeDb); changed = HostMicPct != pct; HostMicPct = pct; }
+            }
+            else if (string.Equals(function, "speaker", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isMute) { changed = HostSpeakerMuted != muteValue; HostSpeakerMuted = muteValue; }
+                else { int pct = MapHostSpeakerDbToPct(volumeDb); changed = HostSpeakerPct != pct; HostSpeakerPct = pct; }
+            }
+            else
+            {
+                changed = true;
+            }
+            if (changed) ConfigGen++;
+            return changed;
+        }
+
+        public void BumpGen() => ConfigGen++;
+
+        public readonly BtAudioConfigSnapshot CaptureSnapshot()
+        {
+            int effSpeakerVol = CfgSpeakerVol >= 0 ? Math.Clamp(CfgSpeakerVol, 0, 100) : (HostSpeakerMuted ? 0 : HostSpeakerPct);
+            bool effMicMuted = CfgMicMuted || HostMicMuted;
+            return new BtAudioConfigSnapshot(CfgAudioRoute, effSpeakerVol, effMicMuted, HostMicPct, ConfigGen);
+        }
+    }
+
+    internal static bool ShouldBlockIdleForAudioConfig(bool audioActiveOrConfigured, bool hasPendingAudioSync, bool retryReady = true) =>
+        audioActiveOrConfigured && hasPendingAudioSync && retryReady;
+
+    internal static byte EncodeDacVolumeByte(BtAudioRoute route, int volPct)
+    {
+        int v = Math.Clamp(volPct, 0, 100);
+        if (v <= 0) return 0;
+        return route == BtAudioRoute.Headphone
+            ? (byte)(v * 0x7F / 100)
+            : (byte)(0x3D + (0x64 - 0x3D) * v / 100);
+    }
+
+    internal static byte EncodeMicVolumeByte(bool micMuted, int micVolPct)
+    {
+        int mVol = micMuted ? 0 : Math.Clamp(micVolPct, 0, 100);
+        return mVol > 0 ? (byte)Math.Clamp((int)Math.Round(mVol * 0x40 / 100.0), 1, 0x40) : (byte)0;
+    }
+
+    internal static bool TryExtractConfirmedAudioState(
+        ReadOnlySpan<byte> body47,
+        out BtAudioRoute route,
+        out int volPct,
+        out byte dacByte,
+        out bool micMuted,
+        out byte micVolByte)
+    {
+        route = BtAudioRoute.Speaker;
+        volPct = 0;
+        dacByte = 0;
+        micMuted = false;
+        micVolByte = 0;
+        if (body47.Length < 38 || (body47[0] & 0xF0) != 0xF0) return false;
+        bool isSpeaker = (body47[7] & 0x30) == 0x30;
+        route = isSpeaker ? BtAudioRoute.Speaker : BtAudioRoute.Headphone;
+        if (isSpeaker)
+        {
+            dacByte = body47[5];
+            volPct = dacByte == 0 ? 0
+                : (dacByte <= 0x3D ? 1 : Math.Clamp((int)Math.Ceiling((dacByte - 0x3D) * 100.0 / (0x64 - 0x3D)), 1, 100));
+        }
+        else
+        {
+            dacByte = body47[4];
+            volPct = dacByte == 0 ? 0 : Math.Clamp((int)Math.Ceiling(dacByte * 100.0 / 0x7F), 1, 100);
+        }
+        micMuted = (body47[1] & 0x02) != 0 ? (body47[9] & 0x10) != 0 : body47[6] == 0;
+        micVolByte = body47[6];
+        return true;
+    }
+
+    internal struct BtAudioHardwareState
+    {
+        public bool Confirmed;
+        public BtAudioRoute ConfirmedRoute;
+        public int ConfirmedVolPct;
+        public byte ConfirmedDacByte;
+        public bool ConfirmedMicMuted;
+        public byte ConfirmedMicVolByte;
+        public long ConfirmedConfigGen;
+
+        public void OnConfirmed(
+            BtAudioRoute route,
+            int volPct,
+            byte dacByte,
+            bool micMuted = false,
+            byte micVolByte = 0,
+            long configGen = 0)
+        {
+            Confirmed = true;
+            ConfirmedRoute = route;
+            ConfirmedVolPct = Math.Clamp(volPct, 0, 100);
+            ConfirmedDacByte = dacByte;
+            ConfirmedMicMuted = micMuted;
+            ConfirmedMicVolByte = micVolByte;
+            ConfirmedConfigGen = configGen;
+        }
+
+        public void Invalidate()
+        {
+            Confirmed = false;
+            ConfirmedConfigGen = 0;
+        }
+
+        public readonly bool Matches(
+            BtAudioRoute targetRoute,
+            int targetVolPct,
+            bool targetMicMuted,
+            int targetMicPct,
+            long currentConfigGen) =>
+            Confirmed &&
+            ConfirmedRoute == targetRoute &&
+            ConfirmedDacByte == EncodeDacVolumeByte(targetRoute, targetVolPct) &&
+            ConfirmedMicMuted == targetMicMuted &&
+            ConfirmedMicVolByte == EncodeMicVolumeByte(targetMicMuted, targetMicPct) &&
+            ConfirmedConfigGen == currentConfigGen;
+
+        public readonly bool Matches(BtAudioRoute targetRoute, int targetVolPct) =>
+            Confirmed && ConfirmedRoute == targetRoute && ConfirmedDacByte == EncodeDacVolumeByte(targetRoute, targetVolPct);
+    }
+
+    // Computes nominal software PCM stream gain when hardware DAC volume (b[4] headphone / b[5] speaker) is confirmed:
+    // - Headphone: hardware DAC b[4] (0x00..0x7F) provides full smooth range, so software PCM stays unity (1.0)
+    //   for any vol > 0, preventing quadratic double-attenuation and preserving maximum Opus SNR.
+    // - Speaker: hardware DAC b[5] spans 0x3D..0x64 (audible floor at 0x3D), so software PCM holds -2.5 dB
+    //   headroom (0.75) for 25..100% (preventing tiny Class-D amp clipping) and tapers smoothly to 0 below 25%.
+    internal static double ComputePcmStreamGain(int effectiveVolPct, BtAudioRoute route)
+    {
+        int v = Math.Clamp(effectiveVolPct, 0, 100);
+        if (v <= 0) return 0.0;
+        if (route == BtAudioRoute.Headphone) return 1.0;
+        return v >= 25 ? SpeakerHeadroomGain : SpeakerHeadroomGain * (v / 25.0);
+    }
+
+    // Hardware-confirmation-aware software PCM stream gain:
+    // - While a route switch is unconfirmed (confirmed hardware route != target route), mute PCM (0.0) so
+    //   speaker audio cannot blast into 3.5mm headphones (or vice versa) before 0x31 succeeds.
+    // - Before initial hardware confirmation, apply conservative software scaling (v / 100, capped at SpeakerHeadroomGain
+    //   for speaker) so a failed/delayed initial 0x31 can never blast full-scale audio.
+    // - While a volume decrease is pending/retrying (confirmed hardware DAC volume > target volume), attenuate PCM
+    //   proportionally by target / confirmed so lowering volume takes effect immediately even during classic rumble or write failure.
+    internal static double ComputeSafePcmStreamGain(int targetVolPct, BtAudioRoute targetRoute, in BtAudioHardwareState hwState)
+    {
+        int v = Math.Clamp(targetVolPct, 0, 100);
+        if (v <= 0) return 0.0;
+        double baseGain = ComputePcmStreamGain(v, targetRoute);
+        if (!hwState.Confirmed)
+            return Math.Min(baseGain, v * 0.01);
+        if (hwState.ConfirmedRoute != targetRoute)
+            return 0.0;
+        if (hwState.ConfirmedVolPct > v && hwState.ConfirmedVolPct > 0)
+        {
+            double ratio = (double)v / hwState.ConfirmedVolPct;
+            return targetRoute == BtAudioRoute.Headphone
+                ? ratio
+                : Math.Min(baseGain, SpeakerHeadroomGain * ratio);
+        }
+        return baseGain;
+    }
+
+    // Smooth -5.2 dBFS knee / -1.8 dBFS ceiling soft limiter dedicated to the internal 1W mono DualSense speaker,
+    // keeping peak energy well below Class-D amp saturation even on full-scale game bursts.
+    internal static short SoftLimitSpeakerSample(double sample)
+    {
+        const double knee = 18000.0; // -5.2 dBFS
+        const double ceil = 26500.0; // -1.8 dBFS
+        const double headroom = ceil - knee;
+        double abs = Math.Abs(sample);
+        if (abs <= knee) return (short)Math.Round(sample);
+        double excess = (abs - knee) / headroom;
+        double limited = knee + headroom * Math.Tanh(excess);
+        int val = (int)Math.Round(sample >= 0 ? limited : -limited);
+        return (short)Math.Clamp(val, -26500, 26500);
+    }
+
     internal struct ResamplerState
     {
         public short Prev0L, Prev0R;
@@ -2142,6 +2661,7 @@ internal sealed class BluetoothPacer : IDisposable
         public int FadeInRemaining;
         public int FadeInTotal;
         public double LastOutL, LastOutR;
+        public double SpkHpX, SpkHpY; // 1st-order ~140 Hz HPF state for internal mono speaker conditioning
     }
 
     static double CatmullRom(double p0, double p1, double p2, double p3, double t)
@@ -2167,15 +2687,18 @@ internal sealed class BluetoothPacer : IDisposable
         else { l = cur[(curFrames - 1) * 2]; r = cur[(curFrames - 1) * 2 + 1]; }
     }
 
-    // Continuous cross-block 4-point Catmull-Rom cubic Hermite resampler (inFrames = 510..514 -> 480 Opus frames):
+    // Continuous cross-block 4-point Catmull-Rom cubic Hermite resampler (inFrames = 506..518 -> 480 Opus frames):
     // Uses a 1-sample lookback shift with 3 historical boundary samples for exact C1 continuity across 10.67 ms ticks,
     // eliminating the 93.75 Hz block-boundary phase discontinuity and linear aliasing of stateless per-block resampling.
+    // When speakerConditioning is true (internal DualSense speaker), applies mono (L+R)*0.5 downmix, ~140 Hz sub-bass
+    // HPF, and -5.2/-1.8 dBFS soft limiting while leaving 3.5mm Headphone full-range stereo untouched.
     internal static bool ResampleContinuousTo480(
         ReadOnlySpan<short> inStereo,
         int inFrames,
         Span<short> out480Stereo,
         double gain,
-        ref ResamplerState st)
+        ref ResamplerState st,
+        bool speakerConditioning = false)
     {
         if (inFrames < 4 || inStereo.Length < inFrames * 2 || out480Stereo.Length < OpusInputFrames * 2)
         {
@@ -2213,9 +2736,23 @@ internal sealed class BluetoothPacer : IDisposable
             double effGain = gain * fade;
             double l = CatmullRom(l0, l1, l2, l3, frac) * effGain;
             double r = CatmullRom(r0, r1, r2, r3, frac) * effGain;
-            short sL = SoftLimitSample(l);
-            short sR = SoftLimitSample(r);
-            if (Math.Abs(sL) > 16 || Math.Abs(sR) > 16) active = true;
+            short sL, sR;
+            if (speakerConditioning)
+            {
+                double mono = 0.5 * (l + r);
+                double hp = SpeakerHpfPole * (st.SpkHpY + mono - st.SpkHpX);
+                st.SpkHpX = mono;
+                st.SpkHpY = hp;
+                short sM = SoftLimitSpeakerSample(hp);
+                sL = sM;
+                sR = sM;
+            }
+            else
+            {
+                sL = SoftLimitSample(l);
+                sR = SoftLimitSample(r);
+            }
+            if (Math.Abs(sL) > 8 || Math.Abs(sR) > 8) active = true;
             out480Stereo[i * 2] = sL;
             out480Stereo[i * 2 + 1] = sR;
             lastL = sL;
@@ -2233,6 +2770,24 @@ internal sealed class BluetoothPacer : IDisposable
         return active;
     }
 
+    internal static void HandleAudioGapOrUnderrun(Span<short> out480Stereo, ref ResamplerState st, bool clearAll = false)
+    {
+        if (st.LastOutL != 0 || st.LastOutR != 0)
+        {
+            EmitUnderrunFadeTo480(out480Stereo, ref st);
+        }
+        else
+        {
+            out480Stereo.Clear();
+            // Unconditionally clear HPF and cubic history even when LastOutL/R already decayed to 0
+            // (e.g., DC plateau decayed through HPF with SpkHpX != 0) so silence recovery cannot pop!
+            st.SpkHpX = 0;
+            st.SpkHpY = 0;
+            st.HasHistory = false;
+        }
+        if (clearAll) st = default;
+    }
+
     internal static void EmitUnderrunFadeTo480(Span<short> out480Stereo, ref ResamplerState st)
     {
         int fadeN = Math.Min(AudioUnderrunFadeSamples, OpusInputFrames);
@@ -2246,6 +2801,8 @@ internal sealed class BluetoothPacer : IDisposable
             out480Stereo.Slice(fadeN * 2, (OpusInputFrames - fadeN) * 2).Clear();
         st.LastOutL = 0;
         st.LastOutR = 0;
+        st.SpkHpX = 0;
+        st.SpkHpY = 0;
         st.HasHistory = false;
     }
 
@@ -2262,15 +2819,22 @@ internal sealed class BluetoothPacer : IDisposable
     //   [11..12]=0x92 0x40, [13..76]=64B 3kHz s8 PCM, [138..141]=CRC32(0xA2).
     public static void BuildReport32(Span<byte> buf, ref int seq, ReadOnlySpan<byte> haptics64, bool duplexMic, byte bufferDepth = DefaultHapticsBufferDepth)
     {
+        int audioCounter = (seq - 1) & 0xFF;
+        BuildReport32(buf, ref seq, ref audioCounter, haptics64, duplexMic, bufferDepth);
+    }
+
+    internal static void BuildReport32(Span<byte> buf, ref int seq, ref int audioCounter, ReadOnlySpan<byte> haptics64, bool duplexMic, byte bufferDepth = DefaultHapticsBufferDepth)
+    {
         buf.Clear();
         int s = seq++;
+        audioCounter = (audioCounter + 1) & 0xFF;
         buf[0] = 0x32;
         buf[1] = (byte)((s & 0x0F) << 4);
         buf[2] = 0x91;
         buf[3] = 0x07;
         buf[4] = (byte)(duplexMic ? 0xFF : 0xFE);
         buf[9] = bufferDepth; // controller haptics jitter buffer depth (0x20 ~= 50ms; 0 drops all samples!)
-        buf[10] = (byte)(s & 0xFF);
+        buf[10] = (byte)audioCounter;
         buf[11] = 0x92;
         buf[12] = 0x40;
         haptics64[..64].CopyTo(buf.Slice(13, 64));
@@ -2289,15 +2853,29 @@ internal sealed class BluetoothPacer : IDisposable
         bool duplexMic,
         byte bufferDepth = DefaultHapticsBufferDepth)
     {
+        int audioCounter = (seq - 1) & 0xFF;
+        BuildReport33WithState(buf, ref seq, ref audioCounter, state47, haptics64, duplexMic, bufferDepth);
+    }
+
+    internal static void BuildReport33WithState(
+        Span<byte> buf,
+        ref int seq,
+        ref int audioCounter,
+        ReadOnlySpan<byte> state47,
+        ReadOnlySpan<byte> haptics64,
+        bool duplexMic,
+        byte bufferDepth = DefaultHapticsBufferDepth)
+    {
         buf.Clear();
         int s = seq++;
+        audioCounter = (audioCounter + 1) & 0xFF;
         buf[0] = 0x33;
         buf[1] = (byte)((s & 0x0F) << 4);
         buf[2] = 0x91;
         buf[3] = 0x07;
         buf[4] = (byte)(duplexMic ? 0xFF : 0xFE);
         buf[9] = bufferDepth;
-        buf[10] = (byte)(s & 0xFF);
+        buf[10] = (byte)audioCounter;
         buf[11] = 0x90; // 0x10 | 0x80 controller state subpacket
         buf[12] = 0x3F; // 63 bytes
         state47[..Math.Min(47, state47.Length)].CopyTo(buf.Slice(13, 47));
