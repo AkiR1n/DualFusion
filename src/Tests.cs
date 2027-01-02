@@ -7868,6 +7868,134 @@ static class Tests
                           !guard1.IsAnyWindowActive(8601) &&
                           cancelledRestore == AudioGuard.AudioRoleMask.None,
                           "Per-role MountAntiHijackGuard catches staggered Console/Multimedia/Capture & post-Quad hijacks without fighting user overrides and respects session cancellation");
+
+                    // 8) BT DS5 speaker physical mute (b[7]=0x09), Windows UAC mute/scaling with explicit Profile.Speaker>=0,
+                    //    game 0x02 audio_control/speaker_volume routing (0x00/0x10 off, 0x20 L_L_R right-only, 0x30 on, stale expiry),
+                    //    and UsbAudioBridge UAC speaker mute/volume isolation from ch2/ch3 HD haptics
+                    {
+                        // 8a) 0% speaker physically clears audio_control speaker route bits (0x09, not 0x39) and round-trips hardware confirmation
+                        var spkMuteBody = new byte[47];
+                        Reports.FillBtAudioRouteAndVolumeBody(spkMuteBody, BtAudioRoute.Speaker, 0, micMuted: false, includeVoiceCoilRestore: false);
+                        bool exMuteOk = BluetoothPacer.TryExtractConfirmedAudioState(spkMuteBody, out var mRoute, out int mVol, out byte mDac, out bool mMicMuted, out byte mMicVol);
+                        BluetoothPacer.BtAudioHardwareState hwMuteSt = default;
+                        hwMuteSt.OnConfirmed(mRoute, mVol, mDac, mMicMuted, mMicVol, configGen: 4);
+                        bool muteMatches = hwMuteSt.Matches(BtAudioRoute.Speaker, 0, false, 100, 4);
+                        Check(spkMuteBody[4] == 0 && spkMuteBody[5] == 0 && spkMuteBody[7] == 0x09 &&
+                              exMuteOk && mRoute == BtAudioRoute.Speaker && mVol == 0 && mDac == 0 && !mMicMuted && muteMatches,
+                              "FillBtAudioRouteAndVolumeBody(Speaker, 0%) clears speaker route bits (b[7]=0x09, b[5]=0x00) and round-trips confirmed hardware state");
+
+                        // 8b) Windows UAC speaker mute & volume scaling work even when Profile.Speaker >= 0 (no dead Windows Volume Mixer!)
+                        var cfgMix = BluetoothPacer.BtAudioConfigState.CreateDefault();
+                        cfgMix.UpdateProfile(BtAudioRoute.Speaker, 80, micMuted: false, allowBtMic: false);
+                        int beforeUac = cfgMix.CaptureSnapshot().SpeakerVolPct; // 80 (backward-compatible before UAC arrives)
+                        cfgMix.UpdateHostControl("speaker", isMute: false, muteValue: false, volumeDb: 0.0); // 100%
+                        int atHost100 = cfgMix.CaptureSnapshot().SpeakerVolPct; // 80
+                        cfgMix.UpdateHostControl("speaker", isMute: false, muteValue: false, volumeDb: -12.0); // ~50%
+                        int atHost50 = cfgMix.CaptureSnapshot().SpeakerVolPct; // ~40
+                        cfgMix.UpdateHostControl("speaker", isMute: true, muteValue: true, volumeDb: 0.0); // OS Mute!
+                        int atHostMute = cfgMix.CaptureSnapshot().SpeakerVolPct; // 0
+                        cfgMix.UpdateHostControl("speaker", isMute: true, muteValue: false, volumeDb: 0.0); // Unmute
+                        cfgMix.UpdateHostControl("speaker", isMute: false, muteValue: false, volumeDb: 0.0); // 100%
+                        cfgMix.UpdateProfile(BtAudioRoute.Speaker, 0, micMuted: false, allowBtMic: false); // DualFusion 0% Haptics-only
+                        int atProfile0 = cfgMix.CaptureSnapshot().SpeakerVolPct; // 0
+                        Check(beforeUac == 80 && atHost100 == 80 && atHost50 is >= 38 and <= 42 && atHostMute == 0 && atProfile0 == 0,
+                              $"BtAudioConfigState honors Windows UAC mute and volume scaling alongside explicit Profile.Speaker>=0 (before={beforeUac}, 100%={atHost100}, 50%={atHost50}, mute={atHostMute}, prof0={atProfile0})");
+
+                        // 8c) Game 0x02 audio_control output_path (0x00/0x10 mute, 0x20 L_L_R right-only, 0x30 on) & speaker_volume (body[5])
+                        var cfgGame = BluetoothPacer.BtAudioConfigState.CreateDefault();
+                        cfgGame.UpdateProfile(BtAudioRoute.Speaker, 100, micMuted: false, allowBtMic: false);
+                        var gOff00 = new byte[47]; gOff00[0] = 0x80; gOff00[7] = 0x00; // L_R_X (headphone only, speaker off)
+                        bool chOff00 = cfgGame.UpdateGameAudioControl(gOff00);
+                        var sOff00 = cfgGame.CaptureSnapshot();
+                        var gOff10 = new byte[47]; gOff10[0] = 0x80; gOff10[7] = 0x10; // L_L_X (speaker off)
+                        cfgGame.UpdateGameAudioControl(gOff10);
+                        var sOff10 = cfgGame.CaptureSnapshot();
+                        // Headphone route selected by user must NOT be silenced by game speaker-off
+                        cfgGame.UpdateProfile(BtAudioRoute.Headphone, 100, micMuted: false, allowBtMic: false);
+                        var sHpNotMuted = cfgGame.CaptureSnapshot();
+                        cfgGame.UpdateProfile(BtAudioRoute.Speaker, 100, micMuted: false, allowBtMic: false);
+                        // L_L_R (0x20): Left->Headphone, Right->Speaker + 50% game speaker volume (0x50)
+                        var gSplit = new byte[47]; gSplit[0] = 0xA0; gSplit[5] = 0x50; gSplit[7] = 0x20;
+                        cfgGame.UpdateGameAudioControl(gSplit);
+                        var sSplit = cfgGame.CaptureSnapshot();
+                        // Game speaker_volume = 0x00 explicitly mutes speaker even with output_path=0x30
+                        var gVol0 = new byte[47]; gVol0[0] = 0xA0; gVol0[5] = 0x00; gVol0[7] = 0x30;
+                        cfgGame.UpdateGameAudioControl(gVol0);
+                        var sVol0 = cfgGame.CaptureSnapshot();
+                        // Stale expiry only triggers after a prior audio stream stopped >= 3s ago with no newer 0x02
+                        bool noPrematureBeforeStop = !cfgGame.TryExpireStaleGameAudio(nowMs: 10_000, lastHid02Ms: 1_000, lastStreamStopMs: 0);
+                        bool noPrematureTooSoon = !cfgGame.TryExpireStaleGameAudio(nowMs: 12_000, lastHid02Ms: 1_000, lastStreamStopMs: 10_000);
+                        bool noPrematureNew02 = !cfgGame.TryExpireStaleGameAudio(nowMs: 15_000, lastHid02Ms: 11_000, lastStreamStopMs: 10_000);
+                        bool expiredAfterExit = cfgGame.TryExpireStaleGameAudio(nowMs: 15_000, lastHid02Ms: 9_000, lastStreamStopMs: 10_000);
+                        var sAfterExpire = cfgGame.CaptureSnapshot();
+                        Check(chOff00 && sOff00.SpeakerVolPct == 0 && sOff10.SpeakerVolPct == 0 &&
+                              sHpNotMuted.SpeakerVolPct == 100 &&
+                              sSplit.SpeakerRightChannelOnly && sSplit.SpeakerVolPct is >= 45 and <= 60 &&
+                              sVol0.SpeakerVolPct == 0 && !sVol0.SpeakerRightChannelOnly &&
+                              noPrematureBeforeStop && noPrematureTooSoon && noPrematureNew02 && expiredAfterExit &&
+                              sAfterExpire.SpeakerVolPct == 100 && !sAfterExpire.SpeakerRightChannelOnly,
+                              "BtAudioConfigState honors game 0x02 audio_control (0x00/0x10 mute, 0x20 L_L_R right-only, 0x30 on), speaker_volume scaling, Headphone isolation, and safe post-exit expiry");
+
+                        // 8d) ResampleContinuousTo480 speakerRightOnly=true blocks ch0 (Left/headphone) bleed while keeping ch1 (Right/speaker)
+                        var splitPcm = new short[BluetoothPacer.TickInputFrames * 2];
+                        for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                        {
+                            splitPcm[i * 2] = (short)(Math.Sin(2.0 * Math.PI * 1000.0 * i / 48000.0) * 24000); // ch0 Left (headphone only)
+                            splitPcm[i * 2 + 1] = 0; // ch1 Right (silent speaker)
+                        }
+                        var splitOutSilent = new short[BluetoothPacer.OpusInputFrames * 2];
+                        BluetoothPacer.ResamplerState splitSt1 = default;
+                        bool rightSilentActive = BluetoothPacer.ResampleContinuousTo480(splitPcm, BluetoothPacer.TickInputFrames, splitOutSilent, BluetoothPacer.SpeakerHeadroomGain, ref splitSt1, speakerConditioning: true, speakerRightOnly: true);
+                        int maxLeftBleed = 0;
+                        for (int i = 0; i < splitOutSilent.Length; i++) maxLeftBleed = Math.Max(maxLeftBleed, Math.Abs((int)splitOutSilent[i]));
+                        for (int i = 0; i < BluetoothPacer.TickInputFrames; i++)
+                            splitPcm[i * 2 + 1] = (short)(Math.Sin(2.0 * Math.PI * 1000.0 * i / 48000.0) * 20000); // ch1 Right speaker signal
+                        var splitOutAudible = new short[BluetoothPacer.OpusInputFrames * 2];
+                        BluetoothPacer.ResamplerState splitSt2 = default;
+                        bool rightAudibleActive = BluetoothPacer.ResampleContinuousTo480(splitPcm, BluetoothPacer.TickInputFrames, splitOutAudible, BluetoothPacer.SpeakerHeadroomGain, ref splitSt2, speakerConditioning: true, speakerRightOnly: true);
+                        int maxRightSignal = 0;
+                        for (int i = 0; i < splitOutAudible.Length; i++) maxRightSignal = Math.Max(maxRightSignal, Math.Abs((int)splitOutAudible[i]));
+                        Check(!rightSilentActive && maxLeftBleed == 0 && rightAudibleActive && maxRightSignal > 5000,
+                              $"speakerRightOnly (0x20 L_L_R) blocks ch0 headphone bleed (bleed={maxLeftBleed}) while playing ch1 speaker audio (peak={maxRightSignal})");
+
+                        // 8e) UsbAudioBridge honors virtual UAC speaker mute/volume strictly on ch0/ch1 while preserving ch2/ch3 HD haptics
+                        using var usbBridgeUac = new UsbAudioBridge(null, bufferPool: null, startWorker: false);
+                        usbBridgeUac.HandleAudioControlChanged("speaker", isMute: true, muteValue: true, volumeDb: 0);
+                        int uacMutedPct = usbBridgeUac.EffectiveSpeakerPctForTesting;
+                        usbBridgeUac.HandleAudioControlChanged("speaker", isMute: true, muteValue: false, volumeDb: 0);
+                        usbBridgeUac.HandleAudioControlChanged("speaker", isMute: false, muteValue: false, volumeDb: -12.0);
+                        int uacHalfPct = usbBridgeUac.EffectiveSpeakerPctForTesting;
+                        var quadSrc = new byte[4 * 8]; // 4 frames, 4ch
+                        for (int i = 0; i < 4; i++)
+                        {
+                            BinaryPrimitives.WriteInt16LittleEndian(quadSrc.AsSpan(i * 8 + 0, 2), 20000);
+                            BinaryPrimitives.WriteInt16LittleEndian(quadSrc.AsSpan(i * 8 + 2), -20000);
+                            BinaryPrimitives.WriteInt16LittleEndian(quadSrc.AsSpan(i * 8 + 4, 2), 16000);
+                            BinaryPrimitives.WriteInt16LittleEndian(quadSrc.AsSpan(i * 8 + 6, 2), -16000);
+                        }
+                        var quadMuted = new byte[4 * 8];
+                        UsbAudioBridge.PackToQuad(quadSrc, 4, 4, quadMuted, hapticPct: 100, speakerPct: 0);
+                        short mSpkL = BinaryPrimitives.ReadInt16LittleEndian(quadMuted.AsSpan(0, 2));
+                        short mSpkR = BinaryPrimitives.ReadInt16LittleEndian(quadMuted.AsSpan(2, 2));
+                        short mHapL = BinaryPrimitives.ReadInt16LittleEndian(quadMuted.AsSpan(4, 2));
+                        short mHapR = BinaryPrimitives.ReadInt16LittleEndian(quadMuted.AsSpan(6, 2));
+                        var quadHalf = new byte[4 * 8];
+                        UsbAudioBridge.PackToQuad(quadSrc, 4, 4, quadHalf, hapticPct: 100, speakerPct: 50);
+                        short hSpkL = BinaryPrimitives.ReadInt16LittleEndian(quadHalf.AsSpan(0, 2));
+                        short hHapL = BinaryPrimitives.ReadInt16LittleEndian(quadHalf.AsSpan(4, 2));
+                        var stereoMuted = new byte[4 * 4];
+                        UsbAudioBridge.PackToStereo(quadSrc, 4, 4, stereoMuted, speakerPct: 0);
+                        short stSpkL = BinaryPrimitives.ReadInt16LittleEndian(stereoMuted.AsSpan(0, 2));
+                        var scaleBuf = (byte[])quadSrc.Clone();
+                        UsbAudioBridge.ScaleSpeakerInPlace(scaleBuf, 4, 4, 25);
+                        short scSpkL = BinaryPrimitives.ReadInt16LittleEndian(scaleBuf.AsSpan(0, 2));
+                        short scHapL = BinaryPrimitives.ReadInt16LittleEndian(scaleBuf.AsSpan(4, 2));
+                        Check(uacMutedPct == 0 && uacHalfPct is >= 48 and <= 52 &&
+                              mSpkL == 0 && mSpkR == 0 && mHapL == 16000 && mHapR == -16000 &&
+                              hSpkL == 10000 && hHapL == 16000 &&
+                              stSpkL == 0 && scSpkL == 5000 && scHapL == 16000,
+                              "UsbAudioBridge honors virtual UAC speaker mute/volume on ch0/ch1 while preserving ch2/ch3 HD haptics");
+                    }
                 }
 
                 // === Long-Run (70-80 min) Latency/Stutter & Wraparound Regression Suite ===

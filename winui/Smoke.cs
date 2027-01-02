@@ -2141,8 +2141,31 @@ public partial class App
                   "FileOpenPicker constructs with AppWindowId and populates FileTypeFilter cleanly");
 
             // 5) QuickFlyout MenuFlyouts, PageComboBox dropdown popup, KeyVisual XamlReader.Load, and DataPackage
-            Check(quickView.BtAudioMenuForSmoke.Items.Count >= 3 && quickView.DirectMoreMenuForSmoke.Items.Count >= 4,
-                  "QuickFlyout BT audio & Direct more MenuFlyout items constructed intact");
+            Check(quickView.BtAudioMenuForSmoke.Items.Count >= 5 && quickView.DirectMoreMenuForSmoke.Items.Count >= 4 &&
+                  quickView.VirtualSpeakerSliderForSmoke.Minimum == 0 && quickView.VirtualSpeakerSliderForSmoke.Maximum == 100,
+                  "QuickFlyout BT audio & Direct more MenuFlyout items constructed intact with 0..100 virtual speaker slider");
+            {
+                // Verify dragging virtualSpeakerSlider to left edge lands on 0 (Haptics-only mute, NEVER -1 Auto)
+                // and BtAudioMenu Mute/Follow toggles stay synchronized with Edited.Speaker.
+                int origSpk = Edited.Speaker;
+                ShowQuick();
+                Mode(OutputMode.DS5);
+                await Task.Delay(60);
+                Edited.Speaker = -1;
+                quickView.Sync();
+                bool autoStateOk = quickView.VirtualSpeakerSliderForSmoke.Value == 100 &&
+                                   quickView.BtFollowSystemVolItemForSmoke.IsChecked &&
+                                   !quickView.BtMuteSpeakerItemForSmoke.IsChecked;
+                quickView.VirtualSpeakerSliderForSmoke.Value = quickView.VirtualSpeakerSliderForSmoke.Minimum;
+                await Task.Delay(40);
+                bool minMutesOk = Edited.Speaker == 0 &&
+                                  quickView.BtMuteSpeakerItemForSmoke.IsChecked &&
+                                  !quickView.BtFollowSystemVolItemForSmoke.IsChecked;
+                Edited.Speaker = origSpk;
+                quickView.Sync();
+                Check(autoStateOk && minMutesOk,
+                      $"QuickFlyout virtual speaker slider left edge mutes cleanly to 0% instead of -1 Auto (autoOk={autoStateOk}, minMutesOk={minMutesOk})");
+            }
             ShowQuick();
             Mode(OutputMode.Direct);
             await Task.Delay(80);

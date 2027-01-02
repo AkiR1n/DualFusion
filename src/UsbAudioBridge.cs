@@ -368,6 +368,7 @@ internal sealed class UsbAudioBridge : IDisposable
         }
     }
 
+    readonly HMUsbAudio? usbAudio;
     readonly HMAudioOutput? audioOutput;
     readonly PooledChunkQueue chunks;
     readonly AutoResetEvent wake = new(false);
@@ -382,6 +383,8 @@ internal sealed class UsbAudioBridge : IDisposable
     int physicalChannels;
     volatile bool physicalQuad;
     volatile int rumblePct = 100;
+    volatile int hostSpeakerPct = 100;
+    volatile bool hostSpeakerMuted;
     StreamLifecycle lifecycle;
     LinearResampler resampler;
     OutputFaultBox? activeFaultBox;
@@ -404,6 +407,7 @@ internal sealed class UsbAudioBridge : IDisposable
     public bool IsPhysicalQuad => physicalQuad;
     public bool IsStreaming => audioOutput?.IsStreaming == true;
     public void SetRumblePct(int pct) => rumblePct = Math.Clamp(pct, 0, 100);
+    internal int EffectiveSpeakerPctForTesting => hostSpeakerMuted ? 0 : hostSpeakerPct;
     public bool IsHapticsActive
     {
         get
@@ -423,10 +427,11 @@ internal sealed class UsbAudioBridge : IDisposable
 
     internal UsbAudioBridge(HMUsbAudio? virtualUsbAudio, ArrayPool<byte>? bufferPool, bool startWorker)
     {
+        usbAudio = virtualUsbAudio;
         audioOutput = virtualUsbAudio?.Output;
         chunks = new PooledChunkQueue(MaxQueueChunks, bufferPool);
         worker = new Thread(WorkerLoop) { IsBackground = true, Name = "DualSense USB Audio Bridge" };
-        bool subFrames = false, subStream = false;
+        bool subFrames = false, subStream = false, subCtrl = false;
         try
         {
             if (audioOutput != null)
@@ -437,6 +442,11 @@ internal sealed class UsbAudioBridge : IDisposable
                 audioOutput.StreamingChanged += OnStreamingChanged;
                 subStream = true;
             }
+            if (usbAudio != null)
+            {
+                usbAudio.ControlChanged += OnAudioControlChanged;
+                subCtrl = true;
+            }
             if (startWorker)
             {
                 worker.Start();
@@ -446,12 +456,26 @@ internal sealed class UsbAudioBridge : IDisposable
         catch
         {
             Interlocked.Exchange(ref disposedFlag, 1);
+            if (subCtrl && usbAudio != null) try { usbAudio.ControlChanged -= OnAudioControlChanged; } catch { }
             if (subStream && audioOutput != null) try { audioOutput.StreamingChanged -= OnStreamingChanged; } catch { }
             if (subFrames && audioOutput != null) try { audioOutput.FramesReceived -= OnVirtualAudioFrames; } catch { }
             chunks.Clear();
             try { stop.Dispose(); } catch { }
             try { wake.Dispose(); } catch { }
             throw;
+        }
+    }
+
+    void OnAudioControlChanged(object? sender, HMAudioControlChangedEventArgs e) =>
+        HandleAudioControlChanged(e.Function, e.IsMute, e.MuteValue, e.VolumeDb);
+
+    internal void HandleAudioControlChanged(string? function, bool isMute, bool muteValue, double volumeDb)
+    {
+        if (IsDisposed) return;
+        if (string.Equals(function, "speaker", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isMute) hostSpeakerMuted = muteValue;
+            else hostSpeakerPct = BluetoothPacer.MapHostSpeakerDbToPct(volumeDb);
         }
     }
 
@@ -717,9 +741,10 @@ internal sealed class UsbAudioBridge : IDisposable
 
     void ProcessChunk(AudioChunk chunk)
     {
+        int spkPct = hostSpeakerMuted ? 0 : hostSpeakerPct;
         if (wasapiOut == null)
         {
-            if (!chunk.HasContent) return;
+            if (!chunk.HasContent || (spkPct == 0 && !chunk.HasHaptics)) return;
             if (!TryOpenPhysical(Environment.TickCount64)) return;
         }
         var buf = buffer;
@@ -762,9 +787,9 @@ internal sealed class UsbAudioBridge : IDisposable
                 outBytes = srcFrames * dstFrameBytes;
                 dst = EnsureScratch(ref scratchOut, outBytes);
                 if (dstCh == 4)
-                    PackToQuad(srcSpan, chunk.Channels, srcFrames, dst.AsSpan(0, outBytes), scalePct);
+                    PackToQuad(srcSpan, chunk.Channels, srcFrames, dst.AsSpan(0, outBytes), scalePct, spkPct);
                 else
-                    PackToStereo(srcSpan, chunk.Channels, srcFrames, dst.AsSpan(0, outBytes));
+                    PackToStereo(srcSpan, chunk.Channels, srcFrames, dst.AsSpan(0, outBytes), spkPct);
             }
             else
             {
@@ -772,6 +797,8 @@ internal sealed class UsbAudioBridge : IDisposable
                 dst = EnsureScratch(ref scratchOut, estFrames * dstFrameBytes);
                 int outFrames = resampler.Resample(srcSpan, chunk.Channels, chunk.SampleRate, srcFrames, dstCh, dst);
                 outBytes = outFrames * dstFrameBytes;
+                if (spkPct < 100 && outFrames > 0)
+                    ScaleSpeakerInPlace(dst.AsSpan(0, outBytes), dstCh, outFrames, spkPct);
                 if (dstCh == 4 && scalePct < 100 && outFrames > 0)
                     ScaleQuadHapticsInPlace(dst.AsSpan(0, outBytes), outFrames, scalePct);
             }
@@ -799,6 +826,26 @@ internal sealed class UsbAudioBridge : IDisposable
         }
     }
 
+    internal static void ScaleSpeakerInPlace(Span<byte> pcm, int channels, int frames, int speakerPct)
+    {
+        int pct = Math.Clamp(speakerPct, 0, 100);
+        if (pct >= 100 || frames <= 0 || channels < 2) return;
+        int stride = channels * 2;
+        for (int i = 0; i < frames; i++)
+        {
+            int off = i * stride;
+            if (pct == 0)
+            {
+                pcm.Slice(off, 4).Clear();
+                continue;
+            }
+            short s0 = BinaryPrimitives.ReadInt16LittleEndian(pcm.Slice(off, 2));
+            short s1 = BinaryPrimitives.ReadInt16LittleEndian(pcm.Slice(off + 2, 2));
+            BinaryPrimitives.WriteInt16LittleEndian(pcm.Slice(off, 2), (short)(s0 * pct / 100));
+            BinaryPrimitives.WriteInt16LittleEndian(pcm.Slice(off + 2, 2), (short)(s1 * pct / 100));
+        }
+    }
+
     internal static void ScaleQuadHapticsInPlace(Span<byte> quadPcm, int frames, int hapticPct)
     {
         int pct = Math.Clamp(hapticPct, 0, 100);
@@ -818,11 +865,12 @@ internal sealed class UsbAudioBridge : IDisposable
         }
     }
 
-    internal static void PackToQuad(ReadOnlySpan<byte> src, int srcChannels, int frames, Span<byte> dstQuad, int hapticPct = 100)
+    internal static void PackToQuad(ReadOnlySpan<byte> src, int srcChannels, int frames, Span<byte> dstQuad, int hapticPct = 100, int speakerPct = 100)
     {
         if (frames <= 0) return;
         int pct = Math.Clamp(hapticPct, 0, 100);
-        if (srcChannels == 4 && pct >= 100)
+        int spkPct = Math.Clamp(speakerPct, 0, 100);
+        if (srcChannels == 4 && pct >= 100 && spkPct >= 100)
         {
             src[..(frames * 8)].CopyTo(dstQuad);
             return;
@@ -832,7 +880,21 @@ internal sealed class UsbAudioBridge : IDisposable
         {
             int sOff = i * srcStride;
             int dOff = i * 8;
-            src.Slice(sOff, 4).CopyTo(dstQuad.Slice(dOff, 4));
+            if (spkPct >= 100)
+            {
+                src.Slice(sOff, 4).CopyTo(dstQuad.Slice(dOff, 4));
+            }
+            else if (spkPct == 0)
+            {
+                dstQuad.Slice(dOff, 4).Clear();
+            }
+            else
+            {
+                short s0 = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(sOff, 2));
+                short s1 = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(sOff + 2, 2));
+                BinaryPrimitives.WriteInt16LittleEndian(dstQuad.Slice(dOff, 2), (short)(s0 * spkPct / 100));
+                BinaryPrimitives.WriteInt16LittleEndian(dstQuad.Slice(dOff + 2, 2), (short)(s1 * spkPct / 100));
+            }
             if (srcChannels >= 4 && pct > 0)
             {
                 if (pct >= 100)
@@ -854,17 +916,37 @@ internal sealed class UsbAudioBridge : IDisposable
         }
     }
 
-    internal static void PackToStereo(ReadOnlySpan<byte> src, int srcChannels, int frames, Span<byte> dstStereo)
+    internal static void PackToStereo(ReadOnlySpan<byte> src, int srcChannels, int frames, Span<byte> dstStereo, int speakerPct = 100)
     {
         if (frames <= 0) return;
-        if (srcChannels == 2)
+        int spkPct = Math.Clamp(speakerPct, 0, 100);
+        if (spkPct == 0)
+        {
+            dstStereo[..(frames * 4)].Clear();
+            return;
+        }
+        if (srcChannels == 2 && spkPct >= 100)
         {
             src[..(frames * 4)].CopyTo(dstStereo);
             return;
         }
         int srcStride = srcChannels * 2;
         for (int i = 0; i < frames; i++)
-            src.Slice(i * srcStride, 4).CopyTo(dstStereo.Slice(i * 4, 4));
+        {
+            int sOff = i * srcStride;
+            int dOff = i * 4;
+            if (spkPct >= 100)
+            {
+                src.Slice(sOff, 4).CopyTo(dstStereo.Slice(dOff, 4));
+            }
+            else
+            {
+                short s0 = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(sOff, 2));
+                short s1 = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(sOff + 2, 2));
+                BinaryPrimitives.WriteInt16LittleEndian(dstStereo.Slice(dOff, 2), (short)(s0 * spkPct / 100));
+                BinaryPrimitives.WriteInt16LittleEndian(dstStereo.Slice(dOff + 2, 2), (short)(s1 * spkPct / 100));
+            }
+        }
     }
 
     static byte[] EnsureScratch(ref byte[]? buf, int needed)
@@ -1003,6 +1085,10 @@ internal sealed class UsbAudioBridge : IDisposable
         if (Interlocked.Exchange(ref disposedFlag, 1) != 0) return;
         try
         {
+            if (usbAudio != null)
+            {
+                try { usbAudio.ControlChanged -= OnAudioControlChanged; } catch { }
+            }
             if (audioOutput != null)
             {
                 try { audioOutput.FramesReceived -= OnVirtualAudioFrames; } catch { }
